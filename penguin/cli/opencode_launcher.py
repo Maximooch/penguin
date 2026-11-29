@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 from urllib.error import URLError
 from urllib.parse import urlparse, urlunparse
@@ -502,18 +502,45 @@ def _extract_archive(archive_path: Path, destination: Path) -> None:
         return
 
     if lower_name.endswith(".tar.gz") or lower_name.endswith(".tgz"):
-        with tarfile.open(archive_path, "r:gz") as archive:
-            base = destination.resolve()
-            for member in archive.getmembers():
-                target = (destination / member.name).resolve()
-                if base not in target.parents and target != base:
-                    raise RuntimeError(
-                        f"Unsafe path in sidecar tar archive: {member.name}"
-                    )
-            archive.extractall(destination)
+        _extract_tar_sidecar(archive_path, destination)
         return
 
     raise RuntimeError(f"Unsupported sidecar archive format: {archive_path.name}")
+
+
+def _extract_tar_sidecar(archive_path: Path, destination: Path) -> None:
+    """Copy one TAR executable to staging without applying archive metadata."""
+    binary_name = _sidecar_binary_name()
+    executable: tarfile.TarInfo | None = None
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive:
+            is_regular = member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
+            if member.issparse() or not (is_regular or member.isdir()):
+                raise RuntimeError(
+                    f"Unsupported member type in sidecar tar archive: {member.name}"
+                )
+            member_path = PurePosixPath(member.name)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise RuntimeError(f"Unsafe path in sidecar tar archive: {member.name}")
+            if is_regular and member_path.name == binary_name:
+                if executable is not None:
+                    raise RuntimeError(
+                        "Sidecar tar archive contains multiple executable candidates"
+                    )
+                executable = member
+
+        if executable is None:
+            raise RuntimeError("Sidecar tar archive did not contain an executable")
+
+        # The launcher supplies the filename and mode; the archive supplies bytes.
+        source = archive.extractfile(executable)
+        if source is None:
+            raise RuntimeError("Could not read the sidecar tar executable")
+        binary_path = destination / binary_name
+        with source, binary_path.open("xb") as output:
+            shutil.copyfileobj(source, output)
+        if not sys.platform.startswith("win"):
+            binary_path.chmod(0o755)
 
 
 def _locate_extracted_binary(search_root: Path) -> Path | None:
