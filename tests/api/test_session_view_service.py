@@ -618,6 +618,35 @@ def test_session_info_drops_self_parent_lineage():
     assert "parentID" not in info
 
 
+@pytest.mark.parametrize("parent_key", [None, "parentID", "parent_id"])
+def test_rollover_history_does_not_define_session_parent(
+    parent_key: str | None,
+) -> None:
+    parent = _session("session_parent", "Parent", "2026-02-01T00:00:00")
+    archive = _session("session_archive", "Archive", "2026-02-02T00:00:00")
+    live = _session("session_live", "Live", "2026-02-03T00:00:00")
+    live.metadata["continued_from"] = archive.id
+    archive.metadata["continued_to"] = live.id
+    if parent_key is not None:
+        live.metadata[parent_key] = parent.id
+    core = _core([parent, archive, live])
+    manager = core.conversation_manager.session_manager
+    manager.session_index[live.id].update(live.metadata)
+
+    detail = get_session_info(core, live.id)
+    assert detail is not None
+    indexed = list_session_infos(core, limit=1)
+    assert [item["id"] for item in indexed] == [live.id]
+    for info in (detail, indexed[0]):
+        if parent_key is None:
+            assert "parentID" not in info
+        else:
+            assert info["parentID"] == parent.id
+
+    root_ids = {item["id"] for item in list_session_infos(core, roots=True)}
+    assert (live.id in root_ids) == (parent_key is None)
+
+
 def test_list_session_infos_keeps_child_sessions_visible_until_roots_filter_is_used():
     parent = _session("session_parent", "Parent Session", "2026-02-01T00:00:00")
     child_a = _session("session_child_a", "Child A", "2026-02-02T00:00:00")

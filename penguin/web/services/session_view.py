@@ -526,6 +526,12 @@ def _metadata_string(metadata: dict[str, Any], *keys: str) -> str:
     return ""
 
 
+def _session_parent_id(metadata: dict[str, Any], session_id: str) -> str:
+    """Return the explicit parent, not the archive linked by a rollover."""
+    parent_id = _metadata_string(metadata, "parentID", "parent_id")
+    return parent_id if parent_id != session_id else ""
+
+
 def _metadata_int(metadata: dict[str, Any], key: str) -> int:
     value = metadata.get(key)
     if isinstance(value, int):
@@ -600,8 +606,8 @@ def _build_index_session_info(
     if agent_mode:
         payload["agent_mode"] = agent_mode
 
-    parent_id = _metadata_string(metadata, "parentID", "parent_id", "continued_from")
-    if parent_id and parent_id != session_id:
+    parent_id = _session_parent_id(metadata, session_id)
+    if parent_id:
         payload["parentID"] = parent_id
     agent_id = _metadata_string(metadata, "agent_id", "agentID")
     if agent_id:
@@ -857,17 +863,9 @@ def _build_session_info(core: Any, session: Any, manager: Any) -> dict[str, Any]
         if metadata_agent_mode:
             payload["agent_mode"] = metadata_agent_mode
 
-        parent_id = (
-            metadata.get("parentID")
-            or metadata.get("parent_id")
-            or metadata.get("continued_from")
-        )
-        if (
-            isinstance(parent_id, str)
-            and parent_id.strip()
-            and parent_id.strip() != str(session.id)
-        ):
-            payload["parentID"] = parent_id.strip()
+        parent_id = _session_parent_id(metadata, str(session.id))
+        if parent_id:
+            payload["parentID"] = parent_id
 
         agent_id = metadata.get("agent_id") or metadata.get("agentID")
         if isinstance(agent_id, str) and agent_id.strip():
