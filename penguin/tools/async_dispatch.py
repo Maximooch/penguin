@@ -29,9 +29,6 @@ PROCESS_CANCEL_GRACE_SECONDS = 10.0
 
 ASYNC_TOOL_NAMES = frozenset(
     {
-        "browser_interact",
-        "browser_navigate",
-        "browser_screenshot",
         "delegate",
         "delegate_explore_task",
         "get_agent_status",
@@ -74,15 +71,6 @@ class AsyncToolDispatcher:
                 tool_input.get("memory_type"),
                 tool_input.get("categories"),
             ),
-            "browser_navigate": lambda: manager.execute_browser_navigate(
-                tool_input["url"]
-            ),
-            "browser_interact": lambda: manager.execute_browser_interact(
-                tool_input["action"],
-                tool_input["selector"],
-                tool_input.get("text"),
-            ),
-            "browser_screenshot": manager.execute_browser_screenshot,
             "pydoll_browser_navigate": lambda: manager.execute_pydoll_browser_navigate(
                 tool_input["url"]
             ),

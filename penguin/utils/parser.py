@@ -30,7 +30,6 @@ from penguin.system.conversation import MessageCategory
 from penguin.system.execution_context import get_current_execution_context
 from penguin.tools.image_tools import ReadImageTool
 from penguin.tools.browser_harness_tools import BrowserHarnessScreenshotTool
-from penguin.tools.browser_tools import BrowserScreenshotTool, browser_manager
 from penguin.constants import DEFAULT_LARGE_FILE_THRESHOLD_BYTES
 import os
 
@@ -133,9 +132,6 @@ class ActionType(Enum):
     REINDEX_WORKSPACE = "reindex_workspace"
     SEND_MESSAGE = "send_message"
     # Browser actions
-    BROWSER_NAVIGATE = "browser_navigate"
-    BROWSER_INTERACT = "browser_interact"
-    BROWSER_SCREENSHOT = "browser_screenshot"
     READ_IMAGE = "read_image"
     BROWSER_STATUS = "browser_status"
     BROWSER_CLEANUP = "browser_cleanup"
@@ -1759,9 +1755,6 @@ class ActionExecutor:
             ActionType.REINDEX_WORKSPACE: self._reindex_workspace,
             ActionType.SEND_MESSAGE: self._send_message,
             # Browser actions
-            ActionType.BROWSER_NAVIGATE: self._browser_navigate,
-            ActionType.BROWSER_INTERACT: self._browser_interact,
-            ActionType.BROWSER_SCREENSHOT: self._browser_screenshot,
             ActionType.READ_IMAGE: self._read_image,
             ActionType.BROWSER_STATUS: lambda params: self._browser_harness_tool(
                 "browser_status", params
@@ -4037,56 +4030,6 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
 
         except Exception as e:
             return f"Error adding context: {str(e)}"
-
-    async def _browser_interact(self, params: str) -> str:
-        """Interact with browser elements. Format: action:selector:text"""
-        parts = params.split(":", 2)
-        if len(parts) < 2:
-            return "Error: Invalid format. Use action:selector[:text]"
-
-        action = parts[0].strip()
-        selector = parts[1].strip()
-        text = parts[2].strip() if len(parts) > 2 else None
-
-        if action not in ["click", "input", "submit"]:
-            return f"Error: Invalid action '{action}'. Use click, input, or submit."
-
-        return await self.tool_manager.execute_browser_interact(action, selector, text)
-
-    async def _browser_screenshot(self, params: str) -> str:
-        try:
-            tool = BrowserScreenshotTool()
-            result = await tool.execute()
-
-            if "filepath" in result:
-                # Extract description from params or use default
-                description = (
-                    params.strip() if params else "What can you see in this screenshot?"
-                )
-
-                # Create multimodal content in the same format as the /image command result
-                multimodal_content = [
-                    {"type": "text", "text": description},
-                    {"type": "image_url", "image_path": result["filepath"]},
-                ]
-
-                # Add as a user message (matching how /image adds to conversation)
-                self.conversation_system.add_message(
-                    role="user",
-                    content=multimodal_content,
-                    category=MessageCategory.DIALOG,
-                )
-
-                return f"Screenshot saved to {result['filepath']} and added to conversation"
-            else:
-                return result.get("error", "Failed to capture screenshot")
-        except Exception as e:
-            return f"Error taking screenshot: {str(e)}"
-
-    async def _browser_navigate(self, params: str) -> str:
-        if not await browser_manager.initialize():
-            return "Failed to initialize browser"
-        return await browser_manager.navigate_to(params)
 
     async def _read_image(self, params: str) -> str:
         """Load a local image and add it to conversation as multimodal content."""

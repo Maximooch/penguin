@@ -37,12 +37,6 @@ from penguin.tools.core.lint_python import lint_python
 from penguin.tools.core.perplexity_tool import PerplexityProvider
 
 # from penguin.tools.core.workspace_search import CodeIndexer
-from penguin.tools.browser_tools import (
-    browser_manager,
-    BrowserNavigationTool,
-    BrowserInteractionTool,
-    BrowserScreenshotTool,
-)
 from penguin.tools.core.skill_tools import SkillTools
 from penguin.tools.core.task_tools import TaskTools
 from penguin.tools.core.todo_tools import TodoTools, get_todo_tool_schemas
@@ -288,7 +282,6 @@ class ToolManager:
                 "perplexity_provider": False,
                 "memory_provider": False,
                 "memory_indexing": False,
-                "browser_tools": False,
                 "browser_harness_tools": False,
                 "pydoll_tools": False,
                 "skill_tools": False,
@@ -311,11 +304,6 @@ class ToolManager:
 
             # Dynamic external tool providers
             self._mcp_provider = MCPToolProvider(self.config)
-
-            # Browser tools placeholders
-            self._browser_navigation_tool = None
-            self._browser_interaction_tool = None
-            self._browser_screenshot_tool = None
 
             # Browser-harness tools placeholders
             self._browser_harness_status_tool = None
@@ -403,9 +391,6 @@ class ToolManager:
                 "process_stop": "self.process_runtime.stop",
                 "add_summary_note": "self.summary_notes_tool.add_summary",
                 "perplexity_search": "self.perplexity_provider.search",
-                "browser_navigate": "self.browser_navigation_tool.execute",
-                "browser_interact": "self.browser_interaction_tool.execute",
-                "browser_screenshot": "self.browser_screenshot_tool.execute",
                 "pydoll_browser_navigate": "self.pydoll_browser_navigation_tool.execute",
                 "pydoll_browser_interact": "self.pydoll_browser_interaction_tool.execute",
                 "pydoll_browser_screenshot": "self.pydoll_browser_screenshot_tool.execute",
@@ -1172,48 +1157,6 @@ class ToolManager:
                     },
                     "required": ["query"],
                 },
-            },
-            {
-                "name": "browser_navigate",
-                "description": "Navigate to a URL in the browser. Use this to open websites and web applications.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "The full URL to navigate to (e.g., https://www.example.com)",
-                        }
-                    },
-                    "required": ["url"],
-                },
-            },
-            {
-                "name": "browser_interact",
-                "description": "Interact with elements on the current webpage. Use this for clicking buttons, filling forms, or submitting data.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["click", "input", "submit"],
-                            "description": "The type of interaction to perform",
-                        },
-                        "selector": {
-                            "type": "string",
-                            "description": "CSS selector or XPath to identify the element",
-                        },
-                        "text": {
-                            "type": "string",
-                            "description": "Text to input (only required for 'input' action)",
-                        },
-                    },
-                    "required": ["action", "selector"],
-                },
-            },
-            {
-                "name": "browser_screenshot",
-                "description": "Capture a screenshot of the current webpage. Use this to see the page content visually or for verification.",
-                "input_schema": {"type": "object", "properties": {}},
             },
             {
                 "name": "pydoll_browser_navigate",
@@ -2770,46 +2713,6 @@ class ToolManager:
         raise NotImplementedError(
             "Memory searcher is currently disabled. Use memory_search via ToolManager instead."
         )
-
-    # Browser tools lazy loading
-    @property
-    def browser_navigation_tool(self):
-        if not self._lazy_initialized["browser_tools"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["browser_tools"]:
-                    with profile_operation("ToolManager.lazy_load_browser_tools"):
-                        logger.debug("Lazy-loading browser tools")
-                        self._browser_navigation_tool = BrowserNavigationTool()
-                        self._browser_interaction_tool = BrowserInteractionTool()
-                        self._browser_screenshot_tool = BrowserScreenshotTool()
-                        self._lazy_initialized["browser_tools"] = True
-        return self._browser_navigation_tool
-
-    @property
-    def browser_interaction_tool(self):
-        if not self._lazy_initialized["browser_tools"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["browser_tools"]:
-                    with profile_operation("ToolManager.lazy_load_browser_tools"):
-                        logger.debug("Lazy-loading browser tools")
-                        self._browser_navigation_tool = BrowserNavigationTool()
-                        self._browser_interaction_tool = BrowserInteractionTool()
-                        self._browser_screenshot_tool = BrowserScreenshotTool()
-                        self._lazy_initialized["browser_tools"] = True
-        return self._browser_interaction_tool
-
-    @property
-    def browser_screenshot_tool(self):
-        if not self._lazy_initialized["browser_tools"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["browser_tools"]:
-                    with profile_operation("ToolManager.lazy_load_browser_tools"):
-                        logger.debug("Lazy-loading browser tools")
-                        self._browser_navigation_tool = BrowserNavigationTool()
-                        self._browser_interaction_tool = BrowserInteractionTool()
-                        self._browser_screenshot_tool = BrowserScreenshotTool()
-                        self._lazy_initialized["browser_tools"] = True
-        return self._browser_screenshot_tool
 
     def _browser_harness_config(self) -> Dict[str, Any]:
         browser_config = (
@@ -4825,19 +4728,6 @@ class ToolManager:
                 #     tool_input.get("max_results", 5),
                 #     tool_input.get("search_depth", "advanced")
                 # ),
-                "browser_navigate": lambda: self._execute_async_tool(
-                    self.execute_browser_navigate(tool_input["url"])
-                ),
-                "browser_interact": lambda: self._execute_async_tool(
-                    self.execute_browser_interact(
-                        tool_input["action"],
-                        tool_input["selector"],
-                        tool_input.get("text"),
-                    )
-                ),
-                "browser_screenshot": lambda: self._execute_async_tool(
-                    self.execute_browser_screenshot()
-                ),
                 "pydoll_browser_navigate": lambda: self._execute_async_tool(
                     self.execute_pydoll_browser_navigate(tool_input["url"])
                 ),
@@ -5276,73 +5166,6 @@ class ToolManager:
     def encode_image(self, image_path: str) -> str:
         with open(image_path, "rb") as image_file:
             return base64.b64encode(image_file.read()).decode("utf-8")
-
-    async def execute_browser_navigate(self, url: str) -> str:
-        """Execute browser navigation to a URL"""
-        try:
-            result = await self.browser_navigation_tool.execute(url)
-            return result
-        except Exception as e:
-            error_message = f"Error navigating to URL: {str(e)}"
-            logging.error(error_message)
-            self.log_error(e, error_message)
-            return error_message
-
-    async def execute_browser_interact(
-        self, action: str, selector: str, text: Optional[str] = None
-    ) -> str:
-        """Execute browser interaction with page elements"""
-        try:
-            result = await self.browser_interaction_tool.execute(action, selector, text)
-            return result
-        except Exception as e:
-            error_message = f"Error interacting with browser: {str(e)}"
-            logging.error(error_message)
-            self.log_error(e, error_message)
-            return error_message
-
-    async def execute_browser_screenshot(self) -> Dict[str, Any]:
-        """Execute browser screenshot capture"""
-        try:
-            result = await self.browser_screenshot_tool.execute()
-            return result
-        except Exception as e:
-            error_message = f"Error capturing screenshot: {str(e)}"
-            logging.error(error_message)
-            self.log_error(e, error_message)
-            return {"error": error_message}
-
-    async def close_browser(self):
-        """Close the browser instance if it exists"""
-        return await browser_manager.close()
-
-    async def execute_with_screenshot_on_error(
-        self, coroutine, description="browser action"
-    ):
-        """Execute a coroutine with screenshot capture on error"""
-        try:
-            return await coroutine
-        except Exception as e:
-            error_message = f"{description} failed: {str(e)}"
-            logging.error(error_message)
-
-            # Try to capture screenshot of error state
-            try:
-                page = await browser_manager.get_page()
-                if page:
-                    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                    error_path = os.path.join(
-                        os.getcwd(), "error_screenshots", f"error_{timestamp}.png"
-                    )
-                    os.makedirs(os.path.dirname(error_path), exist_ok=True)
-                    await page.screenshot(path=error_path)
-                    logging.info(f"Error screenshot saved to {error_path}")
-            except Exception as screenshot_e:
-                logging.error(
-                    f"Failed to capture error screenshot: {str(screenshot_e)}"
-                )
-
-            raise e
 
     async def execute_pydoll_browser_navigate(self, url: str) -> str:
         """Execute PyDoll browser navigation to a URL"""

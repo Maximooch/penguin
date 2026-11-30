@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -68,15 +67,10 @@ def reset_state(
     reset_context(core, diagnostics_manager=diagnostics_manager)
     core._interrupted = False
 
-    if schedule_browser_close is None:
-        from penguin.tools.browser_tools import browser_manager
-
-        def schedule_default_browser_close() -> Any:
-            return asyncio.create_task(browser_manager.close())
-
-        schedule_browser_close = schedule_default_browser_close
-
-    schedule_browser_close()
+    # The legacy BrowserManager this used to close is archived in misc/; it
+    # never started a browser. Callers may still pass a cleanup to schedule.
+    if schedule_browser_close is not None:
+        schedule_browser_close()
 
 
 def list_context_files(core: Any) -> list[dict[str, Any]]:

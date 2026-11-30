@@ -69,9 +69,6 @@ TOOL_OPERATION_MAP: dict[str, list[Operation]] = {
     "add_declarative_note": [Operation.MEMORY_WRITE],
     "add_summary_note": [Operation.MEMORY_WRITE],
     # Browser operations
-    "browser_navigate": [Operation.NETWORK_FETCH],
-    "browser_interact": [Operation.NETWORK_FETCH],
-    "browser_screenshot": [Operation.FILESYSTEM_WRITE],  # Saves screenshot
     "pydoll_browser_navigate": [Operation.NETWORK_FETCH],
     "pydoll_browser_interact": [Operation.NETWORK_FETCH],
     "pydoll_browser_screenshot": [Operation.FILESYSTEM_WRITE],
@@ -260,7 +257,7 @@ def extract_resource_from_input(
 
     # Special cases
 
-    if tool_name in ("browser_navigate", "pydoll_browser_navigate", "browser_open_tab"):
+    if tool_name in ("pydoll_browser_navigate", "browser_open_tab"):
         return tool_input.get("url")
 
     if tool_name in ("browser_fill",):

@@ -22,7 +22,7 @@ The parser system allows the language model to trigger complex behaviors in a co
 
 The following tags can appear in model responses:
 
-`execute`, `execute_command`, `search`, `memory_search`, `add_declarative_note`, `add_summary_note`, `perplexity_search`, `process_start`, `process_stop`, `process_status`, `process_list`, `process_enter`, `process_send`, `process_exit`, `workspace_search`, `task_create`, `task_update`, `task_complete`, `task_delete`, `task_list`, `task_display`, `project_create`, `project_update`, `project_delete`, `project_list`, `project_display`, `dependency_display`, `analyze_codebase`, `reindex_workspace`, `browser_navigate`, `browser_interact`, `browser_screenshot`, `pydoll_browser_navigate`, `pydoll_browser_interact`, `pydoll_browser_screenshot`, and `pydoll_debug_toggle`.
+`execute`, `execute_command`, `search`, `memory_search`, `add_declarative_note`, `add_summary_note`, `perplexity_search`, `process_start`, `process_stop`, `process_status`, `process_list`, `process_enter`, `process_send`, `process_exit`, `workspace_search`, `task_create`, `task_update`, `task_complete`, `task_delete`, `task_list`, `task_display`, `project_create`, `project_update`, `project_delete`, `project_list`, `project_display`, `dependency_display`, `analyze_codebase`, `reindex_workspace`, `pydoll_browser_navigate`, `pydoll_browser_interact`, `pydoll_browser_screenshot`, and `pydoll_debug_toggle`.
 
 ## Custom Actions
 

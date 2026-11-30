@@ -464,7 +464,7 @@ class TestToolPermissionMapping:
         )
         assert (
             extract_resource_from_input(
-                "browser_navigate", {"url": "http://example.com"}
+                "pydoll_browser_navigate", {"url": "http://example.com"}
             )
             == "http://example.com"
         )

@@ -787,7 +787,7 @@ def infer_tool_resources(tool_call: ToolCall) -> tuple[ToolResource, ...]:
     if name in {"process_write_stdin", "process_stop"}:
         process_id = _argument_mapping(tool_call.arguments).get("process_id")
         resources.append(f"process:{process_id or '*'}")
-    if name in {"perplexity_search", "browser_open_tab", "browser_navigate"}:
+    if name in {"perplexity_search", "browser_open_tab"}:
         resources.append("network:*")
     return tuple(dict.fromkeys(resource for resource in resources if resource))
 

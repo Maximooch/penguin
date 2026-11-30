@@ -5,11 +5,6 @@
 __all__ = [
     "ToolManager",
     "ToolRegistry",
-    "browser_manager",
-    "initialize_browser",
-    "BrowserNavigationTool",
-    "BrowserInteractionTool",
-    "BrowserScreenshotTool",
     # PyDoll browser tools
     "pydoll_browser_manager",
     "initialize_pydoll_browser",
@@ -55,22 +50,6 @@ def __getattr__(name):
                 list_files,
                 encode_image_to_base64,
                 find_file,
-            )
-
-            return locals()[name]
-        elif name in [
-            "browser_manager",
-            "initialize_browser",
-            "BrowserNavigationTool",
-            "BrowserInteractionTool",
-            "BrowserScreenshotTool",
-        ]:
-            from .browser_tools import (
-                browser_manager,
-                initialize_browser,
-                BrowserNavigationTool,
-                BrowserInteractionTool,
-                BrowserScreenshotTool,
             )
 
             return locals()[name]
