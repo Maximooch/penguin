@@ -150,9 +150,6 @@ pip install penguin-ai[web]
 # Compatibility alias for older install commands
 pip install "penguin-ai[tui]"
 
-# Legacy Textual prototype / experimental UI support
-pip install "penguin-ai[legacy_tui]"
-
 # Full feature set
 pip install penguin-ai[all]
 ```
@@ -199,7 +196,6 @@ Under the hood, the `latest` targets override the project default with `--exclud
 |---|---|
 | `[tui]` | Compatibility alias; default install already includes TUI launcher runtime |
 | `[web]` | Compatibility alias; default install already includes web runtime |
-| `[legacy_tui]` | Legacy Textual prototype / experimental UI support |
 | `[llm_litellm]` | Optional LiteLLM support for legacy/custom gateway workflows |
 | `[memory_faiss]` | FAISS vector search + embeddings |
 | `[memory_lance]` | LanceDB vector database |
@@ -422,6 +418,7 @@ Built upon insights from:
 - [RawDog](https://github.com/AbanteAI/rawdog)
 
 For long-running shell commands, see [managed processes](docs/docs/tools/processes.md).
+Set `"stdin": true` when launching a command that needs input from `process_write_stdin`.
 Completed handles are retired under capacity pressure while logs and cached retry
 results remain available; live commands keep their slots.
 

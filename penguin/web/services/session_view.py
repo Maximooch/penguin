@@ -21,6 +21,7 @@ from penguin.core_runtime.session_goals import (
     normalize_goal,
 )
 from penguin.core_runtime import session_lookup
+from penguin.core_runtime.process_lifecycle import busy_session_ids
 from penguin.system.state import MessageCategory
 from penguin.web.services.provider_catalog import canonical_model_id
 
@@ -525,6 +526,12 @@ def _metadata_string(metadata: dict[str, Any], *keys: str) -> str:
     return ""
 
 
+def _session_parent_id(metadata: dict[str, Any], session_id: str) -> str:
+    """Return the explicit parent, not the archive linked by a rollover."""
+    parent_id = _metadata_string(metadata, "parentID", "parent_id")
+    return parent_id if parent_id != session_id else ""
+
+
 def _metadata_int(metadata: dict[str, Any], key: str) -> int:
     value = metadata.get(key)
     if isinstance(value, int):
@@ -599,8 +606,8 @@ def _build_index_session_info(
     if agent_mode:
         payload["agent_mode"] = agent_mode
 
-    parent_id = _metadata_string(metadata, "parentID", "parent_id", "continued_from")
-    if parent_id and parent_id != session_id:
+    parent_id = _session_parent_id(metadata, session_id)
+    if parent_id:
         payload["parentID"] = parent_id
     agent_id = _metadata_string(metadata, "agent_id", "agentID")
     if agent_id:
@@ -856,17 +863,9 @@ def _build_session_info(core: Any, session: Any, manager: Any) -> dict[str, Any]
         if metadata_agent_mode:
             payload["agent_mode"] = metadata_agent_mode
 
-        parent_id = (
-            metadata.get("parentID")
-            or metadata.get("parent_id")
-            or metadata.get("continued_from")
-        )
-        if (
-            isinstance(parent_id, str)
-            and parent_id.strip()
-            and parent_id.strip() != str(session.id)
-        ):
-            payload["parentID"] = parent_id.strip()
+        parent_id = _session_parent_id(metadata, str(session.id))
+        if parent_id:
+            payload["parentID"] = parent_id
 
         agent_id = metadata.get("agent_id") or metadata.get("agentID")
         if isinstance(agent_id, str) and agent_id.strip():
@@ -1094,41 +1093,8 @@ def list_session_statuses(core: Any) -> dict[str, dict[str, Any]]:
     for info in list_session_infos(core):
         statuses[str(info["id"])] = {"type": "idle"}
 
-    stream_states = getattr(core, "_opencode_stream_states", None)
-    if isinstance(stream_states, dict):
-        for session_id, state in stream_states.items():
-            if not isinstance(state, dict):
-                continue
-            is_active = bool(state.get("active"))
-            statuses[str(session_id)] = {"type": "busy" if is_active else "idle"}
-
-    adapters = getattr(core, "_tui_adapters", None)
-    if isinstance(adapters, dict):
-        for session_id, adapter in adapters.items():
-            adapter_status = getattr(adapter, "_session_status", None)
-            if adapter_status in {"busy", "idle"}:
-                statuses[str(session_id)] = {"type": adapter_status}
-
-    active_requests = getattr(core, "_opencode_active_requests", None)
-    if isinstance(active_requests, dict):
-        for session_id, count in active_requests.items():
-            if isinstance(count, int) and count > 0:
-                statuses[str(session_id)] = {"type": "busy"}
-
-    for session_id in list(statuses.keys()):
-        messages = get_session_messages(core, session_id, limit=1)
-        if not messages:
-            continue
-        last = messages[-1]
-        info = last.get("info") if isinstance(last, dict) else None
-        if not isinstance(info, dict):
-            continue
-        role = info.get("role")
-        raw_time = info.get("time")
-        time_data: dict[str, Any] = raw_time if isinstance(raw_time, dict) else {}
-        completed = time_data.get("completed")
-        if role == "assistant" and not completed:
-            statuses[session_id] = {"type": "busy"}
+    for session_id in busy_session_ids(core):
+        statuses[session_id] = {"type": "busy"}
 
     return statuses
 

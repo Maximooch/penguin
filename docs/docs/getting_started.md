@@ -24,7 +24,6 @@ The base package includes the main CLI, terminal UI, and web runtime. Optional e
 
 ```bash
 pip install "penguin-ai[all]"          # optional integrations
-pip install "penguin-ai[legacy_tui]"   # older Textual prototype
 pip install "penguin-ai[dev]"          # contributor tooling
 ```
 

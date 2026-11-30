@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional, Union, cast
 
+from penguin.security.tool_capabilities import is_capability_denial
 from penguin.system.execution_context import get_current_execution_context
 from penguin.utils.parser import CodeActAction, parse_action
 
@@ -786,7 +787,7 @@ def infer_tool_resources(tool_call: ToolCall) -> tuple[ToolResource, ...]:
     if name in {"process_write_stdin", "process_stop"}:
         process_id = _argument_mapping(tool_call.arguments).get("process_id")
         resources.append(f"process:{process_id or '*'}")
-    if name in {"perplexity_search", "browser_open_tab", "browser_navigate"}:
+    if name in {"perplexity_search", "browser_open_tab"}:
         resources.append("network:*")
     return tuple(dict.fromkeys(resource for resource in resources if resource))
 
@@ -1619,7 +1620,9 @@ async def execute_tool_calls_serially(
             tool_result = ToolResult(
                 call_id=tool_call.id,
                 name=tool_call.name,
-                status="completed",
+                # A capability denial arrives as text. Recorded as completed,
+                # a denied finish_task / finish_response would end the loop.
+                status="error" if is_capability_denial(output) else "completed",
                 output=str(output if output is not None else ""),
                 structured_output={"tool_arguments": tool_call.arguments},
                 started_at=started_at,

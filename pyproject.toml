@@ -85,11 +85,6 @@ tui = []
 # ACP remains optional; the base A2A SDK also requires Pydantic 2.
 acp = ["agent-client-protocol>=0.12.1,<0.13", "pydantic>=2.7,<3", "mcp>=1.2,<2"]
 
-# Legacy Textual prototype/experimental UI support
-legacy_tui = [
-    "textual",
-]
-
 # MCP client/server (install when using MCP features)
 mcp = [
     "mcp>=1.2.0,<2; python_version>='3.10'",
@@ -154,7 +149,6 @@ dev = [
     "black>=26.10.1",
     "isort>=5.0.0",
     "ruff>=0.1.0",
-    "textual",
     "build",
     "twine>=5.0.0",
     "wheel>=0.40.0",
@@ -188,7 +182,6 @@ all = [
     "temporalio>=1.5.0",
     "pydoll-python>=2.0.0; python_version>='3.10'",
     # browser-harness is not on PyPI; install it separately from source.
-    "textual",
 ]
 
 [project.urls]
@@ -206,7 +199,6 @@ penguin-cli = "penguin.cli.entrypoint:main_cli"
 ptui = "penguin.cli.entrypoint:main_tui"
 penguin-web = "penguin.web.server:main"
 penguin-tui = "penguin.cli.entrypoint:main_tui"
-penguin-tui-proto = "penguin.penguin.cli.tui_prototype_mock:main"
 
 [tool.setuptools.packages.find]
 include = ["penguin", "penguin.*"]

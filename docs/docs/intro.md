@@ -52,7 +52,6 @@ pip install penguin-ai
 ```bash
 pip install "penguin-ai[web]"         # compatibility alias; base install already includes web runtime
 pip install "penguin-ai[tui]"         # compatibility alias; base install already includes TUI runtime
-pip install "penguin-ai[legacy_tui]"  # old Textual prototype / experimental UI
 pip install "penguin-ai[minimal]"     # library-only footprint
 ```
 

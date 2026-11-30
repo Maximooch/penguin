@@ -1,6 +1,7 @@
 # Penguin Command Configuration - General Commands
 # Commands that work in both CLI and TUI interfaces
-# Interface-specific commands are in cli_commands.yml and tui_commands.yml
+# Interface-specific commands are in cli_commands.yml (the legacy Textual TUI and
+# its tui_commands.yml moved to misc/legacy_textual_tui/)
 
 version: "2.0"
 

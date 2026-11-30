@@ -91,7 +91,7 @@ def test_penguin_action_tag_detection():
         ("<search>function definition</search>", True),
         ("<memory_search>project planning</memory_search>", True),
         ("<task_create>New task:Description</task_create>", True),
-        ("<browser_navigate>https://example.com</browser_navigate>", True),
+        ("<pydoll_browser_navigate>https://example.com</pydoll_browser_navigate>", True),
         ("<project_list></project_list>", True),
         ("Regular text without any tags", False),
         ("<not_a_real_tag>content</not_a_real_tag>", False),

@@ -268,19 +268,19 @@ def test_link_custom_policy_matches_network_hosts_not_full_urls(
     }
 
     exact, _reason = check_tool_permission(
-        "browser_navigate",
+        "pydoll_browser_navigate",
         {"url": "https://api.github.com/repos/Maximooch/penguin"},
         _enforcer(tmp_path),
         context,
     )
     wildcard, _reason = check_tool_permission(
-        "browser_navigate",
+        "pydoll_browser_navigate",
         {"url": "https://docs.example.com/guide"},
         _enforcer(tmp_path),
         context,
     )
     unmatched, _reason = check_tool_permission(
-        "browser_navigate",
+        "pydoll_browser_navigate",
         {"url": "https://example.net"},
         _enforcer(tmp_path),
         context,
@@ -567,7 +567,7 @@ def test_allowed_network_host_does_not_authorize_userinfo_or_suffix(
         "https://api.github.com@evil.example/",
     ):
         result, _ = check_tool_permission(
-            "browser_navigate",
+            "pydoll_browser_navigate",
             {"url": url},
             _enforcer(tmp_path),
             {"approval_policy": policy, "directory": str(tmp_path)},
