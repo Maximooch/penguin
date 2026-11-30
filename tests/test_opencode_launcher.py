@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import stat
 import subprocess
+import sys
 import tarfile
 import zipfile
 from types import SimpleNamespace
@@ -54,6 +56,68 @@ def _build_archive_bytes(asset_name: str, binary_name: str) -> bytes:
         info.size = len(payload)
         archive.addfile(info, io.BytesIO(payload))
     return buf.getvalue()
+
+
+@pytest.mark.parametrize("prefix", ["", "release/bin/"])
+def test_extracts_only_regular_sidecar_tar_binary(tmp_path: Path, prefix: str) -> None:
+    archive_path = tmp_path / "sidecar.tar.gz"
+    binary_name = opencode_launcher._sidecar_binary_name()
+    payload = b"#!/bin/sh\necho sidecar\n"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        archive.addfile(tarfile.TarInfo("README"), io.BytesIO())
+        executable = tarfile.TarInfo(f"{prefix}{binary_name}")
+        executable.size = len(payload)
+        executable.mode = 0o7777
+        archive.addfile(executable, io.BytesIO(payload))
+    destination = tmp_path / "extracted"
+
+    opencode_launcher._extract_archive(archive_path, destination)
+
+    binary = destination / binary_name
+    assert list(destination.iterdir()) == [binary]
+    assert binary.read_bytes() == payload
+    if sys.platform != "win32":
+        assert stat.S_IMODE(binary.stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize("entry_type", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE])
+def test_sidecar_tar_rejects_unsupported_entries(
+    tmp_path: Path, entry_type: bytes
+) -> None:
+    archive_path = tmp_path / "sidecar.tar.gz"
+    binary_name = opencode_launcher._sidecar_binary_name()
+    with tarfile.open(archive_path, "w:gz") as archive:
+        archive.addfile(tarfile.TarInfo(binary_name), io.BytesIO())
+        entry = tarfile.TarInfo("extra")
+        entry.type = entry_type
+        entry.linkname = binary_name
+        archive.addfile(entry)
+    destination = tmp_path / "extracted"
+
+    with pytest.raises(RuntimeError, match="Unsupported member type"):
+        opencode_launcher._extract_archive(archive_path, destination)
+
+    assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("prefixes", "error"),
+    [([], "did not contain an executable"), (["", "nested/"], "multiple executable")],
+)
+def test_sidecar_tar_requires_exactly_one_binary(
+    tmp_path: Path, prefixes: list[str], error: str
+) -> None:
+    archive_path = tmp_path / "sidecar.tar.gz"
+    binary_name = opencode_launcher._sidecar_binary_name()
+    with tarfile.open(archive_path, "w:gz") as archive:
+        for prefix in prefixes:
+            archive.addfile(tarfile.TarInfo(f"{prefix}{binary_name}"), io.BytesIO())
+    destination = tmp_path / "extracted"
+
+    with pytest.raises(RuntimeError, match=error):
+        opencode_launcher._extract_archive(archive_path, destination)
+
+    assert not list(destination.iterdir())
 
 
 def test_default_release_url_points_to_penguin_repo(
@@ -272,9 +336,11 @@ def test_build_command_error_surfaces_sidecar_bootstrap_detail(
     assert "network unavailable" in message
 
 
+@pytest.mark.parametrize("archive_format", ["zip", "tar.gz"])
 def test_sidecar_bootstrap_downloads_verifies_and_caches(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    archive_format: str,
 ) -> None:
     cache_root = tmp_path / "cache"
     monkeypatch.setenv("PENGUIN_TUI_CACHE_DIR", str(cache_root))
@@ -283,7 +349,10 @@ def test_sidecar_bootstrap_downloads_verifies_and_caches(
         opencode_launcher, "_installed_penguin_version", lambda: "0.6.0"
     )
 
-    asset_name = opencode_launcher._sidecar_platform_candidates()[0]
+    asset_name = f"opencode-test.{archive_format}"
+    monkeypatch.setattr(
+        opencode_launcher, "_sidecar_platform_candidates", lambda: [asset_name]
+    )
     binary_name = opencode_launcher._sidecar_binary_name()
     archive_bytes = _build_archive_bytes(asset_name, binary_name)
     digest = opencode_launcher.hashlib.sha256(archive_bytes).hexdigest()
@@ -316,8 +385,9 @@ def test_sidecar_bootstrap_downloads_verifies_and_caches(
     monkeypatch.setattr(opencode_launcher, "_download_binary_asset", _download)
 
     first = opencode_launcher._resolve_sidecar_binary()
-    assert first.exists()
-    assert first.is_file()
+    assert first.read_bytes() == b"#!/bin/sh\necho sidecar\n"
+    if sys.platform != "win32":
+        assert stat.S_IMODE(first.stat().st_mode) == 0o755
     assert len(calls) == 1
     assert release_calls == [
         opencode_launcher._sidecar_release_url_for_version("0.6.0")
