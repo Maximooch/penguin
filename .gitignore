@@ -178,3 +178,9 @@ context/docs_cache/**/*
 .tmp/
 pytest-current
 projects.db
+
+# Local development workspaces and generated reports
+/tmp_workspace/
+/.freebuff/
+/penguin-tui/.tmp-*
+/penguin-tui/packages/web/.wrangler/

@@ -1,6 +1,6 @@
 # Coding Agent Feature Comparison
 
-Docs and repositories checked: 2026-07-22.
+Baseline comparison: 2026-07-22. Targeted runtime and release refresh: 2026-11-20.
 
 This file compares Penguin with Claude Code, OpenAI Codex, OpenCode, Pi, and
 Hermes Agent. Penguin is the local baseline. The purpose is to identify the
@@ -82,9 +82,30 @@ primary documentation before making a product decision from one row.
   delivery, auditable cron executions, script-only cron jobs, and a much larger
   messaging-platform list.
 
-The Link-managed inference and external-subscription routing visible in the
-current Penguin working tree is still in development. It is noted here for
-freshness but is not counted as a shipped Penguin capability in the matrix.
+## November 2026: Runtime And Release Updates
+
+- Penguin's run-scoped Link inference credentials are [merged](https://github.com/Maximooch/penguin/pull/101).
+  That is not general external-subscription or per-request execution-profile
+  support. The [runtime lifecycle work in #164](https://github.com/Maximooch/penguin/pull/164)
+  remains a draft, not a shipped recovery guarantee.
+- [Codex CLI 0.171.0](https://github.com/openai/codex/releases/tag/rust-v0.171.0)
+  adds remote noninteractive start/resume against an existing app server and
+  preserves queued follow-ups and interrupted inputs with their original threads.
+- [Claude Code 2.1.329](https://github.com/anthropics/claude-code/releases/tag/v2.1.329)
+  brings session schedules, loop wakeups, the goal, and forks into `/tasks`.
+  This is a useful visibility pattern, not evidence of crash-safe tool replay.
+- [OpenCode 1.19.6](https://github.com/anomalyco/opencode/releases/tag/v1.19.6)
+  offers migration to OpenCode 2 with session, project, and settings continuity,
+  but its notes say v1 plugins need updating. For Penguin, evaluate compatibility
+  before changing the TUI baseline.
+- Earendil's [pi-durable introduction](https://earendil.com/posts/pi-durable/)
+  and [package docs](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md)
+  describe a separate experimental harness for resuming execution, not just
+  displaying saved conversations. See the comparison below.
+- Pi’s [prompt-cache warming change](https://github.com/earendil-works/pi/pull/9668)
+  is a separate coding-agent feature, initially limited to Anthropic. Track
+  Penguin’s cost-aware pilot under PENGUIN-89 and Link route verification under
+  LINK-88; neither is a prerequisite for crash recovery.
 
 ## Executive Snapshot
 
@@ -215,7 +236,42 @@ Pi continues to make omission part of the design:
   changes, not a change to the small-core philosophy.
 
 Pi is still the best comparator for structured compaction and a deliberately
-small kernel, but Penguin should retain its own stronger durable task semantics.
+small kernel. Compare execution recovery separately from its coding-agent
+session features.
+
+### Pi Durable (experimental SDK)
+
+`@earendil-works/pi-durable` is a TypeScript runtime library, not a claim
+that the standard Pi CLI has the same recovery guarantees. Its reference
+design separates several kinds of persistence:
+
+- **Admission and execution.** A stable `requestId` deduplicates a retried
+  submission. Reopening SQLite or JSONL storage and starting the scheduler
+  resumes unfinished work. Interrupted model requests count against retry
+  policy; recovery does not reconnect to the original provider stream.
+- **Tool effects.** Tool intent is recorded before execution. A call interrupted
+  by process loss reruns only if declared replay-safe, subject to a restart
+  limit. Other calls yield an `interrupted` result. A shell command or remote
+  mutation may already have taken effect: a local journal cannot guarantee
+  exactly-once effects across that boundary.
+- **Waiting and ownership.** Tasks can persist a sleep or park at a checkpoint.
+  JSONL storage requires one writer; a viewer can open read-only. Persisted
+  state is not by itself a distributed lease or a guarantee that a host wakes.
+  Buffered partial progress can lag durable state.
+
+**What Penguin should borrow:** keep event replay for reconnecting clients, but
+start execution recovery with one tool boundary and a stable call identity:
+record intent before dispatch, return the stored result if settled, and make
+ambiguous side effects visible instead of silently rerunning them. Test process
+loss before dispatch, after the effect but before its result is stored, and after
+result persistence but before delivery. Verify that a completed result is
+replayed and an ambiguous mutation is not repeated. Reconcile with PENGUIN-88
+(#164) and PENGUIN-82 before introducing another store or scheduler.
+
+**What Link should own:** attempt ownership and recovery across workers, plus
+truthful status when a worker disappears. Link should not independently replay
+Penguin's individual tool calls. Confirm which worker-loss and stale-attempt
+behaviors Link already guarantees before expanding the contract.
 
 ### Hermes Agent
 
@@ -311,8 +367,9 @@ runtime truth as its center of gravity.
 
 1. Promote execution environments to first-class state and implement
    worktree-backed runs before adding more parallel-agent UI.
-2. Extend the durable event foundation into a leased run/attempt control plane
-   with restart recovery, cancellation, delivery, and audit history.
+2. Prove one crash-safe tool boundary before expanding unattended execution.
+   Keep Penguin call recovery separate from Link attempt ownership; reconcile
+   both with existing lifecycle work before adding infrastructure.
 3. Ship Agent Skills with progressive disclosure and compatibility with
    `.agents/skills`, `.codex/skills`, and `.claude/skills` where practical; pair
    them with deterministic lifecycle/policy hooks.

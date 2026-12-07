@@ -18,13 +18,13 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
   const sync = useSync()
   const sdk = useSDK()
   const { theme } = useTheme()
-  const session = createMemo(() => sync.session.get(props.sessionID)!)
+  const session = createMemo(() => sync.session.get(props.sessionID))
   const diff = createMemo(() => sync.data.session_diff[props.sessionID] ?? [])
   const todo = createMemo(() => sync.data.todo[props.sessionID] ?? [])
   const messages = createMemo(() => sync.data.message[props.sessionID] ?? [])
   const usage = createMemo(() => sync.data.session_usage[props.sessionID])
   const goal = createMemo(() => {
-    const current = session().goal
+    const current = session()?.goal
     return current ? summarizeSessionGoal(current) : undefined
   })
 
@@ -104,10 +104,10 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
           <box flexShrink={0} gap={1} paddingRight={1}>
             <box paddingRight={1}>
               <text fg={theme.text}>
-                <b>{session().title}</b>
+                <b>{session()?.title}</b>
               </text>
-              <Show when={session().share?.url}>
-                <text fg={theme.textMuted}>{session().share!.url}</text>
+              <Show when={session()?.share?.url}>
+                {(url) => <text fg={theme.textMuted}>{url()}</text>}
               </Show>
             </box>
             <Show when={goal()}>

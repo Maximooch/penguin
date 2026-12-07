@@ -114,6 +114,26 @@ def test_checkpoints_work_from_successive_event_loops(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_reload_does_not_offer_pruned_automatic_checkpoints(
+    tmp_path: Path,
+) -> None:
+    manager = _manager(tmp_path)
+    session = _session("keep this conversation")
+    automatic = await manager.create_checkpoint(session, session.messages[-1])
+    manual = await manager.create_checkpoint(
+        session, session.messages[-1], CheckpointType.MANUAL, name="keep"
+    )
+    (manager.checkpoints_path / f"{automatic}.json.gz").unlink()
+    assert automatic not in {item["id"] for item in manager.list_checkpoints()}
+
+    reloaded = _manager(tmp_path)
+
+    assert automatic not in reloaded.checkpoint_index
+    assert manual in reloaded.checkpoint_index
+    assert await reloaded.rollback_to_checkpoint(manual)
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
 async def test_a_failed_write_returns_no_id(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
@@ -179,6 +199,10 @@ def test_one_bad_index_entry_does_not_drop_the_others(tmp_path: Path) -> None:
     (checkpoints / "checkpoint_index.json").write_text(
         json.dumps({"cp_good": good, "cp_bad": {**good, "type": "nonsense"}})
     )
+    for checkpoint_id in ("cp_good", "cp_bad"):
+        (checkpoints / f"{checkpoint_id}.json.gz").write_bytes(
+            gzip.compress(json.dumps({"metadata": good}).encode())
+        )
 
     manager = _manager(tmp_path)
 

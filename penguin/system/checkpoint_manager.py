@@ -433,6 +433,8 @@ class CheckpointManager:
         checkpoints = []
 
         for cp_id, metadata in self.checkpoint_index.items():
+            if not (self.checkpoints_path / f"{cp_id}.json.gz").is_file():
+                continue
             # Apply filters
             if session_id and metadata.session_id != session_id:
                 continue
@@ -712,6 +714,8 @@ class CheckpointManager:
             return
 
         for cp_id, entry in data.items():
+            if not (self.checkpoints_path / f"{cp_id}.json.gz").is_file():
+                continue
             try:
                 self.checkpoint_index[cp_id] = _metadata_from_dict(entry)
             except (TypeError, ValueError, KeyError) as exc:
