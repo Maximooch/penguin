@@ -297,6 +297,12 @@ Read more:
 
 ## Version Highlights
 
+### v0.9.4
+
+- Expanded ACP with persistent sessions, model and mode controls, and opt-in isolated workspaces and client-backed tools.
+- Improved session recovery, provider streaming, permission isolation, and managed process cleanup on Windows.
+- Raised the minimum Python version to 3.11 and retired the packaged legacy Textual prototype.
+
 ### v0.9.3
 
 - Hardened long-running execution with stale-tool-loop recovery, truncated-output continuation, quiet process waits, and bounded process I/O.

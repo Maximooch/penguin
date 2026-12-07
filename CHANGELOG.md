@@ -5,6 +5,32 @@ Changelog
 
 All notable changes to this project are documented in this file.
 
+0.9.4 — 2026-12-07
+------------------
+
+Added
+- Expanded Agent Client Protocol (ACP) support over stdio: persisted sessions with append-only replay journals, scoped history deletion, model and mode controls, context usage, images and embedded inputs, and negotiated plans, tool progress, child-session updates, file-edit snapshots, and interactive questions.
+- Added opt-in isolated ACP runtimes and additional workspace roots, per-session client MCP servers, and negotiated client-backed file and terminal operations.
+- Added native Windows managed-process capture and teardown, including a fallback when native task-tree cleanup fails, and expanded cross-platform ACP and runtime regression coverage.
+
+Changed
+- Unified turn and provider lifecycle handling: bounded output continuations, shared streamed-tool-call assembly, consistent error classification, and no retry after a turn starts producing output. Explicit per-model output limits now take precedence over capped catalog defaults.
+- Routed legacy ActionXML process commands through the shared runtime, defaulted managed stdin to closed, and scoped process completion notices and event subscriptions to their owners.
+- Hardened tool capabilities, MCP and runtime isolation, approval routing and revocation, local deployment and upload boundaries, and release credentials and artifact extraction. Refreshed security-sensitive Python, TUI, and docs dependencies and pinned CI actions.
+- Archived the legacy Textual TUI and browser tools under `misc/`, removed the unused agent visualizer example, and pointed the dashboard at the server event ledger.
+
+Fixed
+- Session saves, indexing, backup recovery, rollback, and checkpoint lifecycle now handle concurrent writes, replacement failures, and Windows sharing conflicts more reliably. Continuation sessions preserve steering and tool-call/result adjacency without confusing session parentage.
+- ACP load, cancellation, deletion, approval and child/process cleanup now stay scoped to the initiating session or prompt; failed transitions no longer leave partially loaded state or discard live sessions.
+- RunMode and durable chat preserve terminal outcomes, stop on non-recoverable states, keep interrupted work resumable, scope WebSocket replies, and let lagging SSE clients catch up from the ledger.
+- Corrected Ollama streaming and finish reasons, OpenAI OAuth credential and callback scoping, OpenRouter tool-call ID normalization, Modal proxy credential precedence, model-switch rollback, and ordered tool-image delivery.
+- Fixed event-ledger ordering, restart sequencing and storage reclamation; kept FAISS vectors and SQLite full-text search in sync with live records; made file re-indexing replace stale memory and persist metadata atomically.
+- Fixed CLI stream deduplication and teardown, headless `/exit`, TUI sidebar handling, server startup and shutdown, atomic sidecar installs, and excessive Git polling on idle watches.
+- Improved tool and plugin cleanup, partial edit rollback, browser/MCP startup recovery, shell environment precedence, and GitHub webhook filtering for bot-authored comments.
+
+Compatibility
+- Penguin now requires Python 3.11 or 3.12. The legacy `legacy_tui` extra and `penguin-tui-proto` entry point were removed; the OpenCode-based TUI remains supported.
+
 0.9.3 — 2026-10-15
 ------------------
 
