@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+pytest.importorskip("ollama")
+
 from penguin.llm.adapters.ollama import OllamaAdapter
 from penguin.llm.contracts import FinishReason
 from penguin.llm.model_config import ModelConfig

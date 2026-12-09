@@ -341,9 +341,6 @@ def create_app() -> "FastAPI":
 
     # Optionally include MCP HTTP router when enabled
     try:
-        from penguin.integrations.mcp.server import MCPServer  # type: ignore
-        from penguin.integrations.mcp.http_server import get_router as get_mcp_router  # type: ignore
-
         mcp_conf: Dict[str, Any] = (
             config.get("mcp", {}) if isinstance(config, dict) else {}
         )
@@ -354,6 +351,9 @@ def create_app() -> "FastAPI":
             srv_conf.get("http", {}) if isinstance(srv_conf, dict) else {}
         )
         if bool(http_conf.get("enabled", False)):
+            from penguin.integrations.mcp.server import MCPServer  # type: ignore
+            from penguin.integrations.mcp.http_server import get_router as get_mcp_router  # type: ignore
+
             allow_patterns = srv_conf.get("allow_tools") or ["*"]
             deny_patterns = srv_conf.get("deny_tools") or [
                 "browser_*",
