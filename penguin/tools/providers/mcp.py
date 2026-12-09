@@ -9,12 +9,12 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from penguin.integrations.mcp.config import load_mcp_server_configs
-from penguin.integrations.mcp.manager import HAS_MCP_SDK, MCPClientManager
 from penguin.integrations.mcp.names import is_mcp_tool_name
 from penguin.security.mcp_isolation import isolated_mcp_config
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from penguin.integrations.mcp.manager import MCPClientManager
 
 logger = logging.getLogger(__name__)
 
@@ -59,12 +59,19 @@ class MCPToolProvider:
     def manager(self) -> MCPClientManager:
         """Create the client manager lazily."""
         if self._manager is None:
+            from penguin.integrations.mcp.manager import MCPClientManager
+
             self._manager = MCPClientManager(load_mcp_server_configs(self.config))
         return self._manager
 
     def is_mcp_tool(self, tool_name: str) -> bool:
         """Return whether a public tool name belongs to this provider."""
         return is_mcp_tool_name(tool_name)
+
+    def _has_mcp_sdk(self) -> bool:
+        from penguin.integrations.mcp.manager import HAS_MCP_SDK
+
+        return bool(HAS_MCP_SDK)
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """Return ToolManager-compatible schemas for discovered MCP tools."""
@@ -157,7 +164,7 @@ class MCPToolProvider:
             return {
                 "enabled": self.enabled,
                 "initialized": False,
-                "available": bool(HAS_MCP_SDK),
+                "available": bool(self._has_mcp_sdk()),
                 "discovered": False,
                 "server_count": len(load_mcp_server_configs(self.config)),
                 "tool_count": 0,

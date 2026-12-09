@@ -5,15 +5,24 @@ both synchronous and asynchronous APIs, event integration, and advanced features
 like dependency tracking, DAG-based scheduling, and resource management.
 """
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
-import networkx as nx
+if TYPE_CHECKING:
+    import networkx as nx
+
+
+def _nx():
+    import networkx as nx
+
+    return nx
 
 from .models import (
     ArtifactEvidence,
@@ -806,7 +815,7 @@ class ProjectManager:
         else:
             tasks = self.list_tasks(project_id)
 
-        dag = nx.DiGraph()
+        dag = _nx().DiGraph()
         task_map = {task.id: task for task in tasks}
 
         for override_task_id in dependency_overrides:
@@ -825,8 +834,8 @@ class ProjectManager:
                 for dep_id in dependencies:
                     dag.add_edge(dep_id, override_task_id)
 
-        if not nx.is_directed_acyclic_graph(dag):
-            cycles = list(nx.simple_cycles(dag))
+        if not _nx().is_directed_acyclic_graph(dag):
+            cycles = list(_nx().simple_cycles(dag))
             raise DependencyError(f"Dependency cycle detected: {cycles[:3]}")
     
     def _is_dependency_satisfied(
@@ -954,7 +963,7 @@ class ProjectManager:
             NetworkX DiGraph with tasks as nodes and dependencies as edges.
         """
         tasks = self.list_tasks(project_id)
-        dag = nx.DiGraph()
+        dag = _nx().DiGraph()
         
         # Add all tasks as nodes
         for task in tasks:
@@ -967,8 +976,8 @@ class ProjectManager:
                     dag.add_edge(dep_id, task.id)
         
         # Check for cycles
-        if not nx.is_directed_acyclic_graph(dag):
-            cycles = list(nx.simple_cycles(dag))
+        if not _nx().is_directed_acyclic_graph(dag):
+            cycles = list(_nx().simple_cycles(dag))
             raise DependencyError(
                 f"Dependency cycle detected in project {project_id}: {cycles[:3]}"
             )
@@ -1131,8 +1140,8 @@ class ProjectManager:
         
         # Find critical path (longest path)
         try:
-            critical_path = nx.dag_longest_path(dag)
-        except nx.NetworkXError:
+            critical_path = _nx().dag_longest_path(dag)
+        except _nx().NetworkXError:
             critical_path = []
         
         # Get frontier (ready tasks)
@@ -1148,7 +1157,7 @@ class ProjectManager:
             "ready_task_ids": [t.id for t in ready[:10]],
             "critical_path_length": len(critical_path),
             "critical_path": critical_path[:10],
-            "is_acyclic": nx.is_directed_acyclic_graph(dag),
+            "is_acyclic": _nx().is_directed_acyclic_graph(dag),
         }
     
     def export_dag_dot(self, project_id: str) -> str:

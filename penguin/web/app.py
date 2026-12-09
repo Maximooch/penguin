@@ -311,6 +311,7 @@ def create_app() -> "FastAPI":
 
     # Add authentication middleware (applies after CORS)
     auth_config = AuthConfig()
+    app.state.auth_config = auth_config
     app.add_middleware(AuthenticationMiddleware, config=auth_config)
 
     # Initialize core and attach to router
