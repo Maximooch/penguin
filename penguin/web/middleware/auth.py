@@ -66,6 +66,10 @@ class AuthConfig:
     """Authentication configuration."""
 
     def __init__(self):
+        self.reload_from_env()
+
+    def reload_from_env(self) -> None:
+        """Reload auth keys and settings from the current process environment."""
         # API Key authentication
         self.api_keys = self._load_api_keys()
 
