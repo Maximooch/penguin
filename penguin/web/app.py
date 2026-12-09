@@ -262,13 +262,15 @@ def create_app() -> "FastAPI":
         except Exception as e:
             logger.warning(f"Error closing connection pools: {e}")
 
+    hosted_mode = os.environ.get("PENGUIN_TOOL_ENVIRONMENT", "").strip().lower() == "hosted"
     app = FastAPI(
         lifespan=lifespan,
         title="Penguin AI",
         description="AI Assistant with reasoning, memory, and tool use capabilities",
         version=__version__,
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
+        openapi_url=None if hosted_mode else "/openapi.json",
+        docs_url=None if hosted_mode else "/api/docs",
+        redoc_url=None if hosted_mode else "/api/redoc",
     )
 
     if _web_profile_enabled():

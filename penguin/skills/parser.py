@@ -8,6 +8,8 @@ from typing import Any, Dict, Tuple, Union
 
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 from penguin.skills.models import Skill
 
 
@@ -35,7 +37,7 @@ def split_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
         body_start += 1
 
     try:
-        frontmatter = yaml.safe_load(raw_frontmatter) or {}
+        frontmatter = yaml.load(raw_frontmatter, Loader=_YAML_LOADER) or {}
     except yaml.YAMLError as exc:
         raise SkillParseError(f"Invalid YAML frontmatter: {exc}") from exc
 

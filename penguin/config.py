@@ -84,24 +84,28 @@ def load_config(*, _include_resolution_metadata: bool = False):
         else:
             explicit_model_settings = {}
 
+    _yaml_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
     # 1) Package default
     package_config_path = Path(__file__).parent / "config.yml"
+    package_config_resolved: Optional[Path] = None
     try:
         if package_config_path.exists():
+            package_config_resolved = package_config_path.resolve()
             with open(package_config_path) as f:
-                merged = deep_merge_dicts(merged, yaml.safe_load(f) or {})
+                merged = deep_merge_dicts(merged, yaml.load(f, Loader=_yaml_loader) or {})
                 logger.debug(f"Loaded package default config: {package_config_path}")
     except Exception as e:
         logger.warning(f"Error loading package default config {package_config_path}: {e}")
 
-    # 2) Development repo default (if running from source)
+    # 2) Development repo default (if running from source and distinct from package default)
     try:
         project_root = get_project_root()
         if not str(project_root).endswith('.penguin'):
             dev_config_path = project_root / "penguin" / "config.yml"
-            if dev_config_path.exists():
+            if dev_config_path.exists() and dev_config_path.resolve() != package_config_resolved:
                 with open(dev_config_path) as f:
-                    merged = deep_merge_dicts(merged, yaml.safe_load(f) or {})
+                    merged = deep_merge_dicts(merged, yaml.load(f, Loader=_yaml_loader) or {})
                     logger.debug(f"Loaded dev repo config: {dev_config_path}")
     except Exception:
         pass
@@ -116,7 +120,7 @@ def load_config(*, _include_resolution_metadata: bool = False):
     try:
         if user_config_path.exists():
             with open(user_config_path) as f:
-                user_config = yaml.safe_load(f) or {}
+                user_config = yaml.load(f, Loader=_yaml_loader) or {}
                 if isinstance(user_config, dict):
                     merged = deep_merge_dicts(merged, user_config)
                     merge_explicit_model_settings(user_config)
