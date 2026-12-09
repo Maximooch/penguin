@@ -213,6 +213,24 @@ def create_app() -> "FastAPI":
             start_vcs_watcher(core)
         except Exception:
             logger.debug("Unable to start VCS watcher", exc_info=True)
+        # Pre-warm TLS keep-alive connection to Link inference broker in background
+        # so the first inference request skips TCP + TLS handshake (~100ms).
+        prewarm_url = (
+            os.getenv("LINK_INFERENCE_BASE_URL")
+            or os.getenv("LINK_INFERENCE_URL")
+            or os.getenv("LINK_PREWARM_ORIGIN")
+            or ""
+        ).strip()
+        if prewarm_url:
+            async def _prewarm_tls(url: str) -> None:
+                try:
+                    client = await ConnectionPoolManager.get_instance().get_client(url)
+                    await client.head(url, timeout=5.0)
+                except Exception:
+                    pass
+
+            asyncio.create_task(_prewarm_tls(prewarm_url))
+
         # Register permission and question listeners before any request, so a
         # prompt raised by a webhook or WebSocket task still reaches clients.
         from .routes import (
@@ -337,9 +355,11 @@ def create_app() -> "FastAPI":
     app.include_router(sse_router)
     app.include_router(github_webhook_router)
 
-    from penguin.web.services.a2a import add_penguin_a2a_routes
+    # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
+    if os.getenv("PENGUIN_A2A_API_KEY", "").strip() and os.getenv("PENGUIN_A2A_BASE_URL", "").strip():
+        from penguin.web.services.a2a import add_penguin_a2a_routes
 
-    add_penguin_a2a_routes(app, core)
+        add_penguin_a2a_routes(app, core)
 
     # Optionally include MCP HTTP router when enabled
     try:
