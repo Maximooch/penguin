@@ -59,7 +59,6 @@ from penguin.tools.browser_harness_tools import (
     BrowserHarnessTypeTool,
     BrowserHarnessWaitTool,
 )
-from penguin.tools.providers.mcp import MCPToolProvider, active_mcp_provider
 from penguin.tools.schema_contract import (
     normalize_model_visible_tool_schema,
     runtime_metadata_from_tool_schema,
@@ -303,6 +302,8 @@ class ToolManager:
             self._indexing_completed = False
 
             # Dynamic external tool providers
+            from penguin.tools.providers.mcp import MCPToolProvider
+
             self._mcp_provider = MCPToolProvider(self.config)
 
             # Browser-harness tools placeholders
@@ -3004,8 +3005,12 @@ class ToolManager:
                         self._lazy_initialized["pydoll_tools"] = True
         return self._pydoll_browser_scroll_tool
 
-    def _get_mcp_provider(self) -> MCPToolProvider:
+    def _get_mcp_provider(self):
         """Resolve MCP tools from the current request, preserving global defaults."""
+        from penguin.tools.providers.mcp import MCPToolProvider, active_mcp_provider
+
+        if self._mcp_provider is None:
+            self._mcp_provider = MCPToolProvider(self.config)
         return active_mcp_provider(self, self._mcp_provider)
 
     def get_tools(self):
