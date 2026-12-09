@@ -9,11 +9,9 @@ import logging
 import subprocess
 import asyncio
 import time
-import jwt
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
-from github import Github, GithubException
 from penguin.config import (
     GITHUB_REPOSITORY,
     get_api_key,
@@ -23,10 +21,13 @@ from .git_integration import GitIntegration
 from .manager import ProjectManager
 from .models import Task, TaskStatus
 
+if TYPE_CHECKING:
+    from github import Github
+
 logger = logging.getLogger(__name__)
 
 
-def _get_github_app_client(app_id: str, private_key_path: str, installation_id: str) -> Optional[Github]:
+def _get_github_app_client(app_id: str, private_key_path: str, installation_id: str) -> Optional["Github"]:
     """
     Create a GitHub client using GitHub App authentication.
     
@@ -44,7 +45,7 @@ def _get_github_app_client(app_id: str, private_key_path: str, installation_id: 
             private_key = key_file.read()
         
         # Use the newer PyGithub authentication API
-        from github import Auth, GithubIntegration
+        from github import Auth, Github, GithubIntegration
         
         # Create AppAuth instance
         auth = Auth.AppAuth(app_id, private_key)
@@ -94,7 +95,7 @@ class GitManager:
             logger.error(f"GitManager could not initialize GitIntegration: {e}")
             self.git_integration = None
     
-    def _initialize_github_client(self) -> Optional[Github]:
+    def _initialize_github_client(self) -> Optional["Github"]:
         """
         Initialize GitHub client using GitHub App authentication or fallback to PAT.
 
@@ -123,6 +124,8 @@ class GitManager:
 
         # Fallback to Personal Access Token
         if github_token:
+            from github import Github
+
             logger.info("Using GitHub Personal Access Token authentication")
             return Github(github_token)
 
@@ -315,7 +318,11 @@ class GitManager:
                 "pr_number": pull_request.number
             }
             
-        except GithubException as e:
+        except Exception as e:
+            from github import GithubException
+
+            if not isinstance(e, GithubException):
+                raise
             logger.error(f"GitHub API error creating pull request: {e}")
             
             # Check if this is a "already exists" error and handle gracefully

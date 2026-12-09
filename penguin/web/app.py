@@ -262,13 +262,15 @@ def create_app() -> "FastAPI":
         except Exception as e:
             logger.warning(f"Error closing connection pools: {e}")
 
+    hosted_mode = os.environ.get("PENGUIN_TOOL_ENVIRONMENT", "").strip().lower() == "hosted"
     app = FastAPI(
         lifespan=lifespan,
         title="Penguin AI",
         description="AI Assistant with reasoning, memory, and tool use capabilities",
         version=__version__,
-        docs_url="/api/docs",
-        redoc_url="/api/redoc",
+        openapi_url=None if hosted_mode else "/openapi.json",
+        docs_url=None if hosted_mode else "/api/docs",
+        redoc_url=None if hosted_mode else "/api/redoc",
     )
 
     if _web_profile_enabled():
@@ -341,9 +343,6 @@ def create_app() -> "FastAPI":
 
     # Optionally include MCP HTTP router when enabled
     try:
-        from penguin.integrations.mcp.server import MCPServer  # type: ignore
-        from penguin.integrations.mcp.http_server import get_router as get_mcp_router  # type: ignore
-
         mcp_conf: Dict[str, Any] = (
             config.get("mcp", {}) if isinstance(config, dict) else {}
         )
@@ -354,6 +353,9 @@ def create_app() -> "FastAPI":
             srv_conf.get("http", {}) if isinstance(srv_conf, dict) else {}
         )
         if bool(http_conf.get("enabled", False)):
+            from penguin.integrations.mcp.server import MCPServer  # type: ignore
+            from penguin.integrations.mcp.http_server import get_router as get_mcp_router  # type: ignore
+
             allow_patterns = srv_conf.get("allow_tools") or ["*"]
             deny_patterns = srv_conf.get("deny_tools") or [
                 "browser_*",

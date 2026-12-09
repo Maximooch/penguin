@@ -9,10 +9,21 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Union
 
-from git import Repo, GitCommandError # type: ignore
 from penguin.config import GITHUB_APP_ID
 
 logger = logging.getLogger(__name__)
+
+
+def _git_repo_cls():
+    from git import Repo  # type: ignore
+
+    return Repo
+
+
+def _git_command_error_cls():
+    from git import GitCommandError  # type: ignore
+
+    return GitCommandError
 
 
 class GitIntegration:
@@ -30,12 +41,14 @@ class GitIntegration:
         
         try:
             # Try to open existing repository
+            Repo = _git_repo_cls()
             self.repo = Repo(self.workspace_path)
             logger.info(f"Opened existing Git repository at {self.workspace_path}")
         except Exception as e:
             logger.warning(f"No existing Git repo found at {workspace_path}: {e}")
             try:
                 # Try to initialize a new repository
+                Repo = _git_repo_cls()
                 self.repo = Repo.init(self.workspace_path)
                 logger.info(f"Initialized new Git repository at {self.workspace_path}")
             except Exception as init_error:
@@ -73,7 +86,7 @@ class GitIntegration:
             logger.warning(f"Failed to configure GitHub App identity: {e}")
             
         try:
-            self.repo = Repo.init(self.workspace_path)
+            self.repo = _git_repo_cls().init(self.workspace_path)
             logger.info(f"Initialized new Git repository at {self.workspace_path}")
         except Exception as e:
             logger.error(f"Failed to initialize Git repository: {e}")
@@ -123,7 +136,7 @@ class GitIntegration:
             new_branch.checkout()
             logger.info(f"Created and checked out new branch: {branch_name}")
             return True
-        except GitCommandError as e:
+        except _git_command_error_cls() as e:
             logger.error(f"Failed to create branch '{branch_name}': {e}")
             # If branch already exists, just check it out
             if "already exists" in str(e):
@@ -131,7 +144,7 @@ class GitIntegration:
                     self.repo.git.checkout(branch_name)
                     logger.warning(f"Branch '{branch_name}' already existed. Checked it out.")
                     return True
-                except GitCommandError as checkout_e:
+                except _git_command_error_cls() as checkout_e:
                     logger.error(f"Failed to checkout existing branch '{branch_name}': {checkout_e}")
             return False
         except Exception as e:
@@ -198,7 +211,7 @@ class GitIntegration:
             
             logger.info(f"Successfully pushed branch '{branch_name}' to '{remote_name}'.")
             return True
-        except GitCommandError as e:
+        except _git_command_error_cls() as e:
             logger.error(f"Failed to push branch '{branch_name}': {e}")
             return False
         except Exception as e:
@@ -213,7 +226,7 @@ class GitIntegration:
         try:
             self.repo.git.checkout(branch_name)
             return True
-        except GitCommandError as e:
+        except _git_command_error_cls() as e:
             logger.error(f"Failed to check out branch '{branch_name}': {e}")
             return False
 

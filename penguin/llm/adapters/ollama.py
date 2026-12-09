@@ -1,7 +1,10 @@
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import ollama  # type: ignore
+try:
+    import ollama  # type: ignore
+except ImportError:  # pragma: no cover - optional dependency
+    ollama = None  # type: ignore
 
 from ..contracts import FinishReason
 from ..model_config import ModelConfig
@@ -18,9 +21,24 @@ class OllamaAdapter(BaseAdapter):
 
     def __init__(self, model_config: ModelConfig):
         self.model_config = model_config
-        base_url = model_config.api_base or "http://localhost:11434"
-        self.client = ollama.AsyncClient(host=base_url)
+        self._base_url = model_config.api_base or "http://localhost:11434"
+        self._client: Any = None
         self._last_finish_reason = FinishReason.UNKNOWN
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            if ollama is None:
+                raise ImportError(
+                    "The 'ollama' package is required for OllamaAdapter. "
+                    "Install it with: pip install 'penguin-ai[llm_ollama]'"
+                )
+            self._client = ollama.AsyncClient(host=self._base_url)
+        return self._client
+
+    @client.setter
+    def client(self, value: Any) -> None:
+        self._client = value
 
     @property
     def provider(self) -> str:

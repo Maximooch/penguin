@@ -11,7 +11,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 import httpx  # type: ignore
 import tiktoken  # type: ignore
-from openai import AsyncOpenAI  # type: ignore
+
+# Populated lazily on first OpenAI client access; kept as a module attribute
+# so tests can monkeypatch `penguin.llm.adapters.openai.AsyncOpenAI`.
+AsyncOpenAI: Any = None
 
 from penguin.web.services.provider_auth import (
     ProviderOAuthError,
@@ -158,12 +161,14 @@ class OpenAIAdapter(BaseAdapter):
         if isinstance(account_id, str) and account_id.strip():
             default_headers["OpenAI-Account"] = account_id.strip()
 
-        # Respect custom base URL if provided (e.g., Azure/OpenAI-compatible gateways)
-        self.client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=model_config.api_base or None,
-            default_headers=default_headers or None,
-        )
+        # Respect custom base URL if provided (e.g., Azure/OpenAI-compatible gateways).
+        # Defer importing/creating AsyncOpenAI until the client is first accessed.
+        self._client: Any = None
+        self._client_kwargs: Dict[str, Any] = {
+            "api_key": api_key,
+            "base_url": model_config.api_base or None,
+            "default_headers": default_headers or None,
+        }
         self._last_usage: Dict[str, Any] = {}
         self._last_error: Optional[LLMError] = None
         self._last_finish_reason = FinishReason.UNKNOWN
@@ -171,6 +176,21 @@ class OpenAIAdapter(BaseAdapter):
         self._last_reasoning_debug: Dict[str, Any] = {}
         self._last_request_lifecycle: Optional[LLMRequestLifecycle] = None
         self._reset_tool_call_state()
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            client_cls = AsyncOpenAI
+            if client_cls is None:
+                from openai import AsyncOpenAI as _AsyncOpenAI  # type: ignore
+
+                client_cls = _AsyncOpenAI
+            self._client = client_cls(**self._client_kwargs)
+        return self._client
+
+    @client.setter
+    def client(self, value: Any) -> None:
+        self._client = value
 
     @property
     def provider(self) -> str:

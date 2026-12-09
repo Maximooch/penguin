@@ -2,8 +2,6 @@ import io
 import os
 import sys
 
-from IPython.core.interactiveshell import InteractiveShell # type: ignore
-
 from penguin.utils.process_manager import ProcessManager
 from penguin.utils import FileMap
 from penguin.system.tool_environment import build_tool_environment, hosted_tools_enabled
@@ -11,6 +9,7 @@ from penguin.system.tool_environment import build_tool_environment, hosted_tools
 
 class NotebookExecutor:
     def __init__(self):
+        from IPython.core.interactiveshell import InteractiveShell  # type: ignore
         from penguin.config import WORKSPACE_PATH
         
         self.shell = InteractiveShell.instance()
