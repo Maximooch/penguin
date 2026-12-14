@@ -224,6 +224,7 @@ class HealthMonitor:
 
         # Build comprehensive response
         health = {
+            **runtime_identity(),
             "status": status,
             "timestamp": datetime.utcnow().isoformat(),
             "uptime": self.get_uptime(),
@@ -323,3 +324,12 @@ def track_performance(func):
                 latency_ms = (time.time() - start_time) * 1000
                 get_health_monitor().record_request(latency_ms, success)
         return sync_wrapper
+
+
+def runtime_identity() -> dict[str, Any]:
+    """Report loaded code, not the checkout (which can change after startup)."""
+    from penguin._version import __version__
+
+    # Increment when the Link shell authorization contract changes, even
+    # between package releases. Never derive this from a live git checkout.
+    return {"version": __version__, "link_permission_protocol": 1}

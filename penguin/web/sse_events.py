@@ -600,4 +600,6 @@ def _replay_gap_event(
 @router.get("/api/v1/health")
 async def health_check():
     """Health check endpoint."""
-    return {"status": "ok", "service": "penguin-sse"}
+    from .health import runtime_identity
+
+    return {"status": "ok", "service": "penguin-sse", **runtime_identity()}

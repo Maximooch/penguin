@@ -412,3 +412,13 @@ if __name__ == "__main__":
     print("=" * 60)
 
     exit(0 if failed == 0 else 1)
+
+
+def test_loaded_runtime_identity():
+    import asyncio
+    from penguin._version import __version__
+    from penguin.web.health import get_health_monitor
+
+    payload = asyncio.run(get_health_monitor().get_comprehensive_health())
+    assert payload["version"] == __version__
+    assert payload["link_permission_protocol"] == 1
