@@ -637,3 +637,28 @@ def test_shell_allow_list_cannot_override_restricted_capability_targets(
 )
 def test_classifier_recognizes_push_after_shell_separators(command):
     assert _find_git_push_args(command) == ["origin", "main"]
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    [
+        ({}, PermissionResult.ALLOW),
+        ({"ambientShellApproved": False}, PermissionResult.ASK),
+        ({"permissionMode": "custom"}, PermissionResult.ASK),
+        ({"gitPush": "deny"}, PermissionResult.DENY),
+        ({"secrets": "deny"}, PermissionResult.DENY),
+        ({"network": "ask"}, PermissionResult.ASK),
+        ({"allowLists": {"secretNames": ["key"]}}, PermissionResult.ASK),
+    ],
+)
+def test_desktop_shell_consent(tmp_path: Path, changes: dict, expected: PermissionResult) -> None:
+    policy = _policy("allow", permission_mode="full_access")
+    policy.update(secrets="ask", ambientShellApproved=True)
+    policy.update(changes)
+    result, _ = check_tool_permission(
+        "execute_command",
+        {"command": "ssh -o BatchMode=yes ovh-rise 'systemctl is-active wings'"},
+        _enforcer(tmp_path),
+        {"approval_policy": policy, "directory": str(tmp_path)},
+    )
+    assert result == expected

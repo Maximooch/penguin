@@ -651,6 +651,17 @@ def _check_request_approval_policy(
                     f"Policy denies '{action}'; unsandboxed shell/code execution "
                     "cannot enforce that restriction. Use a scoped tool instead."
                 )
+            # Link's desktop owner can explicitly approve ambient credential
+            # exposure for the shell. This is not a grant to secret tools.
+            if (
+                action == "secrets"
+                and decision == "ask"
+                and permission_mode == "full_access"
+                and policy.get("ambientShellApproved") is True
+                and policy.get("shell") == "allow"
+                and not any(allow_lists.values())
+            ):
+                continue
             if decision != "allow" or allow_lists.get(_ALLOW_LIST_FOR_ACTION[action]):
                 decisions.append(
                     (
