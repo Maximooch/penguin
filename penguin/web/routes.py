@@ -73,6 +73,7 @@ from penguin.web.services.notification_settings import notification_settings_pay
 from penguin.web.services.external_subscription import (
     ExternalSubscriptionExecutionRequest,
     build_external_subscription_capabilities,
+    resolve_external_subscription_capabilities,
     validate_external_subscription_execution,
 )
 from penguin.web.services.file_search import get_file_search_service
@@ -1038,6 +1039,7 @@ class MessageRequest(BaseModel):
     subagents_enabled: Optional[bool] = None
     permission_mode: Optional[Literal["read_only", "workspace", "full_access"]] = None
     approval_policy: Optional[Dict[str, Any]] = None
+    renew_reasoning_deadline: Optional[bool] = None
 
 
 _REASONING_EFFORT_VARIANTS = {
@@ -1048,6 +1050,7 @@ _REASONING_EFFORT_VARIANTS = {
     "high",
     "xhigh",
     "ultra",
+    "persistent",
 }
 _REASONING_MAX_VARIANTS = {"max"}
 _REASONING_DISABLE_VARIANTS = {"off"}
@@ -3436,11 +3439,20 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
 
     return {
         "tool_environment": tool_environment_capabilities(),
-        **build_external_subscription_capabilities(),
+        **(await resolve_external_subscription_capabilities()),
         "durable_chat_requests": {
             "version": 1,
             "lookup": "/api/v1/link/chat-request",
             "cancel": "/api/v1/link/chat-request/cancel",
+            "steer": "/api/v1/link/chat-request/steer",
+        },
+        "steering": {
+            "version": 1,
+            "endpoint": "/api/v1/link/chat-request/steer",
+        },
+        "persistent_reasoning": {
+            "version": 1,
+            "supports_deadline_renewal": True,
         },
     }
 
@@ -3913,6 +3925,77 @@ async def cancel_link_chat_request(
     )
 
 
+class LinkSteerRequest(BaseModel):
+    session_id: str
+    text: str
+    agent_id: Optional[str] = None
+    request_id: Optional[str] = None
+
+
+@router.post("/api/v1/link/chat-request/steer")
+async def steer_link_chat_request(
+    body: LinkSteerRequest,
+    http_request: Request,
+    core: PenguinCore = Depends(get_core),
+) -> dict[str, Any]:
+    """Deliver a live mid-turn steering message into an active Penguin session."""
+    authenticate_link_service_request(http_request)
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Steering text must be non-empty.")
+
+    engine = getattr(core, "engine", None)
+    agent_id = (body.agent_id or "default").strip() or "default"
+    session_id = body.session_id.strip()
+    if engine is None or not session_id:
+        return {
+            "steered": False,
+            "mode": "unavailable",
+            "session_id": session_id,
+            "agent_id": agent_id,
+        }
+
+    from penguin.llm.openai_socket import steer_active
+
+    key = f"{id(engine)}:{agent_id}:{session_id}"
+    if steer_active(key, text):
+        return {
+            "steered": True,
+            "mode": "websocket",
+            "session_id": session_id,
+            "agent_id": agent_id,
+        }
+
+    mailbox = getattr(engine, "agent_mailbox", None)
+    if mailbox is not None:
+        from types import SimpleNamespace
+
+        mailbox.enqueue(
+            agent_id,
+            session_id,
+            SimpleNamespace(
+                sender="human",
+                recipient=agent_id,
+                content=text,
+                request_id=body.request_id,
+                message_type="steer",
+            ),
+        )
+        return {
+            "steered": True,
+            "mode": "mailbox",
+            "session_id": session_id,
+            "agent_id": agent_id,
+        }
+
+    return {
+        "steered": False,
+        "mode": "unavailable",
+        "session_id": session_id,
+        "agent_id": agent_id,
+    }
+
+
 async def _process_chat_message(
     request: MessageRequest,
     core: PenguinCore,
@@ -4247,6 +4330,8 @@ async def _process_chat_message(
                 "usage": goal_result.get("usage", {}),
             }
         model_config = request_model_config or getattr(core, "model_config", None)
+        if request.renew_reasoning_deadline is True and model_config is not None:
+            setattr(model_config, "renew_reasoning_deadline", True)
         variant_value = (
             request.variant.strip().lower()
             if isinstance(request.variant, str) and request.variant.strip()

@@ -107,6 +107,24 @@ primary documentation before making a product decision from one row.
   Penguin’s cost-aware pilot under PENGUIN-89 and Link route verification under
   LINK-88; neither is a prerequisite for crash recovery.
 
+## December 2026: Terminal Interface Direction
+
+- **Penguin:** The default terminal client is still the customized OpenCode
+  1.1.48 fork. The [OpenCode 2 integration](https://github.com/Maximooch/penguin/pull/90)
+  is a draft, not a capability of the default client. The
+  [upgrade audit and rollout plan](context/tasks/penguin-tui-upgrade.md) records
+  the compatibility gaps against [OpenCode 2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1).
+- **Claude Code:** [Agent view](https://code.claude.com/docs/en/agent-view)
+  is a reference for triaging several sessions, peeking, and returning to the
+  transcript without making the dashboard the default workspace.
+- **Codex:** The [App Server](https://learn.chatgpt.com/docs/app-server)
+  distinguishes steering from starting or interrupting a turn. Penguin should
+  expose those controls separately only when the runtime can honor them.
+- **Pi and Hermes:** [Pi's session tree](https://docs.pi.dev/latest/sessions)
+  is a reference for keyboard-first navigation. The [Hermes TUI](https://hermesagent.com/docs/user-guide/tui)
+  is a reference for on-demand agent and process visibility without flooding
+  the transcript.
+
 ## Executive Snapshot
 
 | Agent | Primary shape | Strongest documented differentiator | Closest Penguin relevance |

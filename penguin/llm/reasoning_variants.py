@@ -51,11 +51,37 @@ def reasoning_efforts_from_metadata(raw_value: Any) -> tuple[str, ...]:
     return tuple(efforts)
 
 
+def is_openai_astra_63(model_id: str) -> bool:
+    """Match Astra and dated snapshots, not other GPT-6 models."""
+    return bool(
+        re.fullmatch(
+            r"(?:openai-)?gpt-6-3-astra(?:-\d{4}-\d{2}-\d{2})?",
+            _normalized_model_key(model_id),
+        )
+    )
+
+
+def model_reasoning_levels(provider: str, model: str, raw: Any) -> tuple[str, ...]:
+    """Keep provider fixed efforts; persistent is a separate Responses mode."""
+    levels = reasoning_efforts_from_metadata(raw)
+    if (
+        levels
+        and provider == "openai"
+        and is_openai_astra_63(model)
+        and "persistent" not in levels
+    ):
+        return (*levels, "persistent")
+    return levels
+
+
 def openai_reasoning_efforts(model_id: str) -> tuple[str, ...]:
     """Return conservative OpenAI effort variants for a model id."""
     key = _normalized_model_key(model_id)
     if not key:
         return ()
+
+    if is_openai_astra_63(model_id):
+        return ("low", "medium", "high", "xhigh", "max", "persistent")
 
     if re.search(r"gpt-5(?:-[0-9]+)?-pro", key):
         return ("high",)
@@ -133,6 +159,8 @@ def native_reasoning_variants(
 
 __all__ = [
     "anthropic_reasoning_efforts",
+    "is_openai_astra_63",
+    "model_reasoning_levels",
     "native_reasoning_efforts",
     "native_reasoning_variants",
     "openai_reasoning_efforts",

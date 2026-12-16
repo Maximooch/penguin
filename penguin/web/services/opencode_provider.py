@@ -46,9 +46,9 @@ from penguin.web.services.provider_credentials import (
     set_provider_credential,
 )
 from penguin.web.services.reasoning_variants import (
+    model_reasoning_levels,
     native_reasoning_efforts,
     native_reasoning_variants,
-    reasoning_efforts_from_metadata,
 )
 
 # Compatibility export used by existing tests/patch points.
@@ -213,8 +213,10 @@ def _model_variants_payload(
     if not reasoning_enabled:
         return None
 
-    metadata_efforts = reasoning_efforts_from_metadata(
-        conf.get("supported_reasoning_levels") if isinstance(conf, dict) else None
+    metadata_efforts = model_reasoning_levels(
+        provider_id,
+        model_id,
+        conf.get("supported_reasoning_levels") if isinstance(conf, dict) else None,
     )
     if metadata_efforts:
         return {

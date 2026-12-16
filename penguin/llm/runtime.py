@@ -47,6 +47,7 @@ from .provider_transform import (
     normalize_openai_responses_tools,
 )
 from .reasoning_variants import (
+    model_reasoning_levels,
     native_reasoning_efforts,
     reasoning_efforts_from_metadata,
 )
@@ -1361,7 +1362,9 @@ def apply_reasoning_variant_override(
     model_id = str(getattr(model_config, "model", "") or "").strip()
 
     raw_metadata_variants = getattr(model_config, "supported_reasoning_levels", None)
-    metadata_variants = reasoning_efforts_from_metadata(raw_metadata_variants)
+    metadata_variants = model_reasoning_levels(
+        provider_id, model_id, raw_metadata_variants
+    )
     capability_variants = reasoning_efforts_from_metadata(supported_efforts)
     capability_declared = supported_efforts is not None
     metadata_declared = raw_metadata_variants is not None

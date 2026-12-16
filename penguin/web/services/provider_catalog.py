@@ -16,6 +16,7 @@ import httpx
 
 from penguin.web.services.provider_credentials import get_provider_credentials
 from penguin.web.services.reasoning_variants import (
+    model_reasoning_levels,
     reasoning_effort_from_metadata,
     reasoning_efforts_from_metadata,
 )
@@ -373,7 +374,7 @@ def apply_cached_codex_model_metadata(model_config: Any) -> None:
     raw_levels = metadata.get("supported_reasoning_levels")
     if not isinstance(raw_levels, (list, tuple)):
         return
-    levels = reasoning_efforts_from_metadata(raw_levels)
+    levels = model_reasoning_levels(provider_id, model_id, raw_levels)
     model_config.supported_reasoning_levels = list(levels)
     model_config.supports_reasoning = bool(levels)
     if not levels:
@@ -409,7 +410,10 @@ def apply_cached_codex_model_metadata(model_config: Any) -> None:
         model_config.reasoning_effort = default_effort
         return
 
-    fallback_effort = levels[(len(levels) - 1) // 2]
+    fixed_levels = [level for level in levels if level != "persistent"]
+    if not fixed_levels:
+        return
+    fallback_effort = fixed_levels[(len(fixed_levels) - 1) // 2]
     if current_effort not in levels:
         logger.warning(
             "Replacing unsupported reasoning effort %r for model %s with %r; "

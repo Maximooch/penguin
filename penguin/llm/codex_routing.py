@@ -1,7 +1,11 @@
 """Turn-scoped Codex routing state, never persisted with conversations."""
 
+from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from .openai_continuation import Continuation
+from .openai_spending import Spending
 
 __all__ = ["CURRENT_CODEX_ROUTING", "CodexRouting"]
 
@@ -13,6 +17,12 @@ class CodexRouting:
     session_id: str
     owner: str | None = None
     turn_state: str | None = None
+
+    continuation: Continuation = field(default_factory=Continuation, repr=False)
+    spending: Spending | None = field(default=None, repr=False)
+    socket_key: str = ""
+    pending_background: tuple[str, str] | None = field(default=None, repr=False)
+    checkpoint: Callable[[str], None] | None = field(default=None, repr=False)
 
     def headers(self, owner: str) -> dict[str, str]:
         """Clear opaque state when credentials change; return request headers."""

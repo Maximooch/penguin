@@ -49,6 +49,8 @@ from penguin.llm.api_client import APIClient  # type: ignore
 from penguin.llm.contracts import FinishReason, LLMProviderError
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.request_prefix import RequestPrefix
+from penguin.llm.openai_continuation import Continuation
+from penguin.llm.openai_spending import Spending
 from penguin.llm.codex_routing import CodexRouting, CURRENT_CODEX_ROUTING
 from penguin.llm.provider_transform import native_tool_format
 from penguin.llm.runtime import (
@@ -583,7 +585,8 @@ class EngineRunState:
     api_client: Optional[Any] = None
     model_config: Optional[Any] = None
     provider_attempt_usage: Dict[str, Any] = field(default_factory=dict)
-    codex_routing: Dict[tuple[int, str], CodexRouting] = field(default_factory=dict)
+    openai_spending: Optional[Spending] = None
+    codex_routing: Dict[tuple[int, str, str], CodexRouting] = field(default_factory=dict)
     context_epochs: Dict[tuple[int, str], ContextEpoch] = field(default_factory=dict)
     request_prefixes: Dict[tuple[int, str], RequestPrefix] = field(default_factory=dict)
 
@@ -608,6 +611,7 @@ class _ScopedConversationManager:
             )
         if conversation is None:
             conversation = getattr(base_manager, "conversation", None)
+        self._replay_owner = conversation
         self._conversation = self._clone_conversation(conversation)
 
     def _clone_conversation(self, conversation: Any) -> Any:
@@ -1073,6 +1077,11 @@ class Engine:
         session_id = self._conversation_session_id(manager)
         if not session_id:
             return False
+        from penguin.llm.openai_socket import steer_active
+
+        key = f"{id(self)}:{message.recipient}:{session_id}"
+        if steer_active(key, message.content):
+            return True
         self.agent_mailbox.enqueue(message.recipient, session_id, message)
         return True
 
@@ -3123,6 +3132,14 @@ class Engine:
         except Exception as exc:
             logger.warning("Failed to persist %s record: %s", session_method_name, exc)
 
+    def _checkpoint_openai(self, cm: ConversationManager, response_id: str) -> None:
+        """Record the retrieval handle before polling, without storing provider output."""
+        session = self._conversation_session(cm)
+        session.metadata["openai_background_id"] = response_id
+        cm.conversation._openai_background_id = response_id
+        if not cm.conversation.session_manager.save_session(session):
+            raise RuntimeError(f"Could not checkpoint OpenAI response {response_id}")
+
     def _persist_tool_call_record(
         self,
         cm: ConversationManager,
@@ -3130,6 +3147,14 @@ class Engine:
     ) -> None:
         """Persist one lightweight tool-call record on the current session."""
 
+        if isinstance(getattr(getattr(cm, "conversation", None), "_openai_background_id", None), str):
+            session = self._conversation_session(cm)
+            if any(r.get("call_id") == tool_call.id for r in session.tool_call_records):
+                raise RuntimeError(f"Refusing to repeat background tool call {tool_call.id}")
+            session.add_tool_call_record(tool_call_record_from_tool_call(tool_call))
+            if not cm.conversation.session_manager.save_session(session):
+                raise RuntimeError("Could not checkpoint background tool before execution")
+            return
         self._persist_record(
             cm,
             "add_tool_call_record",
@@ -3145,6 +3170,14 @@ class Engine:
     ) -> None:
         """Persist one lightweight tool-result record on the current session."""
 
+        if isinstance(getattr(getattr(cm, "conversation", None), "_openai_background_id", None), str):
+            session = self._conversation_session(cm)
+            session.add_tool_result_record(
+                tool_result_record_from_tool_result(tool_result, tool_call=tool_call)
+            )
+            if not cm.conversation.session_manager.save_session(session):
+                raise RuntimeError("Could not checkpoint background tool result")
+            return
         self._persist_record(
             cm,
             "add_tool_result_record",
@@ -3742,12 +3775,29 @@ class Engine:
             provider_started = time.perf_counter()
             routing = None
             if run_state is not None:
+                target = agent_id or self.current_agent_id or self.default_agent_id
                 routing_key = (
-                    id(cm.conversation), self._conversation_session_id(cm) or ""
+                    id(cm.conversation), self._conversation_session_id(cm) or "", target
                 )
                 routing = run_state.codex_routing.setdefault(
                     routing_key, CodexRouting(session_id=routing_key[1])
                 )
+                if routing.session_id and getattr(model_config, "provider", None) == "openai":
+                    if hasattr(cm.conversation, "_openai_background_id"):
+                        cm.conversation._openai_background_id = None
+                    owner = getattr(cm, "_replay_owner", cm.conversation)
+                    if hasattr(owner, "__dict__"):
+                        states = vars(owner).setdefault("_openai_replay", {})
+                        key = (routing.session_id, target)
+                        if key not in states:
+                            states.clear()
+                            states[key] = Continuation()
+                        routing.continuation = states[key]
+                    routing.socket_key = f"{id(self)}:{target}:{routing.session_id}"
+                    if run_state.openai_spending is None:
+                        run_state.openai_spending = Spending()
+                    routing.spending = run_state.openai_spending
+                    routing.checkpoint = lambda response_id: self._checkpoint_openai(cm, response_id)
             routing_token = CURRENT_CODEX_ROUTING.set(routing)
             try:
                 assistant_response = await self._call_llm_with_retry(

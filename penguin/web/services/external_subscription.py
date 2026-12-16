@@ -5,17 +5,24 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from penguin.web.services.provider_auth import refresh_provider_oauth
 from penguin.web.services.provider_catalog import codex_oauth_provider_models
-from penguin.web.services.provider_credentials import get_provider_credentials
-from penguin.web.services.reasoning_variants import (
-    reasoning_effort_from_metadata,
-    reasoning_efforts_from_metadata,
+from penguin.web.services.provider_credentials import (
+    get_provider_credentials,
+    oauth_record_needs_refresh,
 )
+from penguin.web.services.reasoning_variants import (
+    model_reasoning_levels,
+    reasoning_effort_from_metadata,
+)
+
+logger = logging.getLogger(__name__)
 
 EXTERNAL_SUBSCRIPTION_PROTOCOL_VERSION = 1
 EXTERNAL_SUBSCRIPTION_AUTHORITY_MAX_LIFETIME = timedelta(minutes=5)
@@ -96,11 +103,14 @@ class ExternalSubscriptionExecutionRequest(BaseModel):
         return json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def build_external_subscription_capabilities() -> dict[str, Any]:
+def build_external_subscription_capabilities(
+    openai_record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Describe locally authenticated subscriptions without exposing secrets."""
 
-    records = get_provider_credentials()
-    openai_record = records.get("openai")
+    if openai_record is None:
+        records = get_provider_credentials()
+        openai_record = records.get("openai")
     authenticated = bool(
         isinstance(openai_record, dict)
         and openai_record.get("type") == "oauth"
@@ -144,6 +154,28 @@ def build_external_subscription_capabilities() -> dict[str, Any]:
             }
         ],
     }
+
+
+async def resolve_external_subscription_capabilities() -> dict[str, Any]:
+    """Refresh expired OAuth credentials before describing subscription capabilities."""
+
+    records = get_provider_credentials()
+    openai_record = records.get("openai")
+    if (
+        isinstance(openai_record, dict)
+        and oauth_record_needs_refresh(openai_record)
+        and str(openai_record.get("refresh") or "").strip()
+    ):
+        try:
+            openai_record = await refresh_provider_oauth(
+                "openai", credential_record=openai_record
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to refresh OpenAI OAuth token while resolving Link capabilities: %s",
+                exc,
+            )
+    return build_external_subscription_capabilities(openai_record=openai_record)
 
 
 def validate_external_subscription_execution(
@@ -215,8 +247,8 @@ def validate_external_subscription_execution(
 
 
 def _model_capability(model_id: str, config: dict[str, Any]) -> dict[str, Any]:
-    reasoning_efforts = reasoning_efforts_from_metadata(
-        config.get("supported_reasoning_levels")
+    reasoning_efforts = model_reasoning_levels(
+        "openai", model_id, config.get("supported_reasoning_levels")
     )
     default_reasoning_effort = reasoning_effort_from_metadata(
         config.get("default_reasoning_level")
@@ -261,5 +293,6 @@ __all__ = [
     "EXTERNAL_SUBSCRIPTION_PROTOCOL_VERSION",
     "ExternalSubscriptionExecutionRequest",
     "build_external_subscription_capabilities",
+    "resolve_external_subscription_capabilities",
     "validate_external_subscription_execution",
 ]

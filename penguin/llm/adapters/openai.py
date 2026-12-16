@@ -16,6 +16,8 @@ import tiktoken  # type: ignore
 # so tests can monkeypatch `penguin.llm.adapters.openai.AsyncOpenAI`.
 AsyncOpenAI: Any = None
 
+from contextvars import ContextVar
+
 from penguin.web.services.provider_auth import (
     ProviderOAuthError,
     refresh_provider_oauth,
@@ -41,6 +43,9 @@ from ..contracts import (
     stable_payload_hash,
 )
 from ..model_config import ModelConfig, normalize_openai_service_tier
+from ..openai_continuation import Attempt, configure_native
+from ..openai_media import preserve_media
+from ..openai_spending import Spending
 from ..provider_transform import (
     build_llm_error,
     extract_retry_after_seconds,
@@ -49,8 +54,9 @@ from ..provider_transform import (
     normalize_openai_responses_tools,
 )
 from ..reasoning_variants import (
+    is_openai_astra_63,
+    model_reasoning_levels,
     openai_reasoning_efforts,
-    reasoning_efforts_from_metadata,
 )
 from ..stream_end import (
     StreamEnd,
@@ -64,6 +70,9 @@ from .base import BaseAdapter
 from .responses_reasoning import ResponsesReasoningStream
 
 logger = logging.getLogger(__name__)
+
+
+_attempt: ContextVar[Attempt | None] = ContextVar("openai_attempt", default=None)
 
 
 class _SdkStreamUnavailable(Exception):
@@ -98,6 +107,24 @@ _OPENAI_CODEX_TRACE_HEADER_KEYS = (
     "cf-ray",
     "x-amzn-trace-id",
 )
+
+
+def _apply_persistent_reasoning(body: Dict[str, Any]) -> None:
+    """Translate Penguin's variant at the common Responses wire boundary."""
+    reasoning = body.get("reasoning") or {}
+    if reasoning.get("effort") != "persistent":
+        return
+    if not is_openai_astra_63(body["model"]):
+        raise ValueError("Persistent reasoning requires GPT-6.3 Astra")
+    if body.get("conversation"):
+        raise ValueError("Persistent reasoning cannot use the Conversations API")
+    if body.get("tool_choice") == "none":
+        raise ValueError("Persistent reasoning requires the hosted clock tool")
+    body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+    if "summary" in reasoning:
+        body["reasoning"]["summary"] = reasoning["summary"]
+    tools = [tool for tool in body.get("tools", []) if tool.get("type") != "clock"]
+    body["tools"] = [*tools, {"type": "clock"}]
 
 
 def _oauth_trace_flags(record: Dict[str, Any] | None) -> Dict[str, bool]:
@@ -296,8 +323,31 @@ class OpenAIAdapter(BaseAdapter):
         payload = response if isinstance(response, dict) else self._to_dict(response)
         if isinstance(payload, dict):
             self._set_last_usage(payload.get("usage"))
-            self._record_served_tier(payload)
+            self._record_response_metadata(payload)
+            self._check_reasoning_deadline(payload)
         return responses_incomplete_reason(payload)
+
+    def _check_reasoning_deadline(self, payload: Dict[str, Any]) -> None:
+        details = payload.get("incomplete_details") or {}
+        if details.get("reason") != "reasoning_deadline_exceeded":
+            return
+        error = build_llm_error(
+            message="OpenAI persistent reasoning deadline exceeded (reasoning_deadline_exceeded)",
+            provider=self.provider,
+            model=self.model_config.model,
+            category=ErrorCategory.TIMEOUT,
+            retryable=False,
+            finish_reason=FinishReason.ERROR,
+        )
+        self._reset_tool_call_state()
+        self._set_last_error(error)
+        self._set_last_finish_reason(FinishReason.ERROR)
+        self._update_request_lifecycle(
+            status=ProviderRequestStatus.FAILED,
+            finish_reason=FinishReason.ERROR,
+            error=error,
+        )
+        raise LLMProviderError(error)
 
     def _settle_responses_stream_end(
         self,
@@ -437,8 +487,26 @@ class OpenAIAdapter(BaseAdapter):
         )
         return normalized.to_dict()
 
-    def _record_served_tier(self, response: Dict[str, Any]) -> None:
-        """Record only provider-reported tier; do not infer it from the request."""
+    def _record_response_metadata(self, response: Dict[str, Any]) -> None:
+        """Account for terminal usage and publish only complete replay state."""
+        attempt = _attempt.get()
+        routing = CURRENT_CODEX_ROUTING.get()
+        if routing and routing.spending is not None and not routing.owner:
+            routing.spending.record(response)
+            snapshot = routing.spending.snapshot()
+            self._last_reasoning_debug["spending"] = snapshot
+            self._update_request_lifecycle(
+                status=ProviderRequestStatus.STREAMING,
+                provider_data={"spending": snapshot},
+            )
+        if attempt and not response.get("incomplete_details"):
+            attempt.commit(response)
+            if attempt.deadline:
+                self._last_reasoning_debug["reasoning_deadline"] = attempt.deadline
+                self._update_request_lifecycle(
+                    status=ProviderRequestStatus.STREAMING,
+                    provider_data={"reasoning_deadline": attempt.deadline},
+                )
         tier = normalize_openai_service_tier(response.get("service_tier"))
         if tier:
             self._update_request_lifecycle(
@@ -584,7 +652,10 @@ class OpenAIAdapter(BaseAdapter):
         return tool_calls[0] if tool_calls else None
 
     def _interrupt_on_tool_call(self) -> bool:
-        return bool(getattr(self.model_config, "interrupt_on_tool_call", False))
+        # Replay requires the complete terminal output, not just the first call.
+        return _attempt.get() is None and bool(
+            getattr(self.model_config, "interrupt_on_tool_call", False)
+        )
 
     def get_capabilities(self) -> LLMProviderCapabilities:
         """Return OpenAI/Responses capability metadata."""
@@ -602,12 +673,15 @@ class OpenAIAdapter(BaseAdapter):
                 or self.model_config.get_reasoning_config()
             ),
             reasoning_efforts=(
-                reasoning_efforts_from_metadata(configured_reasoning_levels)
+                model_reasoning_levels(
+                    "openai", self.model_config.model, configured_reasoning_levels
+                )
                 if configured_reasoning_levels is not None
                 else openai_reasoning_efforts(self.model_config.model)
             ),
             vision=self.supports_vision(),
             resumable=True,
+            background=True,
             max_context_tokens=getattr(
                 self.model_config,
                 "max_context_window_tokens",
@@ -616,6 +690,15 @@ class OpenAIAdapter(BaseAdapter):
             max_output_tokens=getattr(self.model_config, "max_output_tokens", None),
             provider_data={
                 "api": "responses",
+                "native_api": {
+                    "websocket": True,
+                    "compaction": True,
+                    "steering": self.model_config.model.split("/")[-1].startswith(
+                        "gpt-6"
+                    ),
+                    "audio": is_openai_astra_63(self.model_config.model),
+                    "video": is_openai_astra_63(self.model_config.model),
+                },
                 "oauth_codex_supported": True,
                 "service_tier": self._get_service_tier(),
             },
@@ -685,6 +768,53 @@ class OpenAIAdapter(BaseAdapter):
         if not uses_effort_style:
             request_params["temperature"] = temperature
 
+        media = any(
+            isinstance(part, dict)
+            and part.get("type")
+            in {
+                "audio",
+                "input_audio",
+                "audio_url",
+                "video",
+                "video_url",
+                "input_video",
+                "input_video_reference",
+            }
+            for msg in processed_messages
+            if isinstance(msg.get("content"), list)
+            for part in msg["content"]
+        )
+        if (
+            media
+            or CURRENT_CODEX_ROUTING.get()
+            or os.getenv("PENGUIN_OPENAI_COMPACT_THRESHOLD")
+        ):
+            resolved, chat = self._prepare_codex_messages_and_instructions(
+                instructions, processed_messages
+            )
+            items = self._build_codex_input_items(chat)
+            request_params["input"] = (
+                preserve_media(self.model_config.model, chat, items) if media else items
+            )
+            if instructions or (
+                processed_messages and processed_messages[0].get("role") == "system"
+            ):
+                request_params["instructions"] = resolved
+            if media:
+                for item in request_params["input"]:
+                    for part in item.get("content", []):
+                        if (
+                            isinstance(part, dict)
+                            and part.get("type") == "input_video_reference"
+                        ):
+                            if part["execution"] != "server":
+                                raise ValueError(
+                                    "Video requires an uploaded OpenAI file ID"
+                                )
+                            video = {"type": "video_read", "execution": "server"}
+                            if video not in request_params.setdefault("tools", []):
+                                request_params["tools"].append(video)
+        _apply_persistent_reasoning(request_params)
         return request_params
 
     async def prepare_request(
@@ -765,13 +895,16 @@ class OpenAIAdapter(BaseAdapter):
             tool_choice=tool_choice,
             service_tier=service_tier,
         )
+        transport = configure_native(request_params)
         return LLMPreparedRequest(
             provider=self.provider,
             model=str(self.model_config.model),
             protocol="openai_responses",
             route="openai.responses",
             body=request_params,
-            transport="sdk_stream" if stream else "sdk",
+            transport=transport
+            if transport != "http"
+            else ("sdk_stream" if stream else "sdk"),
             capabilities=self.get_capabilities(),
             diagnostics={
                 "message_count": len(messages),
@@ -780,7 +913,15 @@ class OpenAIAdapter(BaseAdapter):
             },
         )
 
-    async def create_completion(
+    async def create_completion(self, *args: Any, **kwargs: Any) -> Any:
+        """Keep replay staging local to this task, including cancellation paths."""
+        token = _attempt.set(None)
+        try:
+            return await self._create_completion(*args, **kwargs)
+        finally:
+            _attempt.reset(token)
+
+    async def _create_completion(
         self,
         messages: List[Dict[str, Any]],
         max_output_tokens: Optional[int] = None,
@@ -883,17 +1024,50 @@ class OpenAIAdapter(BaseAdapter):
             service_tier=service_tier,
         )
 
+        transport = configure_native(request_params)
+        routing = CURRENT_CODEX_ROUTING.get()
+        if routing and routing.session_id:
+            if routing.spending is None:
+                routing.spending = Spending()
+            routing.owner = None
+            routing.spending.check(
+                request_params["model"], request_params.get("service_tier")
+            )
+            if not previous_response_id and not conversation_id:
+                owner = stable_payload_hash(
+                    [
+                        self.client.api_key,
+                        str(getattr(self.client, "base_url", "")),
+                        self._client_kwargs.get("default_headers"),
+                        getattr(self.client, "project", None),
+                        getattr(self.client, "organization", None),
+                        transport,
+                    ]
+                )
+                renew_deadline = kwargs.get("renew_reasoning_deadline") is True or (
+                    getattr(self.model_config, "renew_reasoning_deadline", False) is True
+                )
+                if getattr(self.model_config, "renew_reasoning_deadline", False) is True:
+                    setattr(self.model_config, "renew_reasoning_deadline", False)
+                _attempt.set(
+                    routing.continuation.prepare(
+                        request_params,
+                        processed_messages,
+                        owner,
+                        renew_deadline,
+                    )
+                )
         self._start_request_lifecycle(
             request_id=f"openai-{int(time.time() * 1000)}",
             model_id=self.model_config.model,
             payload=request_params,
             stream=stream,
-            transport="sdk",
+            transport="sdk" if transport == "http" else transport,
             model_fallback=False,
         )
         self._update_request_lifecycle(status=ProviderRequestStatus.RUNNING)
 
-        if stream:
+        if stream and transport == "http":
             # Note: `stream_options.include_usage` is a Chat Completions option and is
             # not supported by the Responses API. Additionally, some OpenAI SDK
             # versions don't accept `stream_options` on `responses.stream`, so we
@@ -916,7 +1090,67 @@ class OpenAIAdapter(BaseAdapter):
 
         # Non-streaming
         try:
-            resp = await self.client.responses.create(**request_params)
+            if transport == "background":
+                from ..openai_background import run_background
+
+                fingerprint = stable_payload_hash(
+                    [
+                        self.client.api_key,
+                        str(getattr(self.client, "base_url", "")),
+                        self._client_kwargs.get("default_headers"),
+                        getattr(self.client, "project", None),
+                        getattr(self.client, "organization", None),
+                        request_params,
+                    ]
+                )
+                resume_id = None
+                if routing and routing.pending_background:
+                    prior, resume_id = routing.pending_background
+                    if prior != fingerprint:
+                        raise ValueError(
+                            "Pending OpenAI background request differs; inspect it before continuing"
+                        )
+
+                def submitted(response_id: str) -> None:
+                    if routing:
+                        routing.pending_background = (fingerprint, response_id)
+                    self._update_request_lifecycle(
+                        status=ProviderRequestStatus.RUNNING,
+                        provider_response_id=response_id,
+                    )
+                    logger.info("OpenAI background response submitted: %s", response_id)
+                    if routing and routing.checkpoint:
+                        routing.checkpoint(response_id)
+
+                resp = await run_background(
+                    self.client, request_params, submitted, resume_id=resume_id
+                )
+                if routing:
+                    routing.pending_background = None
+            elif transport == "websocket":
+                from ..openai_socket import exchange
+
+                if not routing or not routing.session_id:
+                    raise ValueError("OpenAI WebSocket requires session routing")
+
+                async def emit(text: str, kind: str) -> None:
+                    if stream_callback:
+                        await self._safe_invoke_callback(stream_callback, text, kind)
+
+                staged = _attempt.get()
+                replay = list(request_params["input"]) if staged else None
+                if staged:
+                    staged.body = {**request_params, "input": replay}
+                resp = await exchange(
+                    self.client,
+                    request_params,
+                    emit,
+                    routing.socket_key or routing.session_id,
+                    record_parent=routing.spending.record if routing.spending else None,
+                    replay=replay,
+                )
+            else:
+                resp = await self.client.responses.create(**request_params)
         except Exception as exc:
             error = build_llm_error(
                 message=str(exc),
@@ -931,8 +1165,20 @@ class OpenAIAdapter(BaseAdapter):
                 error=error,
             )
             raise
-        self._set_last_usage(getattr(resp, "usage", None))
-        self._record_served_tier(self._to_dict(resp))
+        response_payload = self._to_dict(resp)
+        self._set_last_usage(response_payload.get("usage"))
+        self._record_response_metadata(response_payload)
+        self._check_reasoning_deadline(response_payload or {})
+        if response_payload.get("status") in {"cancelled", "failed", "incomplete"}:
+            self._raise_responses_stream_error(
+                {"response": response_payload, "type": "response.failed"}
+            )
+        if transport == "background" and stream_callback:
+            await self._safe_invoke_callback(
+                stream_callback,
+                self._extract_text_from_response_object(resp) or "",
+                "assistant",
+            )
         self._append_reasoning(self._extract_reasoning_from_response_object(resp))
         tool_calls = self._extract_function_calls_from_response_object(resp)
         if tool_calls:
@@ -1519,6 +1765,7 @@ class OpenAIAdapter(BaseAdapter):
         if not uses_effort_style:
             payload["temperature"] = temperature
 
+        _apply_persistent_reasoning(payload)
         return payload, model_id, model_fallback
 
     async def _create_oauth_codex_completion(
@@ -1569,6 +1816,10 @@ class OpenAIAdapter(BaseAdapter):
             # cannot distinguish credential owners when an ID is unavailable.
             owner = stable_payload_hash([account_id, access])
             headers.update(routing.headers(owner))
+            if not previous_response_id and not conversation_id:
+                _attempt.set(
+                    routing.continuation.prepare(payload, processed_messages, owner)
+                )
 
         # Log only known option values, never arbitrary request fields or content.
         reasoning_options = payload.get("reasoning") or {}
@@ -1764,8 +2015,9 @@ class OpenAIAdapter(BaseAdapter):
             routing = CURRENT_CODEX_ROUTING.get()
             if routing is not None:
                 routing.capture(response.headers.get("x-codex-turn-state"))
-            self._record_served_tier(body)
+            self._record_response_metadata(body)
             self._set_last_usage(body.get("usage"))
+            self._check_reasoning_deadline(body)
             self._append_reasoning(self._extract_reasoning_from_response_object(body))
         tool_calls = self._extract_function_calls_from_response_object(body)
         if tool_calls:
@@ -1990,7 +2242,7 @@ class OpenAIAdapter(BaseAdapter):
                             response_obj = data.get("response")
                             if isinstance(response_obj, dict):
                                 self._set_last_usage(response_obj.get("usage"))
-                                self._record_served_tier(response_obj)
+                                self._record_response_metadata(response_obj)
                             await self._emit_reasoning_event(
                                 reasoning_stream, data, stream_callback
                             )
@@ -2632,7 +2884,7 @@ class OpenAIAdapter(BaseAdapter):
                     provider_response_id=getattr(final, "id", None),
                 )
                 self._set_last_usage(getattr(final, "usage", None))
-                self._record_served_tier(self._to_dict(final))
+                self._record_response_metadata(self._to_dict(final))
                 await self._emit_reasoning_event(
                     reasoning_stream,
                     {"type": "response.completed", "response": self._to_dict(final)},
@@ -2751,7 +3003,7 @@ class OpenAIAdapter(BaseAdapter):
                         response_obj = data.get("response")
                         if isinstance(response_obj, dict):
                             self._set_last_usage(response_obj.get("usage"))
-                            self._record_served_tier(response_obj)
+                            self._record_response_metadata(response_obj)
                         await self._emit_reasoning_event(
                             reasoning_stream, data, stream_callback
                         )
@@ -2939,7 +3191,14 @@ class OpenAIAdapter(BaseAdapter):
                 # Attempt to drill into output/message/content
                 out = resp.get("output") or resp.get("choices")
                 if isinstance(out, list) and out:
-                    first = out[0]
+                    first = next(
+                        (
+                            i
+                            for i in out
+                            if isinstance(i, dict) and i.get("type") == "message"
+                        ),
+                        out[0],
+                    )
                     # message.content -> list of parts with
                     # {type:"output_text","text":...}
                     content = None

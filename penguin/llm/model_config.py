@@ -10,8 +10,9 @@ from typing import Any, Dict, Literal, Optional
 
 from penguin.constants import get_default_max_history_tokens
 from penguin.llm.reasoning_variants import (
+    is_openai_astra_63,
+    model_reasoning_levels,
     reasoning_effort_from_metadata,
-    reasoning_efforts_from_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,11 @@ class ModelConfig:
         self._reasoning_enabled_explicit = self.reasoning_enabled is not None
         self._reasoning_effort_explicit = self.reasoning_effort is not None
         if self.reasoning_enabled is None:
-            self.reasoning_enabled = False
+            self.reasoning_enabled = (
+                self.provider == "openai"
+                and is_openai_astra_63(self.model)
+                and self.reasoning_effort == "persistent"
+            )
         self.service_tier = normalize_openai_service_tier(self.service_tier)
         model_lower = self.model.lower()
         provider_lower = self.provider.lower()
@@ -382,6 +387,9 @@ class ModelConfig:
             "ultra",
         }
 
+        if provider == "openai" and is_openai_astra_63(default_model):
+            allowed_efforts.add("persistent")
+
         max_output_env = os.getenv("PENGUIN_MAX_OUTPUT_TOKENS") or os.getenv(
             "PENGUIN_MAX_TOKENS"
         )  # TODO: renaming Penguin env vars
@@ -478,8 +486,8 @@ class ModelConfig:
         if not isinstance(reasoning_config, dict):
             reasoning_config = {}
 
-        supported_reasoning_levels = reasoning_efforts_from_metadata(
-            model_specific.get("supported_reasoning_levels")
+        supported_reasoning_levels = model_reasoning_levels(
+            provider, model_name, model_specific.get("supported_reasoning_levels")
         )
         configured_reasoning_effort = reasoning_effort_from_metadata(
             reasoning_config.get("effort")
@@ -487,10 +495,11 @@ class ModelConfig:
         default_reasoning_effort = reasoning_effort_from_metadata(
             model_specific.get("default_reasoning_level")
         )
+        fixed_levels = [
+            level for level in supported_reasoning_levels if level != "persistent"
+        ]
         fallback_reasoning_effort = (
-            supported_reasoning_levels[(len(supported_reasoning_levels) - 1) // 2]
-            if supported_reasoning_levels
-            else None
+            fixed_levels[(len(fixed_levels) - 1) // 2] if fixed_levels else None
         )
         if supported_reasoning_levels:
             supported_reasoning_set = set(supported_reasoning_levels)

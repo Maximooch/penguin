@@ -1,5 +1,9 @@
 # Penguin TUI OpenCode 2 Refresh — 2.0.18 Audit
 
+**Historical audit.** Use [the December 2026 upgrade plan](penguin-tui-upgrade.md)
+for the current candidate, migration order, and release gates. The 2.0.18
+work below was not shipped on `main`.
+
 Audit of the OpenCode 2 client pinned by PR #90 (`codex/opencode-v2-sync`,
 "feat: add opt-in OpenCode V2 TUI"), performed **2026-09-27**.
 

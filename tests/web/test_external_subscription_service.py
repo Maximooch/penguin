@@ -253,3 +253,128 @@ def test_execution_rejects_an_invalid_link_signature() -> None:
             "gpt-5.4",
             "different-service-secret",
         )
+
+
+@pytest.mark.asyncio
+async def test_resolve_capabilities_refreshes_expired_oauth_token(monkeypatch) -> None:
+    expired_record = {
+        "type": "oauth",
+        "access": "stale-access",
+        "refresh": "valid-refresh",
+        "expires": 1_000,
+    }
+    refreshed_record = {
+        "type": "oauth",
+        "access": "fresh-access",
+        "refresh": "valid-refresh",
+        "expires": 9_999_999_999_999,
+    }
+    refresh_calls: list[tuple[str, dict]] = []
+
+    monkeypatch.setattr(
+        service,
+        "get_provider_credentials",
+        lambda: {"openai": expired_record},
+    )
+
+    async def fake_refresh(provider_id: str, *, credential_record=None, method_index=None):
+        refresh_calls.append((provider_id, dict(credential_record or {})))
+        return refreshed_record
+
+    monkeypatch.setattr(service, "refresh_provider_oauth", fake_refresh)
+    monkeypatch.setattr(
+        service,
+        "codex_oauth_provider_models",
+        lambda record: (
+            {
+                "openai": {
+                    "gpt-5.4": {
+                        "name": "GPT-5.4",
+                        "context_window": 200_000,
+                        "reasoning_enabled": True,
+                        "vision_enabled": True,
+                        "source": "codex",
+                    }
+                }
+            }
+            if record.get("access") == "fresh-access"
+            else {}
+        ),
+    )
+
+    payload = await service.resolve_external_subscription_capabilities()
+
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0][0] == "openai"
+    subscription = payload["subscriptions"][0]
+    assert subscription["authenticated"] is True
+    assert subscription["catalog_state"] == "ready"
+    assert [m["id"] for m in subscription["models"]] == ["gpt-5.4"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_capabilities_falls_back_when_refresh_fails(monkeypatch) -> None:
+    expired_record = {
+        "type": "oauth",
+        "access": "stale-access",
+        "refresh": "revoked-refresh",
+        "expires": 1_000,
+    }
+    monkeypatch.setattr(
+        service,
+        "get_provider_credentials",
+        lambda: {"openai": expired_record},
+    )
+
+    async def failing_refresh(provider_id: str, *, credential_record=None, method_index=None):
+        raise RuntimeError("refresh token revoked")
+
+    monkeypatch.setattr(service, "refresh_provider_oauth", failing_refresh)
+    monkeypatch.setattr(service, "codex_oauth_provider_models", lambda _record: {})
+
+    payload = await service.resolve_external_subscription_capabilities()
+
+    subscription = payload["subscriptions"][0]
+    assert subscription["authenticated"] is True
+    assert subscription["catalog_state"] == "empty"
+    assert subscription["models"] == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_capabilities_skips_refresh_when_token_is_fresh(monkeypatch) -> None:
+    fresh_record = {
+        "type": "oauth",
+        "access": "fresh-access",
+        "refresh": "valid-refresh",
+        "expires": 9_999_999_999_999,
+    }
+    monkeypatch.setattr(
+        service,
+        "get_provider_credentials",
+        lambda: {"openai": fresh_record},
+    )
+
+    async def unexpected_refresh(*_args, **_kwargs):
+        raise AssertionError("refresh_provider_oauth should not be called for fresh tokens")
+
+    monkeypatch.setattr(service, "refresh_provider_oauth", unexpected_refresh)
+    monkeypatch.setattr(
+        service,
+        "codex_oauth_provider_models",
+        lambda _record: {
+            "openai": {
+                "gpt-5.4": {
+                    "name": "GPT-5.4",
+                    "reasoning_enabled": False,
+                    "vision_enabled": False,
+                    "source": "codex",
+                }
+            }
+        },
+    )
+
+    payload = await service.resolve_external_subscription_capabilities()
+
+    subscription = payload["subscriptions"][0]
+    assert subscription["authenticated"] is True
+    assert subscription["catalog_state"] == "ready"
