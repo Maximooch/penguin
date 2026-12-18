@@ -226,7 +226,8 @@ class LinkProvider:
             except LLMProviderError as exc:
                 if not recoverable or not (
                     exc.error.category in {ErrorCategory.NETWORK, ErrorCategory.TIMEOUT}
-                    or exc.error.status_code in {429, 502, 503, 504}
+                    or exc.error.status_code
+                    in {429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
                 ):
                     raise
                 # This is a NEW model attempt, not replay of an uncertain charge.

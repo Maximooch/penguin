@@ -172,11 +172,11 @@ def normalize_error_category(
         return ErrorCategory.AUTH
     if status_code == 429:
         return ErrorCategory.RATE_LIMIT
-    if status_code in {408, 504}:
+    if status_code in {408, 504, 522, 524}:
         return ErrorCategory.TIMEOUT
     if status_code in {400, 404, 409, 422}:
         return ErrorCategory.BAD_REQUEST
-    if status_code in {500, 502, 503}:
+    if status_code in {500, 502, 503, 520, 521, 523, 525, 526, 527, 529}:
         return ErrorCategory.PROVIDER_UNAVAILABLE
 
     if any(

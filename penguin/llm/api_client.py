@@ -478,9 +478,16 @@ class APIClient:
             return "upstream_request"
         if "status=429" in detail:
             return "rate_limit"
-        if "status=500" in detail or "status=502" in detail or "status=503" in detail:
+        if any(
+            f"status={code}" in detail
+            for code in (500, 502, 503, 520, 521, 523, 525, 526, 527, 529)
+        ):
             return "upstream_unavailable"
-        if "request_timeout" in detail or "stream_timeout" in detail:
+        if (
+            "request_timeout" in detail
+            or "stream_timeout" in detail
+            or any(f"status={code}" in detail for code in (408, 504, 522, 524))
+        ):
             return "timeout"
         return "runtime"
 
