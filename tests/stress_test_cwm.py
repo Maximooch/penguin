@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Context Window Manager (CWM) Stress Test
 Tests CWM performance under realistic 1-hour autonomous development workloads.

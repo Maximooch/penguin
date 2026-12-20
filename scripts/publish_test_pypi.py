@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Script to publish Penguin AI to Test PyPI
 
@@ -10,7 +10,7 @@ This script automates the process of:
 5. Testing the installation
 
 Usage:
-    python scripts/publish_test_pypi.py [--skip-tests] [--skip-upload] [--skip-install-test]
+    uv run scripts/publish_test_pypi.py [--skip-tests] [--skip-upload] [--skip-install-test]
 """
 
 import argparse
@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import venv
 from pathlib import Path
 
 
@@ -72,22 +71,7 @@ def check_dependencies():
     """Check that required tools are installed"""
     print("🔍 Checking dependencies...")
     
-    required_tools = ["build", "twine"]
-    missing_tools = []
-    
-    for tool in required_tools:
-        try:
-            run_command(f"python -m {tool} --help", capture_output=True)
-            print(f"  ✅ {tool} is available")
-        except:
-            missing_tools.append(tool)
-            print(f"  ❌ {tool} is missing")
-    
-    if missing_tools:
-        print(f"\n❌ Missing required tools: {', '.join(missing_tools)}")
-        print("Install them with:")
-        print(f"  pip install {' '.join(missing_tools)}")
-        sys.exit(1)
+    run_command(["uv", "--version"])
 
 
 def run_basic_tests():
@@ -104,7 +88,7 @@ def run_basic_tests():
     # Test entry points exist
     try:
         run_command([sys.executable, "-c", 
-                    "from penguin.chat.cli import app; from penguin.api.server import main; print('✅ Entry points accessible')"])
+                    "from penguin.cli.entrypoint import main; from penguin.web.server import main; print('✅ Entry points accessible')"])
     except:
         print("❌ Entry points test failed")
         sys.exit(1)
@@ -115,7 +99,7 @@ def build_package():
     print("📦 Building package...")
     
     # Build wheel and source distribution
-    run_command([sys.executable, "-m", "build"])
+    run_command(["uv", "build"])
     
     # Check that files were created
     dist_dir = Path("dist")
@@ -145,7 +129,7 @@ def check_package_contents(wheel_file):
     print("🔍 Checking package contents...")
     
     # Check wheel contents
-    result = run_command(["python", "-m", "zipfile", "-l", str(wheel_file)], capture_output=True)
+    result = run_command([sys.executable, "-m", "zipfile", "-l", str(wheel_file)], capture_output=True)
     
     required_files = [
         "penguin/__init__.py",
@@ -180,7 +164,7 @@ def upload_to_test_pypi():
     
     # Upload to Test PyPI
     cmd = [
-        sys.executable, "-m", "twine", "upload",
+        "uv", "tool", "run", "twine", "upload",
         "--repository", "testpypi",
         "dist/*"
     ]
@@ -201,20 +185,18 @@ def test_installation():
         
         # Create virtual environment
         print("  Creating test virtual environment...")
-        venv.create(venv_path, with_pip=True)
+        run_command(["uv", "venv", "--python", sys.executable, str(venv_path)])
         
         # Get python executable in venv
         if sys.platform == "win32":
             python_exe = venv_path / "Scripts" / "python.exe"
-            pip_exe = venv_path / "Scripts" / "pip.exe"
         else:
             python_exe = venv_path / "bin" / "python"
-            pip_exe = venv_path / "bin" / "pip"
         
         # Install from Test PyPI
         print("  Installing from Test PyPI...")
         run_command([
-            str(pip_exe), "install", 
+            "uv", "pip", "install", "--python", str(python_exe),
             "--index-url", "https://test.pypi.org/simple/",
             "--extra-index-url", "https://pypi.org/simple/",
             "penguin-ai"
@@ -226,7 +208,7 @@ def test_installation():
         
         # Test CLI entry point
         print("  Testing CLI entry point...")
-        run_command([str(python_exe), "-c", "from penguin.chat.cli import app; print('CLI entry point works')"])
+        run_command([str(python_exe), "-c", "from penguin.cli.entrypoint import main; print('CLI entry point works')"])
         
         print("✅ Installation test successful!")
 
@@ -281,8 +263,8 @@ def main():
         print("\n🎉 Publication process completed successfully!")
         print("\nNext steps:")
         print("1. Visit https://test.pypi.org/project/penguin-ai/ to see your package")
-        print("2. Test installation: pip install -i https://test.pypi.org/simple/ penguin-ai")
-        print("3. When ready, publish to real PyPI with: twine upload dist/*")
+        print("2. Test installation: uv tool install -i https://test.pypi.org/simple/ penguin-ai")
+        print("3. When ready, publish to real PyPI with: uv publish")
         
     except KeyboardInterrupt:
         print("\n❌ Process interrupted by user")

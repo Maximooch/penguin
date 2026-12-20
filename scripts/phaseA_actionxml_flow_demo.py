@@ -5,7 +5,7 @@ Parses a single string containing multiple ActionXML tags and executes them
 sequentially using parse_action + ActionExecutor. Avoids LLM calls.
 
 Run:
-  python scripts/phaseA_actionxml_flow_demo.py
+  uv run scripts/phaseA_actionxml_flow_demo.py
 """
 
 from __future__ import annotations

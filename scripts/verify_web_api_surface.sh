@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 
 choose_port() {
-  python - "$PREFERRED_PORT" <<'PY'
+  uv run --project "$ROOT_DIR" python - "$PREFERRED_PORT" <<'PY'
 import socket
 import sys
 
@@ -40,7 +40,7 @@ PY
 }
 
 read_fixture_value() {
-  python - "$FIXTURE_JSON" "$1" <<'PY'
+  uv run --project "$ROOT_DIR" python - "$FIXTURE_JSON" "$1" <<'PY'
 import json
 import sys
 
@@ -54,7 +54,7 @@ PY
 }
 
 echo "[1/8] Seeding isolated verification workspace: $WORKSPACE"
-PENGUIN_WORKSPACE="$WORKSPACE" uv run python "$ROOT_DIR/scripts/seed_surface_fixture.py" \
+PENGUIN_WORKSPACE="$WORKSPACE" uv run --project "$ROOT_DIR" python "$ROOT_DIR/scripts/seed_surface_fixture.py" \
   --workspace "$WORKSPACE" --reset > "$FIXTURE_JSON"
 
 PROJECT_ID="$(read_fixture_value project.id)"
@@ -66,7 +66,7 @@ PORT="$(choose_port)"
 BASE_URL="http://127.0.0.1:${PORT}"
 
 echo "[2/8] Starting penguin-web on port $PORT"
-PENGUIN_WORKSPACE="$WORKSPACE" PORT="$PORT" uv run penguin-web >"$SERVER_LOG" 2>&1 &
+PENGUIN_WORKSPACE="$WORKSPACE" PORT="$PORT" uv run --project "$ROOT_DIR" penguin-web >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 echo "[3/8] Waiting for Penguin health endpoint"
@@ -78,7 +78,7 @@ for _ in {1..30}; do
   fi
 
   HEALTH_BODY="$(curl -sS "$BASE_URL/api/v1/health" || true)"
-  if [[ -n "$HEALTH_BODY" ]] && python - "$HEALTH_BODY" <<'PY' >/dev/null 2>&1
+  if [[ -n "$HEALTH_BODY" ]] && uv run --project "$ROOT_DIR" python - "$HEALTH_BODY" <<'PY' >/dev/null 2>&1
 import json
 import sys
 
@@ -92,7 +92,7 @@ PY
 done
 
 HEALTH_JSON="$(curl -fsS "$BASE_URL/api/v1/health")"
-python - "$HEALTH_JSON" <<'PY'
+uv run --project "$ROOT_DIR" python - "$HEALTH_JSON" <<'PY'
 import json
 import sys
 
@@ -103,7 +103,7 @@ PY
 
 echo "[4/8] Verifying list endpoint accepts case-insensitive status filters"
 RUNNING_JSON="$(curl -fsS "$BASE_URL/api/v1/tasks?project_id=$PROJECT_ID&status=RUNNING")"
-python - "$RUNNING_JSON" <<'PY'
+uv run --project "$ROOT_DIR" python - "$RUNNING_JSON" <<'PY'
 import json
 import sys
 
@@ -116,7 +116,7 @@ PY
 INVALID_OUTPUT="$(mktemp)"
 curl -sS -o "$INVALID_OUTPUT" -w '%{http_code}' "$BASE_URL/api/v1/tasks?status=not-a-status" > "$INVALID_OUTPUT.code"
 HTTP_CODE="$(cat "$INVALID_OUTPUT.code")"
-python - "$HTTP_CODE" "$INVALID_OUTPUT" <<'PY'
+uv run --project "$ROOT_DIR" python - "$HTTP_CODE" "$INVALID_OUTPUT" <<'PY'
 import sys
 
 status = sys.argv[1]
@@ -130,7 +130,7 @@ rm -f "$INVALID_OUTPUT" "$INVALID_OUTPUT.code"
 
 echo "[5/8] Verifying richer task payload truth"
 TASK_JSON="$(curl -fsS "$BASE_URL/api/v1/tasks/$RICH_TASK_ID")"
-python - "$TASK_JSON" <<'PY'
+uv run --project "$ROOT_DIR" python - "$TASK_JSON" <<'PY'
 import json
 import sys
 
@@ -155,7 +155,7 @@ PY
 
 echo "[6/8] Verifying project payload embeds richer task payloads"
 PROJECT_JSON="$(curl -fsS "$BASE_URL/api/v1/projects/$PROJECT_ID")"
-python - "$PROJECT_JSON" "$RICH_TASK_ID" <<'PY'
+uv run --project "$ROOT_DIR" python - "$PROJECT_JSON" "$RICH_TASK_ID" <<'PY'
 import json
 import sys
 
@@ -169,7 +169,7 @@ PY
 
 echo "[7/8] Verifying task start/complete routes tell the truth"
 START_JSON="$(curl -fsS -X POST "$BASE_URL/api/v1/tasks/$ACTIVE_TASK_ID/start")"
-python - "$START_JSON" <<'PY'
+uv run --project "$ROOT_DIR" python - "$START_JSON" <<'PY'
 import json
 import sys
 
@@ -180,7 +180,7 @@ print("Task start route uses active-state language")
 PY
 
 COMPLETE_JSON="$(curl -fsS -X POST "$BASE_URL/api/v1/tasks/$PENDING_REVIEW_TASK_ID/complete")"
-python - "$COMPLETE_JSON" <<'PY'
+uv run --project "$ROOT_DIR" python - "$COMPLETE_JSON" <<'PY'
 import json
 import sys
 
@@ -198,7 +198,7 @@ curl -sS -o "$MISSING_OUTPUT" -w '%{http_code}' \
   -d '{"answer":"Use rotating refresh tokens","answered_by":"surface-script"}' \
   > "$MISSING_OUTPUT.code"
 HTTP_CODE="$(cat "$MISSING_OUTPUT.code")"
-python - "$HTTP_CODE" "$MISSING_OUTPUT" <<'PY'
+uv run --project "$ROOT_DIR" python - "$HTTP_CODE" "$MISSING_OUTPUT" <<'PY'
 import sys
 
 status = sys.argv[1]

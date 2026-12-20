@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Standalone smoke test for ConversationManager project-doc autoloading.
 
 Run with `python tests/system/test_conversation_manager_autoload.py`.

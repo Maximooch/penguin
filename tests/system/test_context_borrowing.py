@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Tests dynamic budget borrowing in ContextWindowManager.
 Print + exit style.

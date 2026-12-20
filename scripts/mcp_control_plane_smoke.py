@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke test Penguin's MCP control-plane tools over STDIO.
 
 This script validates the MCP server path, not just internal Python calls. It

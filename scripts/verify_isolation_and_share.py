@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: Agent isolation + partial SYSTEM/CONTEXT share on sub-agent creation.
 
 Creates a child agent via core.register_agent(share_session_with=parent). The
@@ -6,7 +6,7 @@ ConversationManager enforces isolation but copies SYSTEM+CONTEXT messages once.
 Verifies categories and CWM limits.
 
 Usage:
-  python -m penguin.scripts.verify_isolation_and_share
+  uv run scripts/verify_isolation_and_share.py
 """
 
 import asyncio

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Interactive demo of new CLI features.
 
@@ -7,7 +7,7 @@ Shows:
 2. Context window monitoring with rich formatting
 3. StreamingDisplay with smooth rendering
 
-Run: python scripts/demo_cli_features.py
+Run: uv run scripts/demo_cli_features.py
 """
 
 import asyncio

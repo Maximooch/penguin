@@ -22,17 +22,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
         with:
-          python-version: ${{ matrix.python }}
-          cache: pip
+          version: "0.11.2"
       - name: Install ACP and test dependencies
-        run: python -m pip install -e ".[acp,dev]"
+        run: uv sync --locked --python '${{ matrix.python }}' --extra acp --extra dev
       - name: Lint ACP implementation
-        run: python -m ruff check penguin/integrations/acp penguin/core_runtime/isolation.py
+        run: uv run --no-sync ruff check penguin/integrations/acp penguin/core_runtime/isolation.py
       - name: Verify real stdio and deterministic contracts
         run: >-
-          python -m pytest -q
+          uv run --no-sync pytest -q
           tests/integrations/test_acp_server.py
           tests/integrations/test_acp_wire.py
           tests/integrations/test_acp_events.py

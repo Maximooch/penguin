@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Test script for Phase 2 context contributor system.
 Tests the new smart context assembly functionality.

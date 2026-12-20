@@ -77,6 +77,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.2"
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -112,7 +115,7 @@ jobs:
       - name: Package sidecar archives
         shell: bash
         run: |
-          python - <<'PY'
+          uv run --no-project --python 3.12 python - <<'PY'
           from pathlib import Path
           import tarfile
           import zipfile
@@ -146,7 +149,7 @@ jobs:
       - name: List packaged artifacts
         shell: bash
         run: |
-          python - <<'PY'
+          uv run --no-project --python 3.12 python - <<'PY'
           from pathlib import Path
 
           dist = Path("penguin-tui/packages/opencode/dist")

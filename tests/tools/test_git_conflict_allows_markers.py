@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Verify robust 3-way apply reports structured conflicts and leaves markers.
 

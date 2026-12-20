@@ -5,7 +5,7 @@ Validates:
  - Isolated child copies SYSTEM/CONTEXT once and logs clamp notice when shared_cw_max_tokens set
  - Shared session/CW child shares the same session id as parent and appears in agents_sharing_session
 
-Run: python scripts/phaseB_context_share_matrix.py
+Run: uv run scripts/phaseB_context_share_matrix.py
 """
 
 from __future__ import annotations

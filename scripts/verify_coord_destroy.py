@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: Coordinator destroy removes agent from role routing.
 
 Spawns two agents under a role, destroys one, then sends RR messages and
 verifies only the remaining agent receives them.
 
 Usage:
-  python -m penguin.scripts.verify_coord_destroy
+  uv run scripts/verify_coord_destroy.py
 """
 
 import asyncio

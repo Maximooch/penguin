@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Integration tests for CLI behavior before/during refactoring.
 These tests capture the CURRENT behavior to ensure we don't break it.

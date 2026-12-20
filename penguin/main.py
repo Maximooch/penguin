@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 import asyncio
 
 from rich.console import Console  # type: ignore

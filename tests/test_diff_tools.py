@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Plain-Python tests for diff utilities in penguin.tools.core.support
 

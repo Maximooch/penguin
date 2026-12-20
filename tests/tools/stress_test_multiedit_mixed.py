@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Stress: mixed multi-file patch (create + modify) with a deliberate failure at the end.
 Verifies atomic rollback semantics: no partial changes applied and new files removed.

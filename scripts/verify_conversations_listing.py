@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: list_all_conversations includes agent_id and session ids.
 
 Creates multiple agents and conversations, then inspects
 core.list_all_conversations() for expected fields.
 
 Usage:
-  python -m penguin.scripts.verify_conversations_listing
+  uv run scripts/verify_conversations_listing.py
 """
 
 import asyncio

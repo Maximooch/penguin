@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Parser tests for MultiEdit.parse_multiedit_block.
 

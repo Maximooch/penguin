@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """PyDoll Wikipedia smoke test (no pytest).
 
 Run:
     uv run python penguin/scripts/pydoll_wiki_smoke.py
     # or
-    python penguin/scripts/pydoll_wiki_smoke.py
+    uv run scripts/pydoll_wiki_smoke.py
 """
 
 from __future__ import annotations

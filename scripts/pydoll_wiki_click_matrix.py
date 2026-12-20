@@ -4,7 +4,7 @@ This script runs a small matrix of selectors and click attempts to gauge
 robustness of the interaction tool across different locator strategies.
 
 Run:
-    python penguin/scripts/pydoll_wiki_click_matrix.py
+    uv run scripts/pydoll_wiki_click_matrix.py
 
 It prints a JSON report with outcomes per selector, including retries
 already handled within the interaction tool.

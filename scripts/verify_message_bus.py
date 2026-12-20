@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: MessageBus + Human adapter + directed routing.
 
 Runs without hitting an LLM provider. Verifies that:
@@ -6,7 +6,7 @@ Runs without hitting an LLM provider. Verifies that:
 - send_to_human and human_reply produce bus events
 
 Usage:
-  python -m penguin.scripts.verify_message_bus
+  uv run scripts/verify_message_bus.py
 """
 
 import asyncio

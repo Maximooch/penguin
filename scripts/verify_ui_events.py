@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: UI event emission and tagging.
 
 Subscribes a UI handler; emits events via EventBus; verifies that
 UI events arrive with correct event types and data.
 
 Usage:
-  python scripts/verify_ui_events.py
+  uv run scripts/verify_ui_events.py
 """
 
 import asyncio

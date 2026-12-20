@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Integration-flavored test: exercise ContextWindowManager via ConversationManager.
 

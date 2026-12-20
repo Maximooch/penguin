@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Stress test: apply a unified patch creating 1000 small files atomically.
 Prints timing; exits 0 on success.

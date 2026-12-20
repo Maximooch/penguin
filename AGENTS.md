@@ -1,19 +1,18 @@
 Fast Reference for Agents
 
 Commands
-- Install dev deps: pip install -e .[dev] (use uv/pipx if available)
-- Development workflow preference: use `uv` for installs and running Penguin (`uv sync`, `uv pip install ...`, `uv run penguin...`); plain `pytest` is fine for tests.
-- Lint (Ruff): ruff check . ; ruff format .
-- Format (Black + isort profile via Ruff): black . ; ruff check --fix .
+- Use `uv` for all Python work in this repo, including one-offs. Run scripts with `uv run path/to/script.py`, modules with `uv run python -m module`, and snippets with `uv run python -c '...'`. Do not invoke system Python, pip, or bare test/lint tools.
+- Setup: `uv sync --locked` (CI uses uv 0.11.2). Manage project dependencies with `uv add` / `uv remove`.
+- Lint and format: `uv run --extra dev ruff check .` ; `uv run --extra dev ruff format .`
 - Type hints policy: use typing, no strict mypy configured; prefer Pydantic types where relevant.
-- Run all tests: pytest -q
-- Run a single test file: pytest -q tests/test_api_client.py
-- Run a single test by node id: pytest -q tests/test_api_client.py::test_basic_flow
-- Core test suites: pytest tests -q ; pytest misc/tests -q (extra)
-- Phase 1 test harness: python tests/run_phase1_tests.py
-- Full repo tests (legacy/misc): python run_all_tests.py ; python misc/run_all_memory_tests.py
-- Build wheel/sdist: python -m build
-- Publish (manual): twine upload dist/*
+- Run all tests: uv run pytest -q
+- Run a single test file: uv run pytest -q tests/test_api_client.py
+- Run a single test by node id: uv run pytest -q tests/test_api_client.py::test_basic_flow
+- Core test suites: uv run pytest tests -q ; uv run pytest misc/tests -q (extra)
+- Phase 1 test harness: uv run --extra test tests/run_phase1_tests.py
+- Full repo tests (legacy/misc): uv run misc/run_all_memory_tests.py
+- Build wheel/sdist: uv build
+- Publish (manual): uv publish
 - Dev web server: HOST=127.0.0.1 PORT=8080 uv run penguin-web
 - Dev web server with reload: HOST=127.0.0.1 PORT=8080 DEBUG=true uv run penguin-web
 - TUI against dev web server: uv run penguin --url http://127.0.0.1:8080 --no-web-autostart

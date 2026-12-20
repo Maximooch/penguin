@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Stress: register many UI handlers and emit many events; ensure no crashes and runtime bounded.
 """

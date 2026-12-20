@@ -4,7 +4,7 @@ Phase B – Channel Provenance
 Send multiple delegated messages across channels to a sub-agent, verify that
 conversation history metadata preserves channel values.
 
-Run: python scripts/phaseB_channel_provenance.py
+Run: uv run scripts/phaseB_channel_provenance.py
 """
 
 from __future__ import annotations

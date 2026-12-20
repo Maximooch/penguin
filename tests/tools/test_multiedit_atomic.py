@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Atomic multi-file edit tests for the multiedit facade and unified patch backend.
 Print + exit style.

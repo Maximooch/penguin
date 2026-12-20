@@ -269,7 +269,7 @@ GITHUB_WEBHOOK_SECRET=<your-webhook-secret>
 **Method 1: Use the test script (recommended)**
 ```bash
 # This will list all installations and their IDs
-python tests/api/test_github_app_auth.py
+uv run tests/api/test_github_app_auth.py
 ```
 
 **Method 2: Via gh CLI**

@@ -6,7 +6,7 @@ Spawns 3 sub-agents under the same parent, verifies:
  - roster children arrays
  - pause/resume a subset (child2), reflect in roster
 
-Run: python scripts/phaseB_multi_child_scenario.py
+Run: uv run scripts/phaseB_multi_child_scenario.py
 """
 
 from __future__ import annotations

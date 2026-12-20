@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: Coordinator round-robin routing.
 
 Spawns two agents under the same role and sends multiple prompts using the
@@ -6,7 +6,7 @@ coordinator's round-robin helper. Verifies even-ish distribution by counting
 user messages in each agent's conversation.
 
 Usage:
-  python -m penguin.scripts.verify_coord_rr
+  uv run scripts/verify_coord_rr.py
 """
 
 import asyncio

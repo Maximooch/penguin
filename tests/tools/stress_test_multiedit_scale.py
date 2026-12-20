@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Scale: measure throughput creating 500/1000/2000 files atomically.
 Prints timing; exits 0 always unless an apply fails.

@@ -10,7 +10,7 @@ This script exercises the new agents-as-tools flow without invoking the LLM:
 Run:
   uv run python scripts/phaseA_sub_agent_tools_smoke.py
 or
-  python scripts/phaseA_sub_agent_tools_smoke.py
+  uv run scripts/phaseA_sub_agent_tools_smoke.py
 """
 
 from __future__ import annotations

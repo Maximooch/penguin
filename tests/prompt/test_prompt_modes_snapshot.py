@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Snapshot-style checks for the canonical prompt mode renderer."""
 
 from typing import List, Tuple

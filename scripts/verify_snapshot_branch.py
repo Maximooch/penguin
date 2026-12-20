@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: Snapshot create / restore / branch per-agent.
 
 Creates a snapshot for default agent, restores it, and branches into a new
 session. Verifies snapshot IDs exist and session switching works.
 
 Usage:
-  python -m penguin.scripts.verify_snapshot_branch
+  uv run scripts/verify_snapshot_branch.py
 """
 
 import asyncio

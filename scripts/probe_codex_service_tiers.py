@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Read the authenticated Codex model catalog without making inference requests.
 
 Run from the repository: uv run python scripts/probe_codex_service_tiers.py

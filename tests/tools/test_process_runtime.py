@@ -164,7 +164,7 @@ def test_process_runtime_captures_large_stdout_and_stderr() -> None:
     runtime = ProcessRuntime()
 
     command = (
-        "python3 -c 'import sys; "
+        f"{shlex.quote(sys.executable)} -c 'import sys; "
         'sys.stdout.write("O" * 5000); sys.stdout.flush(); '
         'sys.stderr.write("E" * 5000); sys.stderr.flush()\''
     )
@@ -205,7 +205,7 @@ def test_process_runtime_captures_interleaved_streams() -> None:
     runtime = ProcessRuntime()
 
     command = (
-        "python3 -c 'import sys, time; "
+        f"{shlex.quote(sys.executable)} -c 'import sys, time; "
         'sys.stdout.write("out1\\\\n"); sys.stdout.flush(); '
         "time.sleep(0.02); "
         'sys.stderr.write("err1\\\\n"); sys.stderr.flush(); '

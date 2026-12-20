@@ -4,7 +4,7 @@ Phase B – Pause/Resume During Delegation
 Pauses a child, sends a delegated message, verifies it logs, then resumes and
 checks that state notes bracket the timeline.
 
-Run: python scripts/phaseB_pause_resume_during_delegate.py
+Run: uv run scripts/phaseB_pause_resume_during_delegate.py
 """
 
 from __future__ import annotations

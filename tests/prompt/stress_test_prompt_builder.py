@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Stress-build every prompt mode and print timing plus mode summaries."""
 
 import hashlib

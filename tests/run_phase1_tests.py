@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --extra test
 """
 Test runner for Phase 1 API update tests.
 
@@ -11,7 +11,7 @@ This script runs all the tests created for Phase 1 functionality including:
 - Integration tests for complete workflows
 
 Usage:
-    python tests/run_phase1_tests.py [--verbose] [--coverage] [--integration-only]
+    uv run --extra test tests/run_phase1_tests.py [--verbose] [--coverage] [--integration-only]
 """
 
 import sys
@@ -50,7 +50,7 @@ def main():
     args = parser.parse_args()
     
     # Base pytest command
-    base_cmd = ["python", "-m", "pytest"]
+    base_cmd = [sys.executable, "-m", "pytest"]
     
     if args.verbose:
         base_cmd.append("-v")

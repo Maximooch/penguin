@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Run Penguin as an MCP stdio server exposing safe read-only tools."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Burst of new-file creations outside workspace under workspace-only policy.
 Expect all to be denied with no files created.

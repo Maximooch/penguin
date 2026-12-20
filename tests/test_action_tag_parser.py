@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Test script to verify action tag detection consistency between parser.py and openrouter_gateway.py
 

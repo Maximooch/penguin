@@ -1692,7 +1692,7 @@ Start the server using the CLI:
 penguin-web
 
 # Or using Python module
-python -m penguin.web.server
+uv run python -m penguin.web.server
 ```
 
 ### Programmatic Startup

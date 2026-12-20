@@ -1,17 +1,17 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Manual test script for Phase 2 orchestration.
 
 This script tests the orchestration system end-to-end.
 
 Usage:
     # Test native backend (default)
-    python scripts/test_orchestration_manual.py
+    uv run scripts/test_orchestration_manual.py
     
     # Test with Temporal (requires Temporal server running)
-    python scripts/test_orchestration_manual.py --backend temporal
+    uv run --extra orchestration scripts/test_orchestration_manual.py --backend temporal
     
     # Test via REST API (requires web server running)
-    python scripts/test_orchestration_manual.py --api http://localhost:8000
+    uv run scripts/test_orchestration_manual.py --api http://localhost:8000
 
 Prerequisites:
     - For Temporal: temporal server start-dev
@@ -114,7 +114,7 @@ async def test_temporal_backend():
         from penguin.orchestration.temporal import TemporalBackend
     except ImportError as e:
         print(f"✗ Temporal not available: {e}")
-        print("  Install with: pip install penguin-ai[orchestration]")
+        print("  Install with: uv sync --extra orchestration")
         return False
     
     from penguin.orchestration.config import OrchestrationConfig, reset_backend, set_config
@@ -178,7 +178,7 @@ async def test_via_api(base_url: str):
     try:
         import httpx
     except ImportError:
-        print("✗ httpx not installed. Install with: pip install httpx")
+        print("✗ httpx not installed. Install with: uv sync --locked")
         return False
     
     async with httpx.AsyncClient(timeout=30.0) as client:

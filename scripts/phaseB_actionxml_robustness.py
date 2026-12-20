@@ -3,7 +3,7 @@ Phase B – ActionXML Robustness
 
 Ensures invalid JSON and missing fields produce clear errors and do not mutate state.
 
-Run: python scripts/phaseB_actionxml_robustness.py
+Run: uv run scripts/phaseB_actionxml_robustness.py
 """
 
 from __future__ import annotations

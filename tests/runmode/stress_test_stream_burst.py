@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Stress: high-frequency assistant streaming bursts. Ensures coalescing + finalization.
 """

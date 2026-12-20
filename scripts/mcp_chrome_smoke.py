@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke test Penguin's MCP host path with Chrome DevTools MCP.
 
 This script exercises Penguin consuming an external MCP server, not Penguin's own

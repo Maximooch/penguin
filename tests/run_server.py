@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 import uvicorn
 
 from penguin.api.server import create_app

@@ -40,9 +40,6 @@ state, workspace-aware tools, and multiple interfaces on top of the same core.
 # faster installs/syncs, and support for this repo's safer dependency workflow.
 uv tool install penguin-ai
 
-# Alternative: plain pip still works
-pip install penguin-ai
-
 # Set a model provider key (OpenRouter is the easiest starting point)
 export OPENROUTER_API_KEY="your_api_key"
 
@@ -142,29 +139,31 @@ Penguin requires Python 3.11 through 3.12. The minimum version allows installing
 
 ```bash
 # Default install: CLI + web runtime + OpenCode TUI launcher support
-pip install penguin-ai
+uv tool install penguin-ai
 
 # Compatibility alias for older install commands
-pip install penguin-ai[web]
+uv tool install "penguin-ai[web]"
 
 # Compatibility alias for older install commands
-pip install "penguin-ai[tui]"
+uv tool install "penguin-ai[tui]"
 
 # Full feature set
-pip install penguin-ai[all]
+uv tool install "penguin-ai[all]"
 ```
 
 ### Development
+
+Use uv (CI uses 0.11.2) for all Python commands from the repository root. Run scripts with `uv run script.py` and modules with `uv run python -m module`.
 
 ```bash
 git clone https://github.com/Maximooch/penguin.git
 cd penguin/penguin
 
 # Safe default: respects `[tool.uv] exclude-newer = "7 days"`
-uv sync
-
-# Editable dev/test install via pip still works if you prefer it
-pip install -e .[dev,test]
+uv sync --locked
+uv run penguin
+uv run pytest -q
+uv run --extra dev ruff check .
 ```
 
 ### Safer `uv` Installs
@@ -212,8 +211,7 @@ fallback and then install browser-harness into the same environment from a sourc
 checkout:
 
 ```bash
-pip install "penguin-ai[browser]"
-pip install -e /path/to/browser-harness
+uv tool install --with-editable /path/to/browser-harness "penguin-ai[browser]"
 ```
 
 If browser-harness is unavailable, the `pydoll_browser_*` tools remain available
@@ -386,8 +384,8 @@ See [speed-mode configuration](docs/docs/usage/web_interface.md#openai-speed-mod
 ```bash
 git clone https://github.com/Maximooch/penguin.git
 cd penguin/penguin
-pip install -e .[dev,test]
-pytest -q
+uv sync --locked
+uv run pytest -q
 ```
 
 - Open issues: [GitHub Issues](https://github.com/Maximooch/penguin/issues)

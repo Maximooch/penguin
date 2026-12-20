@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Robust backend test for apply_unified_patch using git apply --check/--3way.
 Skips gracefully if git not available.

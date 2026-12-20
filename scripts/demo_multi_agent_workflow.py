@@ -12,7 +12,7 @@ This is a simplified version suitable for demonstrating the API in action.
 
 Run:
     penguin serve  # In one terminal
-    python scripts/demo_multi_agent_workflow.py  # In another
+    uv run scripts/demo_multi_agent_workflow.py  # In another
 """
 
 from __future__ import annotations

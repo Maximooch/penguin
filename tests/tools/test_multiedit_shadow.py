@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Shadow worktree test: apply a patch in a shadow branch/worktree and commit.
 Skips if git is unavailable.

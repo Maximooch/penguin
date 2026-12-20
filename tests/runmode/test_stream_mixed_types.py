@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Mixed stream types: reasoning/assistant/tool_output/error interleaving.
 Validates assistant stream continues and error/message events appear.

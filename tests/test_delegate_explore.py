@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Test script for delegate_explore_task tool."""
 
 import asyncio

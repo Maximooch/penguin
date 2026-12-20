@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Test script for simplified Phase 2: Keep dynamic reallocation and project docs, disable contributors.
 """

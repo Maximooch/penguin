@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke-test Penguin's MCP host path against one stdio MCP server.
 
 Example:

@@ -1,9 +1,9 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Manual test script to verify ToolManager operates in the project (CWD/git-root)
 rather than the Penguin workspace for file and command operations.
 
-Run: python penguin/scripts/test_tool_manager_project_root.py
+Run: uv run scripts/test_tool_manager_project_root.py
 
 This script:
  - Creates a temporary project directory and sets it as PENGUIN_CWD

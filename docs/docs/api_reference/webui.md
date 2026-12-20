@@ -210,7 +210,7 @@ To access the web interface:
 
 1. Start the Penguin API server:
    ```bash
-   python -m penguin.api.server
+   uv run python -m penguin.api.server
    ```
 
 2. Navigate to http://127.0.0.1:9000 in your browser

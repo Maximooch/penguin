@@ -123,5 +123,5 @@ CI runs the receipt route tests with the minimum supported Pydantic 2 version
 on Python 3.10 and current Pydantic 2 on Python 3.12.
 
 ```sh
-python -m pytest tests/web/test_chat_requests.py tests/web/test_chat_request_contention.py tests/web/test_link_execution_authority.py -q
+uv run pytest tests/web/test_chat_requests.py tests/web/test_chat_request_contention.py tests/web/test_link_execution_authority.py -q
 ```

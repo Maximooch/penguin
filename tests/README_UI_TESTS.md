@@ -15,7 +15,7 @@ Unit tests for timeline chronological ordering logic. Tests the same logic used 
 
 **Run:**
 ```bash
-python tests/test_ui_timeline.py
+uv run tests/test_ui_timeline.py
 ```
 
 **Expected output:**
@@ -45,7 +45,7 @@ Full integration tests connecting to real backend server via WebSocket.
 uv run penguin-web
 
 # Terminal 2: Run tests
-python tests/test_ui_integration.py
+uv run tests/test_ui_integration.py
 ```
 
 **Expected output:**
@@ -127,7 +127,7 @@ From your logs:
 **Reproduce:**
 ```bash
 # Send a complex request that triggers many iterations
-python tests/test_ui_integration.py  # Test 3
+uv run tests/test_ui_integration.py  # Test 3
 ```
 
 ### Pattern 2: Tool event warnings
@@ -143,7 +143,7 @@ WARNING:penguin.cli.events:Unknown event type: tool
 uv run penguin-web
 
 # Terminal 2
-python tests/test_ui_integration.py
+uv run tests/test_ui_integration.py
 
 # Check Terminal 1 logs - should see NO warnings
 ```

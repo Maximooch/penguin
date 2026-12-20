@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Validate ToolManager default root is 'project' and runtime toggle works.
 
-Run: python penguin/scripts/test_root_default_and_toggle.py
+Run: uv run scripts/test_root_default_and_toggle.py
 """
 import os
 import sys

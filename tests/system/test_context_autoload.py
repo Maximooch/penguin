@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Tests for project instructions auto-loading and truncation flag.
 Print + exit code style.

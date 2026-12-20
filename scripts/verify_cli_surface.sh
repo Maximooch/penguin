@@ -10,14 +10,14 @@ mkdir -p "$WORKSPACE"
 run_penguin() {
   PENGUIN_SURFACE_WORKSPACE="$WORKSPACE" \
   PENGUIN_WORKSPACE="$WORKSPACE" \
-  uv run penguin "$@"
+  uv run --project "$ROOT_DIR" penguin "$@"
 }
 
 echo "[1/7] Seeding isolated CLI verification workspace: $WORKSPACE"
-PENGUIN_WORKSPACE="$WORKSPACE" uv run python "$ROOT_DIR/scripts/seed_surface_fixture.py" \
+PENGUIN_WORKSPACE="$WORKSPACE" uv run --project "$ROOT_DIR" python "$ROOT_DIR/scripts/seed_surface_fixture.py" \
   --workspace "$WORKSPACE" --reset > "$FIXTURE_JSON"
 
-PROJECT_ID="$(python - "$FIXTURE_JSON" <<'PY'
+PROJECT_ID="$(uv run --project "$ROOT_DIR" python - "$FIXTURE_JSON" <<'PY'
 import json
 import sys
 
@@ -26,7 +26,7 @@ print(data["project"]["id"])
 PY
 )"
 
-RUNNING_TASK_ID="$(python - "$FIXTURE_JSON" <<'PY'
+RUNNING_TASK_ID="$(uv run --project "$ROOT_DIR" python - "$FIXTURE_JSON" <<'PY'
 import json
 import sys
 
@@ -35,7 +35,7 @@ print(data["tasks"]["running"])
 PY
 )"
 
-PENDING_REVIEW_TASK_ID="$(python - "$FIXTURE_JSON" <<'PY'
+PENDING_REVIEW_TASK_ID="$(uv run --project "$ROOT_DIR" python - "$FIXTURE_JSON" <<'PY'
 import json
 import sys
 
@@ -44,7 +44,7 @@ print(data["tasks"]["pending_review"])
 PY
 )"
 
-COMPLETED_TASK_ID="$(python - "$FIXTURE_JSON" <<'PY'
+COMPLETED_TASK_ID="$(uv run --project "$ROOT_DIR" python - "$FIXTURE_JSON" <<'PY'
 import json
 import sys
 
@@ -56,7 +56,7 @@ PY
 echo "[2/7] Checking CLI help surface"
 PROJECT_HELP="$(run_penguin project --help)"
 TASK_HELP="$(run_penguin project task --help)"
-python - "$PROJECT_HELP" "$TASK_HELP" <<'PY'
+uv run --project "$ROOT_DIR" python - "$PROJECT_HELP" "$TASK_HELP" <<'PY'
 import sys
 
 project_help, task_help = sys.argv[1], sys.argv[2]
@@ -67,7 +67,7 @@ PY
 
 echo "[3/7] Checking case-insensitive task status filter"
 RUNNING_LIST="$(run_penguin project task list "$PROJECT_ID" --status RUNNING)"
-python - "$RUNNING_LIST" <<'PY'
+uv run --project "$ROOT_DIR" python - "$RUNNING_LIST" <<'PY'
 import sys
 
 output = sys.argv[1]
@@ -81,7 +81,7 @@ set +e
 INVALID_OUTPUT="$(run_penguin project task list --status not-a-status 2>&1)"
 INVALID_CODE=$?
 set -e
-python - "$INVALID_OUTPUT" "$INVALID_CODE" <<'PY'
+uv run --project "$ROOT_DIR" python - "$INVALID_OUTPUT" "$INVALID_CODE" <<'PY'
 import sys
 
 output, code = sys.argv[1], int(sys.argv[2])
@@ -93,7 +93,7 @@ PY
 
 echo "[5/7] Checking task start wording"
 START_OUTPUT="$(run_penguin project task start "$RUNNING_TASK_ID" 2>&1 || true)"
-python - "$START_OUTPUT" <<'PY'
+uv run --project "$ROOT_DIR" python - "$START_OUTPUT" <<'PY'
 import sys
 
 output = sys.argv[1]
@@ -104,7 +104,7 @@ PY
 echo "[6/7] Checking review-approval completion semantics"
 COMPLETE_OUTPUT="$(run_penguin project task complete "$PENDING_REVIEW_TASK_ID" 2>&1)"
 ALREADY_OUTPUT="$(run_penguin project task complete "$COMPLETED_TASK_ID" 2>&1)"
-python - "$COMPLETE_OUTPUT" "$ALREADY_OUTPUT" <<'PY'
+uv run --project "$ROOT_DIR" python - "$COMPLETE_OUTPUT" "$ALREADY_OUTPUT" <<'PY'
 import sys
 
 complete_output, already_output = sys.argv[1], sys.argv[2]
@@ -116,7 +116,7 @@ PY
 echo "[7/7] Checking execution root consistency across nested help commands"
 PROJECT_HELP_ROOT="$(run_penguin project --help)"
 TASK_HELP_ROOT="$(run_penguin project task --help)"
-python - "$PROJECT_HELP_ROOT" "$TASK_HELP_ROOT" "$ROOT_DIR" <<'PY'
+uv run --project "$ROOT_DIR" python - "$PROJECT_HELP_ROOT" "$TASK_HELP_ROOT" "$ROOT_DIR" <<'PY'
 import re
 import sys
 

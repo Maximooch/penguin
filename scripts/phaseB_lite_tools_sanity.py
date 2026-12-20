@@ -4,7 +4,7 @@ Phase B – Lite Tools Sanity
 Calls local grep and (best-effort) web search. Web search may fail under
 restricted network; treat an error payload as acceptable.
 
-Run: python scripts/phaseB_lite_tools_sanity.py
+Run: uv run scripts/phaseB_lite_tools_sanity.py
 """
 
 from __future__ import annotations

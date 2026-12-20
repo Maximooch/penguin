@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Unicode/emoji heavy patch application to exercise encoding and diff logic.
 """

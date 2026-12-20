@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: Coordinator role-chain workflow.
 
 Spawns planner/researcher/implementer roles and passes content through the
 chain. Verifies each agent received a user message.
 
 Usage:
-  python -m penguin.scripts.verify_coord_role_chain
+  uv run scripts/verify_coord_role_chain.py
 """
 
 import asyncio

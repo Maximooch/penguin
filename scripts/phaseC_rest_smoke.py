@@ -7,7 +7,7 @@ Exercises the new REST endpoints end-to-end against a running Penguin web app
 Run:
   uv run python scripts/phaseC_rest_smoke.py
 or
-  python scripts/phaseC_rest_smoke.py
+  uv run scripts/phaseC_rest_smoke.py
 """
 
 from __future__ import annotations

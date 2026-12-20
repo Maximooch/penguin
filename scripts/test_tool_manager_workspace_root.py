@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Validate ToolManager operates in WORKSPACE when PENGUIN_WRITE_ROOT=workspace.
 

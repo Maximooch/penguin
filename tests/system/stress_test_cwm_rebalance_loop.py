@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Stress: repeated auto-rebalance calls to ensure budgets remain valid and reversible.
 """

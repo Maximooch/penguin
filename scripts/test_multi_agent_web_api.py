@@ -14,7 +14,7 @@ Run:
     penguin serve
 
     # Then run this test
-    python scripts/test_multi_agent_web_api.py
+    uv run scripts/test_multi_agent_web_api.py
 
 Expected: All assertions pass and agents communicate successfully
 """

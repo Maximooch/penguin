@@ -8,7 +8,7 @@ CliRunner to validate:
  - agent pause / resume (paused flag flips)
 
 Run:
-  python scripts/phaseA_cli_agent_tools_test.py
+  uv run scripts/phaseA_cli_agent_tools_test.py
 """
 
 from __future__ import annotations

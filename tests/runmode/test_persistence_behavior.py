@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 RunMode persistence-ish behavior: ensure streaming continues across a recoverable error.
 Uses print + exit style.

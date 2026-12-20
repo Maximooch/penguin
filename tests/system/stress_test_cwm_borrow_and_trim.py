@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """
 Stress: Combined trimming and borrowing in ContextWindowManager with images.
 Ensures SYSTEM preserved, SYSTEM_OUTPUT trimmed before DIALOG, and CONTEXT borrows from DIALOG.

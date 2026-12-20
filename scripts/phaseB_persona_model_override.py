@@ -5,7 +5,7 @@ Spawns a sub-agent with persona 'research' and preferred model id
 'moonshotai/kimi-k2-0905' (OpenRouter). Falls back to 'kimi-lite' or default.
 Verifies with `agent info` equivalent via core.get_agent_profile.
 
-Run: python scripts/phaseB_persona_model_override.py
+Run: uv run scripts/phaseB_persona_model_override.py
 """
 
 from __future__ import annotations

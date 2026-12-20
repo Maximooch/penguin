@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run
 """Smoke check: Engine/CM/Core multi-agent wiring and diagnostics.
 
 Validates that:
@@ -7,7 +7,7 @@ Validates that:
 - smoke_check_agents() reports engine_registry=True for all registered agents
 
 Usage:
-  python -m penguin.scripts.verify_engine_wiring
+  uv run scripts/verify_engine_wiring.py
 """
 
 import asyncio
