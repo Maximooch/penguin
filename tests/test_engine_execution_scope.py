@@ -83,3 +83,22 @@ async def test_unknown_requested_agent_normalizes_to_default() -> None:
     assert resolved_agent == "default"
     assert lite_result is None
     assert engine.list_agents() == ["default"]
+
+
+def test_implicit_web_agent_preloads_independent_session_views() -> None:
+    """Interleave request preload and adoption with no explicit agent id."""
+    base = _conversation_manager("base")
+    engine = Engine(EngineSettings(), base, MagicMock(), MagicMock(), MagicMock())
+    requests = [ExecutionContext(session_id=i, request_id=i) for i in ("one", "two")]
+    for ctx in requests:
+        with execution_context_scope(ctx):
+            manager = engine.get_conversation_manager()
+            assert manager is not None
+            manager.conversation.session.id = ctx.session_id
+            engine.prime_scoped_conversation_manager("default", manager)
+    for ctx in requests:
+        with execution_context_scope(ctx), engine._run_state_scope("default"):
+            manager = engine.get_conversation_manager()
+            assert manager is not None
+            assert manager.conversation.session.id == ctx.session_id
+    assert base.conversation.session.id == "base"

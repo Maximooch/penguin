@@ -461,9 +461,17 @@ class ProcessRuntime:
                 waited_ms=round((time.monotonic() - started) * 1000),
             )
             if truncated:
-                snapshot["result"] += (
-                    "\nOutput truncated; inspect log_path for retained output."
-                )
+                if record.log_path:
+                    snapshot["ref_id"] = record.log_path
+                    snapshot["result"] += (
+                        "\nOutput truncated; use "
+                        f"read_ref(handle='{record.log_path}', offset=0, limit=4000, grep=...) "
+                        "or inspect log_path for retained output."
+                    )
+                else:
+                    snapshot["result"] += (
+                        "\nOutput truncated; inspect log_path for retained output."
+                    )
             if since_sequence is None and max_chars:
                 record.cursors[consumer_id] = next_sequence
             if max_chars and snapshot["process_status"] == "exited":
@@ -474,6 +482,25 @@ class ProcessRuntime:
                     record.replies.popitem(last=False)
             record.changed.notify_all()
             return snapshot
+
+    def remember_request_reply(
+        self,
+        process_id: str,
+        *,
+        consumer_id: str,
+        request_id: str | None,
+        reply: dict[str, Any],
+    ) -> None:
+        """Record a final reply under ``(consumer_id, request_id)`` for retry replay."""
+        if request_id is None:
+            return
+        record = self._processes.get(process_id)
+        if record is None:
+            return
+        with record.changed:
+            record.replies[(consumer_id, request_id)] = dict(reply)
+            while len(record.replies) > 128:
+                record.replies.popitem(last=False)
 
     def write_stdin(
         self,

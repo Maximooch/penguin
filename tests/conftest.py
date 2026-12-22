@@ -18,6 +18,10 @@ _AMBIENT_PROVIDER_ENV_VARS = (
     "OPENAI_OAUTH_EXPIRES_AT_MS",
     "OPENAI_OAUTH_REFRESH_TOKEN",
     "OPENROUTER_API_KEY",
+    "PENGUIN_TOOL_PROFILE",
+    "PENGUIN_EAGER_TOOLS",
+    "PENGUIN_TRACE_V1_ENABLED",
+    "PENGUIN_TRACE_V1_PATH",
 )
 
 # Ensure a writable workspace early to avoid import-time logging failures

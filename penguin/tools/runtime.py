@@ -62,6 +62,15 @@ def tool_status_from_output(output: Any) -> ToolResultStatus:
     return _CHILD_STATUS_ALIASES.get(raw_status, "completed")
 
 
+def _raw_tool_status(name: str, output: Any) -> ToolResultStatus:
+    """Only canonical edits return status envelopes here, not arbitrary file text."""
+    if is_capability_denial(output):
+        return "error"
+    if name in {"edit_file", "write_file", "apply_patch", "patch_file", "patch_files"}:
+        return tool_status_from_output(output)
+    return "completed"
+
+
 def halts_ordered_execution(status: ToolResultStatus) -> bool:
     """Return whether a result must stop the calls that follow it.
 
@@ -550,19 +559,29 @@ def prepare_model_visible_tool_output(
         path.write_text(full_output, encoding="utf-8")
         artifact_path = str(path)
 
+    from penguin.tools.output_handles import get_default_output_handle_store
+
+    get_default_output_handle_store().register(
+        safe_id,
+        full_output,
+        artifact_path=artifact_path,
+        output_hash=output_hash,
+    )
+
     effective_max = max(int(max_chars), 0)
     notice_parts = [
         "Tool output truncated",
         f"bytes={byte_count}",
         f"lines={line_count}",
         f"hash={output_hash}",
+        f"ref_id={safe_id}",
     ]
     if artifact_path:
         notice_parts.append(f"artifact={artifact_path}")
-        notice_parts.append(
-            "Read/search this file for omitted content; "
-            "do not rerun the tool just to retrieve output."
-        )
+    notice_parts.append(
+        f"Use read_ref(handle='{safe_id}', offset=0, limit=4000, grep=...) "
+        "for omitted content; do not rerun the tool."
+    )
     notice = "\n\n[" + " ".join(notice_parts) + "]"
     preview_budget = max(effective_max - len(notice), 0)
     preview = _truncate_output_preview(
@@ -1622,7 +1641,7 @@ async def execute_tool_calls_serially(
                 name=tool_call.name,
                 # A capability denial arrives as text. Recorded as completed,
                 # a denied finish_task / finish_response would end the loop.
-                status="error" if is_capability_denial(output) else "completed",
+                status=_raw_tool_status(tool_call.name, output),
                 output=str(output if output is not None else ""),
                 structured_output={"tool_arguments": tool_call.arguments},
                 started_at=started_at,
@@ -1834,7 +1853,10 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
             default=str,
         )
     raw_output = action_result.get("result", action_result.get("output", ""))
-    return str(raw_output if raw_output is not None else "")
+    rendered = str(raw_output if raw_output is not None else "")
+    if not rendered and action_result.get("error"):
+        return str(action_result["error"])
+    return rendered
 
 
 def tool_result_from_action_result(

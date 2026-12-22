@@ -667,6 +667,63 @@ class ToolManager:
                 "x-penguin-permissions": read_only_permissions,
             },
             {
+                "name": "read_ref",
+                "description": (
+                    "Read a slice or grep-filtered lines from a truncated tool "
+                    "output handle (ref_id) without re-running the original tool."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "handle": {
+                            "type": "string",
+                            "description": "The ref_id (or artifact path) from a truncated tool output.",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "Character offset to start reading from (default: 0).",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum characters to return (default: 4000, max: 32000).",
+                        },
+                        "grep": {
+                            "type": "string",
+                            "description": "Optional regex/substring filter returning matching lines with line numbers.",
+                        },
+                    },
+                    "required": ["handle"],
+                },
+                "x-penguin-permissions": read_only_permissions,
+            },
+            {
+                "name": "tool_search",
+                "description": (
+                    "Search the full catalog of available Penguin and MCP tools "
+                    "by keyword and optionally activate matching tools for the "
+                    "current session."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Keywords to search tool names, descriptions, or parameters (e.g. 'browser', 'memory', 'subagent', 'mcp').",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum matching tools to return (default: 8).",
+                        },
+                        "activate": {
+                            "type": "boolean",
+                            "description": "Whether to activate matched tools in the active tool surface (default: true).",
+                        },
+                    },
+                    "required": ["query"],
+                },
+                "x-penguin-permissions": read_only_permissions,
+            },
+            {
                 "name": "list_files",
                 "description": "Enhanced file listing with filtering and grouping options. Automatically filters out clutter like .git, __pycache__, node_modules, etc. Always shows the exact path being listed.",
                 "input_schema": {
@@ -3068,14 +3125,47 @@ class ToolManager:
         """Return centralized legacy-to-canonical tool aliases."""
         return dict(self._tool_aliases)
 
+    def invalidate_runtime_metadata_cache(self) -> None:
+        """Clear cached tool runtime metadata after dynamic tool changes."""
+        lock = getattr(self, "_runtime_metadata_cache_lock", None)
+        if lock is not None:
+            with lock:
+                self._runtime_metadata_cache = {}
+                self._runtime_metadata_cache_len = -1
+        else:
+            self._runtime_metadata_cache = {}
+            self._runtime_metadata_cache_len = -1
+
     def get_tool_runtime_metadata(self, tool_name: str) -> Dict[str, Any]:
-        """Return conservative runtime metadata for a registered tool."""
+        """Return conservative runtime metadata for a registered tool (cached)."""
 
         canonical_name = self._canonical_tool_name(tool_name)
+        if not hasattr(self, "_runtime_metadata_cache_lock"):
+            self._runtime_metadata_cache_lock = threading.Lock()
+            self._runtime_metadata_cache: Dict[str, Dict[str, Any]] = {}
+            self._runtime_metadata_cache_len: int = -1
+
+        tools = getattr(self, "tools", None)
+        tools_len = len(tools) if isinstance(tools, list) else -1
+        with self._runtime_metadata_cache_lock:
+            if tools_len != self._runtime_metadata_cache_len:
+                self._runtime_metadata_cache = {}
+                self._runtime_metadata_cache_len = tools_len
+            cached = self._runtime_metadata_cache.get(canonical_name)
+            if cached is not None:
+                return dict(cached)
+
+        resolved: Optional[Dict[str, Any]] = None
         for schema in self.get_model_visible_tools():
             if schema.get("name") == canonical_name:
-                return runtime_metadata_from_tool_schema(schema).to_dict()
-        return runtime_metadata_from_tool_schema({}).to_dict()
+                resolved = runtime_metadata_from_tool_schema(schema).to_dict()
+                break
+        if resolved is None:
+            resolved = runtime_metadata_from_tool_schema({}).to_dict()
+
+        with self._runtime_metadata_cache_lock:
+            self._runtime_metadata_cache[canonical_name] = dict(resolved)
+        return dict(resolved)
 
     def get_available_tool_names(self) -> set[str]:
         """Return registered canonical and legacy tool names for preflight checks."""
@@ -3139,6 +3229,8 @@ class ToolManager:
             "edit_file",
             "apply_patch",
             "read_file",
+            "read_ref",
+            "tool_search",
             "read_image",
             "list_files",
             "find_file",
@@ -3192,18 +3284,31 @@ class ToolManager:
             # Research
             "perplexity_search",
         ]
-        allowed = {
-            self._canonical_tool_name(name)
-            for name in (default_allowed if allowed_names is None else allowed_names)
-        }
-        if allowed_names is None:
-            # Negotiated session MCP tools are discovered at request time, so
-            # they cannot appear in the static built-in default allowlist.
-            allowed.update(
-                tool["name"]
-                for tool in self._get_mcp_provider().get_tool_schemas()
-                if isinstance(tool.get("name"), str)
-            )
+        from penguin.tools.tool_profile import (
+            CORE_TOOL_PROFILE_NAMES,
+            active_tool_profile,
+        )
+
+        if allowed_names is None and active_tool_profile() == "core":
+            activated = getattr(self, "_activated_tools", None)
+            extra_activated = list(activated) if isinstance(activated, set) else []
+            allowed = {
+                self._canonical_tool_name(name)
+                for name in (*CORE_TOOL_PROFILE_NAMES, *extra_activated)
+            }
+        else:
+            allowed = {
+                self._canonical_tool_name(name)
+                for name in (default_allowed if allowed_names is None else allowed_names)
+            }
+            if allowed_names is None:
+                # Negotiated session MCP tools are discovered at request time, so
+                # they cannot appear in the static built-in default allowlist.
+                allowed.update(
+                    tool["name"]
+                    for tool in self._get_mcp_provider().get_tool_schemas()
+                    if isinstance(tool.get("name"), str)
+                )
         if not subagents_enabled():
             allowed.difference_update(SUBAGENT_TOOL_NAMES)
         responses_tools: List[Dict[str, Any]] = []
@@ -4643,6 +4748,8 @@ class ToolManager:
                 "read_file": lambda: self._execute_file_operation(
                     "read_file", tool_input, file_root=file_root
                 ),
+                "read_ref": lambda: self._execute_read_ref(tool_input),
+                "tool_search": lambda: self._execute_tool_search(tool_input),
                 "read_image": lambda: self.execute_read_image(
                     tool_input.get("path", ""),
                     tool_input.get("prompt"),
@@ -4961,13 +5068,19 @@ class ToolManager:
                 if result is None or (isinstance(result, list) and len(result) == 0):
                     result = {"result": "No results found or empty directory."}
                 if tool_name not in {"conversation_search", "conversation_open"}:
-                    self.add_message_to_search(
-                        {"role": "assistant", "content": f"Tool use: {tool_name}"}
+                    self.schedule_search_indexing(tool_name, result)
+                    result_text = str(result if result is not None else "")
+                    preview = (
+                        result_text
+                        if len(result_text) <= 240
+                        else f"{result_text[:240]}... ({len(result_text)} chars)"
                     )
-                    self.add_message_to_search(
-                        {"role": "user", "content": f"Tool result: {result}"}
+                    logging.info(
+                        "Tool %s executed successfully (preview=%s)",
+                        tool_name,
+                        preview,
                     )
-                    logging.info("Tool %s executed successfully with result: %s", tool_name, result)
+                    logging.debug("Tool %s full result: %s", tool_name, result_text)
                 else:
                     logging.info("Archive tool %s completed (content omitted)", tool_name)
 
@@ -5071,6 +5184,69 @@ class ToolManager:
 
     def add_message_to_search(self, message):
         self.grep_search.add_message(message)
+
+    def _execute_read_ref(self, tool_input: Dict[str, Any]) -> Dict[str, Any]:
+        """Read a slice or grep matches from an oversized tool output handle."""
+        from penguin.tools.output_handles import read_ref
+
+        return read_ref(
+            str(tool_input.get("handle") or ""),
+            offset=int(tool_input.get("offset") or 0),
+            limit=int(tool_input.get("limit") or 4000),
+            grep=tool_input.get("grep"),
+        )
+
+    def _execute_tool_search(self, tool_input: Dict[str, Any]) -> Dict[str, Any]:
+        """Search the full tool catalog and optionally activate matched tools."""
+        from penguin.tools.tool_profile import active_tool_profile, search_tool_catalog
+
+        query = str(tool_input.get("query") or "")
+        limit = int(tool_input.get("limit") or 8)
+        activate = bool(tool_input.get("activate", True))
+        matches = search_tool_catalog(self.get_tools(), query, limit=limit)
+        activated_names: List[str] = []
+        if activate:
+            if not hasattr(self, "_activated_tools"):
+                self._activated_tools: set[str] = set()
+            for match in matches:
+                name = str(match.get("name") or "").strip()
+                if name:
+                    self._activated_tools.add(self._canonical_tool_name(name))
+                    activated_names.append(name)
+        return {
+            "profile": active_tool_profile(),
+            "query": query,
+            "matches": matches,
+            "activated": activated_names,
+        }
+
+    def schedule_search_indexing(self, tool_name: str, result: Any) -> None:
+        """Index tool invocation/result in the background off the tool hot path."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not hasattr(self, "_search_index_executor"):
+            self._search_index_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="penguin-search-idx"
+            )
+
+        def _index() -> None:
+            try:
+                self.add_message_to_search(
+                    {"role": "assistant", "content": f"Tool use: {tool_name}"}
+                )
+                self.add_message_to_search(
+                    {"role": "user", "content": f"Tool result: {result}"}
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Background search indexing skipped for %s: %s", tool_name, exc
+                )
+
+        try:
+            self._search_index_executor.submit(_index)
+        except RuntimeError:
+            # Executor shut down during interpreter exit; ignore cleanly.
+            pass
 
     def execute_code(self, code: str, cwd: Optional[str] = None) -> str:
         from penguin.system.tool_environment import hosted_tools_enabled

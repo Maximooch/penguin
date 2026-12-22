@@ -14,7 +14,7 @@ streaming apart from calls that are complete. The rule every adapter follows:
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from typing import Any, Optional
 
 __all__ = ["ToolCallAccumulator"]
@@ -32,9 +32,21 @@ def _text(value: Any) -> Optional[str]:
 class ToolCallAccumulator:
     """Open (streaming) and pending (complete) tool calls for one request."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_call_ready: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> None:
         self._open: dict[Hashable, dict[str, Any]] = {}
         self._pending: list[dict[str, Any]] = []
+        self._on_call_ready = on_call_ready
+
+    def set_on_call_ready(
+        self,
+        callback: Optional[Callable[[dict[str, Any]], None]],
+    ) -> None:
+        """Attach or detach an eager callback fired when a streamed call closes."""
+        self._on_call_ready = callback
 
     # --- streaming --------------------------------------------------------
 
@@ -121,6 +133,8 @@ class ToolCallAccumulator:
         if not incoming["name"]:
             return None
         self._pending.append(incoming)
+        if self._on_call_ready is not None:
+            self._on_call_ready(dict(incoming))
         return incoming
 
     # --- reading ----------------------------------------------------------

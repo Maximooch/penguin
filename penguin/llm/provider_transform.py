@@ -278,8 +278,22 @@ def build_llm_error(
 
 def normalize_openai_responses_tools(
     tools: Optional[Iterable[Dict[str, Any]]],
+    *,
+    async_tool_names: Optional[Iterable[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Canonicalize Responses API tools to OpenAI's top-level function schema."""
+    """Canonicalize Responses API tools to OpenAI's top-level function schema.
+
+    Preserves ``async: true`` on function or custom tool definitions and marks
+    any tool listed in ``async_tool_names`` (or ``PENGUIN_OPENAI_ASYNC_TOOLS``)
+    as ``async: true`` for OpenAI Responses API async tool calling.
+    """
+    from penguin.tools.async_tool_bridge import openai_async_tool_names_from_env
+
+    configured_async = (
+        {str(name).strip() for name in async_tool_names if str(name).strip()}
+        if async_tool_names is not None
+        else openai_async_tool_names_from_env()
+    )
 
     normalized: List[Dict[str, Any]] = []
     for raw_tool in list(tools or []):
@@ -287,33 +301,50 @@ def normalize_openai_responses_tools(
             continue
         tool_type = str(raw_tool.get("type") or "").strip()
         if tool_type != "function":
-            normalized.append(dict(raw_tool))
+            item = dict(raw_tool)
+            item_name = str(item.get("name") or "").strip()
+            if item_name and item_name in configured_async:
+                item["async"] = True
+            normalized.append(item)
             continue
 
         function_payload = raw_tool.get("function")
         if isinstance(function_payload, dict):
-            normalized.append(
-                {
-                    "type": "function",
-                    "name": function_payload.get("name") or raw_tool.get("name"),
-                    "description": function_payload.get("description")
-                    or raw_tool.get("description", ""),
-                    "parameters": function_payload.get("parameters")
-                    or raw_tool.get("parameters")
-                    or {"type": "object", "properties": {}},
-                }
+            name = function_payload.get("name") or raw_tool.get("name")
+            is_async = bool(
+                raw_tool.get("async")
+                or function_payload.get("async")
+                or (name and str(name).strip() in configured_async)
             )
-            continue
-
-        normalized.append(
-            {
+            entry: Dict[str, Any] = {
                 "type": "function",
-                "name": raw_tool.get("name"),
-                "description": raw_tool.get("description", ""),
-                "parameters": raw_tool.get("parameters")
+                "name": name,
+                "description": function_payload.get("description")
+                or raw_tool.get("description", ""),
+                "parameters": function_payload.get("parameters")
+                or raw_tool.get("parameters")
                 or {"type": "object", "properties": {}},
             }
+            if is_async:
+                entry["async"] = True
+            normalized.append(entry)
+            continue
+
+        name = raw_tool.get("name")
+        is_async = bool(
+            raw_tool.get("async")
+            or (name and str(name).strip() in configured_async)
         )
+        entry = {
+            "type": "function",
+            "name": name,
+            "description": raw_tool.get("description", ""),
+            "parameters": raw_tool.get("parameters")
+            or {"type": "object", "properties": {}},
+        }
+        if is_async:
+            entry["async"] = True
+        normalized.append(entry)
     return normalized
 
 
@@ -394,6 +425,15 @@ def normalize_anthropic_tools(
         if not isinstance(raw_tool, dict):
             continue
         tool_type = str(raw_tool.get("type") or "").strip()
+        if tool_type and tool_type != "function":
+            # Preserve Anthropic provider-defined tools (e.g. wait_20261101).
+            if raw_tool.get("name"):
+                normalized.append(dict(raw_tool))
+            continue
+        if not tool_type and raw_tool.get("name") and "input_schema" in raw_tool:
+            # Preserve already-normalized Anthropic client tool schemas.
+            normalized.append(dict(raw_tool))
+            continue
         if tool_type != "function":
             continue
 

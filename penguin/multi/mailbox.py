@@ -41,6 +41,52 @@ class AgentMailbox:
         self._pending: dict[tuple[str, str], deque[Any]] = defaultdict(deque)
         self._progress: dict[str, dict[str, Any]] = {}
 
+        # Keys include the local execution context: Link client IDs may be
+        # replayed, but a newly started execution must never inherit a steer.
+        self._turns: dict[tuple[str, str], dict[str, str]] = {}
+        self._steers: dict[str, dict[str, str]] = {}
+
+    def begin_turn(self, agent: str, session: str, client: str, context: str) -> None:
+        self._turns.setdefault((agent, session), {})[context] = client
+        self._steers[context] = {}
+
+    def end_turn(self, agent: str, session: str, context: str) -> None:
+        key = agent, session
+        turns = self._turns.get(key, {})
+        turns.pop(context, None)
+        if not turns:
+            self._turns.pop(key, None)
+        if not self._steers.pop(context, None):
+            return
+        # A final-step steer might not have been consumed. Continuation can
+        # move a queue, so remove only this execution's undelivered envelopes.
+        for target, pending in list(self._pending.items()):
+            kept = deque(
+                m
+                for m in pending
+                if getattr(m, "metadata", {}).get("steer_context") != context
+            )
+            if kept:
+                self._pending[target] = kept
+            else:
+                self._pending.pop(target, None)
+
+    def steer(self, agent: str, session: str, client: str, message: Any) -> bool:
+        """Admit at most once, and only with a unique active destination."""
+        turns = self._turns.get((agent, session), {})
+        if not client or not message.message_id or len(turns) != 1:
+            return False
+        context, active = next(iter(turns.items()))
+        if active != client:
+            return False
+        seen = self._steers[context]
+        if message.message_id in seen:
+            return seen[message.message_id] == message.content
+        message.metadata["steer_context"] = context
+        self.enqueue(agent, session, message)
+        seen[message.message_id] = message.content
+        return True
+
     def enqueue(self, agent_id: str, session_id: str, message: Any) -> None:
         """Queue an envelope for its target session, never the sender's session."""
         self._pending[agent_id, session_id].append(message)
@@ -58,6 +104,15 @@ class AgentMailbox:
         pending = self._pending.get((agent_id, session_id))
         while pending:
             message = pending[0]
+            owner = getattr(message, "metadata", {}).get("steer_context")
+            if owner:
+                from penguin.system.execution_context import (
+                    get_current_execution_context,
+                )
+
+                context = get_current_execution_context()
+                if not context or context.request_id != owner:
+                    return
             if not any(
                 item.metadata.get("message_id") == message.message_id
                 for item in manager.conversation.session.messages

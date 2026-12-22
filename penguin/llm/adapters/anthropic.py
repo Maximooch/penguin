@@ -31,6 +31,11 @@ from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
 from ..tool_call_accumulator import ToolCallAccumulator
 
 from penguin.constants import get_default_max_output_tokens
+from penguin.tools.anthropic_async_tools import (
+    ANTHROPIC_WAIT_TOOL_TYPE,
+    build_anthropic_wait_tool,
+    supports_anthropic_async_tools,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +250,31 @@ class AnthropicAdapter(BaseAdapter):
             return {}
         return dict(self._last_usage)
 
+    def _prepare_request_tools(
+        self,
+        tools: Optional[List[Dict[str, Any]]],
+        *,
+        async_tools: Optional[bool] = None,
+        max_wait_seconds: Optional[int] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Return request tools, stably declaring ``wait_20261101`` when enabled."""
+        if not tools:
+            return None
+        prepared = [dict(tool) for tool in tools if isinstance(tool, dict)]
+        if not prepared:
+            return None
+        model_name = getattr(self.model_config, "model", None)
+        if supports_anthropic_async_tools(model_name, env_override=async_tools):
+            has_wait = any(
+                str(tool.get("type") or "").strip() == ANTHROPIC_WAIT_TOOL_TYPE
+                for tool in prepared
+            )
+            if not has_wait:
+                prepared.append(
+                    build_anthropic_wait_tool(max_wait_seconds=max_wait_seconds)
+                )
+        return prepared
+
     def _filter_messages_create_params(
         self, params: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -342,8 +372,13 @@ class AnthropicAdapter(BaseAdapter):
         }
         if system_message:
             request_params["system"] = system_message
-        if kwargs.get("tools"):
-            request_params["tools"] = kwargs["tools"]
+        prepared_tools = self._prepare_request_tools(
+            kwargs.get("tools"),
+            async_tools=kwargs.get("async_tools"),
+            max_wait_seconds=kwargs.get("max_wait_seconds"),
+        )
+        if prepared_tools:
+            request_params["tools"] = prepared_tools
         if kwargs.get("tool_choice"):
             request_params["tool_choice"] = kwargs["tool_choice"]
 
@@ -474,8 +509,13 @@ class AnthropicAdapter(BaseAdapter):
             if system_prompt:
                 request_params["system"] = system_prompt.rstrip()
 
-            if kwargs.get("tools"):
-                request_params["tools"] = kwargs["tools"]
+            prepared_tools = self._prepare_request_tools(
+                kwargs.get("tools"),
+                async_tools=kwargs.get("async_tools"),
+                max_wait_seconds=kwargs.get("max_wait_seconds"),
+            )
+            if prepared_tools:
+                request_params["tools"] = prepared_tools
             if kwargs.get("tool_choice"):
                 request_params["tool_choice"] = kwargs["tool_choice"]
 
@@ -583,8 +623,13 @@ class AnthropicAdapter(BaseAdapter):
             if system_message:
                 request_params["system"] = system_message
 
-            if kwargs.get("tools"):
-                request_params["tools"] = kwargs["tools"]
+            prepared_tools = self._prepare_request_tools(
+                kwargs.get("tools"),
+                async_tools=kwargs.get("async_tools"),
+                max_wait_seconds=kwargs.get("max_wait_seconds"),
+            )
+            if prepared_tools:
+                request_params["tools"] = prepared_tools
             if kwargs.get("tool_choice"):
                 request_params["tool_choice"] = kwargs["tool_choice"]
 
@@ -1304,8 +1349,9 @@ class AnthropicAdapter(BaseAdapter):
         }
 
     def format_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Format messages for Anthropic API, properly handling images"""
+        """Format messages for Anthropic API, including images and async tool results."""
         formatted_messages = []
+        open_async_tool_use_ids: Set[str] = set()
 
         # Second pass - handle regular messages
         index = 0
@@ -1332,7 +1378,11 @@ class AnthropicAdapter(BaseAdapter):
                     tool_call_id = str(tool_msg.get("tool_call_id") or "").strip()
                     tool_result_content = str(tool_msg.get("content", ""))
                     if tool_call_id:
-                        if tool_call_id not in preceding_tool_use_ids:
+                        is_late_async_result = tool_call_id in open_async_tool_use_ids
+                        if (
+                            tool_call_id not in preceding_tool_use_ids
+                            and not is_late_async_result
+                        ):
                             tool_use = self._tool_use_block_from_tool_message(tool_msg)
                             if tool_use:
                                 synthesized_tool_uses.append(tool_use)
@@ -1342,8 +1392,21 @@ class AnthropicAdapter(BaseAdapter):
                             "tool_use_id": tool_call_id,
                             "content": tool_result_content,
                         }
-                        status = str(tool_msg.get("status") or "").lower()
-                        if status in {"error", "failed", "cancelled", "interrupted"}:
+                        meta = tool_msg.get("metadata")
+                        raw_status = tool_msg.get("status")
+                        if not raw_status and isinstance(meta, dict):
+                            raw_status = meta.get("tool_status") or meta.get("status")
+                        status = str(raw_status or "").strip().lower()
+                        if status == "running":
+                            block["status"] = "running"
+                            open_async_tool_use_ids.add(tool_call_id)
+                        elif is_late_async_result:
+                            open_async_tool_use_ids.discard(tool_call_id)
+                            if status in {"completed", "failed"}:
+                                block["status"] = status
+                            if status in {"error", "failed", "cancelled", "interrupted"}:
+                                block["is_error"] = True
+                        elif status in {"error", "failed", "cancelled", "interrupted"}:
                             block["is_error"] = True
                         tool_result_blocks.append(block)
                     else:

@@ -129,7 +129,47 @@ async def test_steer_route_falls_back_to_mailbox(
     assert agent_id == "planner"
     assert session_id == "sess-mb"
     assert getattr(msg, "content", None) == "check edge cases"
-    assert getattr(msg, "request_id", None) == "req-2"
+    assert msg.message_id == "req-2"
+    assert msg.metadata["request_id"] == "req-2"
+
+
+@pytest.mark.asyncio
+async def test_link_steer_reaches_the_next_step_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_engine_task_finish_contract import _PersistingLengthEngine
+
+    monkeypatch.setattr(web_routes, "authenticate_link_service_request", lambda _: {})
+    engine = _PersistingLengthEngine([
+        {"assistant_response": "working", "action_results": []},
+        {"assistant_response": "ready", "action_results": []},
+    ])
+    cm = engine.test_conversation_manager
+    body = web_routes.LinkSteerRequest(
+        session_id=cm.conversation.session.id,
+        agent_id="default",
+        request_id="test-steer",
+        text="Check keyboard shortcuts too",
+    )
+    scripted_step = engine._llm_step
+
+    async def step(**kwargs):
+        # The scripted model replaces _llm_step, including its mailbox drain.
+        engine.agent_mailbox.deliver("default", cm)
+        result = await scripted_step(**kwargs)
+        if engine.provider_calls == 1:
+            for _ in range(2):  # same request replayed before the next step
+                receipt = await web_routes.steer_link_chat_request(
+                    body, SimpleNamespace(), SimpleNamespace(engine=engine)
+                )
+                assert receipt["mode"] == "mailbox"
+        return result
+
+    engine._llm_step = step
+    await engine.run_response("Review", streaming=False)
+    assert [
+        [message["content"] for message in batch].count(body.text)
+        for batch in engine.request_messages
+    ] == [0, 1]
+    assert engine.agent_mailbox.status("default")["queued_messages"] == 0
 
 
 @pytest.mark.asyncio
@@ -175,6 +215,7 @@ async def test_link_capabilities_advertises_steering_and_persistent_reasoning(
     caps = await web_routes.api_link_capabilities(SimpleNamespace())  # type: ignore[arg-type]
 
     assert caps["steering"] == {
+        "request_bound": True,
         "version": 1,
         "endpoint": "/api/v1/link/chat-request/steer",
     }
@@ -183,3 +224,53 @@ async def test_link_capabilities_advertises_steering_and_persistent_reasoning(
         "supports_deadline_renewal": True,
     }
     assert caps["durable_chat_requests"]["steer"] == "/api/v1/link/chat-request/steer"
+
+
+@pytest.mark.asyncio
+async def test_fenced_steer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A delayed or repeated Link steer cannot enter a subsequent turn."""
+    from penguin.multi.mailbox import AgentMailbox
+    from penguin.system.execution_context import (
+        ExecutionContext,
+        execution_context_scope,
+    )
+
+    monkeypatch.setattr(web_routes, "authenticate_link_service_request", lambda _: None)
+    mailbox = AgentMailbox()
+    core = SimpleNamespace(engine=SimpleNamespace(agent_mailbox=mailbox))
+    session = SimpleNamespace(id="thread", messages=[])
+    added = []
+    manager = SimpleNamespace(
+        conversation=SimpleNamespace(
+            session=session, add_message=lambda **kw: added.append(kw["content"])
+        ),
+        save=lambda: True,
+    )
+    body = web_routes.LinkSteerRequest(
+        session_id="thread",
+        client_message_id="first",
+        request_id="same",
+        text="only once",
+    )
+
+    async def send():
+        return await web_routes.steer_link_chat_request(body, SimpleNamespace(), core)
+
+    mailbox.begin_turn("default", "thread", "first", "context-1")
+    for _ in range(2):
+        assert (await send())["steered"]
+    with execution_context_scope(ExecutionContext(request_id="context-2")):
+        mailbox.deliver("default", manager)
+        assert added == []
+    with execution_context_scope(ExecutionContext(request_id="context-1")):
+        mailbox.deliver("default", manager)
+        assert added == ["only once"]
+    body.request_id = "last-step"
+    assert (await send())["steered"]
+    mailbox.end_turn("default", "thread", "context-1")
+    mailbox.begin_turn("default", "thread", "second", "context-2")
+    assert not (await send())["steered"]
+    with execution_context_scope(ExecutionContext(request_id="context-2")):
+        mailbox.deliver("default", manager)
+        assert not mailbox.has_pending("default", "thread")
+        assert added == ["only once"]

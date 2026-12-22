@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import threading
+import time
 from contextvars import Context, copy_context
 from typing import TYPE_CHECKING, Any
 
@@ -178,29 +179,40 @@ class ProcessTools:
         process_id = str(arguments["process_id"])
         record = self.runtime._processes.get(process_id)
         if record is None:
-            return self.runtime.retired_result(
+            retired = self.runtime.retired_result(
                 process_id,
                 owner=owner,
                 consumer_id=owner[1],
                 request_id=context.get("tool_call_id"),
-            ) or self.runtime._error(process_id, "unknown_process_id")
+            )
+            if retired is not None:
+                if "process_status" in retired:
+                    retired["action"] = name
+                return retired
+            return self.runtime._error(process_id, "unknown_process_id")
         if record.owner != owner:
             return self.runtime._error(process_id, "unknown_process_id")
         if name == "process_status":
-            return self.runtime.status(process_id)
+            result = self.runtime.status(process_id)
+            result["action"] = name
+            return result
         if name == "process_write_stdin":
-            return self.runtime.write_stdin(
+            result = self.runtime.write_stdin(
                 process_id,
                 arguments.get("text", ""),
                 timeout_ms=arguments.get("timeout_ms", 1000),
                 cancel_event=context.get("process_cancel_event"),
             )
+            result["action"] = name
+            return result
         if name == "process_stop":
-            return self.runtime.stop(
+            result = self.runtime.stop(
                 process_id,
                 mode=arguments.get("mode", "terminate"),
                 timeout=float(arguments.get("timeout", 2)),
             )
+            result["action"] = name
+            return result
         wait_ms = arguments.get("wait_ms", 5000)
         if arguments.get("since_sequence") is None and 0 <= wait_ms <= 60000:
             wait_ms = max(MIN_PROCESS_WAIT_MS, wait_ms)
@@ -215,6 +227,7 @@ class ProcessTools:
         )
         if result.get("process_status") == "exited":
             self.acknowledge(owner, process_id)
+        result["action"] = name
         return result
 
     def _start(
@@ -304,18 +317,92 @@ class ProcessTools:
         if name == "process_start":
             self.runtime.enable_notifications(process_id)
             return started
-        result = self.runtime.poll(
-            process_id,
-            since_sequence=None,
-            consumer_id=owner[1],
-            request_id=request_id,
-            wait_ms=yield_ms,
-            wait_for_exit=True,
-            max_chars=arguments.get("max_chars", 12000),
-            cancel_event=context.get("process_cancel_event"),
-        )
         cancellation = context.get("process_cancel_event")
-        if cancellation is not None and cancellation.is_set():
+        max_chars = arguments.get("max_chars", 12000)
+        watchdog_env = os.getenv("PENGUIN_L0_WATCHDOG", "true").strip().lower()
+        l0_watchdog_enabled = watchdog_env not in {"0", "false", "no", "off"}
+        watchdog_aborted_reason: str | None = None
+
+        if l0_watchdog_enabled and yield_ms > 150 and existing is None:
+            from penguin.tools.process_watchdog import L0FatalReflex
+
+            reflex = L0FatalReflex()
+            deadline = time.monotonic() + (yield_ms / 1000.0)
+            accumulated_output = ""
+            result = None
+            while True:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+                slice_ms = min(100, remaining_ms)
+                result = self.runtime.poll(
+                    process_id,
+                    since_sequence=None,
+                    consumer_id=owner[1],
+                    request_id=None,
+                    wait_ms=slice_ms,
+                    wait_for_exit=True,
+                    max_chars=max_chars,
+                    cancel_event=cancellation,
+                )
+                chunk_out = str(result.get("output") or "")
+                if chunk_out:
+                    accumulated_output += chunk_out
+                if (
+                    result.get("process_status") == "exited"
+                    or (cancellation is not None and cancellation.is_set())
+                ):
+                    if accumulated_output and accumulated_output != str(
+                        result.get("output") or ""
+                    ):
+                        result["output"] = accumulated_output
+                        if accumulated_output not in str(result.get("result") or ""):
+                            result["result"] = (
+                                f"{result.get('result', '')}\n{accumulated_output}"
+                            ).strip()
+                    break
+                if chunk_out:
+                    verdict = reflex.evaluate(chunk_out)
+                    if verdict.choice == "abort" and verdict.confidence >= 0.90:
+                        watchdog_aborted_reason = verdict.reason
+                        result = self.runtime.stop(process_id)
+                        result["status"] = "aborted_by_watchdog"
+                        result["watchdog_aborted"] = True
+                        result["watchdog_tier"] = "L0"
+                        result["watchdog_reason"] = verdict.reason
+                        if accumulated_output:
+                            result["output"] = accumulated_output + str(
+                                result.get("output") or ""
+                            )
+                        result["result"] = (
+                            f"{result.get('result', '')}\n"
+                            f"[L0 Watchdog aborted doomed process: {verdict.reason}]"
+                        ).strip()
+                        break
+                if time.monotonic() >= deadline:
+                    if accumulated_output and not result.get("output"):
+                        result["output"] = accumulated_output
+                    break
+            assert result is not None
+            self.runtime.remember_request_reply(
+                process_id,
+                consumer_id=owner[1],
+                request_id=request_id,
+                reply=result,
+            )
+        else:
+            result = self.runtime.poll(
+                process_id,
+                since_sequence=None,
+                consumer_id=owner[1],
+                request_id=request_id,
+                wait_ms=yield_ms,
+                wait_for_exit=True,
+                max_chars=max_chars,
+                cancel_event=cancellation,
+            )
+
+        if watchdog_aborted_reason is not None:
+            self.acknowledge(owner, process_id)
+        elif cancellation is not None and cancellation.is_set():
             result = self.runtime.stop(process_id)
             result["status"] = "cancelled"
         elif result.get("process_status") != "exited":

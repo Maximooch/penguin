@@ -3448,6 +3448,7 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
         },
         "steering": {
             "version": 1,
+            "request_bound": True,
             "endpoint": "/api/v1/link/chat-request/steer",
         },
         "persistent_reasoning": {
@@ -3926,6 +3927,7 @@ async def cancel_link_chat_request(
 
 
 class LinkSteerRequest(BaseModel):
+    client_message_id: Optional[str] = None
     session_id: str
     text: str
     agent_id: Optional[str] = None
@@ -3955,44 +3957,45 @@ async def steer_link_chat_request(
             "agent_id": agent_id,
         }
 
-    from penguin.llm.openai_socket import steer_active
-
-    key = f"{id(engine)}:{agent_id}:{session_id}"
-    if steer_active(key, text):
-        return {
-            "steered": True,
-            "mode": "websocket",
-            "session_id": session_id,
-            "agent_id": agent_id,
-        }
+    from penguin.system.message_bus import ProtocolMessage
 
     mailbox = getattr(engine, "agent_mailbox", None)
-    if mailbox is not None:
-        from types import SimpleNamespace
+    mode = "unavailable"
+    # A session-keyed websocket cannot establish ownership of a specific
+    # execution. Request-bound delivery always uses the step boundary.
+    if body.client_message_id is None:
+        from penguin.llm.openai_socket import steer_active
 
-        mailbox.enqueue(
-            agent_id,
-            session_id,
-            SimpleNamespace(
-                sender="human",
-                recipient=agent_id,
-                content=text,
-                request_id=body.request_id,
-                message_type="steer",
-            ),
+        if steer_active(f"{id(engine)}:{agent_id}:{session_id}", text):
+            mode = "websocket"
+    if mailbox is not None and mode != "websocket":
+        message = ProtocolMessage(
+            sender="human",
+            recipient=agent_id,
+            content=text,
+            session_id=session_id,
+            message_id=body.request_id,
+            message_type="steer",
+            metadata={"request_id": body.request_id},
         )
-        return {
-            "steered": True,
-            "mode": "mailbox",
-            "session_id": session_id,
-            "agent_id": agent_id,
-        }
+        if body.client_message_id is None:
+            mailbox.enqueue(agent_id, session_id, message)
+            mode = "mailbox"
+        elif mailbox.steer(agent_id, session_id, body.client_message_id, message):
+            mode = "mailbox"
+        else:
+            mode = "run_changed"
 
     return {
-        "steered": False,
-        "mode": "unavailable",
+        "steered": mode in {"mailbox", "websocket"},
+        "mode": mode,
         "session_id": session_id,
         "agent_id": agent_id,
+        **(
+            {"client_message_id": body.client_message_id}
+            if body.client_message_id is not None
+            else {}
+        ),
     }
 
 
@@ -4006,6 +4009,7 @@ async def _process_chat_message(
     request_session_id: Optional[str] = None
     request_task: Optional[asyncio.Task[Any]] = None
     request_tracked = False
+    steering_mailbox = None
     reasoning_variant_snapshot: Optional[Dict[str, Any]] = None
     request_model_config: Optional[Any] = None
     request_api_client: Optional[Any] = None
@@ -4117,6 +4121,21 @@ async def _process_chat_message(
             permission_mode=request.permission_mode,
             approval_policy=request.approval_policy,
         )
+        if (
+            request_session_id
+            and request.client_message_id
+            and execution_context.request_id
+        ):
+            mailbox = getattr(getattr(core, "engine", None), "agent_mailbox", None)
+            if mailbox is not None:
+                steering_agent = (request.agent_id or "default").strip() or "default"
+                mailbox.begin_turn(
+                    steering_agent,
+                    request_session_id,
+                    request.client_message_id,
+                    execution_context.request_id,
+                )
+                steering_mailbox = mailbox
         _request_log_debug(
             "chat.trace.start request=%s session=%s agent=%s mode=%s dir=%s model=%s streaming=%s client_msg=%s prompt=%r",
             execution_context.request_id or "unknown",
@@ -4511,6 +4530,8 @@ async def _process_chat_message(
         logger.error(f"Error processing message: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        if steering_mailbox is not None:
+            steering_mailbox.end_turn(steering_agent, request_session_id, execution_context.request_id)
         _restore_reasoning_variant_override(core, reasoning_variant_snapshot)
         if request_tracked:
             process_lifecycle.untrack_session_task(core, request_session_id, request_task)

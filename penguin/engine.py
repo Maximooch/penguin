@@ -54,9 +54,11 @@ from penguin.llm.openai_spending import Spending
 from penguin.llm.codex_routing import CodexRouting, CURRENT_CODEX_ROUTING
 from penguin.llm.provider_transform import native_tool_format
 from penguin.llm.runtime import (
+    EagerReadDispatcher,
     build_empty_response_diagnostics as build_llm_empty_response_diagnostics,
     build_reasoning_fallback_note,
     call_with_retry as call_llm_with_retry,
+    eager_tool_calls_enabled,
     execute_pending_tool_calls,
     handler_has_pending_tool_call,
     prepare_responses_tool_kwargs,
@@ -505,6 +507,7 @@ class EngineSettings:
     streaming_default: bool = False
     token_budget_stop_enabled: bool = False
     wall_clock_stop_seconds: Optional[int] = None
+    eager_tool_calls: bool = False
 
 
 class StopCondition:
@@ -1042,6 +1045,11 @@ class Engine:
 
     def get_conversation_manager(self, agent_id: Optional[str] = None) -> Optional[Any]:
         resolved_agent_id = agent_id or self.current_agent_id
+        # HTTP preloads happen before EngineRunState exists. Never prime a
+        # request with the shared default manager: concurrent loads mutate it.
+        context = get_current_execution_context()
+        if not resolved_agent_id and context and context.request_id:
+            resolved_agent_id = self.default_agent_id
         agent = self.get_agent(resolved_agent_id)
         if not agent:
             return None
@@ -3057,6 +3065,8 @@ class Engine:
         api_client: APIClient,
         tool_manager,
         cm: ConversationManager,
+        *,
+        eager_dispatcher: Optional[EagerReadDispatcher] = None,
     ) -> List[Dict[str, Any]]:
         """Handle all pending Responses API tool calls.
 
@@ -3068,6 +3078,25 @@ class Engine:
         Returns:
             Action result dicts for executed tools.
         """
+        # For tool-only turns (response_len == 0), persist a dedicated empty
+        # assistant turn holder before add_action_result runs so tool_calls do
+        # not mutate an earlier assistant message and bust the prompt KV cache.
+        if handler_has_pending_tool_call(api_client):
+            conv = getattr(cm, "conversation", None)
+            session = getattr(conv, "session", None)
+            msgs = getattr(session, "messages", None)
+            if (
+                isinstance(msgs, list)
+                and callable(getattr(conv, "add_message", None))
+                and (not msgs or getattr(msgs[-1], "role", None) != "assistant")
+            ):
+                conv.add_message(
+                    role="assistant",
+                    content="",
+                    category=MessageCategory.DIALOG,
+                    metadata={"tool_only_turn": True},
+                )
+
         return await execute_pending_tool_calls(
             api_client=api_client,
             tool_manager=tool_manager,
@@ -3110,6 +3139,12 @@ class Engine:
             ),
             persist_image_artifacts=lambda action_result: (
                 self._persist_tool_image_artifacts(cm, action_result)
+            ),
+            eager_prefetched=(
+                eager_dispatcher.prefetched if eager_dispatcher is not None else None
+            ),
+            arbiter=(
+                eager_dispatcher.arbiter if eager_dispatcher is not None else None
             ),
         )
 
@@ -3798,12 +3833,35 @@ class Engine:
                         run_state.openai_spending = Spending()
                     routing.spending = run_state.openai_spending
                     routing.checkpoint = lambda response_id: self._checkpoint_openai(cm, response_id)
+            eager_dispatcher: Optional[EagerReadDispatcher] = None
+            eager_accumulator = None
+            if (
+                tools_enabled
+                and streaming
+                and eager_tool_calls_enabled(getattr(self, "settings", None))
+            ):
+                handler_for_eager = getattr(api_client, "client_handler", None)
+                acc = getattr(handler_for_eager, "_tool_calls", None)
+                if acc is not None and callable(getattr(acc, "set_on_call_ready", None)):
+                    eager_dispatcher = EagerReadDispatcher(
+                        tool_manager=tool_manager,
+                        policy=self._tool_execution_policy(cm, catch_exceptions=True),
+                    )
+                    acc.set_on_call_ready(eager_dispatcher.on_call_ready)
+                    eager_accumulator = acc
+
             routing_token = CURRENT_CODEX_ROUTING.set(routing)
             try:
                 assistant_response = await self._call_llm_with_retry(
                     api_client, messages, streaming, stream_callback, extra_kwargs
                 )
+            except BaseException:
+                if eager_dispatcher is not None:
+                    eager_dispatcher.cancel_all()
+                raise
             finally:
+                if eager_accumulator is not None:
+                    eager_accumulator.set_on_call_ready(None)
                 CURRENT_CODEX_ROUTING.reset(routing_token)
             handler = getattr(api_client, "client_handler", None)
             finish_reason_getter = getattr(handler, "get_last_finish_reason", None)
@@ -3814,6 +3872,37 @@ class Engine:
                 except Exception:
                     logger.debug("Failed to read provider finish reason", exc_info=True)
             provider_duration_ms = (time.perf_counter() - provider_started) * 1000
+            from penguin.telemetry.trace_v1 import (
+                TraceV1Record,
+                emit_trace_v1,
+                trace_v1_enabled,
+            )
+
+            if trace_v1_enabled():
+                usage_getter = getattr(handler, "get_last_usage", None)
+                usage_dict = usage_getter() if callable(usage_getter) else {}
+                usage_dict = usage_dict if isinstance(usage_dict, dict) else {}
+                in_tok = int(usage_dict.get("input_tokens") or 0)
+                out_tok = int(usage_dict.get("output_tokens") or 0)
+                cache_read = int(usage_dict.get("cache_read_tokens") or 0)
+                emit_trace_v1(
+                    TraceV1Record(
+                        kind="llm_turn",
+                        session_id=str(session_id or ""),
+                        request_id=str(request_id or ""),
+                        provider=str(getattr(model_config, "provider", "") or ""),
+                        model=str(getattr(model_config, "model", "") or ""),
+                        exec_ms=round(provider_duration_ms, 2),
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        cache_read_tokens=cache_read,
+                        cache_hit_ratio=round(
+                            (cache_read / in_tok) if in_tok > 0 else 0.0, 4
+                        ),
+                        status="completed",
+                        outcome=str(finish_reason or ""),
+                    )
+                )
             _trace_log_info(
                 "engine.llm_step.provider_done request=%s session=%s agent=%s "
                 "duration_ms=%.2f response_len=%s pending_tool_call=%s",
@@ -3861,7 +3950,12 @@ class Engine:
         # Step 4: Handle Responses API tool_calls if they were triggered
         responses_tools_started = time.perf_counter()
         responses_action_results = (
-            await self._handle_responses_tool_calls(api_client, tool_manager, cm)
+            await self._handle_responses_tool_calls(
+                api_client,
+                tool_manager,
+                cm,
+                eager_dispatcher=eager_dispatcher,
+            )
             if tools_enabled
             else []
         )

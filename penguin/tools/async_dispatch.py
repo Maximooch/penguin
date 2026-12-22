@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
+from functools import lru_cache
 import json
 import logging
+import os
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +30,41 @@ logger = logging.getLogger(__name__)
 # How long a cancelled process tool call waits for its worker to stop the
 # process before returning. A stop escalates to SIGKILL within a few seconds.
 PROCESS_CANCEL_GRACE_SECONDS = 10.0
+DEFAULT_TOOL_THREAD_POOL_SIZE = 16
+INFO_LOG_PREVIEW_CHARS = 240
+
+
+@lru_cache(maxsize=1)
+def get_sync_tool_executor() -> ThreadPoolExecutor:
+    """Return a dedicated bounded thread pool for blocking sync tools.
+
+    Keeps blocking filesystem, search, and subprocess waits off Python's
+    default ``asyncio.to_thread`` executor so async event-loop work is not
+    starved under concurrent tool waves.
+    """
+    raw = os.getenv("PENGUIN_TOOL_THREAD_POOL_SIZE", "").strip()
+    try:
+        workers = int(raw) if raw else DEFAULT_TOOL_THREAD_POOL_SIZE
+    except ValueError:
+        workers = DEFAULT_TOOL_THREAD_POOL_SIZE
+    workers = max(2, min(workers, 64))
+    return ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="penguin-tool"
+    )
+
+
+async def _run_in_tool_pool(func: Any, *args: Any) -> Any:
+    """Run a sync callable on the dedicated tool pool while preserving contextvars."""
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(get_sync_tool_executor(), ctx.run, func, *args)
+
+
+def _preview_for_log(value: Any, max_chars: int = INFO_LOG_PREVIEW_CHARS) -> str:
+    text = str(value if value is not None else "")
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars]}... ({len(text)} chars)"
 
 ASYNC_TOOL_NAMES = frozenset(
     {
@@ -207,7 +246,7 @@ class AsyncToolDispatcher:
             cancellation = threading.Event()
             call_context = {**effective_context, "process_cancel_event": cancellation}
             task = asyncio.create_task(
-                asyncio.to_thread(
+                _run_in_tool_pool(
                     manager.execute_tool,
                     requested_name,
                     tool_input,
@@ -235,7 +274,7 @@ class AsyncToolDispatcher:
                     logger.debug("Cancelled process tool failed", exc_info=True)
                 raise
         if canonical_name not in ASYNC_TOOL_NAMES:
-            return await asyncio.to_thread(
+            return await _run_in_tool_pool(
                 manager.execute_tool,
                 requested_name,
                 tool_input,
@@ -274,17 +313,22 @@ class AsyncToolDispatcher:
                 result = await self._build_call(canonical_name, normalized_input)
                 if result is None or (isinstance(result, list) and not result):
                     result = {"result": "No results found or empty directory."}
-                manager.add_message_to_search(
-                    {"role": "assistant", "content": f"Tool use: {canonical_name}"}
-                )
-                manager.add_message_to_search(
-                    {"role": "user", "content": f"Tool result: {result}"}
-                )
+                schedule_idx = getattr(manager, "schedule_search_indexing", None)
+                if callable(schedule_idx):
+                    schedule_idx(canonical_name, result)
+                else:
+                    manager.add_message_to_search(
+                        {"role": "assistant", "content": f"Tool use: {canonical_name}"}
+                    )
+                    manager.add_message_to_search(
+                        {"role": "user", "content": f"Tool result: {result}"}
+                    )
                 logger.info(
-                    "Tool %s executed successfully with result: %s",
+                    "Tool %s executed successfully (preview=%s)",
                     canonical_name,
-                    result,
+                    _preview_for_log(result),
                 )
+                logger.debug("Tool %s full result: %s", canonical_name, result)
                 return result
             except Exception as exc:
                 error_message = f"Error executing tool {canonical_name}: {exc}"
@@ -296,4 +340,8 @@ class AsyncToolDispatcher:
                 return {"error": error_message}
 
 
-__all__ = ["ASYNC_TOOL_NAMES", "AsyncToolDispatcher"]
+__all__ = [
+    "ASYNC_TOOL_NAMES",
+    "AsyncToolDispatcher",
+    "get_sync_tool_executor",
+]

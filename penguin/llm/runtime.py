@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import time
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -12,6 +13,12 @@ from penguin.system.execution_context import (
     ExecutionContext,
     execution_context_scope,
     get_current_execution_context,
+)
+from penguin.tools.arbiter import (
+    ResourceArbiter,
+    ToolConcurrencyClass,
+    classify_tool_concurrency,
+    execute_tool_calls_concurrent,
 )
 from penguin.tools.runtime import (
     ORDERED_TOOL_BATCH_NAME,
@@ -418,6 +425,72 @@ def _filter_native_loop_control_tools(
     return filtered
 
 
+_PARALLEL_TOOL_CALL_ALLOWLIST_MARKERS: tuple[str, ...] = (
+    "claude-3-5",
+    "claude-3.5",
+    "claude-3-7",
+    "claude-3.7",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "claude-haiku-4",
+    "claude-4",
+    "claude-5",
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "o3",
+    "o4",
+    "gemini-2.5",
+    "gemini-3",
+    "gemini-4",
+    "deepseek-v3",
+    "deepseek-v4",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "glm-4.5",
+    "glm-5",
+    "qwen3",
+    "qwen-3",
+    "grok-3",
+    "grok-4",
+)
+
+
+def _parallel_tool_concurrency() -> int:
+    """Return max concurrent tools for read-only/disjoint waves (0 = serial)."""
+    raw = (
+        os.getenv("PENGUIN_PARALLEL_TOOLS")
+        or os.getenv("PENGUIN_PARALLEL_TOOL_CALLS")
+        or ""
+    ).strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return 0
+    if raw in {"", "1", "true", "yes", "on"}:
+        return 8
+    try:
+        return max(0, min(int(raw), 32))
+    except ValueError:
+        return 8
+
+
+def model_supports_parallel_tool_calls(model_config: Any) -> bool:
+    """Return whether ``model_config`` is allowlisted for ``parallel_tool_calls``."""
+    raw = (
+        os.getenv("PENGUIN_PARALLEL_TOOLS")
+        or os.getenv("PENGUIN_PARALLEL_TOOL_CALLS")
+        or ""
+    ).strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"} or raw.isdigit():
+        return int(raw) > 0 if raw.isdigit() else True
+
+    model_name = str(getattr(model_config, "model", "") or "").strip().lower()
+    if not model_name:
+        return False
+    return any(marker in model_name for marker in _PARALLEL_TOOL_CALL_ALLOWLIST_MARKERS)
+
+
 def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str, Any]:
     """Build native tool kwargs for providers that support structured tool calls."""
 
@@ -453,7 +526,9 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = normalize_openai_chat_tool_choice("auto")
-        extra_kwargs["parallel_tool_calls"] = False
+        extra_kwargs["parallel_tool_calls"] = model_supports_parallel_tool_calls(
+            model_config
+        )
         return extra_kwargs
 
     if tool_format == "anthropic":
@@ -977,6 +1052,107 @@ async def _execute_ordered_batch_parent(
     return ordered_tool_batch_result_from_results(parent_call, plan, child_results)
 
 
+def eager_tool_calls_enabled(settings: Any = None) -> bool:
+    """Return whether eager mid-stream read-only tool dispatch is enabled.
+
+    Controlled by ``PENGUIN_EAGER_TOOLS`` / ``PENGUIN_EAGER_TOOL_CALLS`` env
+    vars or ``EngineSettings.eager_tool_calls``.
+    """
+    raw = (
+        os.getenv("PENGUIN_EAGER_TOOLS")
+        or os.getenv("PENGUIN_EAGER_TOOL_CALLS")
+        or ""
+    ).strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return bool(getattr(settings, "eager_tool_calls", False))
+
+
+class EagerReadDispatcher:
+    """Dispatches ``READ_ONLY`` tool calls immediately as ``ToolCallAccumulator`` closes them.
+
+    Includes L0 read-only shell commands classified by ``ResourceArbiter``.
+    Attach via ``accumulator.set_on_call_ready(dispatcher.on_call_ready)``
+    before streaming, then pass ``dispatcher.prefetched`` into
+    ``execute_pending_tool_calls`` so already-completed reads are reused in
+    exact provider order.
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_manager: Any,
+        arbiter: Optional[ResourceArbiter] = None,
+        policy: Optional[ToolExecutionPolicy] = None,
+    ) -> None:
+        self._tool_manager = tool_manager
+        self.arbiter = arbiter or ResourceArbiter()
+        self._policy = policy or ToolExecutionPolicy(catch_exceptions=True)
+        self.prefetched: Dict[str, asyncio.Task[ToolResult]] = {}
+        self.started_at_ms: Dict[str, float] = {}
+        self._t0 = time.perf_counter()
+
+    def on_call_ready(self, raw_call: Dict[str, Any]) -> None:
+        """Callback for ``ToolCallAccumulator`` when a streamed call closes."""
+        tc = tool_call_from_responses_info(raw_call)
+        if tc is None or tc.id in self.prefetched:
+            return
+        tier, _ = classify_tool_concurrency(tc.name, tc.arguments)
+        if tier != ToolConcurrencyClass.READ_ONLY:
+            return
+        if tc.name in {"execute_command", "bash", "run_command"}:
+            # Never eagerly dispatch shell commands mid-stream unless the session
+            # is already in full_access mode, so we never trigger an approval
+            # prompt before the stream finishes and action_start is emitted.
+            exec_ctx = get_current_execution_context()
+            if exec_ctx is None or exec_ctx.permission_mode != "full_access":
+                return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        parsed_args: Dict[str, Any] = {}
+        if isinstance(tc.arguments, dict):
+            parsed_args = tc.arguments
+        elif isinstance(tc.arguments, str) and tc.arguments.strip():
+            try:
+                loaded = json.loads(tc.arguments)
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
+            except Exception:
+                parsed_args = {}
+
+        self.started_at_ms[tc.id] = (time.perf_counter() - self._t0) * 1000.0
+
+        async def _run() -> ToolResult:
+            async with self.arbiter.acquire(tc.name, parsed_args):
+                from penguin.tools.runtime import execute_tool_calls_serially
+
+                async def _exec(call: ToolCall) -> Any:
+                    return await _execute_tool_with_manager(
+                        self._tool_manager,
+                        call.name,
+                        parsed_args,
+                        tool_call_id=call.id,
+                    )
+
+                results = await execute_tool_calls_serially(
+                    [tc], _exec, policy=self._policy
+                )
+                return results[0]
+
+        self.prefetched[tc.id] = loop.create_task(_run())
+
+    def cancel_all(self) -> None:
+        """Cancel any in-flight eager tasks if the provider stream aborts."""
+        for task in self.prefetched.values():
+            if not task.done():
+                task.cancel()
+
+
 async def execute_pending_tool_calls(
     *,
     api_client: Any,
@@ -989,6 +1165,8 @@ async def execute_pending_tool_calls(
     emit_action_result: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     emit_tool_timeline: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     persist_image_artifacts: Optional[Callable[[Dict[str, Any]], None]] = None,
+    eager_prefetched: Optional[Dict[str, asyncio.Task[ToolResult]]] = None,
+    arbiter: Optional[ResourceArbiter] = None,
 ) -> List[Dict[str, Any]]:
     """Execute all pending provider-captured tool calls using generic hooks."""
 
@@ -1100,22 +1278,76 @@ async def execute_pending_tool_calls(
                 tool_call_id=current_tool_call.id,
             )
 
-        scheduler_results = await execute_tool_calls_ordered(
-            tool_calls,
-            _execute_scheduled_tool_call,
-            policy=ToolExecutionPolicy(
-                max_calls=(
-                    base_policy.max_calls
-                    if base_policy.max_calls is not None
-                    else len(tool_calls)
-                ),
-                catch_exceptions=base_policy.catch_exceptions,
-                stop_on_error=base_policy.stop_on_error,
-                max_output_chars=base_policy.max_output_chars,
-                artifact_dir=base_policy.artifact_dir,
-                truncation_direction=base_policy.truncation_direction,
+        batch_policy = ToolExecutionPolicy(
+            max_calls=(
+                base_policy.max_calls
+                if base_policy.max_calls is not None
+                else len(tool_calls)
             ),
+            catch_exceptions=base_policy.catch_exceptions,
+            stop_on_error=base_policy.stop_on_error,
+            max_output_chars=base_policy.max_output_chars,
+            artifact_dir=base_policy.artifact_dir,
+            truncation_direction=base_policy.truncation_direction,
         )
+        from penguin.tools.runtime import select_tool_calls_for_policy
+
+        active_tool_calls = select_tool_calls_for_policy(tool_calls, batch_policy)
+        parallel_limit = _parallel_tool_concurrency()
+        prefetched_map = eager_prefetched or {}
+        if prefetched_map:
+            selected_ids = {tc.id for tc in active_tool_calls}
+            for call_id, task in prefetched_map.items():
+                if call_id not in selected_ids and not task.done():
+                    task.cancel()
+            ordered_slot: List[Optional[ToolResult]] = [None] * len(active_tool_calls)
+            remaining_pairs: List[tuple[int, ToolCall]] = []
+            for idx, tc in enumerate(active_tool_calls):
+                if tc.id in prefetched_map:
+                    ordered_slot[idx] = await prefetched_map[tc.id]
+                else:
+                    remaining_pairs.append((idx, tc))
+            if remaining_pairs:
+                rem_calls = [tc for _, tc in remaining_pairs]
+                if (
+                    len(rem_calls) > 1
+                    and parallel_limit > 1
+                    and not batch_policy.stop_on_error
+                ):
+                    rem_results = await execute_tool_calls_concurrent(
+                        rem_calls,
+                        _execute_scheduled_tool_call,
+                        arbiter=arbiter or ResourceArbiter(),
+                        policy=batch_policy,
+                        max_concurrency=parallel_limit,
+                    )
+                else:
+                    rem_results = await execute_tool_calls_ordered(
+                        rem_calls,
+                        _execute_scheduled_tool_call,
+                        policy=batch_policy,
+                    )
+                for (idx, _), res in zip(remaining_pairs, rem_results):
+                    ordered_slot[idx] = res
+            scheduler_results = [r for r in ordered_slot if r is not None]
+        elif (
+            len(active_tool_calls) > 1
+            and parallel_limit > 1
+            and not batch_policy.stop_on_error
+        ):
+            scheduler_results = await execute_tool_calls_concurrent(
+                active_tool_calls,
+                _execute_scheduled_tool_call,
+                arbiter=arbiter or ResourceArbiter(),
+                policy=batch_policy,
+                max_concurrency=parallel_limit,
+            )
+        else:
+            scheduler_results = await execute_tool_calls_ordered(
+                tool_calls,
+                _execute_scheduled_tool_call,
+                policy=batch_policy,
+            )
         if not scheduler_results:
             logger.info(
                 "llm.tool_batch.done provider=%s model=%s count=%s results=0 "
@@ -1138,6 +1370,43 @@ async def execute_pending_tool_calls(
             )
             if source_tool_call is None:
                 continue
+            from penguin.telemetry.trace_v1 import (
+                TraceV1Record,
+                emit_trace_v1,
+                trace_v1_enabled,
+            )
+
+            if trace_v1_enabled():
+                tier_class, _ = classify_tool_concurrency(
+                    source_tool_call.name, source_tool_call.arguments
+                )
+                exec_ms = max(
+                    0.0, (tool_result.ended_at - tool_result.started_at) * 1000.0
+                )
+                exec_ctx = get_current_execution_context()
+                emit_trace_v1(
+                    TraceV1Record(
+                        kind="tool_call",
+                        session_id=str(
+                            (exec_ctx.session_id or exec_ctx.conversation_id)
+                            if exec_ctx is not None
+                            else ""
+                        ),
+                        request_id=str(
+                            exec_ctx.request_id if exec_ctx is not None else ""
+                        ),
+                        provider=str(event_metadata.get("provider") or ""),
+                        model=str(event_metadata.get("model") or ""),
+                        tool_name=source_tool_call.name,
+                        call_id=source_tool_call.id,
+                        concurrency_class=tier_class.value,
+                        eager=source_tool_call.id in prefetched_map,
+                        exec_ms=round(exec_ms, 2),
+                        bytes_out=tool_result.byte_count,
+                        output_hash=tool_result.output_hash,
+                        status=str(tool_result.status),
+                    )
+                )
             if persist_tool_result_record is not None:
                 persist_tool_result_record(source_tool_call, tool_result)
             suppress_ui_artifacts = source_tool_call.name == "finish_response"
@@ -1439,7 +1708,10 @@ __all__ = [
     "build_reasoning_visibility_note",
     "call_with_retry",
     "execute_pending_tool_call",
+    "EagerReadDispatcher",
+    "eager_tool_calls_enabled",
     "execute_pending_tool_calls",
+    "model_supports_parallel_tool_calls",
     "handler_has_pending_tool_call",
     "persist_reasoning_debug_snapshot",
     "prepare_native_tool_kwargs",

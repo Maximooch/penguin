@@ -515,3 +515,27 @@ def test_tool_loop_identity_ignores_provider_call_id_but_keeps_args() -> None:
     assert first.fingerprint == second.fingerprint
     assert first.fingerprint != changed_range.fingerprint
     assert "read_file(path=README.md, max_lines=20)" in first.summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "expected"), [("edit_file", "error"), ("read_file", "completed")]
+)
+async def test_edit_error_envelope_is_not_ordinary_file_content(
+    name: str, expected: str
+) -> None:
+    output = json.dumps(
+        {"tool": "edit_file", "success": False, "error": "Operation not permitted"}
+    )
+    calls = [
+        ToolCall(id="one", name=name, arguments={}, source="responses"),
+        ToolCall(id="two", name="read_file", arguments={}, source="responses"),
+    ]
+    results = await execute_tool_calls_ordered(
+        calls,
+        lambda call: output,
+        policy=ToolExecutionPolicy(stop_on_error=True),
+    )
+    assert results[0].status == expected
+    assert results[0].output == output
+    assert len(results) == (1 if expected == "error" else 2)

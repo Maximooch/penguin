@@ -224,7 +224,11 @@ class OpenAIAdapter(BaseAdapter):
         return "openai"
 
     def _reset_tool_call_state(self) -> None:
-        self._tool_calls = ToolCallAccumulator()
+        existing = getattr(self, "_tool_calls", None)
+        if isinstance(existing, ToolCallAccumulator):
+            existing.discard()
+        else:
+            self._tool_calls = ToolCallAccumulator()
 
     def has_pending_tool_call(self) -> bool:
         """Return whether a structured Responses tool call is waiting to run."""
@@ -1533,6 +1537,14 @@ class OpenAIAdapter(BaseAdapter):
             role = self._normalize_codex_role(raw_role)
 
             if raw_role.strip().lower() == "tool":
+                from penguin.tools.async_tool_bridge import (
+                    is_running_async_tool_message,
+                )
+
+                if is_running_async_tool_message(message):
+                    # OpenAI Responses async tools stay open without an
+                    # intermediate function_call_output until final completion.
+                    continue
                 tool_call_id = str(message.get("tool_call_id") or "").strip()
                 output_text = self._extract_codex_text_content(message.get("content"))
                 tool_name = str(message.get("name") or "").strip()

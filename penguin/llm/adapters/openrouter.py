@@ -1279,31 +1279,41 @@ class OpenRouterGateway:
                     }
                     available_tool_call_ids.discard(tool_call_id)
                 elif tool_call_id:
-                    synthesized_tool_call = _tool_call_from_tool_message(message)
-                    if synthesized_tool_call:
-                        self.logger.debug(
-                            "Synthesizing assistant tool_call for orphaned OpenRouter tool message"
+                    from penguin.tools.async_tool_bridge import (
+                        format_chat_completions_late_notification,
+                        is_late_async_tool_message,
+                    )
+
+                    if is_late_async_tool_message(message):
+                        reformatted_message = (
+                            format_chat_completions_late_notification(message)
                         )
-                        reformatted_messages.append(
-                            {
-                                "role": "assistant",
-                                "content": "",
-                                "tool_calls": [synthesized_tool_call],
-                            }
-                        )
-                        reformatted_message = {
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": message.get("content", ""),
-                        }
                     else:
-                        self.logger.debug(
-                            "Flattening orphaned tool message without replay metadata"
-                        )
-                        reformatted_message = {
-                            "role": "user",
-                            "content": message.get("content", ""),
-                        }
+                        synthesized_tool_call = _tool_call_from_tool_message(message)
+                        if synthesized_tool_call:
+                            self.logger.debug(
+                                "Synthesizing assistant tool_call for orphaned OpenRouter tool message"
+                            )
+                            reformatted_messages.append(
+                                {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [synthesized_tool_call],
+                                }
+                            )
+                            reformatted_message = {
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": message.get("content", ""),
+                            }
+                        else:
+                            self.logger.debug(
+                                "Flattening orphaned tool message without replay metadata"
+                            )
+                            reformatted_message = {
+                                "role": "user",
+                                "content": message.get("content", ""),
+                            }
                 else:
                     self.logger.debug(
                         "Flattening malformed tool message without tool_call_id"
