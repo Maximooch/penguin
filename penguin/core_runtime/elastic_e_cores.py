@@ -76,6 +76,7 @@ Return ONLY a single compact JSON object with these keys:
 
 Rules:
 - Only choose "abort" if expected_long_running is false AND the command is clearly a runaway/buggy scan or stuck loop (e.g. find over unpruned node_modules, infinite loop) with confidence >= 0.92.
+- Watch for hidden full-tree scan traps: commands like `grep -rn ... . | grep -v node_modules` or `find . ... | grep -v node_modules` still traverse all of `node_modules`/`.git` BEFORE piping! When expected_long_running is false and such a command is stalled with no output, choose "abort" (confidence >= 0.92) and steer C0 to pass `--exclude-dir=node_modules` / `-prune` or use `rg` / targeted subdirectories.
 - If expected_long_running is true, NEVER choose "abort" — use "observe", "steer", "prefetch", or "stage_patch".
 - Prefer read-only "prefetch" or "steer" when uncertain.
 

@@ -402,3 +402,34 @@ async def test_tool_only_turns_do_not_mutate_earlier_assistant_prefix_cache() ->
     assert [tc["id"] for tc in conv.session.messages[2].metadata["tool_calls"]] == ["c1"]
     assert conv.session.messages[4].role == "assistant"
     assert [tc["id"] for tc in conv.session.messages[4].metadata["tool_calls"]] == ["c2"]
+
+
+def test_arbiter_read_only_shell_allows_dev_null_redirects_and_read_only_sed() -> None:
+    # Safe harmless stderr/stdout discard + dup redirects
+    assert is_read_only_shell_command("grep -rn chokidar apps 2>/dev/null | head -20") is True
+    assert is_read_only_shell_command("cat .nvmrc 2> /dev/null || echo MISSING") is True
+    assert is_read_only_shell_command("git status 2>&1 | head -30") is True
+    assert is_read_only_shell_command("ls apps >/dev/null") is True
+
+    # Safe read-only sed line slicing & regex range printing
+    assert is_read_only_shell_command("sed -n '80,120p' docs/workflows/development.md") is True
+    assert (
+        is_read_only_shell_command(
+            "cd /repo && sed -n '/^| Module/,/^$/p' docs/backend/modules.md | head -40"
+        )
+        is True
+    )
+    assert is_read_only_shell_command("sed -nE -e '1,10p' -e '20,30p' README.md") is True
+
+    # Mutating / unsafe redirects and sed flags/commands MUST remain exclusive_body
+    assert is_read_only_shell_command("echo hi > out.txt") is False
+    assert is_read_only_shell_command("echo hi >> /dev/null") is False
+    assert is_read_only_shell_command("grep foo apps 2>/tmp/err.log") is False
+    assert is_read_only_shell_command("grep foo apps 2>/dev/null/extra") is False
+    assert is_read_only_shell_command("cat file2>/dev/null") is False
+    assert is_read_only_shell_command("sed -i 's/a/b/' README.md") is False
+    assert is_read_only_shell_command("sed -ni '1p' README.md") is False
+    assert is_read_only_shell_command("sed '1,5w /tmp/pwn.txt' README.md") is False
+    assert is_read_only_shell_command("sed '1e rm -rf /' README.md") is False
+    assert is_read_only_shell_command("sed -f script.sed README.md") is False
+    assert is_read_only_shell_command("sed 's/a/b/e' README.md") is False

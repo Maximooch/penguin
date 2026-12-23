@@ -145,3 +145,46 @@ def test_wallet_guard_does_not_warn_on_valid_tool_only_turn(caplog) -> None:
             owner, agent_id="default", logger=test_logger
         )
     assert not any("WALLET_GUARD" in rec.message for rec in caplog.records)
+
+
+def test_wallet_guard_quiet_when_has_pending_tool_calls_passed(caplog) -> None:
+    """Suppress WALLET_GUARD warning when engine knows provider has pending tool calls."""
+    from penguin.core_runtime import stream_events
+
+    class _EmptyToolOnlySM:
+        def finalize(self, **_kw):
+            msg = SimpleNamespace(
+                id="m_tool_only",
+                role="assistant",
+                content="[Empty response from model]",
+                was_empty=True,
+                metadata={},  # StreamManager doesn't carry native tool_calls yet
+                timestamp="2026-12-23T01:05:00",
+                tokens=0,
+                agent_id="default",
+                recipient_id=None,
+                message_type="message",
+                to_dict=lambda: {"content": "[Empty response from model]"},
+            )
+            return msg, []
+
+        def get_active_agents(self):
+            return []
+
+    owner = SimpleNamespace(
+        conversation_manager=None,
+        _stream_manager=_EmptyToolOnlySM(),
+        _runmode_stream_callback=None,
+    )
+    owner._resolve_stream_scope_id = lambda _c, aid: aid
+    owner._filter_internal_markers_from_event = lambda d: d
+
+    test_logger = logging.getLogger("test.wallet_guard_pending_tools")
+    with caplog.at_level(logging.WARNING, logger="test.wallet_guard_pending_tools"):
+        stream_events.finalize_streaming_message(
+            owner,
+            agent_id="default",
+            has_pending_tool_calls=True,
+            logger=test_logger,
+        )
+    assert not any("WALLET_GUARD" in rec.message for rec in caplog.records)

@@ -604,6 +604,7 @@ def finalize_streaming_message(
     session_id: str | None = None,
     conversation_id: str | None = None,
     stream_scope_id: str | None = None,
+    has_pending_tool_calls: bool = False,
     logger: Any,
     trace_log: Any = None,
 ) -> dict[str, Any] | None:
@@ -727,12 +728,19 @@ def finalize_streaming_message(
         message.metadata if isinstance(getattr(message, "metadata", None), dict) else {}
     )
     is_valid_tool_turn = bool(
-        meta_dict.get("tool_calls") or meta_dict.get("tool_only_turn")
+        has_pending_tool_calls
+        or meta_dict.get("tool_calls")
+        or meta_dict.get("tool_only_turn")
     )
     if message.was_empty and not is_valid_tool_turn:
         logger.warning(
             "[WALLET_GUARD] Empty response from LLM for agent '%s', "
             "forcing context advance.",
+            resolved_agent_id,
+        )
+    elif message.was_empty and is_valid_tool_turn:
+        logger.debug(
+            "Finalized empty assistant text on valid tool-only turn for agent '%s'",
             resolved_agent_id,
         )
 

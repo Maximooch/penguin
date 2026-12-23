@@ -646,10 +646,12 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
     return ToolSpec(
         name="elastic_fanout",
         description=(
-            "Burst across up to 32 ephemeral, stateless read-only L2 E-cores in parallel "
-            "(1 -> N -> 1) to read and summarize multiple independent files/subsystems in "
-            "one turn. Strictly read-only (read_file, grep_search, find_file, list_files, "
-            "read_ref); publishes verified handles and summaries to SharedBlackboard."
+            "Single-agent parallel read primitive (NOT a subagent): burst across up to "
+            "32 ephemeral, stateless read-only L2 E-cores in parallel (1 -> N -> 1) to "
+            "read and summarize multiple independent files/subsystems in one turn. "
+            "Safe even when subagents are disabled; strictly read-only (read_file, "
+            "grep_search, find_file, list_files, read_ref) and publishes verified "
+            "handles and summaries to SharedBlackboard."
         ),
         input_schema={
             "type": "object",

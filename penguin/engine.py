@@ -11,6 +11,7 @@ remains test‑friendly and avoids hidden globals.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 import uuid
@@ -3476,11 +3477,25 @@ class Engine:
                 agent_id=agent_id,
                 session_id=session_id,
             )
-            finalized = cm.core.finalize_streaming_message(
-                agent_id=agent_id or self.current_agent_id,
-                session_id=session_id,
-                conversation_id=session_id,
+            has_pending_tools = bool(
+                api_client is not None and handler_has_pending_tool_call(api_client)
             )
+            finalize_kwargs: Dict[str, Any] = {
+                "agent_id": agent_id or self.current_agent_id,
+                "session_id": session_id,
+                "conversation_id": session_id,
+            }
+            if has_pending_tools:
+                try:
+                    sig = inspect.signature(cm.core.finalize_streaming_message)
+                    if "has_pending_tool_calls" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        finalize_kwargs["has_pending_tool_calls"] = True
+                except (TypeError, ValueError):
+                    pass
+            finalized = cm.core.finalize_streaming_message(**finalize_kwargs)
             if finalized and finalized.get("content"):
                 old_len = len(assistant_response) if assistant_response else 0
                 assistant_response = finalized["content"]
