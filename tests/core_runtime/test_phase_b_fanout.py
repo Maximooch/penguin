@@ -379,12 +379,82 @@ async def test_fanout_auto_routes_directory_paths_to_list_files(
     assert report.status == "completed"
     assert report.completed == 2
     assert report.synthesized_count == 2
-    # real-dir routed directly to list_files without failing read_file first
+    # real-dir routed directly to list_files + auto-peeked existing package.json!
     assert ("list_files", {"path": "apps/web-legacy"}) in dispatched
     assert ("read_file", {"path": "apps/web-legacy"}) not in dispatched
+    assert ("read_file", {"path": "apps/web-legacy/package.json"}) in dispatched
     # virtual-dir fell back from read_file -> list_files automatically
     assert ("read_file", {"path": "virtual-dir"}) in dispatched
     assert ("list_files", {"path": "virtual-dir"}) in dispatched
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_fanout_allows_read_only_git_shell_and_hard_blocks_mutations() -> None:
+    """Option B: provably read-only execute_command (e.g. git status/branch/worktree list)
+    runs in parallel across E-cores, while mutating or arbitrary shell commands are blocked."""
+    sid = "b3-readonly-shell-gate"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    executed_cmds: list[str] = []
+
+    async def _fake_read(tool_name: str, args: dict[str, Any]) -> str:
+        if tool_name == "execute_command":
+            executed_cmds.append(str(args.get("command") or ""))
+            return "## main...origin/main [ahead 2]\n M src/app.py"
+        return "ok"
+
+    async def _fake_llm(prompt: str) -> tuple[str, float, int, int]:
+        return "- branch=main, ahead 2, 1 dirty file", 0.0001, 60, 20
+
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True, budget_mode="ev_max", max_parallel_llm_cores=8
+    )
+    executor = ElasticFanoutExecutor(
+        session_id=sid, elastic_config=cfg, llm_fn=_fake_llm
+    )
+    targets = [
+        FanoutTarget(
+            id="git-ok",
+            goal="Inspect git branch and dirty state",
+            reads=(
+                (
+                    "execute_command",
+                    {"command": "git -C repo status --short && git -C repo branch -a -vv"},
+                ),
+                ("execute_command", {"command": "git -C repo worktree list"}),
+            ),
+        ),
+        FanoutTarget(
+            id="mut-git",
+            goal="Try mutating git fetch",
+            reads=(("execute_command", {"command": "git fetch origin --prune"}),),
+        ),
+        FanoutTarget(
+            id="mut-redir",
+            goal="Try shell file redirect",
+            reads=(("execute_command", {"command": "echo pwn > /tmp/pwn.txt"}),),
+        ),
+        FanoutTarget(
+            id="mut-python",
+            goal="Try arbitrary python execution",
+            reads=(("execute_command", {"command": "python3 -c 'print(1)'"}),),
+        ),
+    ]
+
+    report = await executor.run_wave(targets, _fake_read)
+    by_id = {r.target_id: r for r in report.results}
+    assert by_id["git-ok"].status == "completed"
+    assert by_id["git-ok"].synthesized is True
+    assert len(executed_cmds) == 2
+    assert by_id["mut-git"].status == "blocked_non_read_only"
+    assert by_id["mut-redir"].status == "blocked_non_read_only"
+    assert by_id["mut-python"].status == "blocked_non_read_only"
+    assert report.completed == 1
+    assert report.failed == 3
 
     clear_session_blackboard(sid)
     clear_session_governor(sid)

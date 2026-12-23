@@ -44,7 +44,11 @@ from penguin.core_runtime.elastic_governor import (
     get_session_governor,
     resolve_elastic_config,
 )
-from penguin.tools.arbiter import ResourceArbiter, ToolConcurrencyClass
+from penguin.tools.arbiter import (
+    ResourceArbiter,
+    ToolConcurrencyClass,
+    is_read_only_shell_command,
+)
 from penguin.tools.output_handles import get_default_output_handle_store
 
 __all__ = [
@@ -67,6 +71,17 @@ FANOUT_READ_ONLY_TOOLS = frozenset(
         "read_ref",
     }
 )
+_FANOUT_SHELL_TOOLS = frozenset({"execute_command", "bash", "run_command"})
+
+
+def _is_allowed_fanout_read(tool_name: str, tool_args: Mapping[str, Any]) -> bool:
+    """Return True iff ``(tool_name, tool_args)`` is provably read-only for fan-out."""
+    if tool_name in FANOUT_READ_ONLY_TOOLS:
+        return True
+    if tool_name in _FANOUT_SHELL_TOOLS:
+        cmd = str(tool_args.get("command") or tool_args.get("cmd") or "").strip()
+        return bool(cmd and is_read_only_shell_command(cmd))
+    return False
 
 _MAX_READS_PER_TARGET = 4
 _MAX_TARGETS_PER_WAVE = MAX_SURGE_CORES
@@ -221,6 +236,15 @@ _DIR_READ_ERROR_MARKERS = (
     "is a directory",
     "eisdir",
 )
+_DIRECTORY_PEEK_CANDIDATES = (
+    "README.md",
+    "package.json",
+    "pyproject.toml",
+    "Cargo.toml",
+    "mix.exs",
+    "go.mod",
+    "Dockerfile",
+)
 
 
 def _is_workspace_directory(workspace_root: Optional[Path], raw_path: str) -> bool:
@@ -234,6 +258,53 @@ def _is_workspace_directory(workspace_root: Optional[Path], raw_path: str) -> bo
         return candidate.is_dir()
     except (OSError, ValueError):
         return False
+
+
+def _plan_reads_for_paths(
+    workspace_root: Optional[Path], paths: Sequence[str]
+) -> list[tuple[str, dict[str, Any]]]:
+    """Plan read-only calls for ``paths``: directories list + peek manifests/README."""
+    planned: list[tuple[str, dict[str, Any]]] = []
+    dir_paths: list[str] = []
+    for p in paths:
+        if _is_workspace_directory(workspace_root, p):
+            planned.append(("list_files", {"path": p}))
+            dir_paths.append(p)
+        else:
+            planned.append(("read_file", {"path": p}))
+
+    # Fill any spare read budget (up to _MAX_READS_PER_TARGET) with high-signal
+    # manifest/README files inside passed directories so Wave 1 gets real file
+    # content alongside directory listings.
+    if workspace_root is not None and dir_paths and len(planned) < _MAX_READS_PER_TARGET:
+        try:
+            root = workspace_root.resolve()
+        except OSError:
+            root = None
+        if root is not None:
+            seen_files = {
+                str(args.get("path") or "") for tn, args in planned if tn == "read_file"
+            }
+            for dp in dir_paths:
+                if len(planned) >= _MAX_READS_PER_TARGET:
+                    break
+                added_for_dir = 0
+                for fname in _DIRECTORY_PEEK_CANDIDATES:
+                    if len(planned) >= _MAX_READS_PER_TARGET or added_for_dir >= 2:
+                        break
+                    rel = f"{dp.rstrip('/')}/{fname}" if dp not in {".", "./"} else fname
+                    if rel in seen_files:
+                        continue
+                    try:
+                        cand = (root / rel).resolve()
+                        cand.relative_to(root)
+                        if cand.is_file():
+                            planned.append(("read_file", {"path": rel}))
+                            seen_files.add(rel)
+                            added_for_dir += 1
+                    except (OSError, ValueError):
+                        continue
+    return planned[:_MAX_READS_PER_TARGET]
 
 
 def _looks_like_directory_read_error(text: str) -> bool:
@@ -385,23 +456,17 @@ class ElasticFanoutExecutor:
                     lock_class_override="read_only",
                 )
                 try:
-                    # Build read plan: explicit reads, else paths -> list_files (dirs) / read_file (files)
+                    # Build read plan: explicit reads, else paths -> list_files (+ manifest peek) / read_file
                     planned_reads: list[tuple[str, dict[str, Any]]] = list(target.reads)
                     if not planned_reads and target.paths:
-                        planned_reads = [
-                            (
-                                "list_files"
-                                if _is_workspace_directory(self.workspace_root, p)
-                                else "read_file",
-                                {"path": p},
-                            )
-                            for p in target.paths
-                        ]
+                        planned_reads = _plan_reads_for_paths(
+                            self.workspace_root, target.paths
+                        )
                     planned_reads = planned_reads[:_MAX_READS_PER_TARGET]
 
                     # Enforce strict READ-ONLY invariant before touching any tool
-                    for tool_name, _ in planned_reads:
-                        if tool_name not in FANOUT_READ_ONLY_TOOLS:
+                    for tool_name, tool_args in planned_reads:
+                        if not _is_allowed_fanout_read(tool_name, tool_args):
                             dur_ms = (time.perf_counter() - t_item) * 1000.0
                             await wave_tracker.core_finished(
                                 tracker_core_id,
@@ -415,7 +480,11 @@ class ElasticFanoutExecutor:
                                 goal=target.goal,
                                 status="blocked_non_read_only",
                                 elapsed_ms=dur_ms,
-                                error=f"Tool '{tool_name}' is not allowed in read-only elastic_fanout",
+                                error=(
+                                    f"Tool '{tool_name}' is not allowed in read-only "
+                                    "elastic_fanout (execute_command requires a provably "
+                                    "read-only command such as git status/branch/log/diff/worktree list)"
+                                ),
                             )
 
                     async def _do_read(
@@ -797,7 +866,9 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
             "32 ephemeral, stateless read-only L2 E-cores in parallel (1 -> N -> 1) to "
             "read and summarize multiple independent files/subsystems in one turn. "
             "Safe even when subagents are disabled; strictly read-only (read_file, "
-            "grep_search, find_file, list_files, read_ref) and publishes verified "
+            "grep_search, find_file, list_files, read_ref, plus provably read-only "
+            "execute_command such as git status/branch -a/worktree list/log/diff --stat; "
+            "mutating or arbitrary shell commands are hard-blocked) and publishes verified "
             "handles and summaries to SharedBlackboard."
         ),
         input_schema={

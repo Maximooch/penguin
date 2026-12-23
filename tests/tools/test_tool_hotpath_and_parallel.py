@@ -451,3 +451,67 @@ def test_arbiter_read_only_shell_allows_dev_null_redirects_and_read_only_sed() -
     assert is_read_only_shell_command("git worktree add ../wt main") is False
     assert is_read_only_shell_command("git fetch origin --prune") is False
     assert is_read_only_shell_command("git checkout main") is False
+
+
+def test_read_ref_not_retruncated_and_fanout_grep_matches_single_target() -> None:
+    from penguin.tools.runtime import (
+        tool_result_from_action_result,
+        tool_result_with_model_output_policy,
+    )
+
+    # 1. read_ref output (16 KB) must NOT be re-truncated/re-wrapped by 8 KB policy!
+    big_slice = "x" * 16_000
+    raw_ref_res = tool_result_from_action_result(
+        {
+            "action": "read_ref",
+            "handle": "call-orig",
+            "offset": 0,
+            "returned_chars": 16_000,
+            "total_chars": 30_000,
+            "has_more": True,
+            "content": big_slice,
+        },
+        call_id="call-read-ref-1",
+    )
+    bounded_ref = tool_result_with_model_output_policy(raw_ref_res, max_chars=8_000)
+    assert bounded_ref.truncated is False
+    assert len(bounded_ref.output) > 16_000
+    assert "Use read_ref(" not in bounded_ref.output
+
+    # 2. elastic_fanout formats 1 line per target so read_ref(..., grep="t15") isolates t15!
+    fanout_res = tool_result_from_action_result(
+        {
+            "action": "elastic_fanout",
+            "status": "completed",
+            "requested_targets": 20,
+            "completed": 20,
+            "synthesized": 20,
+            "peak_cores": 16,
+            "total_tool_calls": 40,
+            "wall_ms": 4200.0,
+            "effective_aps": 14.2,
+            "e_core_cost_usd": 0.005,
+            "total_tokens_in": 20000,
+            "total_tokens_out": 5000,
+            "results": [
+                {
+                    "core_id": f"E{i}",
+                    "target_id": f"t{i}",
+                    "status": "completed",
+                    "synthesized": True,
+                    "handles": [f"fanout-t{i}-abc"],
+                    "summary": f"- finding line 1 for t{i}\n- finding line 2 for t{i} " + ("z" * 600),
+                }
+                for i in range(1, 21)
+            ],
+        },
+        call_id="call-fanout-big",
+    )
+    bounded_fanout = tool_result_with_model_output_policy(fanout_res, max_chars=8_000)
+    assert bounded_fanout.truncated is True
+    # Grep the stored handle specifically for t15 -> returns ONLY t15's complete line!
+    grepped = read_ref("call-fanout-big", grep="t15")
+    assert grepped["matched_lines"] == 1
+    assert "[E15 | t15 | completed | synth | ref=fanout-t15-abc]" in grepped["content"]
+    assert "finding line 2 for t15" in grepped["content"]
+    assert "t14" not in grepped["content"]
