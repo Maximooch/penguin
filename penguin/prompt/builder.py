@@ -116,7 +116,8 @@ Use only tools and capabilities actually available in the current session.
 Sequence dependent actions and wait for their results before proceeding;
 parallelize only independent, non-conflicting work. When exploring or reading
 multiple files, batch independent read/search calls into one parallel wave (or
-use `run_tool_dag` with `$ref:<step>` for multi-hop read chains) instead of
+use `run_tool_dag` with `$ref:<step>` for multi-hop read chains, or
+`elastic_fanout` when available for wide multi-module read bursts) instead of
 dripping 1-2 calls per turn. Before running a broad test suite, use
 `select_tests` when available to run only impacted tests. For intentionally
 long-running shell commands (full test suites, builds, servers, or full-tree

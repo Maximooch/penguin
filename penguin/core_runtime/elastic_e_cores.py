@@ -879,5 +879,5 @@ def build_apply_speculative_patch_spec(tool_manager: Any) -> Any:
         mutates_state=True,
         requires_approval=True,
         risk="medium",
-        profiles=("full", "phase_b"),
+        profiles=frozenset({"full", "phase_b"}),
     )

@@ -1,0 +1,193 @@
+"""Deterministic tests for Phase B3 Elastic Read Fan-Out & 16-32 core surge waves."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from penguin.core_runtime.elastic_cores import (
+    clear_session_blackboard,
+    get_session_blackboard,
+)
+from penguin.core_runtime.elastic_fanout import (
+    ElasticFanoutExecutor,
+    FanoutTarget,
+)
+from penguin.core_runtime.elastic_governor import (
+    ElasticRuntimeConfig,
+    clear_session_governor,
+)
+
+
+@pytest.mark.asyncio
+async def test_balanced_3way_fanout_runs_parallel_and_publishes_blackboard() -> None:
+    sid = "b3-balanced-3way"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _capture(ev: str, payload: dict[str, Any]) -> None:
+        events.append((ev, payload))
+
+    async def _fake_read(tool_name: str, args: dict[str, Any]) -> str:
+        await asyncio.sleep(0.03)
+        return f"content of {tool_name}:{args.get('path', '')}"
+
+    async def _fake_llm(prompt: str) -> tuple[str, float, int, int]:
+        await asyncio.sleep(0.02)
+        return f"- Summary for prompt len={len(prompt)}", 0.0002, 60, 20
+
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True, budget_mode="balanced", max_parallel_llm_cores=3
+    )
+    executor = ElasticFanoutExecutor(
+        session_id=sid,
+        elastic_config=cfg,
+        llm_fn=_fake_llm,
+        emit_event=_capture,
+    )
+    targets = [
+        FanoutTarget(id="api", goal="Map API routes", paths=("apps/api.py",)),
+        FanoutTarget(id="events", goal="Map runtime events", paths=("pkg/events.py",)),
+        FanoutTarget(id="tests", goal="Map test layout", paths=("tests/e2e.py",)),
+    ]
+
+    report = await executor.run_wave(targets, _fake_read)
+    assert report.status == "completed"
+    assert report.completed == 3
+    assert report.failed == 0
+    assert report.peak_cores == 3
+    assert report.total_tool_calls == 3
+    assert report.wall_ms < 250.0  # parallelized (~50ms vs ~150ms serial)
+    assert report.effective_aps > 20.0
+    assert executor.governor.snapshot()["in_flight_cores"] == 0
+
+    # Verify Breathing Wave lifecycle events fired (started -> updated -> completed)
+    ev_names = [e for e, _ in events]
+    assert "elastic.wave.started" in ev_names
+    assert "elastic.wave.completed" in ev_names
+
+    # Verify Blackboard holds verified ref handles + E-core summaries for C0 tail delta
+    delta = await get_session_blackboard(sid).consume_tail_delta_for_prompt(
+        "C0", max_chars=2000
+    )
+    assert "fanout:api" in delta
+    assert "fanout:events" in delta
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_ev_max_surge_wave_scales_to_32_cores_and_back_to_1() -> None:
+    sid = "b3-surge-32"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    async def _fake_read(tool_name: str, args: dict[str, Any]) -> str:
+        await asyncio.sleep(0.04)
+        return f"module:{args.get('path')}"
+
+    async def _fake_llm(_prompt: str) -> tuple[str, float, int, int]:
+        await asyncio.sleep(0.02)
+        return "- ok", 0.0001, 40, 10
+
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True,
+        budget_mode="ev_max",
+        max_parallel_llm_cores=32,
+    )
+    executor = ElasticFanoutExecutor(
+        session_id=sid,
+        elastic_config=cfg,
+        llm_fn=_fake_llm,
+    )
+    targets = [
+        FanoutTarget(
+            id=f"m{i}",
+            goal=f"Audit module {i}",
+            paths=(f"src/mod_{i}.py",),
+        )
+        for i in range(32)
+    ]
+
+    report = await executor.run_wave(targets, _fake_read)
+    assert report.status == "completed"
+    assert report.completed == 32
+    assert report.failed == 0
+    assert report.permitted_concurrency == 32
+    assert report.peak_cores == 32
+    assert report.total_tool_calls == 32
+    # 32 concurrent ~60ms cores finish far faster than 32*60ms=1920ms serial
+    assert report.wall_ms < 600.0
+    assert report.effective_aps > 80.0
+    # Scaled cleanly back down to 0 in-flight E-cores
+    snap = executor.governor.snapshot()
+    assert snap["in_flight_cores"] == 0
+    assert snap["peak_surge_cores"] == 32
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_fanout_hard_blocks_mutating_tools_and_isolates_faults() -> None:
+    sid = "b3-safety-and-faults"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    executed: list[str] = []
+    rate_limit_attempts = 0
+
+    async def _fake_read(tool_name: str, args: dict[str, Any]) -> str:
+        executed.append(tool_name)
+        if args.get("path") == "boom.py":
+            raise RuntimeError("disk_read_failure")
+        return f"ok:{args.get('path')}"
+
+    async def _flaky_llm(prompt: str) -> tuple[str, float, int, int]:
+        nonlocal rate_limit_attempts
+        if "retry.py" in prompt and rate_limit_attempts == 0:
+            rate_limit_attempts += 1
+            raise RuntimeError("HTTP 429 rate limit exceeded")
+        return "- synthesized", 0.0001, 30, 10
+
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True,
+        budget_mode="ev_max",
+        max_parallel_llm_cores=8,
+    )
+    executor = ElasticFanoutExecutor(
+        session_id=sid,
+        elastic_config=cfg,
+        llm_fn=_flaky_llm,
+    )
+    targets = [
+        # Non-read-only tool MUST be blocked before execution!
+        FanoutTarget(
+            id="evil",
+            goal="Try shell mutation",
+            reads=(("execute_command", {"command": "rm -rf /"}),),
+        ),
+        # Transient 429 must retry and succeed
+        FanoutTarget(id="retry", goal="Read retry file", paths=("retry.py",)),
+        # Read error must isolate and not kill sibling cores
+        FanoutTarget(id="boom", goal="Read broken file", paths=("boom.py",)),
+    ]
+
+    report = await executor.run_wave(targets, _fake_read)
+    by_id = {r.target_id: r for r in report.results}
+    assert "execute_command" not in executed
+    assert by_id["evil"].status == "blocked_non_read_only"
+    assert by_id["retry"].status == "completed"
+    assert rate_limit_attempts == 1
+    assert by_id["boom"].status == "error"
+    assert report.status == "partial"
+    assert report.completed == 1
+    assert report.failed == 2
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
