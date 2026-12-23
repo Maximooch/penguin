@@ -1296,6 +1296,7 @@ async def execute_pending_tool_calls(
         from penguin.core_runtime.elastic_cores import (
             ElasticWaveTracker,
             elastic_cores_enabled,
+            elastic_llm_cores_enabled,
         )
         from penguin.tools.runtime import select_tool_calls_for_policy
 
@@ -1305,11 +1306,11 @@ async def execute_pending_tool_calls(
         call_index_by_id = {tc.id: idx for idx, tc in enumerate(active_tool_calls)}
 
         wave_tracker: Optional[ElasticWaveTracker] = None
-        if elastic_cores_enabled() and (
+        if (elastic_cores_enabled() or elastic_llm_cores_enabled()) and (
             len(active_tool_calls) > 1
             or bool(prefetched_map)
             or any(
-                tc.name in {"run_tool_dag", "execute_command"}
+                tc.name in {"run_tool_dag", "execute_command", "process_poll", "elastic_fanout"}
                 for tc in active_tool_calls
             )
         ):
@@ -1487,7 +1488,42 @@ async def execute_pending_tool_calls(
             )
             return []
         action_results: List[Dict[str, Any]] = []
-        for tool_result in scheduler_results:
+        # Pre-compute KV-cache-safe SharedBlackboard tail delta once per wave and
+        # append strictly to the final visible tool result so earlier messages
+        # (and provider prefix KV caches) are never mutated.
+        blackboard_tail_note = ""
+        if elastic_cores_enabled() or elastic_llm_cores_enabled():
+            from penguin.core_runtime.elastic_cores import (
+                get_session_blackboard,
+                get_session_patch_buffer,
+            )
+
+            exec_ctx_tail = get_current_execution_context()
+            tail_sid = str(
+                (exec_ctx_tail.session_id or exec_ctx_tail.conversation_id)
+                if exec_ctx_tail is not None
+                else "default"
+            )
+            blackboard_tail_note = await get_session_blackboard(
+                tail_sid
+            ).consume_tail_delta_for_prompt(
+                consumer_id="C0",
+                patch_buffer=get_session_patch_buffer(tail_sid),
+                max_items=6,
+                max_chars=600,
+                high_signal_only=True,
+            )
+
+        last_visible_idx = -1
+        for idx_tr, tr_item in enumerate(scheduler_results):
+            src_tc = next(
+                (tc for tc in tool_calls if tc.id == tr_item.call_id),
+                None,
+            )
+            if src_tc is not None and src_tc.name != "finish_response":
+                last_visible_idx = idx_tr
+
+        for idx_tr, tool_result in enumerate(scheduler_results):
             source_tool_call = next(
                 (
                     current_tool_call
@@ -1541,6 +1577,17 @@ async def execute_pending_tool_calls(
             raw_args_text = raw_args_by_id.get(source_tool_call.id, "")
             tool_call_id = source_tool_call.id
             legacy_action_result = legacy_action_result_from_tool_result(tool_result)
+            if (
+                blackboard_tail_note
+                and not suppress_ui_artifacts
+                and idx_tr == last_visible_idx
+            ):
+                base_res = str(legacy_action_result.get("result") or "")
+                legacy_action_result["result"] = (
+                    f"{base_res}\n\n{blackboard_tail_note}"
+                    if base_res
+                    else blackboard_tail_note
+                )
             structured_output = tool_result.structured_output or {}
             runtime_action_result = {
                 **structured_output,
