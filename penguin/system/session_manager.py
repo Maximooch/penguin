@@ -88,6 +88,10 @@ class SessionManager:
         self._dirty_lock = threading.Lock()
         self._revisions: Dict[str, int] = {}
         self._saved_index: Optional[Dict[str, Dict[str, Any]]] = None
+        self._last_index_stat: Optional[Tuple[int, int, int]] = None
+        self._async_save_lock = threading.Lock()
+        self._pending_async_saves: Dict[str, Session] = {}
+        self._async_save_timer: Optional[threading.Timer] = None
         self.max_messages_per_session = max_messages_per_session
         self.max_sessions_in_memory = max_sessions_in_memory
         self.format = format
@@ -103,6 +107,7 @@ class SessionManager:
         self.index_path = self.base_path / "session_index.json"
         self.session_index = self._load_or_create_index()
         self._saved_index = deepcopy(self.session_index)
+        self._last_index_stat = self._read_index_stat()
         
         # Setup auto-save thread if interval > 0
         self.auto_save_interval = auto_save_interval
@@ -191,6 +196,13 @@ class SessionManager:
         self._save_index(index)
         return index
     
+    def _read_index_stat(self) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = self.index_path.stat()
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     @synchronized_store
     def _save_index(self, index: Dict[str, Dict[str, Any]]) -> bool:
         """Atomically persist local index changes without erasing peer saves."""
@@ -199,7 +211,33 @@ class SessionManager:
             # peer's save between our read and our write is not overwritten.
             lock_path = self.index_path.with_name(self.index_path.name + ".lock")
             with interprocess_lock(lock_path):
-                merged = deepcopy(index)
+                disk_stat = self._read_index_stat()
+                unchanged_on_disk = (
+                    self._saved_index is not None
+                    and self._last_index_stat is not None
+                    and disk_stat == self._last_index_stat
+                )
+                if unchanged_on_disk:
+                    # Fast path: no peer process replaced session_index.json since our last
+                    # atomic write (same inode + mtime_ns + size). Skip re-parsing the
+                    # full index file and only deepcopy modified entries.
+                    atomic_write_text(
+                        self.index_path,
+                        json.dumps(index, separators=(",", ":")),
+                    )
+                    self._last_index_stat = self._read_index_stat()
+                    assert self._saved_index is not None
+                    for stale_key in list(self._saved_index.keys() - index.keys()):
+                        self._saved_index.pop(stale_key, None)
+                    for key, value in index.items():
+                        if (
+                            key not in self._saved_index
+                            or value != self._saved_index[key]
+                        ):
+                            self._saved_index[key] = deepcopy(value)
+                    return True
+
+                merged: Optional[Dict[str, Dict[str, Any]]] = None
                 if self._saved_index is not None:
                     try:
                         with _safe_open(
@@ -218,7 +256,13 @@ class SessionManager:
                                 or value != self._saved_index[key]
                             ):
                                 merged[key] = deepcopy(value)
-                atomic_write_text(self.index_path, json.dumps(merged, indent=2))
+                if merged is None:
+                    merged = deepcopy(index)
+                atomic_write_text(
+                    self.index_path,
+                    json.dumps(merged, separators=(",", ":")),
+                )
+                self._last_index_stat = self._read_index_stat()
             index.clear()
             index.update(merged)
             self._saved_index = deepcopy(merged)
@@ -616,6 +660,9 @@ class SessionManager:
                 still_modified = self._revisions.get(session.id, 0) != saved_revision
                 if session.id in self.sessions:
                     self.sessions[session.id] = (session, still_modified)
+            with self._async_save_lock:
+                if not still_modified:
+                    self._pending_async_saves.pop(session.id, None)
             
             logger.debug(f"Saved session {session.id} with {token_count} tokens")
             return True
@@ -994,8 +1041,57 @@ class SessionManager:
             self.sessions[session_id] = (self.current_session, True)
             logger.debug(f"Added current_session {session_id} to cache and marked modified")
     
+    def request_save(
+        self,
+        session: Optional[Session] = None,
+        *,
+        debounce_seconds: float = 0.5,
+    ) -> bool:
+        """Schedule a coalesced background save so hot tool loops never block.
+
+        Multiple rapid calls within ``debounce_seconds`` coalesce into one
+        atomic background ``save_session`` call. Explicit callers needing
+        immediate durability on disk should call ``save_session`` or
+        ``flush_pending_saves``.
+        """
+        target = session or self.current_session
+        if target is None:
+            return False
+        self.mark_session_modified(target.id)
+        delay = max(0.01, float(debounce_seconds))
+        with self._async_save_lock:
+            self._pending_async_saves[target.id] = target
+            if self._async_save_timer is None or not self._async_save_timer.is_alive():
+                timer = threading.Timer(delay, self.flush_pending_saves)
+                timer.daemon = True
+                self._async_save_timer = timer
+                timer.start()
+        return True
+
+    def flush_pending_saves(self) -> int:
+        """Synchronously flush all coalesced background save requests."""
+        with self._async_save_lock:
+            timer = self._async_save_timer
+            self._async_save_timer = None
+            pending = list(self._pending_async_saves.values())
+            self._pending_async_saves.clear()
+        if timer is not None and timer is not threading.current_thread():
+            timer.cancel()
+        flushed = 0
+        for session in pending:
+            try:
+                if self.save_session(session):
+                    flushed += 1
+            except Exception as exc:
+                logger.warning("Deferred session save failed for %s: %s", session.id, exc)
+        return flushed
+
     def __del__(self):
         """Clean up resources."""
+        try:
+            self.flush_pending_saves()
+        except Exception:
+            pass
         if hasattr(self, '_stop_auto_save') and hasattr(self, '_auto_save_thread'):
             self._stop_auto_save.set()
             if self._auto_save_thread.is_alive():

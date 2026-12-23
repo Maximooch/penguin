@@ -108,7 +108,11 @@ async def persist_opencode_event(
     try:
         manager.mark_session_modified(session_id)
         if result.should_save:
-            manager.save_session(session)
+            request_save = getattr(manager, "request_save", None)
+            if callable(request_save):
+                request_save(session)
+            else:
+                manager.save_session(session)
     except Exception:
         logger.warning("Unable to persist OpenCode transcript event", exc_info=True)
 

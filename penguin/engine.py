@@ -2277,14 +2277,21 @@ class Engine:
             cm: ConversationManager to save
             async_save: If True, use run_in_executor for non-blocking save
         """
+        def _save_and_flush() -> None:
+            cm.save()
+            sm = getattr(getattr(cm, "conversation", None), "session_manager", None)
+            flusher = getattr(sm, "flush_pending_saves", None)
+            if callable(flusher):
+                flusher()
+
         if async_save:
             try:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, cm.save)
+                await loop.run_in_executor(None, _save_and_flush)
             except Exception as save_err:
                 logger.warning(f"Failed to save conversation state: {save_err}")
         else:
-            cm.save()
+            _save_and_flush()
 
     # ------------------------------------------------------------------
     # Public API

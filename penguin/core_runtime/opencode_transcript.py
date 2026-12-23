@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import os
 from typing import Any
 
 from penguin.core_runtime.opencode_bridge import normalize_optional_string
 from penguin.system.runtime_events import redact_runtime_payload
 
 TRANSCRIPT_KEY = "_opencode_transcript_v1"
+DEFAULT_TRANSCRIPT_TOOL_OUTPUT_MAX_CHARS = 4_000
 TRANSCRIPT_EVENT_TYPES = frozenset(
     {
         "message.updated",
@@ -211,6 +213,63 @@ def _apply_message_updated(
     return TranscriptEventResult(mark_modified=True, should_save=should_save)
 
 
+def _bound_transcript_text(value: Any, max_chars: int) -> Any:
+    if not isinstance(value, str) or max_chars <= 0 or len(value) <= max_chars:
+        return value
+    head_len = max(1, int(max_chars * 0.6))
+    tail_len = max(0, max_chars - head_len - 80)
+    omitted = len(value) - head_len - tail_len
+    marker = f"\n... [{omitted} chars omitted in transcript; full output retained in session messages] ...\n"
+    if tail_len > 0:
+        return value[:head_len] + marker + value[-tail_len:]
+    return value[:head_len] + marker
+
+
+def _compact_tool_part_for_transcript(part: dict[str, Any]) -> dict[str, Any]:
+    """Bound oversized duplicated tool outputs persisted inside session metadata."""
+    if part.get("type") != "tool":
+        return part
+    state = part.get("state")
+    if not isinstance(state, dict):
+        return part
+    raw_cap = os.getenv("PENGUIN_TRANSCRIPT_TOOL_MAX_CHARS")
+    try:
+        max_chars = (
+            int(raw_cap)
+            if raw_cap is not None and raw_cap.strip() != ""
+            else DEFAULT_TRANSCRIPT_TOOL_OUTPUT_MAX_CHARS
+        )
+    except ValueError:
+        max_chars = DEFAULT_TRANSCRIPT_TOOL_OUTPUT_MAX_CHARS
+    if max_chars <= 0:
+        return part
+
+    compacted_state = dict(state)
+    changed = False
+    for key in ("output", "error"):
+        val = compacted_state.get(key)
+        if isinstance(val, str) and len(val) > max_chars:
+            compacted_state[key] = _bound_transcript_text(val, max_chars)
+            changed = True
+    meta = compacted_state.get("metadata")
+    if isinstance(meta, dict):
+        compacted_meta = dict(meta)
+        meta_changed = False
+        for key in ("output", "stdout", "stderr", "diff"):
+            val = compacted_meta.get(key)
+            if isinstance(val, str) and len(val) > max_chars:
+                compacted_meta[key] = _bound_transcript_text(val, max_chars)
+                meta_changed = True
+        if meta_changed:
+            compacted_state["metadata"] = compacted_meta
+            changed = True
+    if not changed:
+        return part
+    compacted = dict(part)
+    compacted["state"] = compacted_state
+    return compacted
+
+
 def _apply_part_updated(
     messages: dict[Any, Any],
     order: list[Any],
@@ -249,7 +308,8 @@ def _apply_part_updated(
         entry["part_order"] = part_order
 
     redacted_part, _ = redact_runtime_payload(dict(part))
-    parts[part_id] = redacted_part if isinstance(redacted_part, dict) else dict(part)
+    stored_part = redacted_part if isinstance(redacted_part, dict) else dict(part)
+    parts[part_id] = _compact_tool_part_for_transcript(stored_part)
     if part_id not in part_order:
         part_order.append(part_id)
 
