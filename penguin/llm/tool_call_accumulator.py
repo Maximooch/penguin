@@ -15,6 +15,7 @@ streaming apart from calls that are complete. The rule every adapter follows:
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable
+import json
 from typing import Any, Optional
 
 __all__ = ["ToolCallAccumulator"]
@@ -101,6 +102,38 @@ class ToolCallAccumulator:
         if isinstance(arguments, str):
             call["arguments"] = arguments
         return self.add(call)
+
+    def close_completed_open_before(self, incoming_key: Hashable) -> list[dict[str, Any]]:
+        """Eagerly close earlier open integer-indexed calls whose JSON args are complete.
+
+        OpenAI-compatible chat-completions streams (e.g. OpenRouter) do not emit
+        per-tool end events; they simply advance ``index`` (0 -> 1 -> 2). Closing
+        prior indices once a higher index begins AND their arguments already parse
+        as a complete JSON object unlocks genuine mid-stream eager dispatch without
+        risking premature closure on interleaved fragments.
+        """
+        if not isinstance(incoming_key, int) or incoming_key in self._open:
+            return []
+        closed: list[dict[str, Any]] = []
+        for key in list(self._open):
+            if not isinstance(key, int) or key >= incoming_key:
+                continue
+            entry = self._open.get(key)
+            if not entry or not _text(entry.get("name")):
+                continue
+            raw_args = str(entry.get("arguments") or "").strip()
+            if not raw_args.startswith("{"):
+                continue
+            try:
+                parsed = json.loads(raw_args)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            promoted = self.close_call(key)
+            if promoted is not None:
+                closed.append(promoted)
+        return closed
 
     def close_all(self) -> None:
         """End every streamed call, in the order they were opened."""

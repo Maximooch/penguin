@@ -433,3 +433,21 @@ def test_arbiter_read_only_shell_allows_dev_null_redirects_and_read_only_sed() -
     assert is_read_only_shell_command("sed '1e rm -rf /' README.md") is False
     assert is_read_only_shell_command("sed -f script.sed README.md") is False
     assert is_read_only_shell_command("sed 's/a/b/e' README.md") is False
+
+    # Safe read-only git inspection subcommands
+    assert is_read_only_shell_command("git ls-tree -r --name-only origin/main | grep -Ei docs") is True
+    assert is_read_only_shell_command("git rev-list --left-right --count main...origin/main") is True
+    assert is_read_only_shell_command("git merge-base --is-ancestor HEAD origin/main") is True
+    assert is_read_only_shell_command("git cat-file -e origin/main:README.md") is True
+    assert is_read_only_shell_command("git worktree list") is True
+    assert is_read_only_shell_command("git remote -v") is True
+    assert is_read_only_shell_command("git branch -a -vv") is True
+    assert is_read_only_shell_command("git --version") is True
+
+    # Mutating git commands MUST stay exclusive_body
+    assert is_read_only_shell_command("git branch -D old-branch") is False
+    assert is_read_only_shell_command("git branch new-branch") is False
+    assert is_read_only_shell_command("git remote add upstream https://example.com/r.git") is False
+    assert is_read_only_shell_command("git worktree add ../wt main") is False
+    assert is_read_only_shell_command("git fetch origin --prune") is False
+    assert is_read_only_shell_command("git checkout main") is False

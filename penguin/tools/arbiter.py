@@ -121,11 +121,42 @@ _READ_ONLY_GIT_SUBCOMMANDS = frozenset(
         "diff",
         "show",
         "ls-files",
+        "ls-tree",
         "rev-parse",
+        "rev-list",
+        "merge-base",
+        "cat-file",
+        "name-rev",
+        "for-each-ref",
+        "count-objects",
         "grep",
         "blame",
         "shortlog",
         "describe",
+    }
+)
+_READ_ONLY_GIT_BRANCH_FLAGS = frozenset(
+    {
+        "-a",
+        "--all",
+        "-r",
+        "--remotes",
+        "-v",
+        "-vv",
+        "--verbose",
+        "-l",
+        "--list",
+        "--show-current",
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--sort",
+        "--format",
+        "--color",
+        "--no-color",
+        "--abbrev",
+        "--no-abbrev",
     }
 )
 _MUTATING_FIND_PREFIXES = (
@@ -371,6 +402,8 @@ def is_read_only_shell_command(command: str) -> bool:
                 for arg in args
             ):
                 return False
+            if args == ["--version"] or args == ["-v"]:
+                continue
             # Skip safe git global options like -C <dir>.
             g_idx = 0
             while g_idx < len(args) and args[g_idx].startswith("-"):
@@ -381,7 +414,22 @@ def is_read_only_shell_command(command: str) -> bool:
             if g_idx >= len(args):
                 return False
             sub = args[g_idx]
+            sub_args = args[g_idx + 1 :]
             if sub in _READ_ONLY_GIT_SUBCOMMANDS:
+                continue
+            if sub == "worktree" and sub_args and sub_args[0] == "list":
+                continue
+            if sub == "remote" and (
+                not sub_args
+                or all(a in {"-v", "--verbose"} for a in sub_args)
+                or (sub_args[0] == "show" and "-n" in sub_args)
+            ):
+                continue
+            if sub == "branch" and all(
+                a in _READ_ONLY_GIT_BRANCH_FLAGS
+                or a.startswith(("--sort=", "--format=", "--color=", "--contains=", "--merged=", "--no-merged="))
+                for a in sub_args
+            ):
                 continue
             return False
         if binary == "find":

@@ -222,3 +222,29 @@ async def test_openrouter_id_less_streamed_calls_are_each_kept_once(
         ("read_file", '{"path":"a"}'),
         ("read_file", '{"path":"a"}'),
     ]
+
+
+def test_openrouter_closes_completed_prior_tool_index_mid_stream() -> None:
+    ready: list[dict[str, Any]] = []
+    acc = ToolCallAccumulator(on_call_ready=lambda c: ready.append(c))
+
+    # Index 0 streams completely
+    acc.open_call(0, call_id="c0", name="read_file")
+    acc.append_arguments(0, '{"path":')
+    # If index 1 opened while index 0 JSON is incomplete, index 0 MUST NOT close early
+    assert acc.close_completed_open_before(1) == []
+    assert ready == []
+
+    acc.append_arguments(0, '"a.py"}')
+    # Now index 1 starts after index 0 has complete JSON -> index 0 promotes mid-stream!
+    closed = acc.close_completed_open_before(1)
+    assert len(closed) == 1
+    assert len(ready) == 1
+    assert ready[0]["call_id"] == "c0"
+    assert ready[0]["arguments"] == '{"path":"a.py"}'
+
+    acc.open_call(1, call_id="c1", name="read_file")
+    acc.append_arguments(1, '{"path":"b.py"}')
+    acc.close_all()
+    assert len(ready) == 2
+    assert [c["call_id"] for c in acc.drain()] == ["c0", "c1"]

@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import logging
+import sys
 import time
 from typing import Any, Optional
 import uuid
@@ -68,17 +69,51 @@ FANOUT_READ_ONLY_TOOLS = frozenset(
 
 _MAX_READS_PER_TARGET = 4
 _MAX_TARGETS_PER_WAVE = MAX_SURGE_CORES
+_MAX_EXCERPT_CHARS_PER_READ = 4000
+_MAX_SYNTHESIS_INPUT_CHARS = 16000
+_MAX_SUMMARY_CHARS = 1200
+_FANOUT_LLM_TIMEOUT_SECONDS = 25.0
 
 ReadToolExecutor = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
-_SYNTHESIS_PROMPT = """You are an ephemeral read-only L2 E-core in Penguin.
-Summarize the verified read results below for the given goal in <= 3 concise bullet lines.
-Cite exact file paths, symbols, or line facts present in the tool output. Do not invent facts.
+_SYNTHESIS_PROMPT = """You are an ephemeral read-only L2 E-core auditor in Penguin.
+Analyze the verified read outputs below for the given goal.
+Return concise, high-signal markdown bullets (<= 1100 chars total):
+- Answer the goal directly with concrete findings, responsibilities, or defects.
+- Cite exact `path:line` (from the numbered lines) and symbol names verified in the outputs.
+- Never invent facts or line numbers; mark anything not visible in the excerpt as UNVERIFIED.
 
 Goal: {goal}
 Read Outputs:
 {outputs}
 """
+
+
+def _format_read_for_synthesis(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    ref_id: str,
+    text: str,
+) -> str:
+    """Format one verified read output with path + 1-based line numbers for L2 synthesis."""
+    path_label = str(tool_args.get("path") or tool_args.get("file_path") or "").strip()
+    header = (
+        f"[{tool_name} path={path_label} ref={ref_id}]"
+        if path_label
+        else f"[{tool_name} ref={ref_id}]"
+    )
+    excerpt = text[:_MAX_EXCERPT_CHARS_PER_READ]
+    truncated_note = (
+        f"\n... [truncated at {_MAX_EXCERPT_CHARS_PER_READ}/{len(text)} chars; full text in ref={ref_id}]"
+        if len(text) > _MAX_EXCERPT_CHARS_PER_READ
+        else ""
+    )
+    if tool_name == "read_file" and excerpt:
+        numbered = "\n".join(
+            f"{lineno}: {line}" for lineno, line in enumerate(excerpt.splitlines(), 1)
+        )
+        return f"{header}\n{numbered}{truncated_note}"
+    return f"{header}\n{excerpt}{truncated_note}"
 
 
 @dataclass(frozen=True)
@@ -105,14 +140,18 @@ class FanoutTargetResult:
     tool_calls: int = 0
     elapsed_ms: float = 0.0
     cost_usd: float = 0.0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    synthesized: bool = False
     error: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "target_id": self.target_id,
             "core_id": self.core_id,
-            "goal": self.goal,
+            "goal": self.goal[:120],
             "status": self.status,
+            "synthesized": self.synthesized,
             "summary": self.summary,
             "handles": list(self.handles),
             "tool_calls": self.tool_calls,
@@ -120,6 +159,9 @@ class FanoutTargetResult:
         }
         if self.cost_usd > 0:
             out["cost_usd"] = round(self.cost_usd, 6)
+        if self.tokens_in or self.tokens_out:
+            out["tokens_in"] = self.tokens_in
+            out["tokens_out"] = self.tokens_out
         if self.error:
             out["error"] = self.error
         return out
@@ -139,6 +181,9 @@ class FanoutReport:
     wall_ms: float
     effective_aps: float
     e_core_cost_usd: float
+    total_tokens_in: int = 0
+    total_tokens_out: int = 0
+    synthesized_count: int = 0
     results: tuple[FanoutTargetResult, ...] = field(default_factory=tuple)
     warning: Optional[str] = None
 
@@ -149,12 +194,15 @@ class FanoutReport:
             "requested_targets": self.requested_targets,
             "completed": self.completed,
             "failed": self.failed,
+            "synthesized": self.synthesized_count,
             "permitted_concurrency": self.permitted_concurrency,
             "peak_cores": self.peak_cores,
             "total_tool_calls": self.total_tool_calls,
             "wall_ms": round(self.wall_ms, 2),
             "effective_aps": round(self.effective_aps, 3),
             "e_core_cost_usd": round(self.e_core_cost_usd, 6),
+            "total_tokens_in": self.total_tokens_in,
+            "total_tokens_out": self.total_tokens_out,
             "results": [r.to_dict() for r in self.results],
         }
         if self.warning:
@@ -203,6 +251,7 @@ class ElasticFanoutExecutor:
                     prompt,
                     primary_model_config=self.primary_model_config,
                     elastic_config=self.config,
+                    timeout_seconds=_FANOUT_LLM_TIMEOUT_SECONDS,
                 )
             except Exception as exc:
                 if attempt < max_retries and _is_rate_limit_error(exc):
@@ -335,7 +384,7 @@ class ElasticFanoutExecutor:
 
                     async def _do_read(
                         tool_name: str, tool_args: dict[str, Any]
-                    ) -> tuple[str, str, str]:
+                    ) -> tuple[str, dict[str, Any], str, str]:
                         async with self.arbiter.acquire(tool_name, tool_args):
                             out = await execute_read(tool_name, tool_args)
                         text = (
@@ -345,33 +394,51 @@ class ElasticFanoutExecutor:
                         )
                         ref_id = f"fanout-{target.id}-{uuid.uuid4().hex[:6]}"
                         handle = get_default_output_handle_store().register(ref_id, text)
-                        return tool_name, text, handle.ref_id
+                        return tool_name, tool_args, text, handle.ref_id
 
                     read_outputs = await asyncio.gather(
                         *(_do_read(tn, ta) for tn, ta in planned_reads)
                     )
-                    handles = tuple(h for _, _, h in read_outputs)
+                    handles = tuple(h for _, _, _, h in read_outputs)
                     tool_count = len(read_outputs)
                     combined_preview = "\n---\n".join(
-                        f"[{tn} ref={h}]\n{txt[:900]}"
-                        for tn, txt, h in read_outputs
+                        _format_read_for_synthesis(tn, ta, h, txt)
+                        for tn, ta, txt, h in read_outputs
                     )
 
                     summary = ""
                     cost_usd = 0.0
-                    if target.synthesize and (
-                        self._llm_fn is not None or self.primary_model_config is not None
-                    ):
+                    tokens_in = 0
+                    tokens_out = 0
+                    synthesized = False
+                    can_synthesize = bool(
+                        target.synthesize
+                        and (
+                            self._llm_fn is not None
+                            or self.primary_model_config is not None
+                            or bool(self.config.fast_model)
+                        )
+                    )
+                    if can_synthesize:
                         prompt = _SYNTHESIS_PROMPT.format(
                             goal=target.goal,
-                            outputs=combined_preview[:3000] or "(no direct files read)",
+                            outputs=combined_preview[:_MAX_SYNTHESIS_INPUT_CHARS]
+                            or "(no direct files read)",
                         )
-                        summary_raw, cost_usd, _, _ = await self._call_llm_with_backoff(
-                            prompt
-                        )
-                        summary = summary_raw.strip()[:500]
+                        (
+                            summary_raw,
+                            cost_usd,
+                            tokens_in,
+                            tokens_out,
+                        ) = await self._call_llm_with_backoff(prompt)
+                        cleaned = summary_raw.strip()
+                        if cleaned:
+                            summary = cleaned[:_MAX_SUMMARY_CHARS]
+                            synthesized = True
+                        else:
+                            summary = combined_preview[:400]
                     else:
-                        summary = combined_preview[:300]
+                        summary = combined_preview[:400]
 
                     # Publish verified handle fact + labeled E-core summary to SharedBlackboard
                     if handles:
@@ -391,13 +458,7 @@ class ElasticFanoutExecutor:
                             summary,
                             tier="L2",
                             confidence=0.85,
-                            verified=not (
-                                target.synthesize
-                                and (
-                                    self._llm_fn is not None
-                                    or self.primary_model_config is not None
-                                )
-                            ),
+                            verified=not synthesized,
                             handle_id=handles[0] if handles else None,
                         )
 
@@ -418,6 +479,9 @@ class ElasticFanoutExecutor:
                         tool_calls=tool_count,
                         elapsed_ms=dur_ms,
                         cost_usd=cost_usd,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        synthesized=synthesized,
                     )
                 except Exception as exc:
                     dur_ms = (time.perf_counter() - t_item) * 1000.0
@@ -452,6 +516,9 @@ class ElasticFanoutExecutor:
         failed = len(item_results) - completed
         total_tools = sum(r.tool_calls for r in item_results)
         total_cost = sum(r.cost_usd for r in item_results)
+        total_tokens_in = sum(r.tokens_in for r in item_results)
+        total_tokens_out = sum(r.tokens_out for r in item_results)
+        synthesized_count = sum(1 for r in item_results if r.synthesized)
         # Actions include both read tool calls and completed E-core syntheses
         total_actions = total_tools + completed
         effective_aps = total_actions / (wall_ms / 1000.0)
@@ -474,6 +541,9 @@ class ElasticFanoutExecutor:
             wall_saved_ms=wall_saved_ms,
             cost_usd=total_cost,
             total_tools=total_tools,
+            tokens_in=total_tokens_in,
+            tokens_out=total_tokens_out,
+            synthesized_count=synthesized_count,
         )
 
         status = (
@@ -492,6 +562,9 @@ class ElasticFanoutExecutor:
             wall_ms=wall_ms,
             effective_aps=effective_aps,
             e_core_cost_usd=total_cost,
+            total_tokens_in=total_tokens_in,
+            total_tokens_out=total_tokens_out,
+            synthesized_count=synthesized_count,
             results=tuple(item_results),
             warning=decision.warning_note,
         )
@@ -507,6 +580,9 @@ class ElasticFanoutExecutor:
         wall_saved_ms: float,
         cost_usd: float,
         total_tools: int,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        synthesized_count: int = 0,
     ) -> None:
         from penguin.telemetry.trace_v1 import (
             TraceV1Record,
@@ -523,6 +599,8 @@ class ElasticFanoutExecutor:
                 tier="L2",
                 tool_name="elastic_fanout",
                 exec_ms=round(wall_ms, 2),
+                input_tokens=tokens_in,
+                output_tokens=tokens_out,
                 status="completed" if failed == 0 else ("partial" if completed > 0 else "error"),
                 outcome=f"{completed}/{requested}",
                 metadata={
@@ -533,6 +611,7 @@ class ElasticFanoutExecutor:
                     "wall_saved_ms": round(wall_saved_ms, 2),
                     "surge_width": peak_cores,
                     "total_tool_calls": total_tools,
+                    "synthesized_count": synthesized_count,
                 },
             )
         )
@@ -601,6 +680,10 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
             )
 
         primary_mc = getattr(getattr(tool_manager, "config", None), "model_config", None)
+        if primary_mc is None:
+            cfg_mod = sys.modules.get("penguin.config")
+            global_cfg = getattr(cfg_mod, "config", None) if cfg_mod is not None else None
+            primary_mc = getattr(global_cfg, "model_config", None)
         bound = get_session_elastic_emitter(session_id)
         emit_bridge: Optional[Callable[[str, dict[str, Any]], Any]] = None
         if bound is not None:

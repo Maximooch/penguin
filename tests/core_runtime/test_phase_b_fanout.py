@@ -265,3 +265,66 @@ async def test_fanout_tool_spec_bridges_session_elastic_emitter(
     clear_session_elastic_emitter(sid)
     clear_session_blackboard(sid)
     clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_fanout_synthesizes_with_fast_model_when_primary_config_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repro for live bug: tool_manager.config is a dict so primary_model_config=None,
+    yet PENGUIN_ELASTIC_FAST_MODEL is configured -> L2 synthesis MUST still run."""
+    sid = "b3-fast-model-synth"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    captured_prompts: list[str] = []
+
+    async def _fake_default_ecore(prompt: str, **kwargs: Any) -> tuple[str, float, int, int]:
+        captured_prompts.append(prompt)
+        assert kwargs.get("timeout_seconds", 0) >= 20.0
+        return "- `src/app.py:2`: verified null-check missing", 0.00025, 420, 65
+
+    monkeypatch.setattr(
+        "penguin.core_runtime.elastic_fanout.default_ecore_llm_call",
+        _fake_default_ecore,
+    )
+
+    async def _fake_read(tool_name: str, args: dict[str, Any]) -> str:
+        return "line one\nline two\nline three"
+
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True,
+        fast_model="deepseek/deepseek-v4.1-flash-1214",
+        budget_mode="ev_max",
+        max_parallel_llm_cores=16,
+    )
+    executor = ElasticFanoutExecutor(
+        session_id=sid,
+        elastic_config=cfg,
+        primary_model_config=None,  # simulates dict tool_manager.config
+        llm_fn=None,  # exercises real default_ecore_llm_call gate!
+    )
+    long_goal = "Audit src/app.py thoroughly " + ("x" * 200)
+    report = await executor.run_wave(
+        [FanoutTarget(id="app", goal=long_goal, paths=("src/app.py",))],
+        _fake_read,
+    )
+
+    assert len(captured_prompts) == 1
+    assert "path=src/app.py" in captured_prompts[0]
+    assert "1: line one" in captured_prompts[0]
+    assert "2: line two" in captured_prompts[0]
+    assert report.status == "completed"
+    assert report.synthesized_count == 1
+    assert report.total_tokens_in == 420
+    assert report.total_tokens_out == 65
+    assert report.e_core_cost_usd == pytest.approx(0.00025)
+    assert report.results[0].synthesized is True
+    assert "src/app.py:2" in report.results[0].summary
+    d = report.to_dict()
+    assert d["synthesized"] == 1
+    assert d["total_tokens_in"] == 420
+    assert len(d["results"][0]["goal"]) <= 120
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
