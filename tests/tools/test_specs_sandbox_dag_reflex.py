@@ -396,3 +396,31 @@ def test_l1_selective_test_picker_maps_changed_module_to_impacted_tests() -> Non
     assert res.to_dict()["skipped_pct"] >= 90.0
 
 
+def test_model_visible_output_renders_read_ref_and_structured_tools() -> None:
+    from penguin.tools.runtime import tool_result_from_action_result
+
+    rr = tool_result_from_action_result(
+        {
+            "action": "read_ref",
+            "handle": "call-1",
+            "offset": 100,
+            "returned_chars": 12,
+            "total_chars": 500,
+            "has_more": True,
+            "content": "hello slice!",
+        }
+    )
+    assert "hello slice!" in rr.output
+    assert "handle=call-1" in rr.output
+
+    st = tool_result_from_action_result(
+        {
+            "action": "select_tests",
+            "selected_tests": ["tests/test_a.py"],
+            "recommended_command": "uv run pytest -q tests/test_a.py",
+        }
+    )
+    assert "tests/test_a.py" in st.output
+
+
+

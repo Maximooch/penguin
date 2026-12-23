@@ -278,11 +278,14 @@ class OpenCodeCoreFacade:
         self,
         session_id: str | None,
         usage: dict[str, Any],
+        *,
+        accumulate: bool = False,
     ) -> None:
         await core_opencode_bridge.apply_usage_to_core_latest_message(
             self,
             session_id,
             usage,
+            accumulate=accumulate,
             logger=logger,
         )
 

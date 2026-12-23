@@ -759,6 +759,7 @@ class PartEventAdapter:
         *,
         tokens: Optional[Dict[str, Any]] = None,
         cost: Optional[float] = None,
+        accumulate: bool = False,
     ) -> None:
         """Update assistant message usage/cost metadata and re-emit message.updated."""
         message = self._active_messages.get(message_id)
@@ -782,18 +783,21 @@ class PartEventAdapter:
         if isinstance(tokens, dict):
             raw_cache = tokens.get("cache")
             cache: Dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+            prev_tokens = message.tokens if (accumulate and isinstance(message.tokens, dict)) else {}
+            prev_cache = prev_tokens.get("cache") if isinstance(prev_tokens.get("cache"), dict) else {}
             message.tokens = {
-                "input": max(int(tokens.get("input", 0) or 0), 0),
-                "output": max(int(tokens.get("output", 0) or 0), 0),
-                "reasoning": max(int(tokens.get("reasoning", 0) or 0), 0),
+                "input": max(int(prev_tokens.get("input", 0) or 0), 0) + max(int(tokens.get("input", 0) or 0), 0),
+                "output": max(int(prev_tokens.get("output", 0) or 0), 0) + max(int(tokens.get("output", 0) or 0), 0),
+                "reasoning": max(int(prev_tokens.get("reasoning", 0) or 0), 0) + max(int(tokens.get("reasoning", 0) or 0), 0),
                 "cache": {
-                    "read": max(int(cache.get("read", 0) or 0), 0),
-                    "write": max(int(cache.get("write", 0) or 0), 0),
+                    "read": max(int(prev_cache.get("read", 0) or 0), 0) + max(int(cache.get("read", 0) or 0), 0),
+                    "write": max(int(prev_cache.get("write", 0) or 0), 0) + max(int(cache.get("write", 0) or 0), 0),
                 },
             }
 
         if isinstance(cost, (int, float)):
-            message.cost = max(float(cost), 0.0)
+            prev_cost = max(float(message.cost or 0.0), 0.0) if accumulate else 0.0
+            message.cost = prev_cost + max(float(cost), 0.0)
 
         await self._emit("message.updated", self._message_to_dict(message))
 

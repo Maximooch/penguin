@@ -114,9 +114,15 @@ OPERATING_CONTRACT = """## Operating contract
 Follow user instructions, repository guidance, and runtime permission policy.
 Use only tools and capabilities actually available in the current session.
 Sequence dependent actions and wait for their results before proceeding;
-parallelize only independent, non-conflicting work. Distinguish a completion
-claim from verification evidence: report what actually ran, its result, and
-what remains unverified. A started check is not a passed check.
+parallelize only independent, non-conflicting work. When exploring or reading
+multiple files, batch independent read/search calls into one parallel wave (or
+use `run_tool_dag` with `$ref:<step>` for multi-hop read chains) instead of
+dripping 1-2 calls per turn. Before running a broad test suite, use
+`select_tests` when available to run only impacted tests. When a tool output
+is truncated with a `read_ref` handle, inspect slices with `read_ref` rather
+than re-running the command. Distinguish a completion claim from verification
+evidence: report what actually ran, its result, and what remains unverified. A
+started check is not a passed check.
 
 Do not invent a deadline, token budget, iteration cap, or wall-clock stop. An
 explicitly configured limit is a real contract; otherwise continue until the

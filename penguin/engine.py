@@ -2999,6 +2999,11 @@ class Engine:
 
         raw_value = os.environ.get("PENGUIN_TOOL_OUTPUT_MAX_CHARS")
         if raw_value is None:
+            from penguin.core_runtime.elastic_cores import elastic_cores_enabled
+            from penguin.tools.tool_profile import active_tool_profile
+
+            if elastic_cores_enabled() or active_tool_profile() == "core":
+                return min(DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS, 8_000)
             return DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS
         try:
             value = int(raw_value)
@@ -3908,13 +3913,15 @@ class Engine:
                 trace_v1_enabled,
             )
 
+            usage_getter = getattr(handler, "get_last_usage", None)
+            step_usage_dict = usage_getter() if callable(usage_getter) else {}
+            step_usage_dict = (
+                step_usage_dict if isinstance(step_usage_dict, dict) else {}
+            )
             if trace_v1_enabled():
-                usage_getter = getattr(handler, "get_last_usage", None)
-                usage_dict = usage_getter() if callable(usage_getter) else {}
-                usage_dict = usage_dict if isinstance(usage_dict, dict) else {}
-                in_tok = int(usage_dict.get("input_tokens") or 0)
-                out_tok = int(usage_dict.get("output_tokens") or 0)
-                cache_read = int(usage_dict.get("cache_read_tokens") or 0)
+                in_tok = int(step_usage_dict.get("input_tokens") or 0)
+                out_tok = int(step_usage_dict.get("output_tokens") or 0)
+                cache_read = int(step_usage_dict.get("cache_read_tokens") or 0)
                 emit_trace_v1(
                     TraceV1Record(
                         kind="llm_turn",
@@ -3967,6 +3974,23 @@ class Engine:
             agent_id=agent_id or self.current_agent_id,
             api_client=api_client,
         )
+        # Stream live per-step usage/cost to the TUI header on every turn so
+        # multi-turn runs don't stay stuck at $0.00 until the final message.
+        if step_usage_dict and (
+            step_usage_dict.get("total_tokens")
+            or step_usage_dict.get("input_tokens")
+            or step_usage_dict.get("cost")
+        ):
+            core_ref = getattr(cm, "core", None)
+            apply_usage = getattr(
+                core_ref, "_apply_opencode_usage_to_latest_message", None
+            )
+            if callable(apply_usage):
+                try:
+                    await apply_usage(session_id, step_usage_dict, accumulate=True)
+                    setattr(cm, "_live_step_usage_applied", True)
+                except Exception:
+                    logger.debug("Live step usage update skipped", exc_info=True)
         _trace_log_info(
             "engine.llm_step.finalize_timing request=%s session=%s agent=%s "
             "duration_ms=%.2f response_len=%s",

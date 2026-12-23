@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 MIN_PROCESS_WAIT_MS = 5000
+DEFAULT_EXECUTE_YIELD_MS = 3000
 PROCESS_TOOL_NAMES = frozenset(
     {
         "execute_command",
@@ -247,7 +248,16 @@ class ProcessTools:
             return self.runtime._error(
                 "", "timeout_seconds must be finite and nonnegative"
             )
-        yield_ms = arguments.get("yield_time_ms", 1000)
+        default_yield_ms = DEFAULT_EXECUTE_YIELD_MS
+        env_yield = os.environ.get("PENGUIN_EXEC_DEFAULT_YIELD_MS")
+        if env_yield is not None:
+            try:
+                parsed_yield = int(env_yield.strip())
+                if 0 <= parsed_yield <= 60000:
+                    default_yield_ms = parsed_yield
+            except ValueError:
+                pass
+        yield_ms = arguments.get("yield_time_ms", default_yield_ms)
         if not math.isfinite(yield_ms) or not 0 <= yield_ms <= 60000:
             return self.runtime._error("", "yield_time_ms must be between 0 and 60000")
         if arguments.get("max_chars", 12000) < 0:

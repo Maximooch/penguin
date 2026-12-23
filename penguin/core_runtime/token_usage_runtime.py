@@ -308,7 +308,12 @@ async def collect_process_token_usage(
         token_data = merge_latest_usage_into_token_data(token_data, latest_usage)
         _persist_usage_snapshot(conversation_manager, token_data, log=active_logger)
 
-        if latest_usage:
+        already_applied_live = bool(
+            getattr(conversation_manager, "_live_step_usage_applied", False)
+        )
+        if already_applied_live:
+            setattr(conversation_manager, "_live_step_usage_applied", False)
+        elif latest_usage:
             await core._apply_opencode_usage_to_latest_message(
                 request_session_id,
                 latest_usage,

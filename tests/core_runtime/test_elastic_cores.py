@@ -232,3 +232,36 @@ async def test_execute_pending_tool_calls_emits_live_elastic_wave_events(
     snap = await board.snapshot()
     assert len(snap) >= 2
     clear_session_blackboard("sess_live_wave")
+
+
+@pytest.mark.asyncio
+async def test_live_per_step_usage_accumulates_without_double_counting() -> None:
+    from penguin.tui_adapter.part_events import PartEventAdapter
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _Bus:
+        async def emit(self, event_type: str, payload: dict[str, Any]) -> None:
+            emitted.append((event_type, payload))
+
+    adapter = PartEventAdapter(event_bus=_Bus())
+    adapter._session_id = "s_cost"
+    await adapter.update_assistant_usage(
+        "msg_1",
+        tokens={"input": 1000, "output": 100, "reasoning": 0, "cache": {"read": 800, "write": 0}},
+        cost=0.004,
+        accumulate=True,
+    )
+    await adapter.update_assistant_usage(
+        "msg_1",
+        tokens={"input": 2000, "output": 150, "reasoning": 50, "cache": {"read": 1800, "write": 0}},
+        cost=0.006,
+        accumulate=True,
+    )
+    msg = adapter._active_messages["msg_1"]
+    assert msg.tokens["input"] == 3000
+    assert msg.tokens["output"] == 250
+    assert msg.tokens["cache"]["read"] == 2600
+    assert pytest.approx(msg.cost, rel=1e-6) == 0.010
+    assert len(emitted) == 2
+

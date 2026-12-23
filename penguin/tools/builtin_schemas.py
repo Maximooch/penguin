@@ -510,7 +510,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "yield_time_ms": {
                         "type": "integer",
-                        "default": 1000,
+                        "default": 3000,
                         "minimum": 0,
                         "maximum": 60000,
                     },

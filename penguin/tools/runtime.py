@@ -1841,12 +1841,28 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
     if action.startswith("browser_") or action == "read_image":
         return _format_browser_tool_output(action_result)
     if (
-        action in {"conversation_search", "conversation_open"}
+        action
+        in {
+            "conversation_search",
+            "conversation_open",
+            "read_ref",
+            "tool_search",
+            "select_tests",
+            "run_tool_dag",
+        }
         and "result" not in action_result
         and "output" not in action_result
     ):
-        # Archive tools return structured data, not a legacy result field.
-        # Keep this scoped so other tools' internal metadata isn't exposed.
+        # Structured tools return typed dicts, not a legacy result/output string.
+        if action == "read_ref" and "content" in action_result:
+            header = (
+                f"handle={action_result.get('handle', '')} "
+                f"offset={action_result.get('offset', 0)} "
+                f"returned={action_result.get('returned_chars', 0)} "
+                f"total_chars={action_result.get('total_chars', 0)} "
+                f"has_more={action_result.get('has_more', False)}"
+            )
+            return f"{header}\n{action_result.get('content', '')}"
         return json.dumps(
             {key: value for key, value in action_result.items() if key != "action"},
             ensure_ascii=False,

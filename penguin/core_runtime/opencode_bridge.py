@@ -375,6 +375,7 @@ async def apply_usage_to_latest_message(
     stream_states: Any = None,
     message_adapters: Any = None,
     get_adapter: Callable[[str], Any],
+    accumulate: bool = False,
     logger: Any = None,
     extra_loggers: tuple[Any, ...] = (),
 ) -> bool:
@@ -395,7 +396,15 @@ async def apply_usage_to_latest_message(
         return False
 
     try:
-        await updater(target.message_id, tokens=target.tokens, cost=target.cost)
+        try:
+            await updater(
+                target.message_id,
+                tokens=target.tokens,
+                cost=target.cost,
+                accumulate=accumulate,
+            )
+        except TypeError:
+            await updater(target.message_id, tokens=target.tokens, cost=target.cost)
     except Exception:
         debug = getattr(logger, "debug", None)
         if callable(debug):
@@ -450,6 +459,7 @@ async def apply_usage_to_core_latest_message(
     session_id: Any,
     usage: Any,
     *,
+    accumulate: bool = False,
     logger: Any,
     logger_getter: Callable[[str], Any] = logging.getLogger,
 ) -> bool:
@@ -461,6 +471,7 @@ async def apply_usage_to_core_latest_message(
         stream_states=getattr(owner, "_opencode_stream_states", None),
         message_adapters=getattr(owner, "_opencode_message_adapters", None),
         get_adapter=owner._get_tui_adapter,
+        accumulate=accumulate,
         logger=logger,
         extra_loggers=resolve_usage_loggers(logger, logger_getter=logger_getter),
     )
