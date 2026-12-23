@@ -22,6 +22,8 @@ _AMBIENT_PROVIDER_ENV_VARS = (
     "PENGUIN_EAGER_TOOLS",
     "PENGUIN_TRACE_V1_ENABLED",
     "PENGUIN_TRACE_V1_PATH",
+    "PENGUIN_KERNEL_SANDBOX",
+    "PENGUIN_IN_KERNEL_SANDBOX",
 )
 
 # Ensure a writable workspace early to avoid import-time logging failures

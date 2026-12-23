@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import json
 from pathlib import Path
@@ -472,8 +472,15 @@ async def execute_tool_calls_concurrent(
     arbiter: Optional[ResourceArbiter] = None,
     policy: Optional[ToolExecutionPolicy] = None,
     max_concurrency: int = 8,
+    stop_on_approval: bool = True,
 ) -> list[ToolResult]:
-    """Execute a tool batch concurrently via ``ResourceArbiter``, preserving order."""
+    """Execute a tool batch concurrently via ``ResourceArbiter``, preserving order.
+
+    When ``stop_on_approval`` is True, if any call returns
+    ``status == "requires_approval"``, subsequent unstarted calls that have not
+    yet acquired their arbiter lock are deferred rather than firing overlapping
+    approval prompts in the UI.
+    """
     if not tool_calls:
         return []
     active_arbiter = arbiter or ResourceArbiter()
@@ -483,14 +490,42 @@ async def execute_tool_calls_concurrent(
         return []
     sem = asyncio.Semaphore(max(1, max_concurrency))
     ordered_results: list[Optional[ToolResult]] = [None] * len(selected_calls)
+    approval_triggered = asyncio.Event()
+    deferred_call_names: list[str] = []
 
     async def _run_one(index: int, call: ToolCall) -> None:
+        if stop_on_approval and approval_triggered.is_set():
+            tier, _ = classify_tool_concurrency(call.name, call.arguments)
+            if tier != ToolConcurrencyClass.READ_ONLY:
+                deferred_call_names.append(call.name)
+                return
         async with sem:
+            if stop_on_approval and approval_triggered.is_set():
+                tier, _ = classify_tool_concurrency(call.name, call.arguments)
+                if tier != ToolConcurrencyClass.READ_ONLY:
+                    deferred_call_names.append(call.name)
+                    return
             async with active_arbiter.acquire(call.name, call.arguments):
+                if stop_on_approval and approval_triggered.is_set():
+                    tier, _ = classify_tool_concurrency(call.name, call.arguments)
+                    if tier != ToolConcurrencyClass.READ_ONLY:
+                        deferred_call_names.append(call.name)
+                        return
                 single = await execute_tool_calls_serially(
                     [call], execute_call, policy=active_policy
                 )
-                ordered_results[index] = single[0]
+                res = single[0]
+                if stop_on_approval and res.status == "requires_approval":
+                    approval_triggered.set()
+                ordered_results[index] = res
 
     await asyncio.gather(*(_run_one(i, call) for i, call in enumerate(selected_calls)))
-    return [result for result in ordered_results if result is not None]
+    results = [result for result in ordered_results if result is not None]
+    if deferred_call_names:
+        for i, res in enumerate(results):
+            if res.status == "requires_approval":
+                updated_structured = dict(res.structured_output or {})
+                updated_structured["wave_deferred_calls"] = list(deferred_call_names)
+                results[i] = replace(res, structured_output=updated_structured)
+                break
+    return results

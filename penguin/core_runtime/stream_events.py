@@ -664,7 +664,8 @@ def finalize_streaming_message(
         ) and not (
             isinstance(resolved_conversation_id, str) and resolved_conversation_id
         )
-        logger.warning(
+        log_fn = logger.warning if active_scopes else logger.debug
+        log_fn(
             "stream.finalize.scope_miss request=%s session=%s conversation=%s "
             "agent=%s scope=%s active_scopes=%s allow_unscoped_fallback=%s",
             execution_context.request_id if execution_context else "unknown",

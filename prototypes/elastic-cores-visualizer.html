@@ -1,0 +1,963 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Penguin — Elastic Cores (1 → N → 1) Interactive Prototype</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #182030;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #5ccfe6;
+      --green: #7fd962;
+      --amber: #ffb454;
+      --red: #f07178;
+      --purple: #d2a6ff;
+      --blue: #73b8ff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+    }
+    header {
+      padding: 18px 24px;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, #121826 0%, #0b0e14 100%);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(92, 207, 230, 0.12);
+      color: var(--accent);
+      border: 1px solid rgba(92, 207, 230, 0.35);
+    }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    select, button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-family: var(--sans);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.08s;
+    }
+    button:hover, select:hover { border-color: var(--accent); }
+    button:active { transform: translateY(1px); }
+    button.primary {
+      background: rgba(92, 207, 230, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .speed-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 0 6px;
+    }
+    main {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 24px 36px;
+      display: grid;
+      gap: 16px;
+    }
+
+    /* KPI Scoreboard */
+    .scoreboard {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi .label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .kpi .value {
+      font-family: var(--mono);
+      font-size: 22px;
+      font-weight: 700;
+      margin-top: 4px;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .kpi .sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-top: 2px;
+    }
+    .kpi .delta {
+      font-size: 12px;
+      color: var(--green);
+      font-weight: 600;
+    }
+
+    /* Main Grid */
+    .race-grid {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 1060px) {
+      .race-grid { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-head {
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: rgba(255, 255, 255, 0.015);
+    }
+    .panel-head h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text);
+    }
+    .panel-body {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Phase indicator */
+    .phase-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .phase-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+
+    /* Elastic Core Lanes */
+    .cores-container {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .core-lane {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--surface-2);
+      padding: 9px 12px;
+      transition: opacity 0.25s, transform 0.25s, border-color 0.2s;
+    }
+    .core-lane.dormant {
+      opacity: 0.28;
+      border-style: dashed;
+    }
+    .core-lane.active {
+      opacity: 1;
+      border-color: rgba(92, 207, 230, 0.55);
+    }
+    .core-lane.aborted {
+      border-color: var(--red);
+      background: rgba(240, 113, 120, 0.08);
+    }
+    .core-lane.waiting {
+      border-color: var(--amber);
+    }
+    .core-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .core-name {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .tier-pill {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+    .tier-L0 { background: rgba(127, 217, 98, 0.18); color: var(--green); }
+    .tier-L1 { background: rgba(92, 207, 230, 0.18); color: var(--accent); }
+    .tier-L2 { background: rgba(115, 184, 255, 0.18); color: var(--blue); }
+    .tier-L3 { background: rgba(210, 166, 255, 0.18); color: var(--purple); }
+    .lock-pill {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+    }
+    .lock-READ_ONLY { background: rgba(127, 217, 98, 0.12); color: var(--green); border-color: rgba(127, 217, 98, 0.35); }
+    .lock-SCOPED_WRITE { background: rgba(255, 180, 84, 0.14); color: var(--amber); border-color: rgba(255, 180, 84, 0.4); }
+    .lock-EXCLUSIVE_BODY { background: rgba(240, 113, 120, 0.14); color: var(--red); border-color: rgba(240, 113, 120, 0.4); }
+    .core-bar-bg {
+      margin-top: 7px;
+      height: 7px;
+      background: #0d111a;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .core-bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--blue));
+      transition: width 0.08s linear;
+    }
+    .core-lane.aborted .core-bar-fill { background: var(--red); }
+    .core-lane.waiting .core-bar-fill { background: var(--amber); }
+    .core-task {
+      margin-top: 5px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Serial Comparison Bar */
+    .serial-box {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      background: rgba(240, 113, 120, 0.04);
+    }
+    .serial-head {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    .serial-segments {
+      display: flex;
+      gap: 2px;
+      height: 14px;
+      background: #0d111a;
+      border-radius: 6px;
+      overflow: hidden;
+      padding: 2px;
+    }
+    .seg {
+      height: 100%;
+      border-radius: 3px;
+      opacity: 0.2;
+      transition: opacity 0.2s;
+    }
+    .seg.done { opacity: 1; }
+    .seg.running { opacity: 0.9; animation: pulse 0.8s infinite alternate; }
+    .seg.llm { background: var(--purple); }
+    .seg.tool { background: var(--amber); }
+    @keyframes pulse { from { filter: brightness(0.8); } to { filter: brightness(1.3); } }
+
+    /* Subsystems right column */
+    .sub-grid {
+      display: grid;
+      gap: 14px;
+    }
+    .arbiter-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .arb-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .arb-card .num {
+      font-size: 18px;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+
+    .list-box {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 185px;
+      overflow-y: auto;
+    }
+    .bb-item, .patch-item {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .bb-top {
+      display: flex;
+      justify-content: space-between;
+      color: var(--accent);
+      font-size: 11px;
+    }
+    .ttl-bar {
+      margin-top: 5px;
+      height: 3px;
+      background: #0d111a;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .ttl-fill {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.1s linear;
+    }
+    .patch-item.committed { border-color: rgba(127, 217, 98, 0.5); }
+    .patch-item.conflict { border-color: rgba(240, 113, 120, 0.6); background: rgba(240, 113, 120, 0.08); }
+
+    /* Unified Stream Mux */
+    .mux-log {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: #0a0d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      height: 175px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .mux-line {
+      display: flex;
+      gap: 8px;
+    }
+    .mux-ts { color: var(--muted); flex-shrink: 0; }
+    .mux-src { font-weight: 600; flex-shrink: 0; }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>
+        🐧 Penguin Elastic Cores
+        <span class="badge">1 → N → 1 Single-Agent Runtime</span>
+      </h1>
+      <p>Interactive prototype: one agent identity dynamically scaling compute cores across L0–L3 tiers over a single body.</p>
+    </div>
+    <div class="controls">
+      <select id="scenarioSelect" aria-label="Scenario">
+        <option value="refactor">Scenario 1: Codebase Audit &amp; Multi-File Refactor (1 → 4 → 1)</option>
+        <option value="reflex">Scenario 2: Doomed Test Run + L0 Watchdog Reflex Abort</option>
+        <option value="conflict">Scenario 3: Same-File Write Conflict + Arbiter &amp; Rollback</option>
+      </select>
+      <button id="playBtn" class="primary">▶ Play Race</button>
+      <button id="stepBtn">Step +0.5s</button>
+      <button id="resetBtn">↺ Reset</button>
+      <label class="speed-wrap">
+        Speed
+        <input id="speedSlider" type="range" min="0.5" max="3" step="0.5" value="1.5" style="width:74px" />
+        <span id="speedLabel">1.5×</span>
+      </label>
+    </div>
+  </header>
+
+  <main>
+    <!-- Live KPI Scoreboard -->
+    <section class="scoreboard">
+      <div class="kpi">
+        <div class="label">Wall Clock</div>
+        <div class="value"><span id="kpiClock">0.0s</span></div>
+        <div class="sub" id="kpiPhaseShort">Idle — press Play</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Active Cores (1 → N → 1)</div>
+        <div class="value"><span id="kpiCores">1</span><span class="delta" id="kpiPeak">peak 1</span></div>
+        <div class="sub" id="kpiCoreState">Single thread</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Actions / Sec (Elastic vs Serial)</div>
+        <div class="value"><span id="kpiAps">0.00</span><span class="delta" id="kpiSpeedup">—</span></div>
+        <div class="sub" id="kpiSerialAps">Serial: 0.00 act/s</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Completed Actions</div>
+        <div class="value"><span id="kpiDone">0 / 0</span></div>
+        <div class="sub" id="kpiSerialDone">Serial: 0 / 0</div>
+      </div>
+      <div class="kpi">
+        <div class="label">L3 Frontier Calls Saved</div>
+        <div class="value"><span id="kpiSaved">0</span><span class="delta" id="kpiCost">~$0.00</span></div>
+        <div class="sub">Offloaded to L0/L1/L2 + DAG</div>
+      </div>
+    </section>
+
+    <section class="race-grid">
+      <!-- Left: Elastic Cores vs Serial Baseline -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Elastic Core Scheduler — Live Execution Lanes</h2>
+          <div class="legend">
+            <span><i class="dot" style="background:var(--purple)"></i>L3 Prefrontal</span>
+            <span><i class="dot" style="background:var(--blue)"></i>L2 Motor</span>
+            <span><i class="dot" style="background:var(--accent)"></i>L1 Brainstem</span>
+            <span><i class="dot" style="background:var(--green)"></i>L0 Reflex</span>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="phase-strip">
+            <span class="phase-dot" id="phaseDot"></span>
+            <span id="phaseBanner">Ready — choose a scenario and click Play Race to watch 1 → N → 1 scaling.</span>
+          </div>
+
+          <div class="cores-container" id="coresContainer"></div>
+
+          <div class="serial-box">
+            <div class="serial-head">
+              <span>Baseline: Traditional Serial Single-Agent Loop (1 call / turn)</span>
+              <span id="serialStatus" style="color:var(--muted)">0.0s / 0.0s</span>
+            </div>
+            <div class="serial-segments" id="serialSegments"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: ResourceArbiter, SharedBlackboard, SpeculativePatchBuffer -->
+      <div class="sub-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>ResourceArbiter (Body Safety Locks)</h2>
+            <span class="badge" id="arbiterBadge">0 active</span>
+          </div>
+          <div class="panel-body">
+            <div class="arbiter-grid">
+              <div class="arb-card">
+                <div style="color:var(--green)">READ_ONLY</div>
+                <div class="num" id="arbRead">0</div>
+                <div style="color:var(--muted)">unlimited</div>
+              </div>
+              <div class="arb-card">
+                <div style="color:var(--amber)">SCOPED_WRITE</div>
+                <div class="num" id="arbWrite">0</div>
+                <div style="color:var(--muted)" id="arbPaths">per-file lock</div>
+              </div>
+              <div class="arb-card">
+                <div style="color:var(--red)">EXCLUSIVE</div>
+                <div class="num" id="arbExcl">0</div>
+                <div style="color:var(--muted)" id="arbContention">0 waits</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>SharedBlackboard (Stigmergy + TTL)</h2>
+            <span class="badge" id="bbCount">0 entries</span>
+          </div>
+          <div class="panel-body">
+            <div class="list-box" id="bbList">
+              <div style="color:var(--muted);font-size:12px;font-family:var(--mono)">No blackboard signals yet.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>SpeculativePatchBuffer (Transactional Writes)</h2>
+            <span class="badge" id="patchStatus">idle</span>
+          </div>
+          <div class="panel-body">
+            <div class="list-box" id="patchList">
+              <div style="color:var(--muted);font-size:12px;font-family:var(--mono)">No staged file patches yet.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom: MultiStreamMux Unified Single-Agent Output -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>MultiStreamMux — Unified Single-Agent Output (Chimera over 1 Body)</h2>
+        <span class="badge">Single Coherent Identity</span>
+      </div>
+      <div class="panel-body">
+        <div class="mux-log" id="muxLog"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const SCENARIOS = {
+      refactor: {
+        name: "Codebase Audit & Multi-File Refactor",
+        totalActions: 9,
+        serialTotalSec: 26.0,
+        l3Saved: 6,
+        costSaved: "$0.42",
+        cores: [
+          { id: "core-0", label: "Core 0 · Coordinator", tier: "L3" },
+          { id: "core-1", label: "Core 1 · Reader / Patch A", tier: "L2" },
+          { id: "core-2", label: "Core 2 · Reader / Patch B", tier: "L2" },
+          { id: "core-3", label: "Core 3 · Grep / Test Runner", tier: "L1" },
+          { id: "core-4", label: "Core 4 · DAG Explorer", tier: "L2" },
+        ],
+        tasks: [
+          // Phase 1: 1 thread (L3 emits plan + DAG)
+          { core: "core-0", start: 0.0, end: 1.8, lock: "READ_ONLY", tier: "L3", title: "Plan refactor & emit 4-way fan-out DAG", phase: "1 Thread: L3 Prefrontal planning", mux: "L3 planned refactor of auth + cache modules; spawning 4 elastic cores." },
+          // Phase 2: Fan-out to 4 concurrent READ_ONLY cores
+          { core: "core-1", start: 1.8, end: 3.1, lock: "READ_ONLY", tier: "L2", title: "read_file(penguin/llm/runtime.py)", phase: "Fan-Out (4 Cores): Parallel READ_ONLY wave", bb: { key: "runtime.py:symbols", val: "EagerReadDispatcher @ L1073", ttl: 6 }, mux: "Core-1 read runtime.py (eager mid-stream hit)." },
+          { core: "core-2", start: 1.8, end: 3.3, lock: "READ_ONLY", tier: "L2", title: "read_file(penguin/tools/arbiter.py)", phase: "Fan-Out (4 Cores): Parallel READ_ONLY wave", bb: { key: "arbiter.py:locks", val: "SCOPED_WRITE per normalized path", ttl: 6 }, mux: "Core-2 read arbiter.py in parallel." },
+          { core: "core-3", start: 1.8, end: 2.7, lock: "READ_ONLY", tier: "L1", title: "L1 Clef-Flash: select affected tests (conf=0.94)", phase: "Fan-Out (4 Cores): L1 selective test picking", bb: { key: "tests:selected", val: "test_eager_watchdog.py + test_arbiter.py (2/488)", ttl: 8 }, mux: "L1 selected 2 affected test files (conf 0.94) — skipping 486 unrelated files." },
+          { core: "core-4", start: 1.8, end: 3.0, lock: "READ_ONLY", tier: "L2", title: "run_tool_dag: find_file -> $ref:f.matches[0]", phase: "Fan-Out (4 Cores): Promise-pipelined DAG", bb: { key: "dag:refs", val: "Resolved 2 hops in 1 turn", ttl: 6 }, mux: "Core-4 resolved 2-hop DAG via $ref without LLM round-trip." },
+          // Phase 3: Disjoint SCOPED_WRITE edits in parallel
+          { core: "core-1", start: 3.4, end: 5.0, lock: "SCOPED_WRITE", path: "runtime.py", tier: "L2", title: "edit_file(penguin/llm/runtime.py) [staged]", phase: "Disjoint SCOPED_WRITE (2 Cores): SpeculativePatchBuffer", patch: { file: "penguin/llm/runtime.py", core: "core-1", status: "staged" }, mux: "Core-1 staged patch for runtime.py (lock: runtime.py)." },
+          { core: "core-2", start: 3.4, end: 5.2, lock: "SCOPED_WRITE", path: "arbiter.py", tier: "L2", title: "edit_file(penguin/tools/arbiter.py) [staged]", phase: "Disjoint SCOPED_WRITE (2 Cores): SpeculativePatchBuffer", patch: { file: "penguin/tools/arbiter.py", core: "core-2", status: "staged" }, mux: "Core-2 staged patch for arbiter.py in parallel (disjoint lock)." },
+          // Phase 4: Atomic commit + targeted test run
+          { core: "core-3", start: 5.3, end: 7.4, lock: "EXCLUSIVE_BODY", tier: "L0", title: "pytest test_eager_watchdog.py test_arbiter.py (sandbox-exec)", phase: "Atomic Commit + Targeted Verification", commitPatches: true, mux: "SpeculativePatchBuffer committed 2 patches atomically; targeted pytest passed in 2.1s." },
+          // Phase 5: Collapse back to 1 thread
+          { core: "core-0", start: 7.5, end: 8.8, lock: "READ_ONLY", tier: "L3", title: "Synthesize final answer (cores dissolved → 1 thread)", phase: "Collapse → 1 Thread: Coherent Single-Agent Reply", mux: "All worker cores dissolved. Single coherent response delivered in 8.8s (vs 26.0s serial)." },
+        ],
+        serialSteps: [
+          { type: "llm", dur: 2.0 }, { type: "tool", dur: 1.3 },
+          { type: "llm", dur: 1.8 }, { type: "tool", dur: 1.5 },
+          { type: "llm", dur: 1.8 }, { type: "tool", dur: 1.4 },
+          { type: "llm", dur: 1.8 }, { type: "tool", dur: 1.6 },
+          { type: "llm", dur: 1.8 }, { type: "tool", dur: 1.8 },
+          { type: "llm", dur: 1.8 }, { type: "tool", dur: 5.6 },
+          { type: "llm", dur: 1.8 },
+        ],
+      },
+
+      reflex: {
+        name: "Doomed Test Run + L0 Watchdog Reflex Abort",
+        totalActions: 6,
+        serialTotalSec: 34.0,
+        l3Saved: 4,
+        costSaved: "$0.31",
+        cores: [
+          { id: "core-0", label: "Core 0 · Coordinator", tier: "L3" },
+          { id: "core-1", label: "Core 1 · Test Runner + L0 Watchdog", tier: "L0" },
+          { id: "core-2", label: "Core 2 · Dependency Inspector", tier: "L2" },
+          { id: "core-3", label: "Core 3 · Fix & Re-Verify", tier: "L2" },
+        ],
+        tasks: [
+          { core: "core-0", start: 0.0, end: 1.4, lock: "READ_ONLY", tier: "L3", title: "Launch test suite & inspect imports in parallel", phase: "1 → 2 Fan-Out: Test + Inspect", mux: "Spawning Core-1 (pytest + L0 Watchdog) and Core-2 (pyproject.toml check)." },
+          { core: "core-1", start: 1.4, end: 2.1, lock: "EXCLUSIVE_BODY", tier: "L0", aborted: true, title: "L0FatalReflex ABORT: ModuleNotFoundError (saved 28s!)", phase: "L0 Spinal Reflex: Instant Abort in 0.7s", bb: { key: "watchdog:abort", val: "ModuleNotFoundError: networkx (conf=0.99)", ttl: 8 }, mux: "⚡ L0FatalReflex killed doomed pytest in 700ms (0 LLM cost, avoided 28s stall)." },
+          { core: "core-2", start: 1.4, end: 2.6, lock: "READ_ONLY", tier: "L2", title: "read_file(pyproject.toml) -> found optional extra", phase: "Sibling Core Continues Unblocked", bb: { key: "dep:fix", val: "Add fallback guard when networkx absent", ttl: 8 }, mux: "Core-2 located missing optional extra guard in pyproject.toml." },
+          { core: "core-3", start: 2.7, end: 4.1, lock: "SCOPED_WRITE", path: "dag.py", tier: "L2", title: "edit_file(penguin/project/dag.py) [staged + commit]", phase: "Fast L2 Patch", patch: { file: "penguin/project/dag.py", core: "core-3", status: "staged" }, commitPatches: true, mux: "Core-3 patched optional networkx guard." },
+          { core: "core-1", start: 4.2, end: 6.2, lock: "EXCLUSIVE_BODY", tier: "L0", title: "Re-run targeted pytest -> 44 passed!", phase: "Clean Verification", mux: "Re-run passed (44/44) inside macOS sandbox-exec." },
+          { core: "core-0", start: 6.3, end: 7.4, lock: "READ_ONLY", tier: "L3", title: "Collapse → 1 Thread & summarize fix", phase: "Collapse → 1 Thread", mux: "Done in 7.4s (serial loop burned 34.0s waiting on doomed suite)." },
+        ],
+        serialSteps: [
+          { type: "llm", dur: 2.0 }, { type: "tool", dur: 18.0 },
+          { type: "llm", dur: 2.2 }, { type: "tool", dur: 2.0 },
+          { type: "llm", dur: 2.0 }, { type: "tool", dur: 5.8 },
+          { type: "llm", dur: 2.0 },
+        ],
+      },
+
+      conflict: {
+        name: "Same-File Write Conflict + Arbiter & Rollback",
+        totalActions: 7,
+        serialTotalSec: 19.5,
+        l3Saved: 3,
+        costSaved: "$0.24",
+        cores: [
+          { id: "core-0", label: "Core 0 · Coordinator", tier: "L3" },
+          { id: "core-1", label: "Core 1 · Writer A (engine.py)", tier: "L2" },
+          { id: "core-2", label: "Core 2 · Writer B (engine.py — CONFLICT)", tier: "L2" },
+          { id: "core-3", label: "Core 3 · Parallel Reader (tests/)", tier: "L1" },
+        ],
+        tasks: [
+          { core: "core-0", start: 0.0, end: 1.5, lock: "READ_ONLY", tier: "L3", title: "Fan out 2 speculative edits + 1 reader", phase: "1 → 3 Fan-Out", mux: "Spawning 2 speculative writers targeting engine.py + 1 test reader." },
+          { core: "core-3", start: 1.5, end: 3.1, lock: "READ_ONLY", tier: "L1", title: "read_file(tests/test_engine.py) [unblocked]", phase: "READ_ONLY flies while writers arbitrate", bb: { key: "engine:invariants", val: "Must preserve tool_only_turn holder", ttl: 8 }, mux: "Core-3 read tests/test_engine.py concurrently." },
+          { core: "core-1", start: 1.5, end: 3.4, lock: "SCOPED_WRITE", path: "engine.py", tier: "L2", title: "edit_file(engine.py) — acquired SCOPED_WRITE lock", phase: "ResourceArbiter serializes same-file write", patch: { file: "penguin/engine.py", core: "core-1", status: "staged" }, mux: "Core-1 acquired SCOPED_WRITE(engine.py) and staged hunk #1." },
+          { core: "core-2", start: 1.5, end: 3.4, lock: "SCOPED_WRITE", path: "engine.py", tier: "L2", waiting: true, title: "WAITING on SCOPED_WRITE(engine.py) held by Core-1", phase: "Arbiter Contention: 0 corruption", mux: "ResourceArbiter queued Core-2 behind Core-1 on engine.py." },
+          { core: "core-2", start: 3.4, end: 4.8, lock: "SCOPED_WRITE", path: "engine.py", tier: "L2", aborted: true, title: "SpeculativePatchBuffer detected overlapping hunk -> ROLLBACK", phase: "Transactional Conflict Detection", patch: { file: "penguin/engine.py (overlapping)", core: "core-2", status: "conflict" }, mux: "⚠ SpeculativePatchBuffer detected overlap on engine.py: rolled back Core-2 cleanly; Core-1 intact." },
+          { core: "core-0", start: 4.9, end: 6.4, lock: "SCOPED_WRITE", path: "engine.py", tier: "L3", title: "L3 merges Core-1 + Core-2 intent & commits cleanly", phase: "L3 Escalation + Atomic Commit", commitPatches: true, mux: "L3 reconciled both hunks cleanly and committed to engine.py." },
+          { core: "core-0", start: 6.5, end: 7.4, lock: "READ_ONLY", tier: "L3", title: "Collapse → 1 Thread (zero workspace corruption)", phase: "Collapse → 1 Thread", mux: "Completed in 7.4s with 0 file corruption." },
+        ],
+        serialSteps: [
+          { type: "llm", dur: 2.2 }, { type: "tool", dur: 1.8 },
+          { type: "llm", dur: 2.2 }, { type: "tool", dur: 2.5 },
+          { type: "llm", dur: 2.2 }, { type: "tool", dur: 2.4 },
+          { type: "llm", dur: 2.2 }, { type: "tool", dur: 2.0 },
+          { type: "llm", dur: 2.0 },
+        ],
+      },
+    };
+
+    let currentScenarioKey = "refactor";
+    let t = 0;
+    let playing = false;
+    let speed = 1.5;
+    let rafId = null;
+    let lastFrame = null;
+    let peakCores = 1;
+    let loggedMux = new Set();
+
+    const $ = (id) => document.getElementById(id);
+
+    function scenario() {
+      return SCENARIOS[currentScenarioKey];
+    }
+
+    function elasticTotalSec(sc) {
+      return Math.max(...sc.tasks.map((tk) => tk.end));
+    }
+
+    function buildUI() {
+      const sc = scenario();
+      const coresEl = $("coresContainer");
+      coresEl.innerHTML = "";
+      for (const c of sc.cores) {
+        const div = document.createElement("div");
+        div.className = "core-lane dormant";
+        div.id = `lane-${c.id}`;
+        div.innerHTML = `
+          <div class="core-top">
+            <div class="core-name">
+              <span class="tier-pill tier-${c.tier}" id="tier-${c.id}">${c.tier}</span>
+              <span>${c.label}</span>
+            </div>
+            <span class="lock-pill" id="lock-${c.id}">IDLE</span>
+          </div>
+          <div class="core-bar-bg"><div class="core-bar-fill" id="bar-${c.id}"></div></div>
+          <div class="core-task" id="task-${c.id}">dormant (0 tokens / 0 cost)</div>
+        `;
+        coresEl.appendChild(div);
+      }
+
+      const segEl = $("serialSegments");
+      segEl.innerHTML = "";
+      const total = sc.serialTotalSec;
+      sc.serialSteps.forEach((s, idx) => {
+        const d = document.createElement("div");
+        d.className = `seg ${s.type}`;
+        d.id = `sseg-${idx}`;
+        d.style.flex = `${s.dur / total}`;
+        segEl.appendChild(d);
+      });
+
+      $("muxLog").innerHTML = "";
+      loggedMux.clear();
+      peakCores = 1;
+      t = 0;
+      renderFrame();
+    }
+
+    function renderFrame() {
+      const sc = scenario();
+      const eTotal = elasticTotalSec(sc);
+      const maxT = Math.max(eTotal, sc.serialTotalSec);
+
+      $("kpiClock").textContent = `${t.toFixed(1)}s`;
+
+      let activeCoreIds = new Set();
+      let readCount = 0;
+      let writePaths = new Set();
+      let exclCount = 0;
+      let waitCount = 0;
+      let activePhase = t === 0 ? "Ready — press Play Race" : t >= eTotal ? "Elastic Cores DONE! (Serial still running…)" : "Running";
+      if (t >= maxT) activePhase = "Race complete — compare Elastic vs Serial";
+
+      const completedTasks = sc.tasks.filter((tk) => t >= tk.end && !tk.waiting).length;
+
+      for (const c of sc.cores) {
+        const lane = $(`lane-${c.id}`);
+        const bar = $(`bar-${c.id}`);
+        const taskEl = $(`task-${c.id}`);
+        const lockEl = $(`lock-${c.id}`);
+        const tierEl = $(`tier-${c.id}`);
+
+        const active = sc.tasks.find((tk) => tk.core === c.id && t >= tk.start && t < tk.end);
+        const lastDone = [...sc.tasks].reverse().find((tk) => tk.core === c.id && t >= tk.end);
+
+        lane.classList.remove("dormant", "active", "aborted", "waiting");
+        if (active) {
+          activeCoreIds.add(c.id);
+          activePhase = active.phase;
+          const pct = Math.min(100, ((t - active.start) / (active.end - active.start)) * 100);
+          bar.style.width = `${pct.toFixed(1)}%`;
+          taskEl.textContent = active.title;
+          tierEl.textContent = active.tier;
+          tierEl.className = `tier-pill tier-${active.tier}`;
+          lockEl.textContent = active.waiting ? "QUEUED" : active.lock;
+          lockEl.className = `lock-pill lock-${active.lock}`;
+
+          if (active.aborted) lane.classList.add("aborted");
+          else if (active.waiting) { lane.classList.add("waiting"); waitCount++; }
+          else lane.classList.add("active");
+
+          if (!active.waiting) {
+            if (active.lock === "READ_ONLY") readCount++;
+            else if (active.lock === "SCOPED_WRITE") writePaths.add(active.path || "file");
+            else exclCount++;
+          }
+        } else if (lastDone && t < eTotal) {
+          lane.classList.add(lastDone.aborted ? "aborted" : "dormant");
+          bar.style.width = "100%";
+          taskEl.textContent = lastDone.aborted ? `aborted: ${lastDone.title}` : `idle (completed: ${lastDone.title})`;
+          lockEl.textContent = lastDone.aborted ? "ABORTED" : "DONE";
+          lockEl.className = "lock-pill";
+        } else {
+          lane.classList.add("dormant");
+          bar.style.width = t >= eTotal && c.id === "core-0" ? "100%" : "0%";
+          taskEl.textContent = t >= eTotal
+            ? (c.id === "core-0" ? "1 thread active — task complete" : "dissolved back to pool (0 cost)")
+            : "dormant (0 tokens / 0 cost)";
+          lockEl.textContent = "IDLE";
+          lockEl.className = "lock-pill";
+        }
+      }
+
+      const activeCount = Math.max(t > 0 && t < eTotal ? activeCoreIds.size : 1, 1);
+      if (activeCoreIds.size > peakCores) peakCores = activeCoreIds.size;
+
+      $("kpiCores").textContent = String(t >= eTotal ? 1 : activeCount);
+      $("kpiPeak").textContent = `peak ${peakCores}`;
+      $("kpiCoreState").textContent = activeCount > 1 ? `Fan-out (${activeCount} parallel cores)` : "Single thread";
+      $("kpiPhaseShort").textContent = t >= eTotal ? `Elastic finished in ${eTotal.toFixed(1)}s` : activePhase.slice(0, 34);
+      $("phaseBanner").textContent = activePhase;
+
+      // Serial progress
+      let acc = 0;
+      let serialDone = 0;
+      sc.serialSteps.forEach((s, idx) => {
+        const el = $(`sseg-${idx}`);
+        el.classList.remove("done", "running");
+        if (t >= acc + s.dur) {
+          el.classList.add("done");
+          if (s.type === "tool") serialDone++;
+        } else if (t >= acc) {
+          el.classList.add("running");
+        }
+        acc += s.dur;
+      });
+      const serialElapsed = Math.min(t, sc.serialTotalSec);
+      $("serialStatus").textContent = `${serialElapsed.toFixed(1)}s / ${sc.serialTotalSec.toFixed(1)}s`;
+
+      // APS + Speedup
+      const elasticElapsed = Math.max(0.1, Math.min(t, eTotal));
+      const elasticAps = completedTasks / elasticElapsed;
+      const serialAps = serialDone / Math.max(0.1, serialElapsed);
+      $("kpiAps").textContent = t > 0 ? elasticAps.toFixed(2) : "0.00";
+      $("kpiSerialAps").textContent = `Serial: ${t > 0 ? serialAps.toFixed(2) : "0.00"} act/s`;
+      $("kpiSpeedup").textContent = t >= eTotal ? `${(sc.serialTotalSec / eTotal).toFixed(1)}× faster` : "racing…";
+      $("kpiDone").textContent = `${completedTasks} / ${sc.totalActions}`;
+      $("kpiSerialDone").textContent = `Serial: ${serialDone} / ${sc.serialSteps.filter((s) => s.type === "tool").length}`;
+      $("kpiSaved").textContent = t >= eTotal ? String(sc.l3Saved) : String(Math.floor((completedTasks / sc.totalActions) * sc.l3Saved));
+      $("kpiCost").textContent = t >= eTotal ? `saved ${sc.costSaved}` : "live";
+
+      // Arbiter
+      $("arbRead").textContent = String(readCount);
+      $("arbWrite").textContent = String(writePaths.size);
+      $("arbPaths").textContent = writePaths.size ? [...writePaths].join(", ") : "per-file lock";
+      $("arbExcl").textContent = String(exclCount);
+      $("arbContention").textContent = `${waitCount} wait${waitCount === 1 ? "" : "s"}`;
+      $("arbiterBadge").textContent = `${readCount + writePaths.size + exclCount} active`;
+
+      // SharedBlackboard
+      const bbItems = sc.tasks.filter((tk) => tk.bb && t >= tk.end);
+      $("bbCount").textContent = `${bbItems.length} signal${bbItems.length === 1 ? "" : "s"}`;
+      const bbEl = $("bbList");
+      if (!bbItems.length) {
+        bbEl.innerHTML = `<div style="color:var(--muted);font-size:12px;font-family:var(--mono)">No blackboard signals yet.</div>`;
+      } else {
+        bbEl.innerHTML = bbItems.map((tk) => {
+          const age = Math.max(0, t - tk.end);
+          const remPct = Math.max(8, 100 - (age / tk.bb.ttl) * 100);
+          return `
+            <div class="bb-item">
+              <div class="bb-top"><span>${tk.bb.key}</span><span>${tk.core} · TTL ${Math.max(0, tk.bb.ttl - age).toFixed(1)}s</span></div>
+              <div style="margin-top:2px;color:var(--text)">${tk.bb.val}</div>
+              <div class="ttl-bar"><div class="ttl-fill" style="width:${remPct}%"></div></div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      // SpeculativePatchBuffer
+      const committed = sc.tasks.some((tk) => tk.commitPatches && t >= tk.end);
+      const patchTasks = sc.tasks.filter((tk) => tk.patch && t >= tk.start + 0.3);
+      $("patchStatus").textContent = committed ? "committed" : patchTasks.length ? `${patchTasks.length} staged` : "idle";
+      const patchEl = $("patchList");
+      if (!patchTasks.length) {
+        patchEl.innerHTML = `<div style="color:var(--muted);font-size:12px;font-family:var(--mono)">No staged file patches yet.</div>`;
+      } else {
+        patchEl.innerHTML = patchTasks.map((tk) => {
+          const isConflict = tk.patch.status === "conflict";
+          const cls = isConflict ? "conflict" : committed ? "committed" : "";
+          const badge = isConflict ? "ROLLED BACK (overlap)" : committed ? "COMMITTED" : "STAGED";
+          const color = isConflict ? "var(--red)" : committed ? "var(--green)" : "var(--amber)";
+          return `
+            <div class="patch-item ${cls}">
+              <div style="display:flex;justify-content:space-between">
+                <span>${tk.patch.file}</span>
+                <span style="color:${color};font-weight:700">${badge}</span>
+              </div>
+              <div style="color:var(--muted);font-size:11px;margin-top:2px">author: ${tk.patch.core}</div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      // MultiStreamMux unified log
+      const muxEl = $("muxLog");
+      sc.tasks.forEach((tk, idx) => {
+        const triggerT = tk.aborted || tk.commitPatches ? tk.end : tk.start + 0.15;
+        if (tk.mux && t >= triggerT && !loggedMux.has(idx)) {
+          loggedMux.add(idx);
+          const row = document.createElement("div");
+          row.className = "mux-line";
+          const color = tk.aborted ? "var(--red)" : tk.tier === "L3" ? "var(--purple)" : tk.tier === "L0" ? "var(--green)" : "var(--accent)";
+          row.innerHTML = `
+            <span class="mux-ts">[${triggerT.toFixed(1)}s]</span>
+            <span class="mux-src" style="color:${color}">${tk.core} (${tk.tier})</span>
+            <span>${tk.mux}</span>
+          `;
+          muxEl.appendChild(row);
+          muxEl.scrollTop = muxEl.scrollHeight;
+        }
+      });
+
+      if (t >= maxT && playing) {
+        playing = false;
+        $("playBtn").textContent = "▶ Replay Race";
+      }
+    }
+
+    function tick(now) {
+      if (!playing) return;
+      if (lastFrame !== null) {
+        const dt = ((now - lastFrame) / 1000) * speed;
+        t = Math.min(t + dt, Math.max(elasticTotalSec(scenario()), scenario().serialTotalSec));
+        renderFrame();
+      }
+      lastFrame = now;
+      if (playing) rafId = requestAnimationFrame(tick);
+    }
+
+    $("playBtn").addEventListener("click", () => {
+      const maxT = Math.max(elasticTotalSec(scenario()), scenario().serialTotalSec);
+      if (t >= maxT) buildUI();
+      playing = !playing;
+      $("playBtn").textContent = playing ? "⏸ Pause" : "▶ Play Race";
+      lastFrame = null;
+      if (playing) rafId = requestAnimationFrame(tick);
+    });
+
+    $("stepBtn").addEventListener("click", () => {
+      playing = false;
+      $("playBtn").textContent = "▶ Play Race";
+      const maxT = Math.max(elasticTotalSec(scenario()), scenario().serialTotalSec);
+      t = Math.min(t + 0.5, maxT);
+      renderFrame();
+    });
+
+    $("resetBtn").addEventListener("click", () => {
+      playing = false;
+      $("playBtn").textContent = "▶ Play Race";
+      buildUI();
+    });
+
+    $("scenarioSelect").addEventListener("change", (e) => {
+      playing = false;
+      $("playBtn").textContent = "▶ Play Race";
+      currentScenarioKey = e.target.value;
+      buildUI();
+    });
+
+    $("speedSlider").addEventListener("input", (e) => {
+      speed = parseFloat(e.target.value);
+      $("speedLabel").textContent = `${speed}×`;
+    });
+
+    buildUI();
+  </script>
+</body>
+</html>

@@ -263,10 +263,24 @@ async def _generate_title_with_model(
     messages = [{"role": "user", "content": prompt}]
 
     try:
-        client = APIClient(model_config=model_config)
+        # Avoid burning the entire small title token budget on hidden reasoning
+        # traces (e.g. DeepSeek / OpenRouter reasoning models with max_tokens=64).
+        title_model_config = model_config
+        if getattr(model_config, "reasoning_enabled", False):
+            try:
+                from dataclasses import replace
+
+                title_model_config = replace(
+                    model_config,
+                    reasoning_enabled=False,
+                    reasoning_effort=None,
+                )
+            except Exception:
+                title_model_config = model_config
+        client = APIClient(model_config=title_model_config)
         result = await client.get_response(
             messages=messages,
-            max_output_tokens=64,
+            max_output_tokens=256,
             temperature=0.1,
             stream=False,
         )

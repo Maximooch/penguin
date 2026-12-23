@@ -223,12 +223,33 @@ class ProcessRuntime:
                     prefix="process-", suffix=".log", dir=self._log_dir
                 )
                 os.close(fd)
-                process = subprocess.Popen(
-                    (
+                if os.name == "nt":
+                    popen_cmd: Any = (
                         f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c "{command}"'
-                        if os.name == "nt"
-                        else ["bash", "-c", command]
-                    ),
+                    )
+                else:
+                    from penguin.security.kernel_sandbox import (
+                        SANDBOX_ACTIVE_ENV_VAR,
+                        KernelSandboxConfig,
+                        active_kernel_sandbox_mode,
+                        wrap_shell_argv,
+                    )
+
+                    base_argv = ["bash", "-c", command]
+                    if active_kernel_sandbox_mode() != "off":
+                        sandbox_cfg = KernelSandboxConfig.from_env(
+                            resolved_cwd,
+                            extra_writable_paths=[self._log_dir],
+                        )
+                        popen_cmd, _sandbox_backend = wrap_shell_argv(
+                            base_argv, sandbox_cfg
+                        )
+                        if _sandbox_backend != "none":
+                            effective_env[SANDBOX_ACTIVE_ENV_VAR] = "1"
+                    else:
+                        popen_cmd = base_argv
+                process = subprocess.Popen(
+                    popen_cmd,
                     cwd=resolved_cwd,
                     env=effective_env,
                     stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,

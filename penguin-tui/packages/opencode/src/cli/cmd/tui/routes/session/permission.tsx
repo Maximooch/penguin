@@ -287,6 +287,11 @@ export function PermissionPrompt(props: { request: PermissionRequest }) {
                   </Match>
                 </Switch>
               }
+              waveDeferred={
+                Array.isArray(props.request.metadata?.wave_deferred_calls)
+                  ? (props.request.metadata?.wave_deferred_calls as string[])
+                  : []
+              }
               options={
                 sdk.penguin && props.request.metadata?.can_enable_full_access === true
                   ? { once: "Allow once", always: "Allow always", full: "Full access", reject: "Reject" }
@@ -406,6 +411,7 @@ function RejectPrompt(props: { onConfirm: (message: string) => void; onCancel: (
 function Prompt<const T extends Record<string, string>>(props: {
   title: string
   body: JSX.Element
+  waveDeferred?: string[]
   options: T
   escapeKey?: keyof T
   fullscreen?: boolean
@@ -486,6 +492,13 @@ function Prompt<const T extends Record<string, string>>(props: {
           <text fg={theme.text}>{props.title}</text>
         </box>
         {props.body}
+        <Show when={(props.waveDeferred?.length ?? 0) > 0}>
+          <box flexDirection="row" gap={1} paddingLeft={1}>
+            <text fg={theme.textMuted}>
+              {`↳ +${props.waveDeferred!.length} queued in wave: ${props.waveDeferred!.slice(0, 4).join(", ")}${props.waveDeferred!.length > 4 ? "…" : ""}`}
+            </text>
+          </box>
+        </Show>
       </box>
       <box
         flexDirection={narrow() ? "column" : "row"}

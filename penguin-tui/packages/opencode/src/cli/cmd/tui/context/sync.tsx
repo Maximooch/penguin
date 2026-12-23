@@ -405,6 +405,42 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           break
         }
 
+        case "tool.process.output": {
+          const props = event.properties as Record<string, unknown> | undefined
+          const sessionID = typeof props?.sessionID === "string" ? props.sessionID : ""
+          const tail = typeof props?.output_tail === "string" ? props.output_tail : ""
+          if (!sessionID || !tail) break
+          const messages = store.message[sessionID]
+          if (!messages || messages.length === 0) break
+          for (let mi = messages.length - 1; mi >= 0; mi--) {
+            const msg = messages[mi]
+            if (!msg || msg.role !== "assistant") continue
+            const parts = store.part[msg.id]
+            if (!parts || parts.length === 0) continue
+            const partIndex = parts.findLastIndex(
+              (p) =>
+                p.type === "tool" &&
+                p.state.status === "running" &&
+                ["bash", "execute_command", "process_poll", "process_start"].includes(p.tool),
+            )
+            if (partIndex === -1) continue
+            setStore(
+              "part",
+              msg.id,
+              partIndex,
+              produce((draft) => {
+                if (draft.type !== "tool" || draft.state.status !== "running") return
+                draft.state.metadata = {
+                  ...(draft.state.metadata ?? {}),
+                  output: tail,
+                }
+              }),
+            )
+            break
+          }
+          break
+        }
+
         case "question.replied":
         case "question.rejected": {
           const requests = store.question[event.properties.sessionID]
