@@ -87,11 +87,13 @@ def test_tool_manager_schema_exposes_current_public_edit_tools() -> None:
         tool for tool in tool_manager.get_tools() if tool["name"] == "apply_patch"
     )
 
-    assert edit_file_schema["input_schema"]["required"] == [
+    assert edit_file_schema["input_schema"]["required"] == ["path"]
+    assert {
         "path",
         "old_string",
         "new_string",
-    ]
+        "edits",
+    }.issubset(edit_file_schema["input_schema"]["properties"])
     assert apply_patch_schema["input_schema"]["required"] == ["patch"]
 
 

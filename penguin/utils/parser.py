@@ -476,21 +476,18 @@ def parse_write_file_payload(params: Any) -> Dict[str, Any]:
 
 
 def parse_edit_file_payload(params: Any) -> Dict[str, Any]:
-    """Parse exact old_string/new_string edit payloads."""
+    """Parse exact old_string/new_string or multi-hunk edits payloads."""
     payload = _parse_json_payload(params)
     if payload is None:
         return {"error": "edit_file requires JSON payload"}
 
     path = payload.get("path") or payload.get("file_path") or ""
+    edits = payload.get("edits")
     old_string = payload.get("old_string")
     new_string = payload.get("new_string")
     warnings: List[str] = []
     if not isinstance(path, str) or not path.strip():
         return {"error": "edit_file requires 'path'"}
-    if not isinstance(old_string, str):
-        return {"error": "edit_file requires 'old_string'"}
-    if not isinstance(new_string, str):
-        return {"error": "edit_file requires 'new_string'"}
     if "file_path" in payload and "path" not in payload:
         warnings.append(
             _deprecated_payload_warning(
@@ -498,6 +495,18 @@ def parse_edit_file_payload(params: Any) -> Dict[str, Any]:
                 "use 'path' instead of legacy 'file_path'",
             )
         )
+    if edits is not None:
+        if not isinstance(edits, list) or not edits:
+            return {"error": "edit_file 'edits' must be a non-empty list"}
+        return {
+            "path": path.strip(),
+            "edits": edits,
+            "warnings": warnings,
+        }
+    if not isinstance(old_string, str):
+        return {"error": "edit_file requires 'old_string'"}
+    if not isinstance(new_string, str):
+        return {"error": "edit_file requires 'new_string'"}
     return {
         "path": path.strip(),
         "old_string": old_string,

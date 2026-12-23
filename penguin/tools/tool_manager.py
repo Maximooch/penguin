@@ -2235,8 +2235,9 @@ class ToolManager:
     def _execute_edit_file(
         self, tool_input: dict, *, file_root: Optional[str] = None
     ) -> str:
-        """Execute exact old_string/new_string replacement."""
+        """Execute exact old_string/new_string or multi-hunk edits replacement."""
         path = tool_input.get("path") or tool_input.get("file_path") or ""
+        edits = tool_input.get("edits")
         old_string = tool_input.get("old_string")
         new_string = tool_input.get("new_string")
         warnings = self._extract_internal_warnings(tool_input)
@@ -2244,6 +2245,17 @@ class ToolManager:
             return json.dumps(
                 {"error": "edit_file requires 'path'", "tool": "edit_file"}
             )
+        if edits is not None:
+            result = self._execute_canonical_edit(
+                "edit_file",
+                lambda service: service.edit_file(
+                    path,
+                    edits=edits,
+                    warnings=warnings,
+                ),
+                file_root=file_root,
+            )
+            return result.render_legacy_output()
         if not isinstance(old_string, str):
             return json.dumps(
                 {"error": "edit_file requires 'old_string'", "tool": "edit_file"}

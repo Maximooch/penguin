@@ -118,7 +118,9 @@ parallelize only independent, non-conflicting work. When exploring or reading
 multiple files, batch independent read/search calls into one parallel wave (or
 use `run_tool_dag` with `$ref:<step>` for multi-hop read chains, or
 `elastic_fanout` when available for wide multi-module read bursts) instead of
-dripping 1-2 calls per turn. Before running a broad test suite, use
+dripping 1-2 calls per turn. When making multiple edits to the same file, batch
+all hunks into one `edit_file(path=..., edits=[...])` call; when editing
+multiple independent files, emit parallel `edit_file` calls in one wave. Before running a broad test suite, use
 `select_tests` when available to run only impacted tests. For intentionally
 long-running shell commands (full test suites, builds, servers, or full-tree
 scans), set `expected_long_running=true` on `execute_command` / `process_start`.

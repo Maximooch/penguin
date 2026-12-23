@@ -53,13 +53,14 @@ class EditService:
     def edit_file(
         self,
         path: str,
-        old_string: str,
-        new_string: str,
+        old_string: Optional[str] = None,
+        new_string: Optional[str] = None,
         *,
         replace_all: bool = False,
+        edits: Optional[List[Dict[str, Any]]] = None,
         warnings: Optional[List[str]] = None,
     ) -> FileEditResult:
-        """Replace exact text in one file after matching current contents.
+        """Replace exact text (single or multi-hunk) in one file atomically.
 
         Args:
             path: File path to edit, resolved inside the workspace root when set.
@@ -67,25 +68,26 @@ class EditService:
             new_string: Replacement text to write in place of ``old_string``.
             replace_all: When true, replace every exact match; otherwise exactly
                 one match is required.
+            edits: Optional ordered list of ``{old_string, new_string, replace_all?}``
+                hunks to validate and apply atomically to ``path`` in one write.
             warnings: Parser/runtime warnings to attach to the edit result.
 
         Returns:
             FileEditResult describing success, failure, changed files, and diff.
-
-        Raises:
-            ValueError: If exact_replace validation fails or the path escapes the
-                workspace.
-            OSError: If reading or writing the target file fails.
         """
+
+        payload: Dict[str, Any] = {
+            "old_string": old_string,
+            "new_string": new_string,
+            "replace_all": replace_all,
+        }
+        if edits is not None:
+            payload["edits"] = edits
 
         operation = EditOperation(
             type="exact_replace",
             path=path,
-            payload={
-                "old_string": old_string,
-                "new_string": new_string,
-                "replace_all": replace_all,
-            },
+            payload=payload,
             backup=False,
             warnings=list(warnings or []),
         )
@@ -203,6 +205,113 @@ class EditService:
                 requested_paths=[operation.path],
                 warnings=operation.warnings,
             )
+        if "edits" in operation.payload and operation.payload.get("edits") is not None:
+            raw_edits = operation.payload.get("edits")
+            if not isinstance(raw_edits, list) or not raw_edits:
+                return self._failure_result(
+                    "edit_file",
+                    "edit_file edits must be a non-empty list",
+                    requested_paths=[operation.path],
+                    warnings=operation.warnings,
+                )
+            parsed_hunks: List[tuple[str, str, bool]] = []
+            for idx, item in enumerate(raw_edits):
+                if not isinstance(item, dict):
+                    return self._failure_result(
+                        "edit_file",
+                        f"edit_file edits[{idx}] must be an object",
+                        requested_paths=[operation.path],
+                        warnings=operation.warnings,
+                    )
+                h_old = item.get("old_string")
+                h_new = item.get("new_string")
+                h_all = bool(item.get("replace_all", False))
+                if not isinstance(h_old, str) or h_old == "":
+                    return self._failure_result(
+                        "edit_file",
+                        f"edit_file edits[{idx}] requires a non-empty old_string",
+                        requested_paths=[operation.path],
+                        warnings=operation.warnings,
+                    )
+                if not isinstance(h_new, str):
+                    return self._failure_result(
+                        "edit_file",
+                        f"edit_file edits[{idx}] requires new_string",
+                        requested_paths=[operation.path],
+                        warnings=operation.warnings,
+                    )
+                if h_old == h_new:
+                    return self._failure_result(
+                        "edit_file",
+                        f"edit_file edits[{idx}] old_string and new_string are identical",
+                        requested_paths=[operation.path],
+                        warnings=operation.warnings,
+                    )
+                parsed_hunks.append((h_old, h_new, h_all))
+
+            try:
+                original = self._read_required_text(resolved_path)
+            except ValueError as exc:
+                return self._failure_result(
+                    "edit_file",
+                    str(exc),
+                    requested_paths=[operation.path],
+                    warnings=operation.warnings,
+                )
+
+            working = original
+            total_replaced = 0
+            for idx, (h_old, h_new, h_all) in enumerate(parsed_hunks):
+                occurrences = working.count(h_old)
+                if occurrences == 0:
+                    return self._failure_result(
+                        "edit_file",
+                        f"edit_file edits[{idx}] old_string was not found in current file contents",
+                        requested_paths=[operation.path],
+                        warnings=operation.warnings,
+                    )
+                if occurrences > 1 and not h_all:
+                    return self._failure_result(
+                        "edit_file",
+                        f"edit_file edits[{idx}] old_string matched multiple locations; "
+                        "set replace_all=true or provide more context",
+                        requested_paths=[operation.path],
+                        warnings=operation.warnings,
+                        diagnostics={
+                            self._display_path(operation.path, resolved_path): [
+                                {"edit_index": idx, "matches": occurrences}
+                            ]
+                        },
+                    )
+                if h_all:
+                    working = working.replace(h_old, h_new)
+                    total_replaced += occurrences
+                else:
+                    working = working.replace(h_old, h_new, 1)
+                    total_replaced += 1
+
+            display_path = self._display_path(operation.path, resolved_path)
+            return self._commit_text_changes(
+                [
+                    {
+                        "requested_path": operation.path,
+                        "resolved_path": resolved_path,
+                        "old_content": original,
+                        "new_content": working,
+                        "existed_before": True,
+                    }
+                ],
+                tool_name="edit_file",
+                warnings=operation.warnings,
+                success_message=(
+                    f"Edited {display_path} with {len(parsed_hunks)} exact replacements"
+                ),
+                data={
+                    "edits_applied": len(parsed_hunks),
+                    "matches_replaced": total_replaced,
+                },
+            )
+
         old_string = operation.payload.get("old_string")
         new_string = operation.payload.get("new_string")
         replace_all = bool(operation.payload.get("replace_all", False))

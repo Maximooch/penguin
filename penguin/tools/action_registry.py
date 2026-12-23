@@ -109,6 +109,12 @@ def _edit_file_input(params: Any) -> dict[str, Any]:
     parsed = parse_edit_file_payload(params)
     if "error" in parsed:
         return parsed
+    if "edits" in parsed:
+        return {
+            "path": parsed["path"],
+            "edits": parsed["edits"],
+            "_warnings": parsed.get("warnings", []),
+        }
     return {
         "path": parsed["path"],
         "old_string": parsed["old_string"],
