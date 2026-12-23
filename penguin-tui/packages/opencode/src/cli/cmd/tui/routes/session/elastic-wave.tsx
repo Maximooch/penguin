@@ -88,7 +88,7 @@ function WaveRow(props: { wave: ElasticWave; defaultExpanded: boolean }) {
           <text fg={theme.textMuted}>{`· ${lockSummary()}`}</text>
         </Show>
         <Show when={props.wave.aborts > 0}>
-          <text fg={theme.error}>{`· ${props.wave.aborts} L0 abort`}</text>
+          <text fg={theme.error}>{`· ${props.wave.aborts} abort${props.wave.aborts === 1 ? "" : "s"}`}</text>
         </Show>
         <Show when={props.wave.blackboard_revision > 0}>
           <text fg={theme.textMuted}>{`· bb#${props.wave.blackboard_revision}`}</text>

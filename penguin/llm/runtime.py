@@ -1295,8 +1295,10 @@ async def execute_pending_tool_calls(
         )
         from penguin.core_runtime.elastic_cores import (
             ElasticWaveTracker,
+            clear_session_elastic_emitter,
             elastic_cores_enabled,
             elastic_llm_cores_enabled,
+            set_session_elastic_emitter,
         )
         from penguin.tools.runtime import select_tool_calls_for_policy
 
@@ -1326,6 +1328,7 @@ async def execute_pending_tool_calls(
             )
             if emit_elastic_event is not None:
                 wave_tracker.blackboard.subscribe(emit_elastic_event)
+                set_session_elastic_emitter(wave_sid, emit_elastic_event)
             await wave_tracker.start_wave(len(active_tool_calls))
 
         async def _execute_with_elastic(current_tool_call: ToolCall) -> Any:
@@ -1524,6 +1527,7 @@ async def execute_pending_tool_calls(
             if wave_tracker is not None:
                 if emit_elastic_event is not None:
                     wave_tracker.blackboard.unsubscribe(emit_elastic_event)
+                    clear_session_elastic_emitter(wave_tracker.session_id)
                 await wave_tracker.finish_wave()
         if not scheduler_results:
             logger.info(

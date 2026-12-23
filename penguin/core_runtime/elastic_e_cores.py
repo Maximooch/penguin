@@ -263,11 +263,35 @@ def resolve_fast_ecore_model_config(
             reasoning_enabled=False,
             reasoning_effort=None,
             streaming_enabled=False,
-            max_output_tokens=512,
+            max_output_tokens=1024,
             temperature=0.1,
         )
     except Exception:
         return fast_cfg
+
+
+def _extract_ecore_usage(client: Any) -> dict[str, Any]:
+    """Extract normalized token/cost usage from ``APIClient`` or its provider handler."""
+    candidates: list[Any] = []
+    for obj in (client, getattr(client, "client_handler", None)):
+        if obj is None:
+            continue
+        getter = getattr(obj, "get_last_usage", None)
+        if callable(getter):
+            try:
+                candidates.append(getter())
+            except Exception:
+                pass
+        raw_attr = getattr(obj, "_last_usage", None)
+        if isinstance(raw_attr, dict):
+            candidates.append(raw_attr)
+    for item in candidates:
+        if isinstance(item, dict) and any(
+            item.get(k)
+            for k in ("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens", "cost", "total_cost")
+        ):
+            return item
+    return {}
 
 
 async def default_ecore_llm_call(
@@ -288,17 +312,11 @@ async def default_ecore_llm_call(
         client.get_response(
             messages=[{"role": "user", "content": prompt}],
             stream=False,
-            max_output_tokens=512,
+            max_output_tokens=1024,
         ),
         timeout=timeout_seconds,
     )
-    usage = {}
-    usage_getter = getattr(client, "get_last_usage", None)
-    if callable(usage_getter):
-        try:
-            usage = usage_getter() or {}
-        except Exception:
-            usage = {}
+    usage = _extract_ecore_usage(client)
     tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
     tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
     cost_usd = float(usage.get("cost") or usage.get("total_cost") or 0.0)
@@ -405,10 +423,12 @@ class StallECoreSupervisor:
         if wave_tracker is not None:
             await wave_tracker.core_started(
                 90,
-                "e_core:stall_diagnose",
+                "stall_diagnose",
                 {"tool": tool_name, "process_id": process_id or ""},
                 tier="L1",
                 eager=False,
+                core_id_override=ecore_id,
+                lock_class_override="read_only",
             )
 
         proc_info: Optional[dict[str, Any]] = None
@@ -448,7 +468,7 @@ class StallECoreSupervisor:
                 result = await tool_task
                 if wave_tracker is not None:
                     await wave_tracker.core_finished(
-                        "C90",
+                        ecore_id,
                         status="done",
                         elapsed_ms=(time.perf_counter() - t_ecore_start) * 1000.0,
                         detail="cancelled_fast_tool_done",
@@ -468,7 +488,7 @@ class StallECoreSupervisor:
                 result = await tool_task
                 if wave_tracker is not None:
                     await wave_tracker.core_finished(
-                        "C90",
+                        ecore_id,
                         status="aborted",
                         elapsed_ms=(time.perf_counter() - t_ecore_start) * 1000.0,
                         detail=f"ecore_error:{type(exc).__name__}",
@@ -660,7 +680,7 @@ class StallECoreSupervisor:
             )
             if wave_tracker is not None:
                 await wave_tracker.core_finished(
-                    "C90",
+                    ecore_id,
                     status="aborted" if aborted_process else "done",
                     elapsed_ms=(time.perf_counter() - t_ecore_start) * 1000.0,
                     detail=diagnosis.summary[:80] or diagnosis.action,

@@ -29,6 +29,7 @@ import uuid
 from penguin.core_runtime.elastic_cores import (
     ElasticWaveTracker,
     get_session_blackboard,
+    get_session_elastic_emitter,
 )
 from penguin.core_runtime.elastic_e_cores import (
     ECoreLLMCallable,
@@ -301,6 +302,8 @@ class ElasticFanoutExecutor:
                     {"goal": target.goal[:80]},
                     tier="L2",
                     eager=False,
+                    core_id_override=core_label,
+                    lock_class_override="read_only",
                 )
                 try:
                     # Build read plan: explicit reads, else paths -> read_file
@@ -598,9 +601,36 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
             )
 
         primary_mc = getattr(getattr(tool_manager, "config", None), "model_config", None)
+        bound = get_session_elastic_emitter(session_id)
+        emit_bridge: Optional[Callable[[str, dict[str, Any]], Any]] = None
+        if bound is not None:
+            main_loop, main_emit = bound
+
+            async def _bridge_emit(ev_type: str, payload: dict[str, Any]) -> None:
+                if main_loop is not None and not main_loop.is_closed():
+                    try:
+                        cur_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        cur_loop = None
+                    if cur_loop is not main_loop:
+
+                        async def _invoke_on_main() -> None:
+                            res = main_emit(ev_type, payload)
+                            if asyncio.iscoroutine(res):
+                                await res
+
+                        asyncio.run_coroutine_threadsafe(_invoke_on_main(), main_loop)
+                        return
+                res = main_emit(ev_type, payload)
+                if asyncio.iscoroutine(res):
+                    await res
+
+            emit_bridge = _bridge_emit
+
         executor = ElasticFanoutExecutor(
             session_id=session_id,
             primary_model_config=primary_mc,
+            emit_event=emit_bridge,
         )
 
         async def _run() -> dict[str, Any]:

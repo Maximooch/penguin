@@ -315,3 +315,96 @@ def test_parse_stall_diagnosis_defensive() -> None:
     assert d.action == "steer"
     assert d.confidence == 1.0
     assert d.prefetch_paths == ("a.py",)
+
+
+def test_extract_ecore_usage_reads_client_handler_usage() -> None:
+    from penguin.core_runtime.elastic_e_cores import (
+        _extract_ecore_usage,
+        resolve_fast_ecore_model_config,
+    )
+
+    class _FakeHandler:
+        def __init__(self) -> None:
+            self._last_usage = {
+                "input_tokens": 412,
+                "output_tokens": 128,
+                "cost": 0.00018,
+            }
+
+        def get_last_usage(self) -> dict[str, Any]:
+            return dict(self._last_usage)
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.client_handler = _FakeHandler()
+
+    usage = _extract_ecore_usage(_FakeClient())
+    assert usage["input_tokens"] == 412
+    assert usage["output_tokens"] == 128
+    assert usage["cost"] == pytest.approx(0.00018)
+
+    # Also verify fast E-core config uses 1024 max_output_tokens headroom
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True,
+        fast_model="deepseek/deepseek-v4.1-flash-1214",
+    )
+    fast_mc = resolve_fast_ecore_model_config(None, cfg)
+    assert fast_mc is not None
+    assert fast_mc.max_output_tokens == 1024
+
+
+@pytest.mark.asyncio
+async def test_stall_ecore_emits_e1_read_only_wave_core_label() -> None:
+    from penguin.core_runtime.elastic_cores import ElasticWaveTracker
+
+    sid = "b1-wave-label"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _capture(ev: str, payload: dict[str, Any]) -> None:
+        events.append((ev, payload))
+
+    async def _steer_llm(_prompt: str) -> tuple[str, float, int, int]:
+        return (
+            json.dumps(
+                {
+                    "action": "steer",
+                    "confidence": 0.85,
+                    "summary": "Narrow search scope",
+                    "steering_note": "Use targeted path",
+                }
+            ),
+            0.0002,
+            100,
+            40,
+        )
+
+    tracker = ElasticWaveTracker(session_id=sid, emit_event=_capture)
+    await tracker.start_wave(1)
+    cfg = ElasticRuntimeConfig(llm_cores_enabled=True, stall_threshold_ms=30.0)
+    sup = StallECoreSupervisor(session_id=sid, elastic_config=cfg, llm_fn=_steer_llm)
+
+    async def _slow_tool() -> dict[str, Any]:
+        await asyncio.sleep(0.1)
+        return {"status": "completed", "returncode": 0, "result": "ok"}
+
+    await sup.supervise_tool_execution(
+        _slow_tool(),
+        tool_name="execute_command",
+        tool_args={"command": "grep -rn foo ."},
+        call_id="c-lbl",
+        wave_tracker=tracker,
+    )
+    await tracker.finish_wave()
+
+    updated = [p for e, p in events if e == "elastic.core.updated"]
+    assert updated
+    e1_entries = [p for p in updated if p.get("core_id") == "E1"]
+    assert e1_entries, f"Expected E1 core in wave events, got {updated}"
+    assert all(c["lock_class"] == "read_only" for c in e1_entries)
+    assert all(c["tier"] == "L1" for c in e1_entries)
+    assert all(c["activity"] == "stall_diagnose" for c in e1_entries)
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)

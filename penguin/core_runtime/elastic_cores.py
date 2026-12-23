@@ -67,11 +67,14 @@ __all__ = [
     "StreamTurnChunk",
     "WatchdogVerdict",
     "clear_session_blackboard",
+    "clear_session_elastic_emitter",
     "clear_session_patch_buffer",
     "elastic_cores_enabled",
     "elastic_llm_cores_enabled",
     "get_session_blackboard",
+    "get_session_elastic_emitter",
     "get_session_patch_buffer",
+    "set_session_elastic_emitter",
 ]
 
 logger = logging.getLogger(__name__)
@@ -643,6 +646,46 @@ class SharedBlackboard:
 _SESSION_BLACKBOARDS_LOCK = threading.Lock()
 _SESSION_BLACKBOARDS: dict[str, SharedBlackboard] = {}
 _SESSION_PATCH_BUFFERS: dict[str, "SpeculativePatchBuffer"] = {}
+_SESSION_ELASTIC_EMITTERS: dict[
+    str, tuple[Optional[asyncio.AbstractEventLoop], ElasticEventCallback]
+] = {}
+
+
+def set_session_elastic_emitter(
+    session_id: str,
+    emit_event: Optional[ElasticEventCallback],
+    *,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> None:
+    """Bind the active loop-safe ``elastic.*`` UI emitter for ``session_id``."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        if emit_event is None:
+            _SESSION_ELASTIC_EMITTERS.pop(key, None)
+            return
+        resolved_loop = loop
+        if resolved_loop is None:
+            try:
+                resolved_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                resolved_loop = None
+        _SESSION_ELASTIC_EMITTERS[key] = (resolved_loop, emit_event)
+
+
+def get_session_elastic_emitter(
+    session_id: str,
+) -> Optional[tuple[Optional[asyncio.AbstractEventLoop], ElasticEventCallback]]:
+    """Return the bound ``(loop, emit_callback)`` for ``session_id``, if any."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        return _SESSION_ELASTIC_EMITTERS.get(key)
+
+
+def clear_session_elastic_emitter(session_id: str) -> None:
+    """Remove any bound ``elastic.*`` UI emitter for ``session_id``."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        _SESSION_ELASTIC_EMITTERS.pop(key, None)
 
 
 def get_session_blackboard(session_id: str) -> SharedBlackboard:
@@ -931,16 +974,19 @@ class ElasticWaveTracker:
         *,
         eager: bool = False,
         tier: Optional[CoreTier] = None,
+        core_id_override: Optional[str] = None,
+        lock_class_override: Optional[str] = None,
     ) -> str:
         tier_class, scope = classify_tool_concurrency(tool_name, arguments)
-        core_id = f"C{index}"
+        core_id = core_id_override or f"C{index}"
         resolved_tier = tier or _tier_for_tool(tool_name, tier_class, eager)
+        resolved_lock = lock_class_override or tier_class.value
         core = ElasticCore(
             core_id=core_id,
             tier=resolved_tier,
             activity=tool_name,
             status="running",
-            lock_class=tier_class.value,
+            lock_class=resolved_lock,
             lock_scope=str(scope or ""),
             started_at_ms=self._elapsed_ms(),
             elapsed_ms=0.0,

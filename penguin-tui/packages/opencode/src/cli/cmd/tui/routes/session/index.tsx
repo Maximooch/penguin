@@ -1138,11 +1138,11 @@ export function Session() {
                   </Switch>
                 )}
               </For>
+            </scrollbox>
+            <box flexShrink={0}>
               <Show when={sdk.penguin}>
                 <ElasticWaveInline sessionID={route.sessionID} />
               </Show>
-            </scrollbox>
-            <box flexShrink={0}>
               <Show when={sdk.penguin}>
                 <text
                   fg={sdk.access.get(route.sessionID) === "full_access" ? theme.warning : theme.textMuted}

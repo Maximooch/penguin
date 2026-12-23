@@ -191,3 +191,77 @@ async def test_fanout_hard_blocks_mutating_tools_and_isolates_faults() -> None:
 
     clear_session_blackboard(sid)
     clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_fanout_tool_spec_bridges_session_elastic_emitter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.core_runtime.elastic_cores import (
+        clear_session_elastic_emitter,
+        set_session_elastic_emitter,
+    )
+    from penguin.core_runtime.elastic_fanout import build_elastic_fanout_spec
+
+    sid = "b3-sse-bridge"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+    clear_session_elastic_emitter(sid)
+    monkeypatch.setenv("PENGUIN_ELASTIC_LLM_CORES", "true")
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    async def _ui_emit(ev: str, payload: dict[str, Any]) -> None:
+        captured.append((ev, payload))
+
+    set_session_elastic_emitter(sid, _ui_emit)
+
+    async def _fake_ecore_llm(prompt: str, **_kwargs: Any) -> tuple[str, float, int, int]:
+        return "- summary ok", 0.0001, 50, 20
+
+    monkeypatch.setattr(
+        "penguin.core_runtime.elastic_fanout.default_ecore_llm_call",
+        _fake_ecore_llm,
+    )
+
+    class _FakeToolManager:
+        config = None
+
+        def execute_tool(
+            self, tool_name: str, tool_args: dict[str, Any], context: dict[str, Any]
+        ) -> str:
+            return f"read:{tool_name}:{tool_args.get('path')}"
+
+        def _execute_async_tool(self, coro: Any) -> Any:
+            # Simulate worker-thread event loop (separate from main_loop!)
+            return asyncio.run(coro)
+
+    spec = build_elastic_fanout_spec(_FakeToolManager())
+    result = await asyncio.to_thread(
+        spec.handler,
+        {
+            "targets": [
+                {"id": "t1", "goal": "Inspect api", "paths": ["api.py"]},
+                {"id": "t2", "goal": "Inspect cli", "paths": ["cli.py"]},
+            ]
+        },
+        {"session_id": sid},
+    )
+    # Give main loop a tick to drain scheduled run_coroutine_threadsafe callbacks
+    await asyncio.sleep(0.05)
+
+    assert result["status"] == "completed"
+    assert result["completed"] == 2
+    ev_names = [e for e, _ in captured]
+    assert "elastic.wave.started" in ev_names
+    assert "elastic.wave.completed" in ev_names
+    core_ids = {
+        p["core_id"]
+        for e, p in captured
+        if e == "elastic.core.updated" and "core_id" in p
+    }
+    assert "E1" in core_ids and "E2" in core_ids
+
+    clear_session_elastic_emitter(sid)
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
