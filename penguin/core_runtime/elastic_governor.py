@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import sys
 import threading
 from typing import Any, Literal, Optional
 
@@ -553,8 +554,8 @@ def resolve_elastic_config(
             section if isinstance(section, dict) else None
         )
     try:
-        from penguin.config import config as loaded_config
-
+        cfg_mod = sys.modules.get("penguin.config")
+        loaded_config = getattr(cfg_mod, "config", None) if cfg_mod is not None else None
         elastic_cfg = getattr(loaded_config, "elastic", None)
         if isinstance(elastic_cfg, ElasticRuntimeConfig):
             # Re-apply live environment overrides on top of config.yml values

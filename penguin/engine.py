@@ -3991,6 +3991,20 @@ class Engine:
                     setattr(cm, "_live_step_usage_applied", True)
                 except Exception:
                     logger.debug("Live step usage update skipped", exc_info=True)
+        # Keep Phase B ElasticBudgetGovernor aligned with live primary C0 spend & turns.
+        try:
+            from penguin.core_runtime.elastic_cores import elastic_llm_cores_enabled
+
+            if elastic_llm_cores_enabled():
+                from penguin.core_runtime.elastic_governor import get_session_governor
+
+                gov = get_session_governor(session_id or "default")
+                step_cost = float((step_usage_dict or {}).get("cost") or 0.0)
+                if step_cost > 0.0:
+                    gov.record_primary_cost(step_cost)
+                gov.tick_turn()
+        except Exception:
+            logger.debug("Elastic governor step tick skipped", exc_info=True)
         _trace_log_info(
             "engine.llm_step.finalize_timing request=%s session=%s agent=%s "
             "duration_ms=%.2f response_len=%s",
