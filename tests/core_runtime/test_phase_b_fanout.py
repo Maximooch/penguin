@@ -328,3 +328,63 @@ async def test_fanout_synthesizes_with_fast_model_when_primary_config_is_none(
 
     clear_session_blackboard(sid)
     clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_fanout_auto_routes_directory_paths_to_list_files(
+    tmp_path: Any,
+) -> None:
+    """Passing directories in `paths` auto-routes to `list_files` (both via
+    workspace_root is_dir() check and via fallback if read_file rejects a dir)."""
+    sid = "b3-dir-autoroute"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    mod_dir = tmp_path / "apps" / "web-legacy"
+    mod_dir.mkdir(parents=True)
+    (mod_dir / "package.json").write_text('{"name":"web-legacy"}', encoding="utf-8")
+
+    dispatched: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_read(tool_name: str, args: dict[str, Any]) -> str:
+        dispatched.append((tool_name, dict(args)))
+        if tool_name == "read_file" and args.get("path") == "virtual-dir":
+            return "Error: Not a file: virtual-dir"
+        if tool_name == "list_files":
+            return f"listing({args.get('path')}): package.json, README.md"
+        return "file contents"
+
+    async def _fake_llm(prompt: str) -> tuple[str, float, int, int]:
+        assert "list_files" in prompt
+        assert "package.json" in prompt
+        return "- verified directory listing", 0.0001, 80, 20
+
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True, budget_mode="ev_max", max_parallel_llm_cores=4
+    )
+    executor = ElasticFanoutExecutor(
+        session_id=sid,
+        elastic_config=cfg,
+        llm_fn=_fake_llm,
+        workspace_root=tmp_path,
+    )
+    report = await executor.run_wave(
+        [
+            FanoutTarget(id="real-dir", goal="Inspect web-legacy", paths=("apps/web-legacy",)),
+            FanoutTarget(id="fallback-dir", goal="Inspect virtual-dir", paths=("virtual-dir",)),
+        ],
+        _fake_read,
+    )
+
+    assert report.status == "completed"
+    assert report.completed == 2
+    assert report.synthesized_count == 2
+    # real-dir routed directly to list_files without failing read_file first
+    assert ("list_files", {"path": "apps/web-legacy"}) in dispatched
+    assert ("read_file", {"path": "apps/web-legacy"}) not in dispatched
+    # virtual-dir fell back from read_file -> list_files automatically
+    assert ("read_file", {"path": "virtual-dir"}) in dispatched
+    assert ("list_files", {"path": "virtual-dir"}) in dispatched
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)

@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import logging
+from pathlib import Path
 import sys
 import time
 from typing import Any, Optional
@@ -215,6 +216,33 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in text or "rate limit" in text or "ratelimit" in text
 
 
+_DIR_READ_ERROR_MARKERS = (
+    "not a file",
+    "is a directory",
+    "eisdir",
+)
+
+
+def _is_workspace_directory(workspace_root: Optional[Path], raw_path: str) -> bool:
+    """Safely check if ``raw_path`` resolves to a directory inside ``workspace_root``."""
+    if workspace_root is None or not raw_path:
+        return False
+    try:
+        root = workspace_root.resolve()
+        candidate = (root / raw_path).resolve()
+        candidate.relative_to(root)
+        return candidate.is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _looks_like_directory_read_error(text: str) -> bool:
+    lowered = (text or "").strip().lower()
+    if not lowered or len(lowered) > 400:
+        return False
+    return any(marker in lowered for marker in _DIR_READ_ERROR_MARKERS)
+
+
 class ElasticFanoutExecutor:
     """Runs stateless read-only E-core surge waves bounded by ``ElasticBudgetGovernor``."""
 
@@ -228,6 +256,7 @@ class ElasticFanoutExecutor:
         primary_model_config: Any = None,
         llm_fn: Optional[ECoreLLMCallable] = None,
         emit_event: Optional[Callable[[str, dict[str, Any]], Any]] = None,
+        workspace_root: Optional[Path] = None,
     ) -> None:
         self.session_id = session_id or "default"
         self.config = elastic_config or resolve_elastic_config()
@@ -238,6 +267,7 @@ class ElasticFanoutExecutor:
         self.primary_model_config = primary_model_config
         self._llm_fn = llm_fn
         self._emit_event = emit_event
+        self.workspace_root = Path(workspace_root) if workspace_root is not None else None
 
     async def _call_llm_with_backoff(
         self, prompt: str, *, max_retries: int = 2
@@ -355,11 +385,17 @@ class ElasticFanoutExecutor:
                     lock_class_override="read_only",
                 )
                 try:
-                    # Build read plan: explicit reads, else paths -> read_file
+                    # Build read plan: explicit reads, else paths -> list_files (dirs) / read_file (files)
                     planned_reads: list[tuple[str, dict[str, Any]]] = list(target.reads)
                     if not planned_reads and target.paths:
                         planned_reads = [
-                            ("read_file", {"path": p}) for p in target.paths
+                            (
+                                "list_files"
+                                if _is_workspace_directory(self.workspace_root, p)
+                                else "read_file",
+                                {"path": p},
+                            )
+                            for p in target.paths
                         ]
                     planned_reads = planned_reads[:_MAX_READS_PER_TARGET]
 
@@ -385,16 +421,35 @@ class ElasticFanoutExecutor:
                     async def _do_read(
                         tool_name: str, tool_args: dict[str, Any]
                     ) -> tuple[str, dict[str, Any], str, str]:
-                        async with self.arbiter.acquire(tool_name, tool_args):
-                            out = await execute_read(tool_name, tool_args)
+                        eff_tool = tool_name
+                        eff_args = tool_args
+                        async with self.arbiter.acquire(eff_tool, eff_args):
+                            out = await execute_read(eff_tool, eff_args)
                         text = (
                             json.dumps(out, default=str)
                             if isinstance(out, (dict, list))
                             else str(out or "")
                         )
+                        # Fallback: if read_file rejected a directory path, auto-retry list_files
+                        if eff_tool == "read_file" and _looks_like_directory_read_error(
+                            text
+                        ):
+                            dir_path = str(
+                                eff_args.get("path") or eff_args.get("file_path") or ""
+                            ).strip()
+                            if dir_path:
+                                eff_tool = "list_files"
+                                eff_args = {"path": dir_path}
+                                async with self.arbiter.acquire(eff_tool, eff_args):
+                                    out2 = await execute_read(eff_tool, eff_args)
+                                text = (
+                                    json.dumps(out2, default=str)
+                                    if isinstance(out2, (dict, list))
+                                    else str(out2 or "")
+                                )
                         ref_id = f"fanout-{target.id}-{uuid.uuid4().hex[:6]}"
                         handle = get_default_output_handle_store().register(ref_id, text)
-                        return tool_name, tool_args, text, handle.ref_id
+                        return eff_tool, eff_args, text, handle.ref_id
 
                     read_outputs = await asyncio.gather(
                         *(_do_read(tn, ta) for tn, ta in planned_reads)
@@ -710,10 +765,19 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
 
             emit_bridge = _bridge_emit
 
+        raw_root = (
+            context.get("directory")
+            or context.get("project_root")
+            or context.get("workspace_root")
+            or getattr(tool_manager, "workspace_root", None)
+        )
+        ws_root = Path(str(raw_root)) if raw_root else None
+
         executor = ElasticFanoutExecutor(
             session_id=session_id,
             primary_model_config=primary_mc,
             emit_event=emit_bridge,
+            workspace_root=ws_root,
         )
 
         async def _run() -> dict[str, Any]:
@@ -753,7 +817,10 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
                             "paths": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Relative file paths to read.",
+                                "description": (
+                                    "Relative file or directory paths "
+                                    "(directories automatically use list_files)."
+                                ),
                             },
                             "reads": {
                                 "type": "array",

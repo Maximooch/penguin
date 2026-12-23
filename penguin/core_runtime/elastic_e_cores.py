@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -50,6 +51,7 @@ __all__ = [
     "StallECoreSupervisor",
     "StallSupervisionOutcome",
     "build_apply_speculative_patch_spec",
+    "close_ecore_client",
     "default_ecore_llm_call",
     "parse_stall_diagnosis",
     "resolve_fast_ecore_model_config",
@@ -114,6 +116,9 @@ class StallSupervisionOutcome:
     rolled_back_patch_id: Optional[str] = None
     diagnosis: Optional[StallDiagnosis] = None
     wall_saved_ms: float = 0.0
+
+
+_ECORE_MAX_OUTPUT_TOKENS = 2048
 
 
 def _is_safe_relative_path(raw: str) -> bool:
@@ -264,11 +269,39 @@ def resolve_fast_ecore_model_config(
             reasoning_enabled=False,
             reasoning_effort=None,
             streaming_enabled=False,
-            max_output_tokens=1024,
+            max_output_tokens=_ECORE_MAX_OUTPUT_TOKENS,
             temperature=0.1,
         )
     except Exception:
         return fast_cfg
+
+
+async def close_ecore_client(client: Any) -> None:
+    """Close ephemeral HTTP/SDK clients before a worker event loop tears down."""
+    seen: set[int] = set()
+    handler = getattr(client, "client_handler", None)
+    targets = [
+        client,
+        handler,
+        getattr(client, "client", None),
+        getattr(client, "async_client", None),
+        getattr(handler, "client", None),
+        getattr(handler, "async_client", None),
+        getattr(handler, "_http_client", None),
+    ]
+    for obj in targets:
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        closer = getattr(obj, "aclose", None) or getattr(obj, "close", None)
+        if not callable(closer):
+            continue
+        try:
+            res = closer()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.debug("Ignoring error closing ephemeral E-core client", exc_info=True)
 
 
 def _extract_ecore_usage(client: Any) -> dict[str, Any]:
@@ -309,19 +342,32 @@ async def default_ecore_llm_call(
     from penguin.llm.api_client import APIClient
 
     client = APIClient(fast_cfg)
-    response = await asyncio.wait_for(
-        client.get_response(
-            messages=[{"role": "user", "content": prompt}],
-            stream=False,
-            max_output_tokens=1024,
-        ),
-        timeout=timeout_seconds,
-    )
-    usage = _extract_ecore_usage(client)
-    tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-    tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-    cost_usd = float(usage.get("cost") or usage.get("total_cost") or 0.0)
-    return str(response or ""), cost_usd, tokens_in, tokens_out
+    extra_kwargs: dict[str, Any] = {}
+    if (
+        getattr(fast_cfg, "provider", None) == "openrouter"
+        or getattr(fast_cfg, "client_preference", None) == "openrouter"
+    ):
+        # Explicitly disable default reasoning on OpenRouter thinking models
+        # (e.g. DeepSeek Flash) so fast E-cores do not burn output tokens thinking.
+        extra_kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+
+    try:
+        response = await asyncio.wait_for(
+            client.get_response(
+                messages=[{"role": "user", "content": prompt}],
+                stream=False,
+                max_output_tokens=_ECORE_MAX_OUTPUT_TOKENS,
+                **extra_kwargs,
+            ),
+            timeout=timeout_seconds,
+        )
+        usage = _extract_ecore_usage(client)
+        tokens_in = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+        tokens_out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+        cost_usd = float(usage.get("cost") or usage.get("total_cost") or 0.0)
+        return str(response or ""), cost_usd, tokens_in, tokens_out
+    finally:
+        await close_ecore_client(client)
 
 
 class StallECoreSupervisor:

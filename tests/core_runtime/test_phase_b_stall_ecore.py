@@ -343,14 +343,65 @@ def test_extract_ecore_usage_reads_client_handler_usage() -> None:
     assert usage["output_tokens"] == 128
     assert usage["cost"] == pytest.approx(0.00018)
 
-    # Also verify fast E-core config uses 1024 max_output_tokens headroom
+    # Also verify fast E-core config uses 2048 max_output_tokens headroom
     cfg = ElasticRuntimeConfig(
         llm_cores_enabled=True,
         fast_model="deepseek/deepseek-v4.1-flash-1214",
     )
     fast_mc = resolve_fast_ecore_model_config(None, cfg)
     assert fast_mc is not None
-    assert fast_mc.max_output_tokens == 1024
+    assert fast_mc.max_output_tokens == 2048
+
+
+@pytest.mark.asyncio
+async def test_default_ecore_llm_call_disables_openrouter_reasoning_and_closes_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.core_runtime.elastic_e_cores import default_ecore_llm_call
+
+    closed_sdk = False
+    recorded_kwargs: dict[str, Any] = {}
+
+    class _FakeAsyncSDK:
+        async def close(self) -> None:
+            nonlocal closed_sdk
+            closed_sdk = True
+
+    class _FakeHandler:
+        def __init__(self) -> None:
+            self.client = _FakeAsyncSDK()
+            self._last_usage = {
+                "input_tokens": 500,
+                "output_tokens": 120,
+                "cost": 0.00012,
+            }
+
+        def get_last_usage(self) -> dict[str, Any]:
+            return dict(self._last_usage)
+
+    class _FakeAPIClient:
+        def __init__(self, _cfg: Any) -> None:
+            self.client_handler = _FakeHandler()
+
+        async def get_response(self, **kwargs: Any) -> str:
+            recorded_kwargs.update(kwargs)
+            return "- concise finding"
+
+    monkeypatch.setattr("penguin.llm.api_client.APIClient", _FakeAPIClient)
+    cfg = ElasticRuntimeConfig(
+        llm_cores_enabled=True,
+        fast_model="deepseek/deepseek-v4.1-flash-1214",
+    )
+    text, cost, tin, tout = await default_ecore_llm_call(
+        "audit this", primary_model_config=None, elastic_config=cfg
+    )
+    assert text == "- concise finding"
+    assert cost == pytest.approx(0.00012)
+    assert tin == 500
+    assert tout == 120
+    assert recorded_kwargs["max_output_tokens"] == 2048
+    assert recorded_kwargs["extra_body"] == {"reasoning": {"enabled": False}}
+    assert closed_sdk is True
 
 
 @pytest.mark.asyncio
