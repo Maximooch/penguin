@@ -1369,6 +1369,7 @@ class Config:
     agent_personas: Dict[str, AgentPersonaConfig] = field(default_factory=dict)
     skills: Dict[str, Any] = field(default_factory=dict)
     mcp: Dict[str, Any] = field(default_factory=dict)
+    elastic: Any = field(default=None)
     
     # Dictionary-like access to model settings
     @property
@@ -1419,6 +1420,10 @@ class Config:
             self.skills = {}
         if self.output is None:
             self.output = OutputConfig()
+        if self.elastic is None:
+            from penguin.core_runtime.elastic_governor import ElasticRuntimeConfig
+
+            self.elastic = ElasticRuntimeConfig.from_dict_and_env()
 
     @classmethod
     def load_config(cls, config_path: Optional[Path] = None) -> "Config":
@@ -1571,6 +1576,13 @@ class Config:
             security_data = {}
         security_config = SecurityConfig.from_dict(security_data)
 
+        from penguin.core_runtime.elastic_governor import ElasticRuntimeConfig
+
+        elastic_data = config_data.get("elastic", {})
+        elastic_config = ElasticRuntimeConfig.from_dict_and_env(
+            elastic_data if isinstance(elastic_data, dict) else {}
+        )
+
         return cls(
             model_config=llm_model_config,
             api=APIConfig(base_url=config_data.get("api", {}).get("base_url")),
@@ -1593,6 +1605,7 @@ class Config:
                     or {}
                 }
             ),
+            elastic=elastic_config,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1625,6 +1638,7 @@ class Config:
             "workspace_path": str(self.workspace_path),
             "model_configs": self.model_configs,
             "agent_personas": {name: persona.to_dict() for name, persona in self.agent_personas.items()},
+            "elastic": self.elastic.to_dict() if hasattr(self.elastic, "to_dict") else {},
         }
 
 
