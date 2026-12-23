@@ -1340,7 +1340,55 @@ async def execute_pending_tool_calls(
                 eager=False,
             )
             t0 = time.perf_counter()
-            raw_out = await _execute_scheduled_tool_call(current_tool_call)
+            if (
+                elastic_llm_cores_enabled()
+                and current_tool_call.name in {"execute_command", "process_poll"}
+            ):
+                from penguin.core_runtime.elastic_e_cores import StallECoreSupervisor
+                from penguin.tools.process_tools import compute_process_id
+
+                exec_ctx_sup = get_current_execution_context()
+                sup_sid = str(
+                    (exec_ctx_sup.session_id or exec_ctx_sup.conversation_id)
+                    if exec_ctx_sup is not None
+                    else wave_tracker.session_id
+                )
+                sup_agent = str(
+                    exec_ctx_sup.agent_id
+                    if exec_ctx_sup is not None and exec_ctx_sup.agent_id
+                    else "agent"
+                )
+                pid = (
+                    str(args.get("process_id") or "")
+                    if current_tool_call.name == "process_poll"
+                    else compute_process_id((sup_sid, sup_agent), current_tool_call.id)
+                )
+
+                async def _ro_prefetch_read(rel_path: str) -> str:
+                    pref_out = await _execute_tool_with_manager(
+                        tool_manager,
+                        "read_file",
+                        {"path": rel_path},
+                    )
+                    return str(pref_out or "")
+
+                supervisor = StallECoreSupervisor(
+                    session_id=sup_sid,
+                    arbiter=arbiter,
+                    primary_model_config=getattr(api_client, "model_config", None),
+                )
+                raw_out, _ = await supervisor.supervise_tool_execution(
+                    _execute_scheduled_tool_call(current_tool_call),
+                    tool_name=current_tool_call.name,
+                    tool_args=args,
+                    call_id=current_tool_call.id,
+                    process_id=pid or None,
+                    process_runtime=getattr(tool_manager, "process_runtime", None),
+                    read_file_fn=_ro_prefetch_read,
+                    wave_tracker=wave_tracker,
+                )
+            else:
+                raw_out = await _execute_scheduled_tool_call(current_tool_call)
             dur_ms = (time.perf_counter() - t0) * 1000.0
             tier_class, scope = classify_tool_concurrency(
                 current_tool_call.name, args

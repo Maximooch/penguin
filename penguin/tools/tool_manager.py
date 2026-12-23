@@ -431,11 +431,15 @@ class ToolManager:
                 self.spec_registry = ToolSpecRegistry.from_legacy_schemas(
                     self.tools, aliases=self._tool_aliases
                 )
+                from penguin.core_runtime.elastic_e_cores import (
+                    build_apply_speculative_patch_spec,
+                )
                 from penguin.tools.dag_executor import build_run_tool_dag_spec
                 from penguin.tools.test_selector import build_select_tests_spec
 
                 self.register_tool_spec(build_run_tool_dag_spec(self))
                 self.register_tool_spec(build_select_tests_spec(self))
+                self.register_tool_spec(build_apply_speculative_patch_spec(self))
 
             # Handle both dict-style and dataclass-style config access
             try:
@@ -1604,14 +1608,20 @@ class ToolManager:
         )
 
         if allowed_names is None and active_tool_profile() == "core":
+            from penguin.core_runtime.elastic_cores import elastic_llm_cores_enabled
+
             activated = getattr(self, "_activated_tools", None)
             extra_activated = list(activated) if isinstance(activated, set) else []
+            include_phase_b = elastic_llm_cores_enabled()
             spec_core = (
                 [
                     n
                     for n in getattr(self, "_declarative_tools", set())
                     if (s := self.spec_registry.get(n)) is not None
-                    and "core" in s.profiles
+                    and (
+                        "core" in s.profiles
+                        or (include_phase_b and "phase_b" in s.profiles)
+                    )
                 ]
                 if hasattr(self, "spec_registry")
                 else []

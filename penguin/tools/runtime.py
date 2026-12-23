@@ -1849,6 +1849,8 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
             "tool_search",
             "select_tests",
             "run_tool_dag",
+            "apply_speculative_patch",
+            "elastic_fanout",
         }
         and "result" not in action_result
         and "output" not in action_result
