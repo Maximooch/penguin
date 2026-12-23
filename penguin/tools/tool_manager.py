@@ -432,8 +432,10 @@ class ToolManager:
                     self.tools, aliases=self._tool_aliases
                 )
                 from penguin.tools.dag_executor import build_run_tool_dag_spec
+                from penguin.tools.test_selector import build_select_tests_spec
 
                 self.register_tool_spec(build_run_tool_dag_spec(self))
+                self.register_tool_spec(build_select_tests_spec(self))
 
             # Handle both dict-style and dataclass-style config access
             try:

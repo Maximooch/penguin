@@ -248,10 +248,11 @@ def test_core_tool_profile_and_tool_search_progressive_activation(
     tm = ToolManager(config={}, log_error_func=lambda *_a, **_kw: None)
     core_tools = tm.get_responses_tools(include_web_search=False)
     core_names = {t["name"] for t in core_tools}
-    assert len(core_names) <= 15
+    assert len(core_names) <= 16
     assert "execute_command" in core_names
     assert "read_ref" in core_names
     assert "tool_search" in core_names
+    assert "select_tests" in core_names
     assert "browser_open_tab" not in core_names
 
     # Searching for browser tools activates them on demand.

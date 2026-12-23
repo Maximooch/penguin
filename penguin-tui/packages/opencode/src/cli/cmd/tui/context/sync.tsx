@@ -33,6 +33,12 @@ import { iife } from "@/util/iife"
 import type { Path } from "@opencode-ai/sdk"
 import { hydrateSessionSnapshot, mergeHydratedMessages, upsertPenguinMessage } from "./session-hydration"
 import {
+  applyElasticEvent,
+  ELASTIC_EVENT_TYPES,
+  emptyElasticSessionState,
+  type ElasticSessionState,
+} from "../routes/session/elastic-state"
+import {
   createPenguinBootstrapFallback,
   fetchBootstrapJson,
   hasSparsePenguinProviderCatalog,
@@ -101,6 +107,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       part: {
         [messageID: string]: Part[]
       }
+      elastic: {
+        [sessionID: string]: ElasticSessionState
+      }
       lsp: LspStatus[]
       mcp: {
         [key: string]: McpStatus
@@ -134,6 +143,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       todo: {},
       message: {},
       part: {},
+      elastic: {},
       lsp: [],
       mcp: {},
       mcp_resource: {},
@@ -360,6 +370,60 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           }
         }
       }
+      const rawType = String((event as { type?: unknown }).type ?? "")
+      const rawProps = (event as { properties?: unknown }).properties as Record<string, unknown> | undefined
+      if (ELASTIC_EVENT_TYPES.has(rawType) && rawProps) {
+        const sessionID = typeof rawProps.sessionID === "string" ? rawProps.sessionID : ""
+        if (sessionID) {
+          if (!store.elastic[sessionID]) {
+            setStore("elastic", sessionID, emptyElasticSessionState())
+          }
+          setStore(
+            "elastic",
+            sessionID,
+            produce((draft) => {
+              applyElasticEvent(draft, rawType, rawProps)
+            }),
+          )
+        }
+        return
+      }
+      if (rawType === "tool.process.output" && rawProps) {
+        const sessionID = typeof rawProps.sessionID === "string" ? rawProps.sessionID : ""
+        const tail = typeof rawProps.output_tail === "string" ? rawProps.output_tail : ""
+        if (sessionID && tail) {
+          const messages = store.message[sessionID]
+          if (messages && messages.length > 0) {
+            for (let mi = messages.length - 1; mi >= 0; mi--) {
+              const msg = messages[mi]
+              if (!msg || msg.role !== "assistant") continue
+              const parts = store.part[msg.id]
+              if (!parts || parts.length === 0) continue
+              const partIndex = parts.findLastIndex(
+                (p) =>
+                  p.type === "tool" &&
+                  p.state.status === "running" &&
+                  ["bash", "execute_command", "process_poll", "process_start"].includes(p.tool),
+              )
+              if (partIndex === -1) continue
+              setStore(
+                "part",
+                msg.id,
+                partIndex,
+                produce((draft) => {
+                  if (draft.type !== "tool" || draft.state.status !== "running") return
+                  draft.state.metadata = {
+                    ...(draft.state.metadata ?? {}),
+                    output: tail,
+                  }
+                }),
+              )
+              break
+            }
+          }
+        }
+        return
+      }
       switch (event.type) {
         case "session.error":
           if (event.properties.sessionID) sdk.programStatus.fail(event.properties.sessionID)
@@ -402,42 +466,6 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
               draft.splice(match.index, 0, request)
             }),
           )
-          break
-        }
-
-        case "tool.process.output": {
-          const props = event.properties as Record<string, unknown> | undefined
-          const sessionID = typeof props?.sessionID === "string" ? props.sessionID : ""
-          const tail = typeof props?.output_tail === "string" ? props.output_tail : ""
-          if (!sessionID || !tail) break
-          const messages = store.message[sessionID]
-          if (!messages || messages.length === 0) break
-          for (let mi = messages.length - 1; mi >= 0; mi--) {
-            const msg = messages[mi]
-            if (!msg || msg.role !== "assistant") continue
-            const parts = store.part[msg.id]
-            if (!parts || parts.length === 0) continue
-            const partIndex = parts.findLastIndex(
-              (p) =>
-                p.type === "tool" &&
-                p.state.status === "running" &&
-                ["bash", "execute_command", "process_poll", "process_start"].includes(p.tool),
-            )
-            if (partIndex === -1) continue
-            setStore(
-              "part",
-              msg.id,
-              partIndex,
-              produce((draft) => {
-                if (draft.type !== "tool" || draft.state.status !== "running") return
-                draft.state.metadata = {
-                  ...(draft.state.metadata ?? {}),
-                  output: tail,
-                }
-              }),
-            )
-            break
-          }
           break
         }
 

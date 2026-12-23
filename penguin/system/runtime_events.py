@@ -104,7 +104,7 @@ def event_category(event_type: str, payload: Mapping[str, Any] | None = None) ->
         return "error"
     if event_type.startswith("session."):
         return "session_lifecycle"
-    if event_type.startswith(("tool.", "tool_", "action.", "todo.")):
+    if event_type.startswith(("tool.", "tool_", "action.", "todo.", "elastic.")):
         return "tool_action_lifecycle"
     if event_type.startswith(("task.", "run.")):
         return "task_run_state"

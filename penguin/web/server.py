@@ -415,6 +415,7 @@ def start_server(
         reload=debug,
         factory=debug,
         workers=1,
+        timeout_graceful_shutdown=3,
     )
     # Retain the socket: a port availability check would race another startup.
     with config.bind_socket() as sock:

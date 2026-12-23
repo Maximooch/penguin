@@ -258,6 +258,24 @@ exclude-newer = "7 days"
 
 # Development tools configuration
 [tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [
+    ".git",
+    ".hypothesis",
+    ".venv",
+    ".worktrees",
+    "build",
+    "dist",
+    "misc",
+    "node_modules",
+    "penguin-tui",
+    "prototypes",
+    "reference",
+    "scripts",
+    "tmp",
+    "tmp_workspace",
+    "tmp_ws",
+]
 addopts = [
     "-m",
     "not live and not e2e and not slow",
@@ -306,5 +324,7 @@ target-version = "py310"
 dev = [
     "pytest>=8.4.1",
     "pytest-asyncio>=1.1.0",
+    "pytest-xdist>=3.6.1",
+    "pytest-testmon>=2.1.3",
     "hypothesis>=6.0.0",
 ]

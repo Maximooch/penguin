@@ -134,15 +134,6 @@ class ApprovalWebSocketManager:
         await self.broadcast("approval_resolved", request_dict)
 
 
-def _schedule_opencode_event(event_type: str, properties: dict[str, Any]) -> None:
-    schedule_opencode_event(
-        lambda: getattr(router, "core", None),
-        event_type,
-        properties,
-        logger=logger,
-    )
-
-
 def _permission_name_for_request(request_dict: dict[str, Any]) -> str:
     tool_name = request_dict.get("tool_name")
     if isinstance(tool_name, str):

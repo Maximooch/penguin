@@ -1167,6 +1167,9 @@ async def execute_pending_tool_calls(
     persist_image_artifacts: Optional[Callable[[Dict[str, Any]], None]] = None,
     eager_prefetched: Optional[Dict[str, asyncio.Task[ToolResult]]] = None,
     arbiter: Optional[ResourceArbiter] = None,
+    emit_elastic_event: Optional[
+        Callable[[str, Dict[str, Any]], Awaitable[None]]
+    ] = None,
 ) -> List[Dict[str, Any]]:
     """Execute all pending provider-captured tool calls using generic hooks."""
 
@@ -1290,64 +1293,189 @@ async def execute_pending_tool_calls(
             artifact_dir=base_policy.artifact_dir,
             truncation_direction=base_policy.truncation_direction,
         )
+        from penguin.core_runtime.elastic_cores import (
+            ElasticWaveTracker,
+            elastic_cores_enabled,
+        )
         from penguin.tools.runtime import select_tool_calls_for_policy
 
         active_tool_calls = select_tool_calls_for_policy(tool_calls, batch_policy)
         parallel_limit = _parallel_tool_concurrency()
         prefetched_map = eager_prefetched or {}
-        if prefetched_map:
-            selected_ids = {tc.id for tc in active_tool_calls}
-            for call_id, task in prefetched_map.items():
-                if call_id not in selected_ids and not task.done():
-                    task.cancel()
-            ordered_slot: List[Optional[ToolResult]] = [None] * len(active_tool_calls)
-            remaining_pairs: List[tuple[int, ToolCall]] = []
-            for idx, tc in enumerate(active_tool_calls):
-                if tc.id in prefetched_map:
-                    ordered_slot[idx] = await prefetched_map[tc.id]
-                else:
-                    remaining_pairs.append((idx, tc))
-            if remaining_pairs:
-                rem_calls = [tc for _, tc in remaining_pairs]
-                if (
-                    len(rem_calls) > 1
-                    and parallel_limit > 1
-                    and not batch_policy.stop_on_error
-                ):
-                    rem_results = await execute_tool_calls_concurrent(
-                        rem_calls,
-                        _execute_scheduled_tool_call,
-                        arbiter=arbiter or ResourceArbiter(),
-                        policy=batch_policy,
-                        max_concurrency=parallel_limit,
-                    )
-                else:
-                    rem_results = await execute_tool_calls_ordered(
-                        rem_calls,
-                        _execute_scheduled_tool_call,
-                        policy=batch_policy,
-                    )
-                for (idx, _), res in zip(remaining_pairs, rem_results):
-                    ordered_slot[idx] = res
-            scheduler_results = [r for r in ordered_slot if r is not None]
-        elif (
+        call_index_by_id = {tc.id: idx for idx, tc in enumerate(active_tool_calls)}
+
+        wave_tracker: Optional[ElasticWaveTracker] = None
+        if elastic_cores_enabled() and (
             len(active_tool_calls) > 1
-            and parallel_limit > 1
-            and not batch_policy.stop_on_error
+            or bool(prefetched_map)
+            or any(
+                tc.name in {"run_tool_dag", "execute_command"}
+                for tc in active_tool_calls
+            )
         ):
-            scheduler_results = await execute_tool_calls_concurrent(
-                active_tool_calls,
-                _execute_scheduled_tool_call,
-                arbiter=arbiter or ResourceArbiter(),
-                policy=batch_policy,
-                max_concurrency=parallel_limit,
+            exec_ctx = get_current_execution_context()
+            wave_sid = str(
+                (exec_ctx.session_id or exec_ctx.conversation_id)
+                if exec_ctx is not None
+                else "default"
             )
-        else:
-            scheduler_results = await execute_tool_calls_ordered(
-                tool_calls,
-                _execute_scheduled_tool_call,
-                policy=batch_policy,
+            wave_tracker = ElasticWaveTracker(
+                session_id=wave_sid,
+                emit_event=emit_elastic_event,
             )
+            if emit_elastic_event is not None:
+                wave_tracker.blackboard.subscribe(emit_elastic_event)
+            await wave_tracker.start_wave(len(active_tool_calls))
+
+        async def _execute_with_elastic(current_tool_call: ToolCall) -> Any:
+            if wave_tracker is None:
+                return await _execute_scheduled_tool_call(current_tool_call)
+            core_idx = call_index_by_id.get(current_tool_call.id, 0)
+            args = parsed_args_by_id.get(current_tool_call.id, {})
+            core_id = await wave_tracker.core_started(
+                core_idx,
+                current_tool_call.name,
+                args,
+                eager=False,
+            )
+            t0 = time.perf_counter()
+            raw_out = await _execute_scheduled_tool_call(current_tool_call)
+            dur_ms = (time.perf_counter() - t0) * 1000.0
+            tier_class, scope = classify_tool_concurrency(
+                current_tool_call.name, args
+            )
+            is_watchdog_abort = isinstance(raw_out, dict) and bool(
+                raw_out.get("watchdog_aborted")
+            )
+            detail = ""
+            if is_watchdog_abort:
+                detail = str(raw_out.get("watchdog_reason") or "L0 abort")
+            elif isinstance(args, dict):
+                detail = str(
+                    args.get("path")
+                    or args.get("file_path")
+                    or args.get("command")
+                    or args.get("pattern")
+                    or ""
+                )[:80]
+            mutated_path = (
+                str(scope)
+                if tier_class == ToolConcurrencyClass.SCOPED_WRITE and scope
+                else None
+            )
+            fact_key: Optional[str] = None
+            fact_value: Any = None
+            handle_id: Optional[str] = None
+            if is_watchdog_abort:
+                fact_key = f"watchdog:abort:{current_tool_call.id}"
+                fact_value = detail
+            elif scope and tier_class == ToolConcurrencyClass.READ_ONLY:
+                fact_key = f"file:{scope}:read"
+                fact_value = f"{current_tool_call.name} ok ({dur_ms:.0f}ms)"
+            if isinstance(raw_out, dict) and raw_out.get("log_path"):
+                handle_id = str(raw_out.get("log_path"))
+            await wave_tracker.core_finished(
+                core_id,
+                status="aborted" if is_watchdog_abort else "done",
+                elapsed_ms=dur_ms,
+                detail=detail,
+                mutated_path=mutated_path,
+                fact_key=fact_key,
+                fact_value=fact_value,
+                handle_id=handle_id,
+            )
+            return raw_out
+
+        try:
+            if prefetched_map:
+                selected_ids = {tc.id for tc in active_tool_calls}
+                for call_id, task in prefetched_map.items():
+                    if call_id not in selected_ids and not task.done():
+                        task.cancel()
+                ordered_slot: List[Optional[ToolResult]] = [None] * len(
+                    active_tool_calls
+                )
+                remaining_pairs: List[tuple[int, ToolCall]] = []
+                for idx, tc in enumerate(active_tool_calls):
+                    if tc.id in prefetched_map:
+                        core_id: Optional[str] = None
+                        if wave_tracker is not None:
+                            core_id = await wave_tracker.core_started(
+                                idx,
+                                tc.name,
+                                parsed_args_by_id.get(tc.id, {}),
+                                eager=True,
+                            )
+                        res = await prefetched_map[tc.id]
+                        ordered_slot[idx] = res
+                        if wave_tracker is not None and core_id is not None:
+                            dur_ms = max(
+                                0.0, (res.ended_at - res.started_at) * 1000.0
+                            )
+                            args = parsed_args_by_id.get(tc.id, {})
+                            _, scope = classify_tool_concurrency(tc.name, args)
+                            await wave_tracker.core_finished(
+                                core_id,
+                                status="done",
+                                elapsed_ms=dur_ms,
+                                detail=str(
+                                    args.get("path")
+                                    or args.get("command")
+                                    or ""
+                                )[:80],
+                                fact_key=f"file:{scope}:read" if scope else None,
+                                fact_value=f"eager {tc.name} ({dur_ms:.0f}ms)"
+                                if scope
+                                else None,
+                            )
+                    else:
+                        remaining_pairs.append((idx, tc))
+                if remaining_pairs:
+                    rem_calls = [tc for _, tc in remaining_pairs]
+                    if (
+                        len(rem_calls) > 1
+                        and parallel_limit > 1
+                        and not batch_policy.stop_on_error
+                    ):
+                        rem_results = await execute_tool_calls_concurrent(
+                            rem_calls,
+                            _execute_with_elastic,
+                            arbiter=arbiter or ResourceArbiter(),
+                            policy=batch_policy,
+                            max_concurrency=parallel_limit,
+                        )
+                    else:
+                        rem_results = await execute_tool_calls_ordered(
+                            rem_calls,
+                            _execute_with_elastic,
+                            policy=batch_policy,
+                        )
+                    for (idx, _), res in zip(remaining_pairs, rem_results):
+                        ordered_slot[idx] = res
+                scheduler_results = [r for r in ordered_slot if r is not None]
+            elif (
+                len(active_tool_calls) > 1
+                and parallel_limit > 1
+                and not batch_policy.stop_on_error
+            ):
+                scheduler_results = await execute_tool_calls_concurrent(
+                    active_tool_calls,
+                    _execute_with_elastic,
+                    arbiter=arbiter or ResourceArbiter(),
+                    policy=batch_policy,
+                    max_concurrency=parallel_limit,
+                )
+            else:
+                scheduler_results = await execute_tool_calls_ordered(
+                    active_tool_calls,
+                    _execute_with_elastic,
+                    policy=batch_policy,
+                )
+        finally:
+            if wave_tracker is not None:
+                if emit_elastic_event is not None:
+                    wave_tracker.blackboard.unsubscribe(emit_elastic_event)
+                await wave_tracker.finish_wave()
         if not scheduler_results:
             logger.info(
                 "llm.tool_batch.done provider=%s model=%s count=%s results=0 "

@@ -601,6 +601,102 @@ class AgentStreamingStateManager:
         return self.get_manager().state
 
 
+class MultiStreamMux:
+    """Multiplexes concurrent inference streams (elastic cores) for one agent.
+
+    Unlike ``AgentStreamingStateManager`` (one active stream per agent),
+    ``MultiStreamMux`` lets a single Penguin agent run multiple interchangeable
+    compute cores concurrently, tagging every emitted ``StreamEvent`` with
+    ``core_id`` and ``tier`` (``L0``–``L3``) and automatically reaping finished
+    lanes when compute scales back down to 1 thread.
+    """
+
+    def __init__(
+        self,
+        agent_id: str = "default",
+        config: Optional[StreamingConfig] = None,
+    ) -> None:
+        self.agent_id = agent_id
+        self.config = config or StreamingConfig()
+        self._lanes: Dict[str, Tuple[str, str, StreamingStateManager]] = {}
+        self._peak_active: int = 0
+
+    def open_lane(
+        self,
+        core_id: str,
+        core_role: str = "primary",
+        *,
+        tier: str = "L3",
+    ) -> StreamingStateManager:
+        """Register or return a streaming lane for ``core_id``."""
+        if core_id not in self._lanes:
+            self._lanes[core_id] = (
+                core_role,
+                tier,
+                StreamingStateManager(self.config),
+            )
+            self._peak_active = max(self._peak_active, len(self._lanes))
+        return self._lanes[core_id][2]
+
+    def handle_chunk(
+        self,
+        core_id: str,
+        chunk: str,
+        *,
+        core_role: str = "primary",
+        tier: str = "L3",
+        message_type: Optional[str] = None,
+        role: str = "assistant",
+    ) -> List[StreamEvent]:
+        """Process a chunk for a specific core and tag emitted events."""
+        manager = self.open_lane(core_id, core_role=core_role, tier=tier)
+        lane_role, lane_tier, _ = self._lanes[core_id]
+        events = manager.handle_chunk(chunk, message_type=message_type, role=role)
+        for event in events:
+            event.data["agent_id"] = self.agent_id
+            event.data["core_id"] = core_id
+            event.data["core_role"] = lane_role
+            event.data["tier"] = lane_tier
+        return events
+
+    def finalize_lane(
+        self,
+        core_id: str,
+        *,
+        reap: bool = True,
+    ) -> Tuple[Optional[FinalizedMessage], List[StreamEvent]]:
+        """Finalize a core's stream and optionally remove its lane."""
+        entry = self._lanes.get(core_id)
+        if entry is None:
+            return None, []
+        lane_role, lane_tier, manager = entry
+        message, events = manager.finalize()
+        for event in events:
+            event.data["agent_id"] = self.agent_id
+            event.data["core_id"] = core_id
+            event.data["core_role"] = lane_role
+            event.data["tier"] = lane_tier
+        if reap:
+            self._lanes.pop(core_id, None)
+        return message, events
+
+    def active_core_ids(self) -> List[str]:
+        """Return the IDs of all currently active streaming lanes."""
+        return [
+            cid for cid, (_role, _tier, mgr) in self._lanes.items() if mgr.is_active
+        ]
+
+    @property
+    def active_count(self) -> int:
+        """Number of currently open lanes."""
+        return len(self._lanes)
+
+    @property
+    def peak_active(self) -> int:
+        """Highest number of simultaneous open lanes observed."""
+        return self._peak_active
+
+
 # --- Legacy Abstract Classes (kept for backward compatibility) ---
 
 class StreamHandler(ABC):
@@ -649,6 +745,7 @@ __all__ = [
     "FinalizedMessage",
     "StreamingStateManager",
     "AgentStreamingStateManager",
+    "MultiStreamMux",
     "StreamHandler",
     "DefaultStreamHandler",
 ]

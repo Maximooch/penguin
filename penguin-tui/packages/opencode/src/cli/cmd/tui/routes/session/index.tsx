@@ -77,6 +77,7 @@ import { Global } from "@/global"
 import { DialogPermissions } from "../../component/dialog-permissions"
 import { PermissionPrompt } from "./permission"
 import { QuestionPrompt } from "./question"
+import { ElasticWaveInline } from "./elastic-wave"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { formatTranscript } from "../../util/transcript"
 import { formatReasoningLabel, isReasoningComplete, parseReasoningSummary } from "../../util/reasoning-summary"
@@ -1137,6 +1138,9 @@ export function Session() {
                   </Switch>
                 )}
               </For>
+              <Show when={sdk.penguin}>
+                <ElasticWaveInline sessionID={route.sessionID} />
+              </Show>
             </scrollbox>
             <box flexShrink={0}>
               <Show when={sdk.penguin}>

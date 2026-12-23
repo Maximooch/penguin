@@ -3097,6 +3097,35 @@ class Engine:
                     metadata={"tool_only_turn": True},
                 )
 
+        emit_elastic_event = None
+        core_ref = getattr(cm, "core", None)
+        if core_ref is not None and callable(getattr(core_ref, "emit_ui_event", None)):
+            from penguin.system.execution_context import get_current_execution_context
+            from penguin.system.runtime_events import wrap_opencode_event
+
+            exec_ctx = get_current_execution_context()
+            default_sid = (
+                (exec_ctx.session_id or exec_ctx.conversation_id)
+                if exec_ctx is not None
+                else getattr(getattr(cm, "conversation", None), "session_id", None)
+            )
+            default_dir = exec_ctx.directory if exec_ctx is not None else None
+
+            async def _emit_elastic(
+                event_type: str, properties: Dict[str, Any]
+            ) -> None:
+                await core_ref.emit_ui_event(
+                    "opencode_event",
+                    wrap_opencode_event(
+                        event_type,
+                        properties,
+                        default_session_id=default_sid,
+                        default_directory=default_dir,
+                    ),
+                )
+
+            emit_elastic_event = _emit_elastic
+
         return await execute_pending_tool_calls(
             api_client=api_client,
             tool_manager=tool_manager,
@@ -3146,6 +3175,7 @@ class Engine:
             arbiter=(
                 eager_dispatcher.arbiter if eager_dispatcher is not None else None
             ),
+            emit_elastic_event=emit_elastic_event,
         )
 
     def _persist_record(

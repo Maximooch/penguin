@@ -1691,6 +1691,15 @@ from penguin.web.services.approval_events import (
     permission_name_for_request as _permission_name_for_request,
 )
 
+
+def _schedule_opencode_event(event_type: str, properties: dict[str, Any]) -> None:
+    schedule_opencode_event(
+        lambda: getattr(router, "core", None),
+        event_type,
+        properties,
+        logger=logger,
+    )
+
 # Singleton instance for approval WebSocket management
 _approval_ws_manager = ApprovalWebSocketManager()
 

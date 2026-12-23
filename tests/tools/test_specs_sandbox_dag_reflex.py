@@ -382,3 +382,17 @@ def test_approval_payload_forwards_wave_deferred_calls_and_builtin_schemas() -> 
     ]
     assert len(build_builtin_tool_schemas()) >= 40
 
+
+def test_l1_selective_test_picker_maps_changed_module_to_impacted_tests() -> None:
+    from penguin.tools.test_selector import select_impacted_tests
+
+    res = select_impacted_tests(
+        Path.cwd(),
+        changed_files=["penguin/security/kernel_sandbox.py"],
+        max_tests=10,
+    )
+    assert "tests/tools/test_specs_sandbox_dag_reflex.py" in res.selected_tests
+    assert res.total_test_files >= 100
+    assert res.to_dict()["skipped_pct"] >= 90.0
+
+
