@@ -536,56 +536,100 @@ class ResourceArbiter:
         self._active_readers: int = 0
         self._active_writers: dict[str, int] = {}
         self._exclusive_held: bool = False
+        self._exclusive_owner: Optional[asyncio.Task[Any]] = None
+        self._exclusive_depth: int = 0
         self._exclusive_waiters: int = 0
         self._active_total: int = 0
         self.metrics = ArbiterMetrics()
+
+    async def _wait_cond(self, deadline: Optional[float]) -> None:
+        if deadline is None:
+            await self._cond.wait()
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise asyncio.TimeoutError("ResourceArbiter.acquire timed out")
+        await asyncio.wait_for(self._cond.wait(), timeout=remaining)
 
     @asynccontextmanager
     async def acquire(
         self,
         tool_name: str,
         arguments: Any = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> AsyncIterator[ToolConcurrencyClass]:
-        """Acquire the appropriate lock tier for a tool call."""
+        """Acquire the appropriate lock tier for a tool call.
+
+        Supports same-task re-entrancy when the calling task already holds the
+        exclusive body lock (preventing self-deadlock when a supervised tool
+        runs nested read-only work on the same task) and optional ``timeout``
+        in seconds.
+        """
         tier, scope = classify_tool_concurrency(tool_name, arguments)
         t0 = time.perf_counter()
+        deadline = (
+            (time.monotonic() + max(0.0, float(timeout)))
+            if timeout is not None
+            else None
+        )
+        current_task = asyncio.current_task()
+        reentrant_exclusive = False
 
         async with self._cond:
             self.metrics.total_dispatched += 1
+            owns_exclusive = (
+                self._exclusive_held
+                and current_task is not None
+                and self._exclusive_owner is current_task
+            )
             if tier == ToolConcurrencyClass.READ_ONLY:
                 self.metrics.read_only_calls += 1
-                while (
-                    self._exclusive_held
-                    or self._exclusive_waiters > 0
-                    or (scope is not None and self._active_writers.get(scope, 0) > 0)
-                ):
-                    await self._cond.wait()
+                if not owns_exclusive:
+                    while (
+                        self._exclusive_held
+                        or self._exclusive_waiters > 0
+                        or (
+                            scope is not None
+                            and self._active_writers.get(scope, 0) > 0
+                        )
+                    ):
+                        await self._wait_cond(deadline)
                 self._active_readers += 1
             elif tier == ToolConcurrencyClass.SCOPED_WRITE:
                 self.metrics.scoped_write_calls += 1
                 assert scope is not None
-                if self._active_writers.get(scope, 0) > 0:
-                    self.metrics.write_conflicts += 1
-                while (
-                    self._exclusive_held
-                    or self._exclusive_waiters > 0
-                    or self._active_writers.get(scope, 0) > 0
-                ):
-                    await self._cond.wait()
+                if not owns_exclusive:
+                    if self._active_writers.get(scope, 0) > 0:
+                        self.metrics.write_conflicts += 1
+                    while (
+                        self._exclusive_held
+                        or self._exclusive_waiters > 0
+                        or self._active_writers.get(scope, 0) > 0
+                    ):
+                        await self._wait_cond(deadline)
                 self._active_writers[scope] = self._active_writers.get(scope, 0) + 1
             else:
                 self.metrics.exclusive_body_calls += 1
-                self._exclusive_waiters += 1
-                try:
-                    while (
-                        self._exclusive_held
-                        or self._active_readers > 0
-                        or any(count > 0 for count in self._active_writers.values())
-                    ):
-                        await self._cond.wait()
-                    self._exclusive_held = True
-                finally:
-                    self._exclusive_waiters -= 1
+                if owns_exclusive:
+                    reentrant_exclusive = True
+                    self._exclusive_depth += 1
+                else:
+                    self._exclusive_waiters += 1
+                    try:
+                        while (
+                            self._exclusive_held
+                            or self._active_readers > 0
+                            or any(
+                                count > 0 for count in self._active_writers.values()
+                            )
+                        ):
+                            await self._wait_cond(deadline)
+                        self._exclusive_held = True
+                        self._exclusive_owner = current_task
+                        self._exclusive_depth = 1
+                    finally:
+                        self._exclusive_waiters -= 1
 
             wait_ms = (time.perf_counter() - t0) * 1000.0
             if wait_ms > 0.1:
@@ -608,7 +652,11 @@ class ResourceArbiter:
                     else:
                         self._active_writers[scope] = remaining
                 else:
-                    self._exclusive_held = False
+                    self._exclusive_depth = max(0, self._exclusive_depth - 1)
+                    if not reentrant_exclusive or self._exclusive_depth == 0:
+                        if self._exclusive_depth == 0:
+                            self._exclusive_held = False
+                            self._exclusive_owner = None
                 self._cond.notify_all()
 
 

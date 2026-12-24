@@ -509,8 +509,8 @@ class StallECoreSupervisor:
             if tool_task in finished and not ecore_task.done():
                 ecore_task.cancel()
                 try:
-                    await ecore_task
-                except asyncio.CancelledError:
+                    await asyncio.wait_for(ecore_task, timeout=1.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
                     pass
                 result = await tool_task
                 if wave_tracker is not None:
@@ -617,25 +617,32 @@ class StallECoreSupervisor:
                 )
                 hit = True
 
-            # 3. B1a Read-Only Prefetch under ResourceArbiter
-            if diagnosis.prefetch_paths and read_file_fn is not None:
+            # 3. B1a Read-Only Prefetch under bounded timeout (never block a completed tool!)
+            if (
+                diagnosis.prefetch_paths
+                and read_file_fn is not None
+                and not tool_task.done()
+            ):
                 for rel_path in diagnosis.prefetch_paths[:_MAX_PREFETCH_PATHS]:
+                    if tool_task.done():
+                        break
                     try:
-                        async with self.arbiter.acquire(
-                            "read_file", {"path": rel_path}
-                        ):
-                            content = await asyncio.wait_for(
-                                read_file_fn(rel_path), timeout=2.0
-                            )
+                        async def _bounded_prefetch(path_arg: str = rel_path) -> str:
+                            async with self.arbiter.acquire(
+                                "read_file", {"path": path_arg}, timeout=1.0
+                            ):
+                                return str(await read_file_fn(path_arg) or "")
+
+                        content = await asyncio.wait_for(_bounded_prefetch(), timeout=2.0)
                         if content:
                             handle = get_default_output_handle_store().register(
                                 f"prefetch-{call_id}-{len(prefetched_paths)}",
-                                str(content),
+                                content,
                             )
                             await board.set_fact(
                                 ecore_id,
                                 f"prefetch:{rel_path}",
-                                str(content)[:200],
+                                content[:200],
                                 tier="L2",
                                 confidence=1.0,
                                 verified=True,

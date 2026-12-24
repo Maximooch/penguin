@@ -1375,9 +1375,12 @@ async def execute_pending_tool_calls(
                     )
                     return str(pref_out or "")
 
+                # Use a dedicated read-only arbiter for E1 prefetches rather than
+                # the outer wave arbiter (which this coroutine may already hold
+                # exclusively inside execute_tool_calls_concurrent).
                 supervisor = StallECoreSupervisor(
                     session_id=sup_sid,
-                    arbiter=arbiter,
+                    arbiter=ResourceArbiter(),
                     primary_model_config=getattr(api_client, "model_config", None),
                 )
                 raw_out, _ = await supervisor.supervise_tool_execution(

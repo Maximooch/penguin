@@ -405,6 +405,140 @@ async def test_default_ecore_llm_call_disables_openrouter_reasoning_and_closes_c
 
 
 @pytest.mark.asyncio
+async def test_stall_ecore_prefetch_in_multi_call_exclusive_wave_never_deadlocks() -> None:
+    """Regression test for the 5013s production deadlock (2026-12-24):
+
+    In a 2+-call wave routed through ``execute_tool_calls_concurrent``, the outer
+    ``ResourceArbiter`` holds ``_exclusive_held`` around ``execute_command``.
+    When the shell call exceeds ``stall_threshold_ms`` and ``E1`` returns
+    ``prefetch_paths``, re-entering the same ``arbiter.acquire('read_file')``
+    from inside the supervised task previously self-deadlocked forever.
+    """
+    from penguin.tools.arbiter import ResourceArbiter, execute_tool_calls_concurrent
+    from penguin.tools.runtime import ToolCall
+
+    sid = "b1-no-reentrant-deadlock"
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+    shared_arbiter = ResourceArbiter()
+
+    async def _prefetch_llm(_prompt: str) -> tuple[str, float, int, int]:
+        return (
+            json.dumps(
+                {
+                    "action": "prefetch",
+                    "confidence": 0.85,
+                    "summary": "Prefetching target source while test runs",
+                    "steering_note": None,
+                    "prefetch_paths": ["src/app.py"],
+                }
+            ),
+            0.0001,
+            80,
+            30,
+        )
+
+    async def _read_file(rel: str) -> str:
+        return f"contents of {rel}"
+
+    cfg = ElasticRuntimeConfig(llm_cores_enabled=True, stall_threshold_ms=30.0)
+
+    async def _exec_call(call: ToolCall) -> dict[str, Any]:
+        sup = StallECoreSupervisor(
+            session_id=sid,
+            elastic_config=cfg,
+            arbiter=shared_arbiter,
+            llm_fn=_prefetch_llm,
+        )
+
+        async def _run_shell() -> dict[str, Any]:
+            if "test-player-damage" in str(call.arguments):
+                await asyncio.sleep(0.12)
+            else:
+                await asyncio.sleep(0.01)
+            return {"status": "completed", "returncode": 0, "result": "ok"}
+
+        out, _ = await sup.supervise_tool_execution(
+            _run_shell(),
+            tool_name=call.name,
+            tool_args=call.arguments if isinstance(call.arguments, dict) else {},
+            call_id=call.id,
+            read_file_fn=_read_file,
+        )
+        return out
+
+    calls = [
+        ToolCall(
+            id="c1",
+            name="execute_command",
+            arguments={"command": "bash -c 'echo check'"},
+            source="native_tool_call",
+        ),
+        ToolCall(
+            id="c2",
+            name="execute_command",
+            arguments={"command": "bash tools/test-player-damage.sh"},
+            source="native_tool_call",
+        ),
+    ]
+
+    # Before the fix, this deadlocks forever inside shared_arbiter.acquire('read_file')!
+    results = await asyncio.wait_for(
+        execute_tool_calls_concurrent(
+            calls,
+            _exec_call,
+            arbiter=shared_arbiter,
+            max_concurrency=4,
+        ),
+        timeout=1.5,
+    )
+    assert len(results) == 2
+    assert all(r.status == "completed" for r in results)
+    delta = await get_session_blackboard(sid).consume_tail_delta_for_prompt("C0")
+    assert "prefetch:src/app.py" in delta
+
+    clear_session_blackboard(sid)
+    clear_session_governor(sid)
+
+
+@pytest.mark.asyncio
+async def test_resource_arbiter_timeout_on_cross_task_contention_does_not_leak() -> None:
+    """Timeout on cross-task exclusive lock raises cleanly without leaking waiters."""
+    from penguin.tools.arbiter import ResourceArbiter
+
+    arb = ResourceArbiter()
+    held = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _holder() -> None:
+        async with arb.acquire("execute_command", {"command": "rm -rf /tmp/nonexistent"}):
+            held.set()
+            await release.wait()
+
+    holder_task = asyncio.create_task(_holder())
+    await held.wait()
+
+    with pytest.raises(asyncio.TimeoutError):
+        async with arb.acquire("read_file", {"path": "a.py"}, timeout=0.05):
+            pass
+
+    with pytest.raises(asyncio.TimeoutError):
+        async with arb.acquire("execute_command", {"command": "git checkout main"}, timeout=0.05):
+            pass
+
+    release.set()
+    await holder_task
+
+    # After holder releases, arbiter must be completely healthy and unblocked
+    async with arb.acquire("read_file", {"path": "a.py"}, timeout=0.5):
+        pass
+    assert arb._exclusive_held is False
+    assert arb._exclusive_waiters == 0
+    assert arb._active_readers == 0
+
+
+@pytest.mark.asyncio
 async def test_stall_ecore_emits_e1_read_only_wave_core_label() -> None:
     from penguin.core_runtime.elastic_cores import ElasticWaveTracker
 
