@@ -11,6 +11,7 @@ remains test‑friendly and avoids hidden globals.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import os
 import uuid
@@ -2277,14 +2278,21 @@ class Engine:
             cm: ConversationManager to save
             async_save: If True, use run_in_executor for non-blocking save
         """
+        def _save_and_flush() -> None:
+            cm.save()
+            sm = getattr(getattr(cm, "conversation", None), "session_manager", None)
+            flusher = getattr(sm, "flush_pending_saves", None)
+            if callable(flusher):
+                flusher()
+
         if async_save:
             try:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, cm.save)
+                await loop.run_in_executor(None, _save_and_flush)
             except Exception as save_err:
                 logger.warning(f"Failed to save conversation state: {save_err}")
         else:
-            cm.save()
+            _save_and_flush()
 
     # ------------------------------------------------------------------
     # Public API
@@ -3003,7 +3011,7 @@ class Engine:
             from penguin.tools.tool_profile import active_tool_profile
 
             if elastic_cores_enabled() or active_tool_profile() == "core":
-                return min(DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS, 8_000)
+                return min(DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS, 24_000)
             return DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS
         try:
             value = int(raw_value)
@@ -3469,11 +3477,25 @@ class Engine:
                 agent_id=agent_id,
                 session_id=session_id,
             )
-            finalized = cm.core.finalize_streaming_message(
-                agent_id=agent_id or self.current_agent_id,
-                session_id=session_id,
-                conversation_id=session_id,
+            has_pending_tools = bool(
+                api_client is not None and handler_has_pending_tool_call(api_client)
             )
+            finalize_kwargs: Dict[str, Any] = {
+                "agent_id": agent_id or self.current_agent_id,
+                "session_id": session_id,
+                "conversation_id": session_id,
+            }
+            if has_pending_tools:
+                try:
+                    sig = inspect.signature(cm.core.finalize_streaming_message)
+                    if "has_pending_tool_calls" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        finalize_kwargs["has_pending_tool_calls"] = True
+                except (TypeError, ValueError):
+                    pass
+            finalized = cm.core.finalize_streaming_message(**finalize_kwargs)
             if finalized and finalized.get("content"):
                 old_len = len(assistant_response) if assistant_response else 0
                 assistant_response = finalized["content"]
@@ -3991,6 +4013,20 @@ class Engine:
                     setattr(cm, "_live_step_usage_applied", True)
                 except Exception:
                     logger.debug("Live step usage update skipped", exc_info=True)
+        # Keep Phase B ElasticBudgetGovernor aligned with live primary C0 spend & turns.
+        try:
+            from penguin.core_runtime.elastic_cores import elastic_llm_cores_enabled
+
+            if elastic_llm_cores_enabled():
+                from penguin.core_runtime.elastic_governor import get_session_governor
+
+                gov = get_session_governor(session_id or "default")
+                step_cost = float((step_usage_dict or {}).get("cost") or 0.0)
+                if step_cost > 0.0:
+                    gov.record_primary_cost(step_cost)
+                gov.tick_turn()
+        except Exception:
+            logger.debug("Elastic governor step tick skipped", exc_info=True)
         _trace_log_info(
             "engine.llm_step.finalize_timing request=%s session=%s agent=%s "
             "duration_ms=%.2f response_len=%s",

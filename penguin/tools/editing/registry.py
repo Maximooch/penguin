@@ -86,8 +86,10 @@ EDIT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "name": "edit_file",
         "description": (
             "Safely edit one file by replacing exact old_string text with "
-            "new_string. Fails without writing if the old string is missing "
-            "or ambiguous."
+            "new_string, OR pass `edits` (list of {old_string, new_string, "
+            "replace_all?}) to apply multiple replacements to the same file "
+            "atomically in one call. Fails without writing if any hunk is "
+            "missing or ambiguous."
         ),
         "input_schema": {
             "type": "object",
@@ -99,12 +101,13 @@ EDIT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "old_string": {
                     "type": "string",
                     "description": (
-                        "Exact current file text to replace. Must be non-empty."
+                        "Exact current file text to replace (for single edit). "
+                        "Must be non-empty unless `edits` is provided."
                     ),
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "Replacement text",
+                    "description": "Replacement text (for single edit).",
                 },
                 "replace_all": {
                     "type": "boolean",
@@ -113,8 +116,33 @@ EDIT_TOOL_SCHEMAS: List[Dict[str, Any]] = [
                         "one match."
                     ),
                 },
+                "edits": {
+                    "type": "array",
+                    "description": (
+                        "Apply multiple exact replacements to the same file "
+                        "atomically in order instead of calling edit_file repeatedly."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_string": {
+                                "type": "string",
+                                "description": "Exact current text to replace.",
+                            },
+                            "new_string": {
+                                "type": "string",
+                                "description": "Replacement text.",
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "Replace every occurrence for this hunk.",
+                            },
+                        },
+                        "required": ["old_string", "new_string"],
+                    },
+                },
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": ["path"],
         },
         "x-penguin-permissions": EDIT_PERMISSIONS,
     },

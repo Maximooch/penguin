@@ -81,6 +81,7 @@ class ManagedProcess:
     last_output_event: float = 0.0
     completion_observed: bool = False
     retired: bool = False
+    expected_long_running: bool = False
 
     def claim_completion_reason(self, reason: str) -> bool:
         """Record why a running process is being ended; the first claim wins."""
@@ -146,6 +147,7 @@ class ProcessRuntime:
         timeout_seconds: float | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         notify_on_complete: bool = False,
+        expected_long_running: bool = False,
     ) -> dict[str, Any]:
         """Start a shell command with optional writable stdin; return a zero cursor."""
         if timeout_seconds is not None and (
@@ -277,6 +279,7 @@ class ProcessRuntime:
                 owner=owner,
                 on_event=on_event,
                 notify_on_complete=notify_on_complete,
+                expected_long_running=bool(expected_long_running),
                 deadline=(
                     time.monotonic() + timeout_seconds
                     if timeout_seconds is not None
@@ -927,9 +930,34 @@ class ProcessRuntime:
             "streams_closed": record.streams_closed,
             "reader_error": record.reader_error,
             "error": error,
+            "expected_long_running": record.expected_long_running,
             "completion_reason": record.completion_reason
             or ("exited" if status == "exited" else None),
         }
+
+    def get_process_info(
+        self, process_id: str, *, max_output_chars: int = 2000
+    ) -> dict[str, Any] | None:
+        """Read-only peek at a running or recently exited process for E-core inspection."""
+        with self._lock:
+            record = self._processes.get(process_id)
+        if record is None:
+            return None
+        with record.changed:
+            chunks = [f"[{ev.stream}] {ev.text}" for ev in list(record.events)[-40:]]
+            recent = "".join(chunks)
+            if len(recent) > max_output_chars:
+                recent = recent[-max_output_chars:]
+            return {
+                "process_id": record.process_id,
+                "command": record.command,
+                "cwd": record.cwd,
+                "status": record.status(),
+                "expected_long_running": record.expected_long_running,
+                "elapsed_seconds": round(max(0.0, time.time() - record.started_at), 2),
+                "recent_output": recent,
+                "log_path": record.log_path,
+            }
 
     def _error(self, process_id: str, error: str) -> dict[str, Any]:
         return {

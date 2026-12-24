@@ -40,7 +40,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 TRACE_V1_SCHEMA_VERSION = "trace.v1"
-TraceEventKind = Literal["llm_turn", "tool_call", "watchdog"]
+TraceEventKind = Literal["llm_turn", "tool_call", "watchdog", "elastic_core"]
 
 
 def trace_v1_enabled() -> bool:

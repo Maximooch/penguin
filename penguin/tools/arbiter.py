@@ -121,11 +121,42 @@ _READ_ONLY_GIT_SUBCOMMANDS = frozenset(
         "diff",
         "show",
         "ls-files",
+        "ls-tree",
         "rev-parse",
+        "rev-list",
+        "merge-base",
+        "cat-file",
+        "name-rev",
+        "for-each-ref",
+        "count-objects",
         "grep",
         "blame",
         "shortlog",
         "describe",
+    }
+)
+_READ_ONLY_GIT_BRANCH_FLAGS = frozenset(
+    {
+        "-a",
+        "--all",
+        "-r",
+        "--remotes",
+        "-v",
+        "-vv",
+        "--verbose",
+        "-l",
+        "--list",
+        "--show-current",
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--sort",
+        "--format",
+        "--color",
+        "--no-color",
+        "--abbrev",
+        "--no-abbrev",
     }
 )
 _MUTATING_FIND_PREFIXES = (
@@ -148,11 +179,95 @@ _MUTATING_GIT_FLAGS = (
 )
 
 
+_SAFE_NULL_REDIRECT_TOKENS = ("2>&1", "2>/dev/null", "2> /dev/null", ">/dev/null", "> /dev/null")
+_SAFE_SED_FLAGS = frozenset({"-n", "--quiet", "--silent", "-E", "-r", "--regexp-extended"})
+_SAFE_SED_SCRIPT_CHARS = frozenset("0123456789,$; \t!pqd=n+~{}")
+
+
+def _match_safe_redirect(command: str, idx: int) -> int:
+    """Return length of a provably harmless stdout/stderr discard or dup at ``idx``, else 0."""
+    n = len(command)
+    # Match only exact unquoted tokens followed by a shell delimiter or end-of-string.
+    for token in _SAFE_NULL_REDIRECT_TOKENS:
+        if command.startswith(token, idx):
+            end = idx + len(token)
+            if end == n or command[end] in {" ", "\t", "\n", ";", "|", "&"}:
+                return len(token)
+    return 0
+
+
+def _is_safe_read_only_sed(args: list[str]) -> bool:
+    """Return True only when ``sed`` invocation is strictly read-only (no -i/-f/w/e/s)."""
+    scripts: list[str] = []
+    positionals: list[str] = []
+    idx = 0
+    end_of_flags = False
+    while idx < len(args):
+        arg = args[idx]
+        if not end_of_flags and arg == "--":
+            end_of_flags = True
+            idx += 1
+            continue
+        if not end_of_flags and arg.startswith("-"):
+            if arg in _SAFE_SED_FLAGS:
+                idx += 1
+                continue
+            if arg == "-e":
+                if idx + 1 >= len(args):
+                    return False
+                scripts.append(args[idx + 1])
+                idx += 2
+                continue
+            if arg.startswith("--expression="):
+                scripts.append(arg.split("=", 1)[1])
+                idx += 1
+                continue
+            # Combined short flags like -nE or -nr (strictly subset of {n, E, r})
+            if not arg.startswith("--") and len(arg) > 2 and set(arg[1:]).issubset({"n", "E", "r"}):
+                idx += 1
+                continue
+            return False
+        positionals.append(arg)
+        idx += 1
+
+    if not scripts:
+        if not positionals:
+            return False
+        scripts.append(positionals[0])
+
+    for script in scripts:
+        if not script:
+            return False
+        # Strip /regex/ address literals (respecting \/ escapes), then allow only
+        # strictly read-only line-slicing/printing commands.
+        stripped: list[str] = []
+        in_regex = False
+        esc = False
+        for ch in script:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == "/":
+                in_regex = not in_regex
+                continue
+            if not in_regex:
+                stripped.append(ch)
+        if in_regex or esc:
+            return False
+        if not all(ch in _SAFE_SED_SCRIPT_CHARS for ch in stripped):
+            return False
+    return True
+
+
 def _split_shell_segments(command: str) -> Optional[list[str]]:
     """Split a shell command on `;`, `|`, `&&`, `||` while respecting quotes.
 
-    Returns ``None`` if any unsafe shell syntax is present (redirections,
-    command substitution, backgrounding, or subshells).
+    Allows provably harmless stderr/stdout discards (``2>/dev/null``, ``2>&1``,
+    ``>/dev/null``) while rejecting any other redirections, command substitution,
+    backgrounding, or subshells.
     """
     segments: list[str] = []
     buf: list[str] = []
@@ -189,6 +304,17 @@ def _split_shell_segments(command: str) -> Optional[list[str]]:
             if ch == "`" or (ch == "$" and i + 1 < n and command[i + 1] == "("):
                 return None
         if not in_single and not in_double:
+            # Permit standalone harmless stderr/stdout discard or dup redirects.
+            if ch == "2" and (i == 0 or command[i - 1] in {" ", "\t", "\n", ";", "|", "&"}):
+                redir_len = _match_safe_redirect(command, i)
+                if redir_len:
+                    i += redir_len
+                    continue
+            if ch == ">" and (i == 0 or command[i - 1] in {" ", "\t", "\n", ";", "|", "&"}):
+                redir_len = _match_safe_redirect(command, i)
+                if redir_len:
+                    i += redir_len
+                    continue
             if ch in {">", "<", "(", ")"}:
                 return None
             if ch == "&":
@@ -276,6 +402,8 @@ def is_read_only_shell_command(command: str) -> bool:
                 for arg in args
             ):
                 return False
+            if args == ["--version"] or args == ["-v"]:
+                continue
             # Skip safe git global options like -C <dir>.
             g_idx = 0
             while g_idx < len(args) and args[g_idx].startswith("-"):
@@ -286,7 +414,22 @@ def is_read_only_shell_command(command: str) -> bool:
             if g_idx >= len(args):
                 return False
             sub = args[g_idx]
+            sub_args = args[g_idx + 1 :]
             if sub in _READ_ONLY_GIT_SUBCOMMANDS:
+                continue
+            if sub == "worktree" and sub_args and sub_args[0] == "list":
+                continue
+            if sub == "remote" and (
+                not sub_args
+                or all(a in {"-v", "--verbose"} for a in sub_args)
+                or (sub_args[0] == "show" and "-n" in sub_args)
+            ):
+                continue
+            if sub == "branch" and all(
+                a in _READ_ONLY_GIT_BRANCH_FLAGS
+                or a.startswith(("--sort=", "--format=", "--color=", "--contains=", "--merged=", "--no-merged="))
+                for a in sub_args
+            ):
                 continue
             return False
         if binary == "find":
@@ -296,6 +439,10 @@ def is_read_only_shell_command(command: str) -> bool:
             ):
                 return False
             continue
+        if binary == "sed":
+            if _is_safe_read_only_sed(args):
+                continue
+            return False
         return False
 
     return True

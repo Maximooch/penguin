@@ -344,8 +344,8 @@ class Session:
         return session
 
     def to_json(self) -> str:
-        """Convert session to JSON string."""
-        return json.dumps(self.to_dict(), indent=2)
+        """Convert session to compact JSON string for fast atomic persistence."""
+        return json.dumps(self.to_dict(), separators=(",", ":"))
 
     @classmethod
     def from_json(cls, json_str: str) -> "Session":

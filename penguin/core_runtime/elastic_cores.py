@@ -67,9 +67,14 @@ __all__ = [
     "StreamTurnChunk",
     "WatchdogVerdict",
     "clear_session_blackboard",
+    "clear_session_elastic_emitter",
+    "clear_session_patch_buffer",
     "elastic_cores_enabled",
     "elastic_llm_cores_enabled",
     "get_session_blackboard",
+    "get_session_elastic_emitter",
+    "get_session_patch_buffer",
+    "set_session_elastic_emitter",
 ]
 
 logger = logging.getLogger(__name__)
@@ -80,14 +85,22 @@ ElasticEventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 def elastic_cores_enabled() -> bool:
     """Return True when Elastic Core scheduling + live wave telemetry is enabled."""
-    raw = os.getenv("PENGUIN_ELASTIC_CORES", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    raw = os.getenv("PENGUIN_ELASTIC_CORES")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    from penguin.core_runtime.elastic_governor import resolve_elastic_config
+
+    return bool(resolve_elastic_config().enabled)
 
 
 def elastic_llm_cores_enabled() -> bool:
     """Return True when opt-in Phase B extra LLM cores are enabled."""
-    raw = os.getenv("PENGUIN_ELASTIC_LLM_CORES", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    raw = os.getenv("PENGUIN_ELASTIC_LLM_CORES")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    from penguin.core_runtime.elastic_governor import resolve_elastic_config
+
+    return bool(resolve_elastic_config().llm_cores_enabled)
 
 
 class CoreRole(str, Enum):
@@ -241,22 +254,55 @@ class BlackboardDelta:
     def is_empty(self) -> bool:
         return not (self.new_facts or self.new_steering_notes or self.new_events)
 
-    def format_for_prompt(self, *, max_items: int = 8) -> str:
+    def format_for_prompt(
+        self,
+        *,
+        max_items: int = 8,
+        max_chars: int = 600,
+        staged_patches: Optional[Sequence["StagedPatch"]] = None,
+        high_signal_only: bool = False,
+    ) -> str:
         """Render a compact, KV-cache-safe tail note for turn-boundary injection."""
-        if self.is_empty:
+        entries_items = list(self.new_entries.items())
+        if high_signal_only:
+            entries_items = [
+                (k, e)
+                for k, e in entries_items
+                if (
+                    not e.verified
+                    or e.core_id.startswith("E")
+                    or k.startswith(
+                        ("watchdog:", "ecore:", "prefetch:", "fanout:", "diagnosis:", "patch:")
+                    )
+                )
+            ]
+        invalidated_events = [
+            ev for ev in self.new_events if ev.kind == "path_invalidated"
+        ]
+        patches = list(staged_patches or [])
+        if not (entries_items or self.new_steering_notes or patches or (invalidated_events and not high_signal_only)):
             return ""
         lines: list[str] = [
             f"[SharedBlackboard delta rev {self.from_revision}->{self.to_revision}]"
         ]
-        for key, entry in list(self.new_entries.items())[:max_items]:
+        for note in self.new_steering_notes[:4]:
+            lines.append(f"- steering[{note.priority}] ({note.core_id}): {note.note}")
+        for key, entry in entries_items[:max_items]:
             tag = "verified" if entry.verified else f"hypothesis:{entry.confidence:.2f}"
             handle = f" ref={entry.handle_id}" if entry.handle_id else ""
             lines.append(
-                f"- {key} ({tag}, {entry.core_id}/{entry.tier}{handle}): {entry.preview(140)}"
+                f"- {key} ({tag}, {entry.core_id}/{entry.tier}{handle}): {entry.preview(120)}"
             )
-        for note in self.new_steering_notes[:4]:
-            lines.append(f"- steering[{note.priority}] ({note.core_id}): {note.note}")
-        return "\n".join(lines)
+        for patch in patches[:3]:
+            lines.append(
+                f"- staged_patch id={patch.patch_id} path={patch.path} "
+                f"precond_rev={patch.precondition_revision} author={patch.author_core} "
+                f"(use apply_speculative_patch to commit or discard)"
+            )
+        rendered = "\n".join(lines)
+        if max_chars > 0 and len(rendered) > max_chars:
+            return rendered[: max(0, max_chars - 3)].rstrip() + "..."
+        return rendered
 
 
 class SharedBlackboard:
@@ -279,6 +325,7 @@ class SharedBlackboard:
         self._entries: dict[str, BlackboardEntry] = {}
         self._steering_notes: list[SteeringNote] = []
         self._events: list[BlackboardEvent] = []
+        self._consumer_revisions: dict[str, int] = {}
         self._subscribers: list[Callable[[str, dict[str, Any]], Any]] = []
         self._max_events = max_events
         self._default_ttl_seconds = default_ttl_seconds
@@ -533,6 +580,53 @@ class SharedBlackboard:
                 new_entries=new_entries,
             )
 
+    async def consume_tail_delta_for_prompt(
+        self,
+        consumer_id: str = "C0",
+        *,
+        patch_buffer: Optional["SpeculativePatchBuffer"] = None,
+        max_items: int = 6,
+        max_chars: int = 600,
+        high_signal_only: bool = True,
+    ) -> str:
+        """Atomically read unread high-signal blackboard updates and advance cursor.
+
+        Designed for KV-cache-safe tail injection onto the newest tool result
+        at a turn boundary so earlier prefix messages are never modified.
+        """
+        async with self._lock:
+            since_rev = self._consumer_revisions.get(consumer_id, 0)
+            self._evict_expired_locked()
+            new_entries = {
+                key: entry
+                for key, entry in self._entries.items()
+                if entry.revision > since_rev
+            }
+            new_facts = {key: entry.value for key, entry in new_entries.items()}
+            new_notes = [
+                note for note in self._steering_notes if note.revision > since_rev
+            ]
+            new_events = [ev for ev in self._events if ev.revision > since_rev]
+            delta = BlackboardDelta(
+                from_revision=since_rev,
+                to_revision=self._revision,
+                new_facts=new_facts,
+                new_steering_notes=new_notes,
+                new_events=new_events,
+                new_entries=new_entries,
+            )
+            self._consumer_revisions[consumer_id] = self._revision
+
+        staged = patch_buffer.list_staged() if patch_buffer is not None else []
+        if delta.is_empty and not staged:
+            return ""
+        return delta.format_for_prompt(
+            max_items=max_items,
+            max_chars=max_chars,
+            staged_patches=staged,
+            high_signal_only=high_signal_only,
+        )
+
     async def recent_events(self, limit: int = 20) -> list[BlackboardEvent]:
         """Return the most recent blackboard events."""
         async with self._lock:
@@ -551,6 +645,47 @@ class SharedBlackboard:
 
 _SESSION_BLACKBOARDS_LOCK = threading.Lock()
 _SESSION_BLACKBOARDS: dict[str, SharedBlackboard] = {}
+_SESSION_PATCH_BUFFERS: dict[str, "SpeculativePatchBuffer"] = {}
+_SESSION_ELASTIC_EMITTERS: dict[
+    str, tuple[Optional[asyncio.AbstractEventLoop], ElasticEventCallback]
+] = {}
+
+
+def set_session_elastic_emitter(
+    session_id: str,
+    emit_event: Optional[ElasticEventCallback],
+    *,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> None:
+    """Bind the active loop-safe ``elastic.*`` UI emitter for ``session_id``."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        if emit_event is None:
+            _SESSION_ELASTIC_EMITTERS.pop(key, None)
+            return
+        resolved_loop = loop
+        if resolved_loop is None:
+            try:
+                resolved_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                resolved_loop = None
+        _SESSION_ELASTIC_EMITTERS[key] = (resolved_loop, emit_event)
+
+
+def get_session_elastic_emitter(
+    session_id: str,
+) -> Optional[tuple[Optional[asyncio.AbstractEventLoop], ElasticEventCallback]]:
+    """Return the bound ``(loop, emit_callback)`` for ``session_id``, if any."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        return _SESSION_ELASTIC_EMITTERS.get(key)
+
+
+def clear_session_elastic_emitter(session_id: str) -> None:
+    """Remove any bound ``elastic.*`` UI emitter for ``session_id``."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        _SESSION_ELASTIC_EMITTERS.pop(key, None)
 
 
 def get_session_blackboard(session_id: str) -> SharedBlackboard:
@@ -569,6 +704,26 @@ def clear_session_blackboard(session_id: str) -> None:
     key = str(session_id or "default").strip() or "default"
     with _SESSION_BLACKBOARDS_LOCK:
         _SESSION_BLACKBOARDS.pop(key, None)
+        _SESSION_PATCH_BUFFERS.pop(key, None)
+
+
+def get_session_patch_buffer(session_id: str) -> "SpeculativePatchBuffer":
+    """Return the 1-to-1 ``SpeculativePatchBuffer`` bound to ``session_id``."""
+    key = str(session_id or "default").strip() or "default"
+    board = get_session_blackboard(key)
+    with _SESSION_BLACKBOARDS_LOCK:
+        buf = _SESSION_PATCH_BUFFERS.get(key)
+        if buf is None:
+            buf = SpeculativePatchBuffer(blackboard=board)
+            _SESSION_PATCH_BUFFERS[key] = buf
+        return buf
+
+
+def clear_session_patch_buffer(session_id: str) -> None:
+    """Drop the in-memory ``SpeculativePatchBuffer`` for ``session_id``."""
+    key = str(session_id or "default").strip() or "default"
+    with _SESSION_BLACKBOARDS_LOCK:
+        _SESSION_PATCH_BUFFERS.pop(key, None)
 
 
 @dataclass(frozen=True)
@@ -652,6 +807,31 @@ class SpeculativePatchBuffer:
             return None
         self.rolled_back.append((patch, reason))
         return patch
+
+    def rollback_for_path(
+        self, path: str, reason: str = "concurrent_write_conflict"
+    ) -> list[StagedPatch]:
+        """Auto-rollback all staged patches targeting ``path`` after a concurrent write."""
+        norm = str(Path(path).expanduser())
+        conflicting = [
+            pid
+            for pid, patch in list(self._staged.items())
+            if str(Path(patch.path).expanduser()) == norm
+        ]
+        removed: list[StagedPatch] = []
+        for pid in conflicting:
+            rolled = self.rollback(pid, reason=reason)
+            if rolled is not None:
+                removed.append(rolled)
+        return removed
+
+    def get(self, patch_id: str) -> Optional[StagedPatch]:
+        """Return a staged patch by ID without removing it."""
+        return self._staged.get(patch_id)
+
+    def list_staged(self) -> list[StagedPatch]:
+        """Return all currently staged (uncommitted) speculative patches."""
+        return list(self._staged.values())
 
     @property
     def pending_count(self) -> int:
@@ -794,16 +974,19 @@ class ElasticWaveTracker:
         *,
         eager: bool = False,
         tier: Optional[CoreTier] = None,
+        core_id_override: Optional[str] = None,
+        lock_class_override: Optional[str] = None,
     ) -> str:
         tier_class, scope = classify_tool_concurrency(tool_name, arguments)
-        core_id = f"C{index}"
+        core_id = core_id_override or f"C{index}"
         resolved_tier = tier or _tier_for_tool(tool_name, tier_class, eager)
+        resolved_lock = lock_class_override or tier_class.value
         core = ElasticCore(
             core_id=core_id,
             tier=resolved_tier,
             activity=tool_name,
             status="running",
-            lock_class=tier_class.value,
+            lock_class=resolved_lock,
             lock_scope=str(scope or ""),
             started_at_ms=self._elapsed_ms(),
             elapsed_ms=0.0,
@@ -851,6 +1034,9 @@ class ElasticWaveTracker:
         self._cores[core_id] = updated
         if mutated_path:
             await self.blackboard.invalidate_path(mutated_path, core_id=core_id)
+            get_session_patch_buffer(self.session_id).rollback_for_path(
+                mutated_path, reason=f"mutated_by_{core_id}"
+            )
         if fact_key is not None:
             await self.blackboard.set_fact(
                 core_id,

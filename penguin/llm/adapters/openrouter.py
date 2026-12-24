@@ -759,6 +759,7 @@ class OpenRouterGateway:
             call_id = payload.get("id")
             if not call_id and current_call is not None:
                 call_id = getattr(current_call, "id", None)
+            self._tool_calls.close_completed_open_before(call_index)
             self._tool_calls.open_call(
                 call_index, call_id=call_id, name=function_payload.get("name")
             )

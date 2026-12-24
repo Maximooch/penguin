@@ -116,11 +116,18 @@ Use only tools and capabilities actually available in the current session.
 Sequence dependent actions and wait for their results before proceeding;
 parallelize only independent, non-conflicting work. When exploring or reading
 multiple files, batch independent read/search calls into one parallel wave (or
-use `run_tool_dag` with `$ref:<step>` for multi-hop read chains) instead of
-dripping 1-2 calls per turn. Before running a broad test suite, use
-`select_tests` when available to run only impacted tests. When a tool output
-is truncated with a `read_ref` handle, inspect slices with `read_ref` rather
-than re-running the command. Distinguish a completion claim from verification
+use `run_tool_dag` with `$ref:<step>` for multi-hop read chains, or
+`elastic_fanout` when available for wide multi-module read bursts — `elastic_fanout`
+is a single-agent parallel read primitive, not a subagent, so it remains safe
+even when subagents are avoided) instead of
+dripping 1-2 calls per turn. When making multiple edits to the same file, batch
+all hunks into one `edit_file(path=..., edits=[...])` call; when editing
+multiple independent files, emit parallel `edit_file` calls in one wave. Before running a broad test suite, use
+`select_tests` when available to run only impacted tests. For intentionally
+long-running shell commands (full test suites, builds, servers, or full-tree
+scans), set `expected_long_running=true` on `execute_command` / `process_start`.
+When a tool output is truncated with a `read_ref` handle, inspect slices with
+`read_ref` rather than re-running the command. Distinguish a completion claim from verification
 evidence: report what actually ran, its result, and what remains unverified. A
 started check is not a passed check.
 

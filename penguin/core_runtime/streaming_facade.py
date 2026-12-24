@@ -184,6 +184,7 @@ class StreamingCoreFacade:
         session_id: str | None = None,
         conversation_id: str | None = None,
         stream_scope_id: str | None = None,
+        has_pending_tool_calls: bool = False,
     ) -> dict[str, Any] | None:
         """Finalize and persist the current streaming message."""
         return core_stream_events.finalize_streaming_message(
@@ -192,6 +193,7 @@ class StreamingCoreFacade:
             session_id=session_id,
             conversation_id=conversation_id,
             stream_scope_id=stream_scope_id,
+            has_pending_tool_calls=has_pending_tool_calls,
             logger=logger,
             trace_log=_trace_log_info,
         )

@@ -431,11 +431,19 @@ class ToolManager:
                 self.spec_registry = ToolSpecRegistry.from_legacy_schemas(
                     self.tools, aliases=self._tool_aliases
                 )
+                from penguin.core_runtime.elastic_e_cores import (
+                    build_apply_speculative_patch_spec,
+                )
+                from penguin.core_runtime.elastic_fanout import (
+                    build_elastic_fanout_spec,
+                )
                 from penguin.tools.dag_executor import build_run_tool_dag_spec
                 from penguin.tools.test_selector import build_select_tests_spec
 
                 self.register_tool_spec(build_run_tool_dag_spec(self))
                 self.register_tool_spec(build_select_tests_spec(self))
+                self.register_tool_spec(build_apply_speculative_patch_spec(self))
+                self.register_tool_spec(build_elastic_fanout_spec(self))
 
             # Handle both dict-style and dataclass-style config access
             try:
@@ -1604,14 +1612,20 @@ class ToolManager:
         )
 
         if allowed_names is None and active_tool_profile() == "core":
+            from penguin.core_runtime.elastic_cores import elastic_llm_cores_enabled
+
             activated = getattr(self, "_activated_tools", None)
             extra_activated = list(activated) if isinstance(activated, set) else []
+            include_phase_b = elastic_llm_cores_enabled()
             spec_core = (
                 [
                     n
                     for n in getattr(self, "_declarative_tools", set())
                     if (s := self.spec_registry.get(n)) is not None
-                    and "core" in s.profiles
+                    and (
+                        "core" in s.profiles
+                        or (include_phase_b and "phase_b" in s.profiles)
+                    )
                 ]
                 if hasattr(self, "spec_registry")
                 else []
@@ -2221,8 +2235,9 @@ class ToolManager:
     def _execute_edit_file(
         self, tool_input: dict, *, file_root: Optional[str] = None
     ) -> str:
-        """Execute exact old_string/new_string replacement."""
+        """Execute exact old_string/new_string or multi-hunk edits replacement."""
         path = tool_input.get("path") or tool_input.get("file_path") or ""
+        edits = tool_input.get("edits")
         old_string = tool_input.get("old_string")
         new_string = tool_input.get("new_string")
         warnings = self._extract_internal_warnings(tool_input)
@@ -2230,6 +2245,17 @@ class ToolManager:
             return json.dumps(
                 {"error": "edit_file requires 'path'", "tool": "edit_file"}
             )
+        if edits is not None:
+            result = self._execute_canonical_edit(
+                "edit_file",
+                lambda service: service.edit_file(
+                    path,
+                    edits=edits,
+                    warnings=warnings,
+                ),
+                file_root=file_root,
+            )
+            return result.render_legacy_output()
         if not isinstance(old_string, str):
             return json.dumps(
                 {"error": "edit_file requires 'old_string'", "tool": "edit_file"}

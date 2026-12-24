@@ -514,6 +514,15 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "minimum": 0,
                         "maximum": 60000,
                     },
+                    "expected_long_running": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Set true when the command is intentionally long-running "
+                            "(e.g. full test suite, build, server, or full-tree scan) "
+                            "so the L1 stall watchdog stays advisory and never auto-aborts it."
+                        ),
+                    },
                     "max_chars": {
                         "type": "integer",
                         "default": 12000,
@@ -550,6 +559,14 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "number",
                         "minimum": 0,
                         "description": "Optional termination deadline in seconds, separate from yielding",
+                    },
+                    "expected_long_running": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Set true when starting an intentionally long-running process "
+                            "(build, test suite, server) so L1 stall checks never auto-abort it."
+                        ),
                     },
                     "command": {
                         "type": "string",

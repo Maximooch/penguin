@@ -402,3 +402,163 @@ async def test_tool_only_turns_do_not_mutate_earlier_assistant_prefix_cache() ->
     assert [tc["id"] for tc in conv.session.messages[2].metadata["tool_calls"]] == ["c1"]
     assert conv.session.messages[4].role == "assistant"
     assert [tc["id"] for tc in conv.session.messages[4].metadata["tool_calls"]] == ["c2"]
+
+
+def test_arbiter_read_only_shell_allows_dev_null_redirects_and_read_only_sed() -> None:
+    # Safe harmless stderr/stdout discard + dup redirects
+    assert is_read_only_shell_command("grep -rn chokidar apps 2>/dev/null | head -20") is True
+    assert is_read_only_shell_command("cat .nvmrc 2> /dev/null || echo MISSING") is True
+    assert is_read_only_shell_command("git status 2>&1 | head -30") is True
+    assert is_read_only_shell_command("ls apps >/dev/null") is True
+
+    # Safe read-only sed line slicing & regex range printing
+    assert is_read_only_shell_command("sed -n '80,120p' docs/workflows/development.md") is True
+    assert (
+        is_read_only_shell_command(
+            "cd /repo && sed -n '/^| Module/,/^$/p' docs/backend/modules.md | head -40"
+        )
+        is True
+    )
+    assert is_read_only_shell_command("sed -nE -e '1,10p' -e '20,30p' README.md") is True
+
+    # Mutating / unsafe redirects and sed flags/commands MUST remain exclusive_body
+    assert is_read_only_shell_command("echo hi > out.txt") is False
+    assert is_read_only_shell_command("echo hi >> /dev/null") is False
+    assert is_read_only_shell_command("grep foo apps 2>/tmp/err.log") is False
+    assert is_read_only_shell_command("grep foo apps 2>/dev/null/extra") is False
+    assert is_read_only_shell_command("cat file2>/dev/null") is False
+    assert is_read_only_shell_command("sed -i 's/a/b/' README.md") is False
+    assert is_read_only_shell_command("sed -ni '1p' README.md") is False
+    assert is_read_only_shell_command("sed '1,5w /tmp/pwn.txt' README.md") is False
+    assert is_read_only_shell_command("sed '1e rm -rf /' README.md") is False
+    assert is_read_only_shell_command("sed -f script.sed README.md") is False
+    assert is_read_only_shell_command("sed 's/a/b/e' README.md") is False
+
+    # Safe read-only git inspection subcommands
+    assert is_read_only_shell_command("git ls-tree -r --name-only origin/main | grep -Ei docs") is True
+    assert is_read_only_shell_command("git rev-list --left-right --count main...origin/main") is True
+    assert is_read_only_shell_command("git merge-base --is-ancestor HEAD origin/main") is True
+    assert is_read_only_shell_command("git cat-file -e origin/main:README.md") is True
+    assert is_read_only_shell_command("git worktree list") is True
+    assert is_read_only_shell_command("git remote -v") is True
+    assert is_read_only_shell_command("git branch -a -vv") is True
+    assert is_read_only_shell_command("git --version") is True
+
+    # Mutating git commands MUST stay exclusive_body
+    assert is_read_only_shell_command("git branch -D old-branch") is False
+    assert is_read_only_shell_command("git branch new-branch") is False
+    assert is_read_only_shell_command("git remote add upstream https://example.com/r.git") is False
+    assert is_read_only_shell_command("git worktree add ../wt main") is False
+    assert is_read_only_shell_command("git fetch origin --prune") is False
+    assert is_read_only_shell_command("git checkout main") is False
+
+
+def test_read_ref_not_retruncated_and_fanout_grep_matches_single_target() -> None:
+    from penguin.tools.runtime import (
+        tool_result_from_action_result,
+        tool_result_with_model_output_policy,
+    )
+
+    # 1. read_ref output (16 KB) must NOT be re-truncated/re-wrapped by 8 KB policy!
+    big_slice = "x" * 16_000
+    raw_ref_res = tool_result_from_action_result(
+        {
+            "action": "read_ref",
+            "handle": "call-orig",
+            "offset": 0,
+            "returned_chars": 16_000,
+            "total_chars": 30_000,
+            "has_more": True,
+            "content": big_slice,
+        },
+        call_id="call-read-ref-1",
+    )
+    bounded_ref = tool_result_with_model_output_policy(raw_ref_res, max_chars=8_000)
+    assert bounded_ref.truncated is False
+    assert len(bounded_ref.output) > 16_000
+    assert "Use read_ref(" not in bounded_ref.output
+
+    # 2. elastic_fanout formats 1 line per target so read_ref(..., grep="t15") isolates t15!
+    fanout_res = tool_result_from_action_result(
+        {
+            "action": "elastic_fanout",
+            "status": "completed",
+            "requested_targets": 20,
+            "completed": 20,
+            "synthesized": 20,
+            "peak_cores": 16,
+            "total_tool_calls": 40,
+            "wall_ms": 4200.0,
+            "effective_aps": 14.2,
+            "e_core_cost_usd": 0.005,
+            "total_tokens_in": 20000,
+            "total_tokens_out": 5000,
+            "results": [
+                {
+                    "core_id": f"E{i}",
+                    "target_id": f"t{i}",
+                    "status": "completed",
+                    "synthesized": True,
+                    "handles": [f"fanout-t{i}-abc"],
+                    "summary": f"- finding line 1 for t{i}\n- finding line 2 for t{i} " + ("z" * 600),
+                }
+                for i in range(1, 21)
+            ],
+        },
+        call_id="call-fanout-big",
+    )
+    bounded_fanout = tool_result_with_model_output_policy(fanout_res, max_chars=8_000)
+    assert bounded_fanout.truncated is True
+    # Grep the stored handle specifically for t15 -> returns ONLY t15's complete line!
+    grepped = read_ref("call-fanout-big", grep="t15")
+    assert grepped["matched_lines"] == 1
+    assert "[E15 | t15 | completed | synth | ref=fanout-t15-abc]" in grepped["content"]
+    assert "finding line 2 for t15" in grepped["content"]
+    assert "t14" not in grepped["content"]
+
+
+def test_core_and_phase_b_tools_permitted_under_request_policy_and_relaxed_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.engine import Engine
+    from penguin.security.permission_engine import PermissionEnforcer, PermissionResult
+    from penguin.security.tool_permissions import check_tool_permission
+
+    enforcer = PermissionEnforcer()
+    req_ctx = {
+        "permission_mode": "workspace",
+        "approval_policy": {"default": "allow"},
+    }
+    ro_ctx = {
+        "permission_mode": "read_only",
+        "approval_policy": {"default": "allow"},
+    }
+
+    for tool_name in (
+        "select_tests",
+        "finish_task",
+        "finish_response",
+        "read_ref",
+        "tool_search",
+        "elastic_fanout",
+        "run_tool_dag",
+    ):
+        res_ws, reason_ws = check_tool_permission(tool_name, {}, enforcer, req_ctx)
+        assert res_ws != PermissionResult.DENY, f"{tool_name} denied in workspace: {reason_ws}"
+        res_ro, reason_ro = check_tool_permission(tool_name, {}, enforcer, ro_ctx)
+        assert res_ro != PermissionResult.DENY, f"{tool_name} denied in read_only: {reason_ro}"
+
+    # Mutating speculative patch commit MUST still be denied in read_only mode!
+    res_patch_ro, _ = check_tool_permission(
+        "apply_speculative_patch", {"action": "commit", "patch_id": "p1"}, enforcer, ro_ctx
+    )
+    assert res_patch_ro == PermissionResult.DENY
+
+    # Verify relaxed truncation caps (24k under core/elastic, 32k default)
+    eng = Engine.__new__(Engine)
+    monkeypatch.delenv("PENGUIN_TOOL_OUTPUT_MAX_CHARS", raising=False)
+    monkeypatch.setenv("PENGUIN_ELASTIC_CORES", "true")
+    assert eng._resolve_tool_output_max_chars() == 24_000
+    monkeypatch.setenv("PENGUIN_ELASTIC_CORES", "false")
+    monkeypatch.setenv("PENGUIN_TOOL_PROFILE", "full")
+    assert eng._resolve_tool_output_max_chars() == 32_000

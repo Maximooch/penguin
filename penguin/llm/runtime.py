@@ -1295,7 +1295,10 @@ async def execute_pending_tool_calls(
         )
         from penguin.core_runtime.elastic_cores import (
             ElasticWaveTracker,
+            clear_session_elastic_emitter,
             elastic_cores_enabled,
+            elastic_llm_cores_enabled,
+            set_session_elastic_emitter,
         )
         from penguin.tools.runtime import select_tool_calls_for_policy
 
@@ -1305,11 +1308,11 @@ async def execute_pending_tool_calls(
         call_index_by_id = {tc.id: idx for idx, tc in enumerate(active_tool_calls)}
 
         wave_tracker: Optional[ElasticWaveTracker] = None
-        if elastic_cores_enabled() and (
+        if (elastic_cores_enabled() or elastic_llm_cores_enabled()) and (
             len(active_tool_calls) > 1
             or bool(prefetched_map)
             or any(
-                tc.name in {"run_tool_dag", "execute_command"}
+                tc.name in {"run_tool_dag", "execute_command", "process_poll", "elastic_fanout"}
                 for tc in active_tool_calls
             )
         ):
@@ -1325,6 +1328,7 @@ async def execute_pending_tool_calls(
             )
             if emit_elastic_event is not None:
                 wave_tracker.blackboard.subscribe(emit_elastic_event)
+                set_session_elastic_emitter(wave_sid, emit_elastic_event)
             await wave_tracker.start_wave(len(active_tool_calls))
 
         async def _execute_with_elastic(current_tool_call: ToolCall) -> Any:
@@ -1339,7 +1343,55 @@ async def execute_pending_tool_calls(
                 eager=False,
             )
             t0 = time.perf_counter()
-            raw_out = await _execute_scheduled_tool_call(current_tool_call)
+            if (
+                elastic_llm_cores_enabled()
+                and current_tool_call.name in {"execute_command", "process_poll"}
+            ):
+                from penguin.core_runtime.elastic_e_cores import StallECoreSupervisor
+                from penguin.tools.process_tools import compute_process_id
+
+                exec_ctx_sup = get_current_execution_context()
+                sup_sid = str(
+                    (exec_ctx_sup.session_id or exec_ctx_sup.conversation_id)
+                    if exec_ctx_sup is not None
+                    else wave_tracker.session_id
+                )
+                sup_agent = str(
+                    exec_ctx_sup.agent_id
+                    if exec_ctx_sup is not None and exec_ctx_sup.agent_id
+                    else "agent"
+                )
+                pid = (
+                    str(args.get("process_id") or "")
+                    if current_tool_call.name == "process_poll"
+                    else compute_process_id((sup_sid, sup_agent), current_tool_call.id)
+                )
+
+                async def _ro_prefetch_read(rel_path: str) -> str:
+                    pref_out = await _execute_tool_with_manager(
+                        tool_manager,
+                        "read_file",
+                        {"path": rel_path},
+                    )
+                    return str(pref_out or "")
+
+                supervisor = StallECoreSupervisor(
+                    session_id=sup_sid,
+                    arbiter=arbiter,
+                    primary_model_config=getattr(api_client, "model_config", None),
+                )
+                raw_out, _ = await supervisor.supervise_tool_execution(
+                    _execute_scheduled_tool_call(current_tool_call),
+                    tool_name=current_tool_call.name,
+                    tool_args=args,
+                    call_id=current_tool_call.id,
+                    process_id=pid or None,
+                    process_runtime=getattr(tool_manager, "process_runtime", None),
+                    read_file_fn=_ro_prefetch_read,
+                    wave_tracker=wave_tracker,
+                )
+            else:
+                raw_out = await _execute_scheduled_tool_call(current_tool_call)
             dur_ms = (time.perf_counter() - t0) * 1000.0
             tier_class, scope = classify_tool_concurrency(
                 current_tool_call.name, args
@@ -1475,6 +1527,7 @@ async def execute_pending_tool_calls(
             if wave_tracker is not None:
                 if emit_elastic_event is not None:
                     wave_tracker.blackboard.unsubscribe(emit_elastic_event)
+                    clear_session_elastic_emitter(wave_tracker.session_id)
                 await wave_tracker.finish_wave()
         if not scheduler_results:
             logger.info(
@@ -1487,7 +1540,42 @@ async def execute_pending_tool_calls(
             )
             return []
         action_results: List[Dict[str, Any]] = []
-        for tool_result in scheduler_results:
+        # Pre-compute KV-cache-safe SharedBlackboard tail delta once per wave and
+        # append strictly to the final visible tool result so earlier messages
+        # (and provider prefix KV caches) are never mutated.
+        blackboard_tail_note = ""
+        if elastic_cores_enabled() or elastic_llm_cores_enabled():
+            from penguin.core_runtime.elastic_cores import (
+                get_session_blackboard,
+                get_session_patch_buffer,
+            )
+
+            exec_ctx_tail = get_current_execution_context()
+            tail_sid = str(
+                (exec_ctx_tail.session_id or exec_ctx_tail.conversation_id)
+                if exec_ctx_tail is not None
+                else "default"
+            )
+            blackboard_tail_note = await get_session_blackboard(
+                tail_sid
+            ).consume_tail_delta_for_prompt(
+                consumer_id="C0",
+                patch_buffer=get_session_patch_buffer(tail_sid),
+                max_items=6,
+                max_chars=600,
+                high_signal_only=True,
+            )
+
+        last_visible_idx = -1
+        for idx_tr, tr_item in enumerate(scheduler_results):
+            src_tc = next(
+                (tc for tc in tool_calls if tc.id == tr_item.call_id),
+                None,
+            )
+            if src_tc is not None and src_tc.name != "finish_response":
+                last_visible_idx = idx_tr
+
+        for idx_tr, tool_result in enumerate(scheduler_results):
             source_tool_call = next(
                 (
                     current_tool_call
@@ -1541,6 +1629,17 @@ async def execute_pending_tool_calls(
             raw_args_text = raw_args_by_id.get(source_tool_call.id, "")
             tool_call_id = source_tool_call.id
             legacy_action_result = legacy_action_result_from_tool_result(tool_result)
+            if (
+                blackboard_tail_note
+                and not suppress_ui_artifacts
+                and idx_tr == last_visible_idx
+            ):
+                base_res = str(legacy_action_result.get("result") or "")
+                legacy_action_result["result"] = (
+                    f"{base_res}\n\n{blackboard_tail_note}"
+                    if base_res
+                    else blackboard_tail_note
+                )
             structured_output = tool_result.structured_output or {}
             runtime_action_result = {
                 **structured_output,

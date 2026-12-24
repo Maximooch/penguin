@@ -93,7 +93,7 @@ ToolArguments = Union[dict[str, Any], str]
 ToolResource = str
 TOOL_RECORD_OUTPUT_PREVIEW_CHARS = 500
 TOOL_RECORD_ARGUMENT_PREVIEW_CHARS = 500
-DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS = 24_000
+DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS = 32_000
 ORDERED_TOOL_BATCH_NAME = "ordered_tool_batch"
 ORDERED_TOOL_BATCH_REJECTED_NAMES = frozenset(
     {
@@ -428,6 +428,11 @@ def tool_result_with_model_output_policy(
     """Return a tool result whose output is bounded for model replay."""
 
     if max_chars is None:
+        return tool_result
+    # Never re-truncate or re-wrap ``read_ref`` outputs into a nested handle:
+    # ``read_ref`` already bounds returned slices to ``MAX_READ_REF_LIMIT``
+    # explicitly requested by the model.
+    if str(tool_result.name or "").strip().lower() == "read_ref":
         return tool_result
 
     view = prepare_model_visible_tool_output(
@@ -1836,6 +1841,57 @@ def _format_browser_tool_output(action_result: dict[str, Any]) -> str:
     return "\n".join(dict.fromkeys(line for line in lines if line))
 
 
+def _format_elastic_fanout_output(action_result: dict[str, Any]) -> str:
+    """Format ``elastic_fanout`` as 1 header line + 1 line per target.
+
+    One line per target eliminates JSON-escaping bloat and makes
+    ``read_ref(..., grep="<target_id|keyword>")`` match individual targets
+    cleanly instead of matching a single giant 1-line JSON blob.
+    """
+    results = action_result.get("results")
+    if not isinstance(results, list):
+        return json.dumps(
+            {key: value for key, value in action_result.items() if key != "action"},
+            ensure_ascii=False,
+            default=str,
+        )
+    header_parts = [
+        f"elastic_fanout status={action_result.get('status', 'completed')}",
+        f"targets={action_result.get('completed', 0)}/{action_result.get('requested_targets', len(results))}",
+        f"synthesized={action_result.get('synthesized', 0)}",
+        f"peak_cores={action_result.get('peak_cores', 0)}",
+        f"tools={action_result.get('total_tool_calls', 0)}",
+        f"wall_ms={action_result.get('wall_ms', 0)}",
+        f"aps={action_result.get('effective_aps', 0)}",
+        f"cost=${action_result.get('e_core_cost_usd', 0)}",
+    ]
+    tin = int(action_result.get("total_tokens_in") or 0)
+    tout = int(action_result.get("total_tokens_out") or 0)
+    if tin or tout:
+        header_parts.append(f"tokens={tin}in/{tout}out")
+    if action_result.get("warning"):
+        header_parts.append(f"warning={str(action_result['warning'])[:120]}")
+
+    lines = [" ".join(header_parts)]
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("core_id") or "")
+        tid = str(item.get("target_id") or "")
+        st = str(item.get("status") or "")
+        mode = "synth" if item.get("synthesized") else "raw"
+        handles = item.get("handles") or []
+        ref_part = f" | ref={handles[0]}" if handles else ""
+        if len(handles) > 1:
+            ref_part += f"(+{len(handles) - 1})"
+        raw_body = str(item.get("summary") or item.get("error") or "").strip()
+        one_line_body = " | ".join(
+            seg.strip() for seg in raw_body.splitlines() if seg.strip()
+        )
+        lines.append(f"[{cid} | {tid} | {st} | {mode}{ref_part}] {one_line_body}")
+    return "\n".join(lines)
+
+
 def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
     action = str(action_result.get("action") or action_result.get("name") or "")
     if action.startswith("browser_") or action == "read_image":
@@ -1849,6 +1905,8 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
             "tool_search",
             "select_tests",
             "run_tool_dag",
+            "apply_speculative_patch",
+            "elastic_fanout",
         }
         and "result" not in action_result
         and "output" not in action_result
@@ -1863,6 +1921,8 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
                 f"has_more={action_result.get('has_more', False)}"
             )
             return f"{header}\n{action_result.get('content', '')}"
+        if action == "elastic_fanout" and isinstance(action_result.get("results"), list):
+            return _format_elastic_fanout_output(action_result)
         return json.dumps(
             {key: value for key, value in action_result.items() if key != "action"},
             ensure_ascii=False,

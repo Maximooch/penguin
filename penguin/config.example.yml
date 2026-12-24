@@ -61,6 +61,22 @@ diagnostics:
   enabled: true
   verbose_logging: true
 
+# Elastic Cores (Phase A parallel waves + Phase B ephemeral E-core LLM pulses)
+# Override any field via PENGUIN_ELASTIC_* environment variables.
+elastic:
+  enabled: false                      # PENGUIN_ELASTIC_CORES
+  llm_cores_enabled: false            # PENGUIN_ELASTIC_LLM_CORES
+  fast_model: null                    # PENGUIN_ELASTIC_FAST_MODEL (e.g. deepseek/deepseek-v4.1-flash-1214)
+  fast_provider: null                 # PENGUIN_ELASTIC_FAST_PROVIDER (e.g. openrouter)
+  budget_mode: balanced               # balanced | ev_max (surge waves up to 32 cores)
+  posture: enforce                    # observe | warn | enforce
+  max_parallel_llm_cores: 3           # default 3 (balanced) / 16 (ev_max), max 32
+  stall_threshold_ms: 3000            # stall gate before waking E-core
+  max_extra_cost_ratio: 0.25          # balanced mode cap vs primary C0 spend
+  max_session_e_core_usd: null        # optional hard USD cap per session
+  min_abort_confidence: 0.92          # L1 auto-abort confidence gate (when expected_long_running=false)
+  allow_speculative_patch: true       # RAM-only SpeculativePatchBuffer staging
+
 # Theme configuration for CLI colors
 # Use Rich color names (cyan, blue, yellow, etc.) or hex codes (#5F87FF)
 # Hex codes provide consistent colors across different terminal emulators

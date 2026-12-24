@@ -42,6 +42,12 @@ def process_owner(context: dict[str, Any]) -> tuple[str, str]:
     )
 
 
+def compute_process_id(owner: tuple[str, str], request_id: str) -> str:
+    """Compute the deterministic process ID bound to ``(owner, request_id)``."""
+    identity = json.dumps([owner, request_id])
+    return "proc_" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+
+
 class ProcessTools:
     """Adapt shell tools onto a single runtime without sharing session cursors."""
 
@@ -241,6 +247,11 @@ class ProcessTools:
         stdin = arguments.get("stdin", False)
         if not isinstance(stdin, bool):
             return self.runtime._error("", "stdin must be a boolean")
+        expected_long_running = arguments.get("expected_long_running", False)
+        if not isinstance(expected_long_running, bool):
+            return self.runtime._error(
+                "", "expected_long_running must be a boolean"
+            )
         timeout = arguments.get("timeout_seconds")
         if timeout is None and os.environ.get("PENGUIN_TOOL_TIMEOUT") is not None:
             timeout = float(os.environ["PENGUIN_TOOL_TIMEOUT"])
@@ -272,8 +283,7 @@ class ProcessTools:
         request_id = context.get("tool_call_id")
         process_id = None
         if request_id:
-            identity = json.dumps([owner, request_id])
-            process_id = "proc_" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+            process_id = compute_process_id(owner, request_id)
         with self._lock:
             self._observed.intersection_update(self.runtime._processes)
             existing = self.runtime._processes.get(process_id) if process_id else None
@@ -306,6 +316,7 @@ class ProcessTools:
                     stdin=stdin,
                     timeout_seconds=timeout,
                     on_event=self._on_event,
+                    expected_long_running=expected_long_running,
                 )
                 if started["status"] == "error":
                     return started
@@ -441,4 +452,10 @@ class ProcessTools:
         return result
 
 
-__all__ = ["PROCESS_TOOL_NAMES", "ProcessTools", "process_owner"]
+__all__ = [
+    "DEFAULT_EXECUTE_YIELD_MS",
+    "PROCESS_TOOL_NAMES",
+    "ProcessTools",
+    "compute_process_id",
+    "process_owner",
+]
