@@ -57,8 +57,19 @@ TOOL_OPERATION_MAP: dict[str, list[Operation]] = {
     "process_start": [Operation.PROCESS_SPAWN],
     "process_poll": [Operation.PROCESS_INSPECT],
     "process_status": [Operation.PROCESS_INSPECT],
+    "process_logs": [Operation.PROCESS_INSPECT],
     "process_write_stdin": [Operation.PROCESS_EXECUTE],
     "process_stop": [Operation.PROCESS_KILL],
+    # Output handles, discovery, selective testing, and elastic/DAG primitives
+    "read_ref": [Operation.FILESYSTEM_READ],
+    "tool_search": [Operation.FILESYSTEM_READ],
+    "select_tests": [Operation.FILESYSTEM_READ, Operation.GIT_READ],
+    "elastic_fanout": [Operation.FILESYSTEM_READ],
+    "run_tool_dag": [Operation.FILESYSTEM_READ],
+    "apply_speculative_patch": [Operation.FILESYSTEM_READ, Operation.FILESYSTEM_WRITE],
+    # Control / lifecycle signals (safe in read_only and build modes)
+    "finish_task": [Operation.MEMORY_READ],
+    "finish_response": [Operation.MEMORY_READ],
     # Search operations (generally safe)
     "grep_search": [Operation.FILESYSTEM_READ],
     "memory_search": [Operation.MEMORY_READ],

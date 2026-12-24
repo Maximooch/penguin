@@ -3011,7 +3011,7 @@ class Engine:
             from penguin.tools.tool_profile import active_tool_profile
 
             if elastic_cores_enabled() or active_tool_profile() == "core":
-                return min(DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS, 8_000)
+                return min(DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS, 24_000)
             return DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS
         try:
             value = int(raw_value)

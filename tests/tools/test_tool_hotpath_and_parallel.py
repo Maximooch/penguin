@@ -515,3 +515,50 @@ def test_read_ref_not_retruncated_and_fanout_grep_matches_single_target() -> Non
     assert "[E15 | t15 | completed | synth | ref=fanout-t15-abc]" in grepped["content"]
     assert "finding line 2 for t15" in grepped["content"]
     assert "t14" not in grepped["content"]
+
+
+def test_core_and_phase_b_tools_permitted_under_request_policy_and_relaxed_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.engine import Engine
+    from penguin.security.permission_engine import PermissionEnforcer, PermissionResult
+    from penguin.security.tool_permissions import check_tool_permission
+
+    enforcer = PermissionEnforcer()
+    req_ctx = {
+        "permission_mode": "workspace",
+        "approval_policy": {"default": "allow"},
+    }
+    ro_ctx = {
+        "permission_mode": "read_only",
+        "approval_policy": {"default": "allow"},
+    }
+
+    for tool_name in (
+        "select_tests",
+        "finish_task",
+        "finish_response",
+        "read_ref",
+        "tool_search",
+        "elastic_fanout",
+        "run_tool_dag",
+    ):
+        res_ws, reason_ws = check_tool_permission(tool_name, {}, enforcer, req_ctx)
+        assert res_ws != PermissionResult.DENY, f"{tool_name} denied in workspace: {reason_ws}"
+        res_ro, reason_ro = check_tool_permission(tool_name, {}, enforcer, ro_ctx)
+        assert res_ro != PermissionResult.DENY, f"{tool_name} denied in read_only: {reason_ro}"
+
+    # Mutating speculative patch commit MUST still be denied in read_only mode!
+    res_patch_ro, _ = check_tool_permission(
+        "apply_speculative_patch", {"action": "commit", "patch_id": "p1"}, enforcer, ro_ctx
+    )
+    assert res_patch_ro == PermissionResult.DENY
+
+    # Verify relaxed truncation caps (24k under core/elastic, 32k default)
+    eng = Engine.__new__(Engine)
+    monkeypatch.delenv("PENGUIN_TOOL_OUTPUT_MAX_CHARS", raising=False)
+    monkeypatch.setenv("PENGUIN_ELASTIC_CORES", "true")
+    assert eng._resolve_tool_output_max_chars() == 24_000
+    monkeypatch.setenv("PENGUIN_ELASTIC_CORES", "false")
+    monkeypatch.setenv("PENGUIN_TOOL_PROFILE", "full")
+    assert eng._resolve_tool_output_max_chars() == 32_000
