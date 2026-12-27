@@ -127,6 +127,8 @@ def test_http_contract_auth_replay_conflict_and_lookup(tmp_path, monkeypatch):
     core = SimpleNamespace(config=SimpleNamespace(workspace_path=tmp_path))
     calls = []
 
+    process = routes._process_chat_message
+
     async def fake_process(request, core, http_request):
         calls.append(request.text)
         # SDKs use cancellation scopes for local cleanup, not run cancellation.
@@ -254,6 +256,25 @@ def test_http_contract_auth_replay_conflict_and_lookup(tmp_path, monkeypatch):
         ).json()
         assert receipt["state"] == "completed"
         assert receipt["http_error"]["status_code"] == 400
+
+        monkeypatch.setattr(routes, "_process_chat_message", process)
+        missing = tmp_path / "private-checkout"
+        rejected = {**body, "directory": str(missing), "client_message_id": "missing"}
+        expected = {"detail": {"code": "checkout_unavailable", "execution_started": False}}
+        for _ in range(2):
+            response = client.post("/api/v1/chat/message", json=rejected, headers=headers)
+            assert response.status_code == 400
+            assert response.json() == expected
+            missing.mkdir(exist_ok=True)  # Replay must not run after repair.
+        receipt = client.get(
+            "/api/v1/link/chat-request",
+            params={**query, "client_message_id": "missing"},
+            headers=headers,
+        ).json()
+        assert receipt["state"] == "completed"
+        assert receipt["response"] == expected
+        assert receipt["http_error"]["status_code"] == 400
+
 
 
 @pytest.mark.asyncio
