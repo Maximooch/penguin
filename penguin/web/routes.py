@@ -3802,11 +3802,18 @@ async def _process_chat_message(
         request_session_id = (
             effective_session_id if isinstance(effective_session_id, str) else None
         )
-        bound_directory = _bind_session_directory(
-            core,
-            effective_session_id,
-            request.directory,
-        )
+        # Only this admission check proves the turn never started. A later
+        # HTTP failure (even another 400) is not permission to resubmit.
+        try:
+            bound_directory = _bind_session_directory(
+                core, effective_session_id, request.directory
+            )
+        except HTTPException as exc:
+            if not request.durable_request or exc.status_code not in (400, 409):
+                raise
+            raise HTTPException(
+                400, detail={"code": "checkout_unavailable", "execution_started": False}
+            ) from None
         resolved_agent_mode = _resolve_agent_mode(
             core,
             request.agent_mode,
