@@ -260,9 +260,13 @@ def test_http_contract_auth_replay_conflict_and_lookup(tmp_path, monkeypatch):
         monkeypatch.setattr(routes, "_process_chat_message", process)
         missing = tmp_path / "private-checkout"
         rejected = {**body, "directory": str(missing), "client_message_id": "missing"}
-        expected = {"detail": {"code": "checkout_unavailable", "execution_started": False}}
+        expected = {
+            "detail": {"code": "checkout_unavailable", "execution_started": False}
+        }
         for _ in range(2):
-            response = client.post("/api/v1/chat/message", json=rejected, headers=headers)
+            response = client.post(
+                "/api/v1/chat/message", json=rejected, headers=headers
+            )
             assert response.status_code == 400
             assert response.json() == expected
             missing.mkdir(exist_ok=True)  # Replay must not run after repair.
@@ -275,6 +279,14 @@ def test_http_contract_auth_replay_conflict_and_lookup(tmp_path, monkeypatch):
         assert receipt["response"] == expected
         assert receipt["http_error"]["status_code"] == 400
 
+        routes._ensure_session_directory_map(core)[body["session_id"]] = str(tmp_path)
+        conflict = client.post(
+            "/api/v1/chat/message",
+            json={**rejected, "client_message_id": "conflict"},
+            headers=headers,
+        )
+        assert conflict.status_code == 400
+        assert conflict.json() == expected
 
 
 @pytest.mark.asyncio
