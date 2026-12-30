@@ -746,6 +746,10 @@ class ConversationManager:
         registry = prompt_sessions(getattr(self, "core", None))
         if registry is not None:
             registry.forget(conversation_id)
+        for conversation in getattr(self, "agent_sessions", {}).values():
+            cache = getattr(conversation, "summary_cache", None)
+            if cache is not None:
+                cache.forget(conversation_id)
 
     def delete_agent_conversation(self, agent_id: str, conversation_id: str) -> bool:
         """Delete a specific conversation for a given agent."""

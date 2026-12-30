@@ -497,6 +497,45 @@ document such as `context/archive/plans/old-plan.md`. The same read and root
 checks apply. See [project references](./system/context-window.md#project-references)
 for file types, limits and retention.
 
+## Optional history summaries
+
+Penguin keeps history summaries off by default. Turning them on allows an
+additional **billable request** containing older dialogue and bounded tool
+previews. Set this in your user configuration. Project files can disable
+summaries but cannot enable them or select a model.
+
+```yaml
+context:
+  summarize:
+    enabled: true
+    trigger: 0.55
+    target: 0.35
+    model: null
+    max_input_tokens: 12000
+    max_output_tokens: 1200
+    min_savings: 0.20
+    retry_after_messages: 8
+    timeout_seconds: 30
+```
+
+At the start of a user turn, Penguin considers a summary when estimated
+history reaches `trigger` times the input budget remaining after the fixed
+prompt and tool schemas. It selects complete middle turns toward the smaller
+`target` fraction, subject to the separate summary input and output limits.
+The proposed reference must save at least `min_savings` of the space it
+replaces. The default cooldown requires eight additional messages before
+another attempt on unchanged history.
+
+Leave `model` null to use the active model. An explicit identifier selects
+another model on the same provider and endpoint. Use a model that can return
+structured JSON. Available routes include OpenRouter, native Anthropic and
+foreground OpenAI API-key requests over HTTP. Link billing contexts, OAuth,
+background and persistent reasoning, unsupported clients, and tasks with
+explicit token limits or OpenAI spending limits skip the extra call.
+The original transcript remains intact. See
+[history summaries](./system/context-window.md#history-summaries)
+for failure behavior and cache scope.
+
 ## Context budgets
 
 Penguin trims the model-facing history by message category and recency. The

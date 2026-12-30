@@ -172,6 +172,9 @@ def project_settings(
             and project_context.get("retrieval") == "off"
         ):
             context["project_context"] = {"retrieval": "off"}
+        summary = context.pop("summarize", None)
+        if isinstance(summary, dict) and summary.get("enabled") is False:
+            context["summarize"] = {"enabled": False}
     if _user_trust(user, "mcp", "trust_project_mcp"):
         mcp = settings.get("mcp")
         if isinstance(mcp, dict):
