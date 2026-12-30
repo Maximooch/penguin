@@ -5,7 +5,6 @@ import difflib
 import json
 import logging
 import subprocess
-import tempfile
 import io
 import os
 import traceback
@@ -16,7 +15,7 @@ from penguin.utils.path_utils import enforce_allowed_path, get_default_write_roo
 import fnmatch
 import time
 from collections import defaultdict
-from typing import Optional, Dict
+from typing import Optional
 
 from PIL import Image  # type: ignore
 
@@ -30,37 +29,6 @@ _ANALYZE_PROJECT_SKIP_DIRS = {
     "node_modules",
     "venv",
 }
-
-
-class RollbackError(Exception):
-    """Raised when edit rollback fails after a partial write."""
-
-
-def _git_available() -> bool:
-    try:
-        subprocess.run(
-            ["git", "--version"],
-            env=build_tool_environment(),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        return True
-    except Exception:
-        return False
-
-
-def _is_git_repo(path: Path) -> bool:
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
-            env=build_tool_environment(),
-            capture_output=True,
-            text=True,
-        )
-        return res.returncode == 0 and res.stdout.strip() == "true"
-    except Exception:
-        return False
 
 
 def create_folder(path: str, workspace_path: Optional[str] = None) -> str:
@@ -866,309 +834,118 @@ def _format_single_file_patch_for_display(
 
 
 def apply_diff_to_file(
-    file_path,
-    diff_content,
-    backup=True,
-    workspace_path=None,
-    return_json=False,
-    allow_fallback=True,
-):
-    """
-    Apply a unified diff to a file to make actual edits.
-    This is for EDITING files, not just comparing them.
-    """
-    try:
-        # Handle workspace-relative paths
-        if workspace_path and not os.path.isabs(file_path):
-            target_path = Path(workspace_path) / file_path
-        else:
-            target_path = Path(file_path)
+    file_path: str,
+    diff_content: str,
+    backup: bool = True,
+    workspace_path: str | None = None,
+    return_json: bool = False,
+    allow_fallback: bool = True,
+) -> str:
+    """Apply exactly one validated unified diff through the shared edit path."""
+    from penguin.tools.editing.legacy_multifile import FileEdit, MultiEdit
 
-        target_path = target_path.resolve()
-
-        # Log for debugging (not shown to user)
-        logging.getLogger(__name__).debug(f"Applying diff to file: {target_path}")
-
-        if not target_path.exists():
-            return f"Error: File does not exist: {target_path}"
-
-        # The legacy backup flag is accepted for compatibility, but repo-local
-        # .bak files are no longer created. Rollback uses in-memory snapshots.
-
-        # Read original content without newline translation to detect CRLF
-        try:
-            raw = target_path.read_bytes()
-            try:
-                original_content = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                for encoding in ["latin-1", "utf-16"]:
-                    try:
-                        original_content = raw.decode(encoding)
-                        break
-                    except UnicodeDecodeError:
-                        continue
-                else:
-                    return "Error: Unable to decode file with common encodings"
-        except Exception as e:
-            return f"Error reading file: {str(e)}"
-
-        write_happened = False
-
-        # Parse and apply the diff
-        try:
-            diff_content = _strip_diff_fences(diff_content)
-            modified_content = _apply_unified_diff(original_content, diff_content)
-
-            # If the patcher signals a failure, return that up
-            if isinstance(modified_content, dict) and modified_content.get("error"):
-                fallback_result = None
-                if allow_fallback:
-                    try:
-                        patch_text = _build_single_file_patch(
-                            file_path, diff_content, workspace_path
-                        )
-                        fallback_result = apply_unified_patch(
-                            patch_text,
-                            workspace_path=workspace_path,
-                            backup=backup,
-                            return_json=return_json,
-                        )
-                        if return_json:
-                            try:
-                                parsed = json.loads(fallback_result)
-                                status = parsed.get("status")
-                                if status in {"success", "conflict"}:
-                                    return fallback_result
-                            except Exception:
-                                fallback_result = None
-                        elif isinstance(
-                            fallback_result, str
-                        ) and not fallback_result.lower().startswith("error"):
-                            return fallback_result
-                    except Exception:
-                        fallback_result = None
-
-                # Log failure details for reproduction
-                log_path = _log_diff_failure(
-                    file_path, diff_content, original_content, workspace_path
-                )
-                analysis = _analyze_diff(diff_content)
-                err_msg = f"Error applying diff: {modified_content['error']}"
-                err_msg += (
-                    f" (hunks={analysis['hunks']}, adds={analysis['adds']}, "
-                    f"dels={analysis['dels']}, ctx={analysis['context']})"
-                )
-                if log_path:
-                    err_msg += f" (logged at {log_path})"
-                err_msg += (
-                    " Consider edit_file for exact replacements or apply_patch for contextual hunks."
-                )
-                if fallback_result:
-                    err_msg += f" Fallback result: {fallback_result}"
-                return err_msg
-
-            # Write modified content back preserving original newline style if consistent
-            newline = None
-            if "\n" in original_content:
-                crlf_pairs = original_content.count("\r\n")
-                total_lf = original_content.count("\n")
-                lone_lf = total_lf - crlf_pairs
-                # Preserve CRLF if it is present and at least as common as lone LF
-                if crlf_pairs > 0 and crlf_pairs >= lone_lf:
-                    newline = "\r\n"
-            # write_text can't set newline directly; emulate by normalizing
-            if newline:
-                # Normalize by re-joining on target newline to avoid double substitutions
-                parts = modified_content.splitlines(keepends=False)
-                normed = newline.join(parts)
-                if modified_content.endswith("\n"):
-                    normed += newline
-                target_path.write_bytes(normed.encode("utf-8"))
-                write_happened = True
-            else:
-                target_path.write_text(modified_content, encoding="utf-8")
-                write_happened = True
-
-            logging.getLogger(__name__).debug(
-                f"Diff applied successfully to: {target_path}"
-            )
-            if return_json:
-                analysis = _analyze_diff(diff_content)
-                result = {
-                    "status": "success",
-                    "file": str(target_path),
-                    "newline_style": "CRLF" if newline == "\r\n" else "LF",
-                    "backup_created": False,
-                    "analysis": analysis,
-                }
-                return json.dumps(result)
-            else:
-                rendered_patch = _format_single_file_patch_for_display(
-                    file_path,
-                    diff_content,
-                    workspace_path,
-                )
-                summary = f"Successfully applied diff to {target_path}"
-                return f"{summary}\n{rendered_patch}" if rendered_patch else summary
-
-        except Exception as e:
-            if write_happened:
-                try:
-                    target_path.write_bytes(raw)
-                except OSError as rollback_error:
-                    logging.getLogger(__name__).error(
-                        "Failed to roll back %s after diff error: %s",
-                        target_path,
-                        rollback_error,
-                        exc_info=True,
-                    )
-                    raise RollbackError(
-                        f"Failed to roll back {target_path} after diff error"
-                    ) from rollback_error
-            # Log unexpected failure
-            log_path = _log_diff_failure(
-                file_path, diff_content, original_content, workspace_path
-            )
-            msg = f"Error applying diff: {str(e)}"
-            if log_path:
-                msg += f" (logged at {log_path})"
-            return msg
-
-    except RollbackError:
-        raise
-    except Exception as e:
-        return f"Error processing diff application: {str(e)}"
+    del backup  # Compatibility flag. Snapshots are always in memory.
+    target = Path(file_path).expanduser()
+    root = (
+        Path(workspace_path)
+        if workspace_path
+        else target.parent
+        if target.is_absolute()
+        else Path.cwd()
+    ).resolve()
+    if not target.is_absolute():
+        target = root / target
+    if not target.exists():
+        return f"Error: File does not exist: {target}"
+    editor = MultiEdit(str(root))
+    result = editor.apply_sections(
+        [FileEdit(str(target), diff_content, require_existing=True)],
+        dry_run=False,
+        allow_git=allow_fallback,
+    )
+    if not result.success:
+        if return_json and result.details:
+            return json.dumps(result.details)
+        return f"Error applying diff: {result.error_messages['apply']}"
+    if return_json:
+        return json.dumps(
+            {
+                **result.details,
+                "file": result.files_edited[0],
+                "backup_created": False,
+                "analysis": _analyze_diff(diff_content),
+            }
+        )
+    rendered = _format_single_file_patch_for_display(
+        str(file_path), diff_content, workspace_path
+    )
+    summary = f"Successfully applied diff to {target}"
+    return f"{summary}\n{rendered}" if rendered else summary
 
 
-def _apply_unified_diff(original_content, diff_content):
-    """
-    Apply a unified diff to content with basic validation.
-
-    - Preserves line endings by operating on keepends=True sequences
-    - Validates context lines before applying changes
-    - Supports multiple hunks
-
-    Returns the modified content on success, or {'error': msg} on failure.
-    """
+def _apply_unified_diff(
+    original_content: str, diff_content: str
+) -> str | dict[str, str]:
+    """Validate each hunk against one immutable input, preserving final newlines."""
     import re
 
-    # Work with explicit line endings preserved
-    orig_lines = original_content.splitlines(keepends=True)
-    diff_lines = diff_content.splitlines(keepends=False)
+    original = original_content.splitlines(keepends=True)
+    normalized = [line.rstrip("\r\n") for line in original]
+    lines = diff_content.splitlines()
+    result: list[str] = []
+    cursor = 0
+    index = 0
+    while index < len(lines) and not lines[index].startswith("@@"):
+        index += 1
+    if index == len(lines):
+        return {"error": "Missing unified hunk"}
 
-    # Reject multi-file patches (more than one file header in a single diff)
-    header_count = sum(1 for l in diff_lines if l.startswith("--- "))
-    if header_count > 1:
-        return {"error": "Multi-file patches are not supported by apply_diff_to_file"}
-
-    # Skip headers (---, +++) if present
-    idx = 0
-    while idx < len(diff_lines) and (
-        diff_lines[idx].startswith("---") or diff_lines[idx].startswith("+++")
-    ):
-        idx += 1
-
-    # Parse hunks
-    hunks = []
-    while idx < len(diff_lines):
-        header = diff_lines[idx]
-        if not header.startswith("@@"):
-            # Skip non-hunk noise
-            idx += 1
-            continue
-        m = re.match(
-            r"@@ -(?P<o_start>\d+)(?:,(?P<o_cnt>\d+))? \+(?P<n_start>\d+)(?:,(?P<n_cnt>\d+))? @@",
-            header,
-        )
-        if not m:
-            return {"error": f"Invalid hunk header: {header}"}
-        o_start = int(m.group("o_start")) - 1
-        o_cnt = int(m.group("o_cnt") or "1")
-        n_cnt = int(m.group("n_cnt") or "1")
-
-        idx += 1
-        ops = []
-        while idx < len(diff_lines):
-            line = diff_lines[idx]
-            if line.startswith("@@"):
-                break
-            if line == r"\ No newline at end of file":
-                idx += 1
-                continue
-            if not line:
-                # Empty context line is valid; treat as space with empty
-                ops.append(("context", ""))
-                idx += 1
-                continue
-            tag = line[0]
-            content = line[1:]
-            if tag == " ":
-                ops.append(("context", content))
-            elif tag == "+":
-                ops.append(("add", content))
-            elif tag == "-":
-                ops.append(("del", content))
-            else:
-                return {"error": f"Unexpected diff line: {line}"}
-            idx += 1
-        hunks.append((o_start, o_cnt, n_cnt, ops))
-
-    # Apply hunks
-    result = list(orig_lines)
-    for o_start, o_cnt, n_cnt, ops in reversed(hunks):
-        # Compute expected original slice from ops (context + deletions only)
-        expected_old = []
-        lines_needed = o_cnt
-        for typ, txt in ops:
-            if typ in ("context", "del") and lines_needed > 0:
-                # Re-add newline to align with keepends in orig_lines
-                expected_old.append(txt + "\n")
-                lines_needed -= 1
-        # Slice from original
-        old_slice = result[o_start : o_start + o_cnt]
-
-        # Compare ignoring trailing newline differences which diffs sometimes elide
-        def _norm(seq):
-            return [s.rstrip("\r\n") for s in seq]
-
-        expected_norm = _norm(expected_old)
-        old_norm = _norm(old_slice)
-        if old_norm != expected_norm:
-            # Fallback: search for the expected block elsewhere in the file in case
-            # the hunk header ranges are off by leading context lines.
-            norm_result = [line.rstrip("\r\n") for line in result]
-            block_len = len(expected_norm)
-            found_index = None
-            if block_len:
-                for idx in range(0, len(norm_result) - block_len + 1):
-                    if norm_result[idx : idx + block_len] == expected_norm:
-                        found_index = idx
-                        break
-            if found_index is not None:
-                o_start = found_index
-                old_slice = result[o_start : o_start + o_cnt]
-                old_norm = _norm(old_slice)
-            if old_norm != expected_norm:
+    while index < len(lines):
+        header = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[index])
+        if not header:
+            return {"error": "Invalid unified hunk header"}
+        old_count = int(header[2] or "1")
+        new_count = int(header[4] or "1")
+        # A zero-length old range inserts after its stated line number.
+        start = int(header[1]) - (1 if old_count else 0)
+        index += 1
+        expected: list[str] = []
+        replacement: list[str] = []
+        while index < len(lines) and not lines[index].startswith("@@"):
+            line = lines[index]
+            index += 1
+            if not line or line[0] not in " +-":
+                return {"error": "Unexpected unified diff line"}
+            tag, value = line[0], line[1:]
+            end = "\n"
+            if index < len(lines) and lines[index] == r"\ No newline at end of file":
+                end = ""
+                index += 1
+            if tag in " -":
+                expected.append(value)
+            if tag in " +":
+                replacement.append(value + end)
+        if len(expected) != old_count or len(replacement) != new_count:
+            return {"error": "Unified hunk lengths do not match its header"}
+        if expected and normalized[start : start + old_count] != expected:
+            # An offset is safe to recover only when the complete block is unique.
+            matches = [
+                pos
+                for pos in range(cursor, len(original) - old_count + 1)
+                if normalized[pos : pos + old_count] == expected
+            ]
+            if len(matches) != 1:
                 return {
-                    "error": "Context mismatch while applying diff (file changed since diff was generated)"
+                    "error": "Context mismatch or ambiguous hunk while applying diff"
                 }
+            start = matches[0]
+        if start < cursor or start + old_count > len(original):
+            return {"error": "Overlapping or out-of-range unified hunk"}
+        result.extend(original[cursor:start])
+        result.extend(replacement)
+        cursor = start + old_count
 
-        # Build replacement slice limited to the stated new range length
-        replacement = []
-        new_lines_needed = n_cnt
-        for typ, txt in ops:
-            if new_lines_needed <= 0:
-                break
-            if typ == "context":
-                replacement.append(txt + "\n")
-                new_lines_needed -= 1
-            elif typ == "add":
-                replacement.append(txt + "\n")
-                new_lines_needed -= 1
-            # deletions are omitted
-
-        result[o_start : o_start + o_cnt] = replacement
-
+    result.extend(original[cursor:])
     return "".join(result)
 
 
@@ -1187,32 +964,6 @@ def _analyze_diff(diff_content: str) -> dict:
     return {"hunks": hunks, "adds": adds, "dels": dels, "context": ctx}
 
 
-def _log_diff_failure(
-    file_path: str, diff_content: str, original_content: str, workspace_path: str | None
-) -> str | None:
-    """Log failing diff and original content to errors_log/diffs; return path directory."""
-    try:
-        from datetime import datetime
-
-        base = Path(workspace_path or ".") / "errors_log" / "diffs"
-        base.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        dirp = base / f"failure_{ts}"
-        dirp.mkdir(parents=True, exist_ok=True)
-        (dirp / "target.txt").write_text(
-            original_content, encoding="utf-8", errors="ignore"
-        )
-        (dirp / "patch.diff").write_text(
-            diff_content, encoding="utf-8", errors="ignore"
-        )
-        (dirp / "file_path.txt").write_text(
-            str(file_path), encoding="utf-8", errors="ignore"
-        )
-        return str(dirp)
-    except Exception:
-        return None
-
-
 def preview_unified_diff(diff_content: str) -> str:
     """Produce a human-friendly summary of a unified diff's hunks and line ops."""
     a = _analyze_diff(diff_content)
@@ -1226,44 +977,47 @@ def preview_unified_diff(diff_content: str) -> str:
     return "\n".join(parts)
 
 
-def _split_multifile_unified_patch(patch_text: str) -> list[dict]:
-    """Split a unified diff containing multiple file patches into parts.
-
-    Returns a list of { 'from': from_path, 'to': to_path, 'content': file_patch_text }.
-    """
-    lines = patch_text.splitlines()
-    parts = []
-    i = 0
-    buf = []
-    from_path = to_path = None
-    while i < len(lines):
-        line = lines[i]
-        if line.startswith("--- "):
-            # flush previous
-            if buf and from_path is not None and to_path is not None:
-                parts.append(
-                    {"from": from_path, "to": to_path, "content": "\n".join(buf) + "\n"}
-                )
-                buf = []
-                from_path = to_path = None
-            from_path = line[4:].strip()
-            buf.append(line)
-            # expect +++ next
-            if i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
-                i += 1
-                to_path = lines[i][4:].strip()
-                buf.append(lines[i])
+def _split_multifile_unified_patch(patch_text: str) -> list[dict[str, str]]:
+    """Keep each Git preamble and pair of headers with its own hunks."""
+    sections: list[dict[str, str]] = []
+    prefix: list[str] = []
+    current: list[str] = []
+    old = new = ""
+    lines = _strip_diff_fences(patch_text).splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("diff --git "):
+            if current:
+                sections.append({"from": old, "to": new, "content": "\n".join(current)})
+                current = []
+            prefix = [line]
+        elif line.startswith("--- "):
+            if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
+                if not current:
+                    return []
+                current.append(line)
             else:
-                # malformed but continue collecting
-                pass
+                if current:
+                    sections.append(
+                        {"from": old, "to": new, "content": "\n".join(current)}
+                    )
+                index += 1
+                old, new = line[4:].strip(), lines[index][4:].strip()
+                if not old or not new:
+                    return []
+                current = [*prefix, line, lines[index]]
+                prefix = []
+        elif current:
+            current.append(line)
         else:
-            buf.append(line)
-        i += 1
-    if buf and from_path is not None and to_path is not None:
-        parts.append(
-            {"from": from_path, "to": to_path, "content": "\n".join(buf) + "\n"}
-        )
-    return parts
+            prefix.append(line)
+        index += 1
+    if current:
+        sections.append({"from": old, "to": new, "content": "\n".join(current)})
+    elif prefix:
+        return []
+    return sections
 
 
 def _strip_prefix(path_str: str) -> str:
@@ -1273,603 +1027,36 @@ def _strip_prefix(path_str: str) -> str:
     return path_str
 
 
-def _detect_git_conflicts(repo_base: Path) -> list[str]:
-    """Return a list of files with unmerged conflict status in the given repo.
-
-    Uses `git status --porcelain` and checks for unmerged XY codes:
-    DD, AU, UD, UA, DU, AA, UU.
-    """
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_base), "status", "--porcelain"],
-            env=build_tool_environment(),
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            return []
-        conflicted = []
-        for line in res.stdout.splitlines():
-            if not line:
-                continue
-            code = line[:2]
-            if code in {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}:
-                # After code and space comes the path
-                path = line[3:].strip()
-                conflicted.append(path)
-        return conflicted
-    except Exception:
-        return []
-
-
-def _normalize_unified_patch_paths(file_patches: list[dict], base: Path) -> str:
-    """Rebuild a unified multi-file patch with paths relative to the git base.
-
-    Git expects paths in headers to be relative to the repository root. This
-    helper rewrites the '---' and '+++' headers for each file patch to use
-    a/<relpath> and b/<relpath> (or /dev/null for creations), preserving the
-    original hunk bodies.
-    """
-    normalized_parts: list[str] = []
-    for fp in file_patches:
-        raw_from = _strip_prefix(fp.get("from", ""))
-        raw_to = _strip_prefix(fp.get("to", ""))
-
-        # Compute rel paths against base when absolute
-        if raw_from in ("/dev/null", "dev/null", ""):
-            from_hdr = "/dev/null"
-        else:
-            p_from = Path(raw_from)
-            try:
-                rel_from = (
-                    str(p_from.relative_to(base)) if p_from.is_absolute() else raw_from
-                )
-            except Exception:
-                rel_from = raw_from
-            from_hdr = f"a/{rel_from}"
-
-        if raw_to in ("/dev/null", "dev/null", ""):
-            to_hdr = "/dev/null"
-        else:
-            p_to = Path(raw_to)
-            try:
-                rel_to = str(p_to.relative_to(base)) if p_to.is_absolute() else raw_to
-            except Exception:
-                rel_to = raw_to
-            to_hdr = f"b/{rel_to}"
-
-        # Rewrite the first two header lines of this file patch
-        lines = fp["content"].splitlines()
-        out: list[str] = []
-        i = 0
-        if i < len(lines) and lines[i].startswith("--- "):
-            out.append(f"--- {from_hdr}")
-            i += 1
-        if i < len(lines) and lines[i].startswith("+++ "):
-            out.append(f"+++ {to_hdr}")
-            i += 1
-        # Append the rest unchanged
-        out.extend(lines[i:])
-        normalized_parts.append("\n".join(out) + "\n")
-
-    return "".join(normalized_parts)
-
-
 def apply_unified_patch(
     patch_text: str,
-    workspace_path: Optional[str] = None,
+    workspace_path: str | None = None,
     backup: bool = True,
     return_json: bool = False,
 ) -> str:
-    """Apply a unified patch that may contain multiple files.
+    """Apply all unified sections once, preflighting every normal file edit."""
+    from penguin.tools.editing.legacy_multifile import FileEdit, MultiEdit
 
-    Performs best-effort transactional behavior: if any file fails,
-    previously-applied files are restored from in-memory snapshots. When the
-    optional git three-way backend reports conflicts, conflict markers may
-    remain so callers can inspect and resolve the conflict.
-    """
-    file_patches = _split_multifile_unified_patch(patch_text)
-    if not file_patches:
-        return "Error applying diff: No file patches found"
-
-    applied: list[str] = []
-    created: list[str] = []
-    snapshots: Dict[str, bytes] = {}
-    results = []
-
-    # Optional robust backend via git apply --check / --3way (guarded by env)
+    del backup  # Never write backup files into a checkout.
+    sections = _split_multifile_unified_patch(patch_text)
+    if not sections:
+        return "Error applying diff: No valid file patches found"
     base = Path(workspace_path or ".").resolve()
-    use_robust = os.environ.get("PENGUIN_PATCH_ROBUST", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-    three_way = os.environ.get("PENGUIN_PATCH_THREEWAY", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-    use_shadow = os.environ.get("PENGUIN_PATCH_SHADOW", "").lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-    robust_ok = use_robust and _git_available() and _is_git_repo(base)
-    if robust_ok:
-        try:
-            # Validate allowed paths up front
-            for fp in file_patches:
-                t = _strip_prefix(fp.get("to", ""))
-                if not t:
-                    robust_ok = False
-                    break
-                target = (base / t).resolve()
-                root_env = os.environ.get("PENGUIN_WRITE_ROOT", "").lower()
-                root_pref = (
-                    root_env
-                    if root_env in ("project", "workspace")
-                    else get_default_write_root()
-                )
-                # Treat the provided workspace_path as the active CWD for policy
-                _ = enforce_allowed_path(
-                    target, root_pref=root_pref, cwd_override=str(base)
-                )
-        except Exception:
-            robust_ok = False
-
-    if robust_ok and not use_shadow:
-        existing_before: Dict[str, bool] = {}
-        try:
-            for fp in file_patches:
-                to_path = _strip_prefix(fp.get("to", ""))
-                if not to_path:
-                    continue
-                tgt = (base / to_path).resolve()
-                exists = tgt.exists()
-                existing_before[str(tgt)] = exists
-                if exists:
-                    try:
-                        snapshots[str(tgt)] = tgt.read_bytes()
-                    except OSError as exc:
-                        logging.getLogger(__name__).error(
-                            "Failed to snapshot %s before patch: %s",
-                            tgt,
-                            exc,
-                        )
-                        raise
-
-            # Normalize patch paths to be relative to the git base
-            normalized_text = _normalize_unified_patch_paths(file_patches, base)
-
-            # Write patch to temporary file
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".patch", delete=False
-            ) as tf:
-                tf.write(normalized_text)
-                tf.flush()
-                patch_file = tf.name
-
-            # Preflight check – note: --check does not honor --3way. If it fails and
-            # three_way is requested, try direct apply with --3way before falling back.
-            chk = subprocess.run(
-                ["git", "-C", str(base), "apply", "--check", patch_file],
-                env=build_tool_environment(),
-                capture_output=True,
-                text=True,
+    edits = []
+    for section in sections:
+        name = section["from"] if section["to"] == "/dev/null" else section["to"]
+        path = base / _strip_prefix(name)
+        edits.append(FileEdit(str(path), section["content"]))
+    result = MultiEdit(str(base)).apply_sections(edits, dry_run=False)
+    if return_json and result.details:
+        return json.dumps(result.details)
+    if not result.success:
+        if result.details.get("status") == "conflict":
+            return (
+                "Conflict applying patch via git --3way. Conflicted files: "
+                + ", ".join(result.details["conflicted"])
             )
-            if chk.returncode != 0 and three_way:
-                # Attempt direct 3-way apply despite check failure
-                args = ["git", "-C", str(base), "apply", "--3way", patch_file]
-                app = subprocess.run(args, env=build_tool_environment(), capture_output=True, text=True)
-                # Clean up patch file
-                try:
-                    os.unlink(patch_file)
-                except Exception:
-                    pass
-                if app.returncode != 0:
-                    # If conflicts occurred, allow them and return structured info
-                    conflicts = _detect_git_conflicts(base)
-                    if conflicts:
-                        if return_json:
-                            return json.dumps(
-                                {
-                                    "status": "conflict",
-                                    "conflicted": conflicts,
-                                    "message": app.stderr.strip()
-                                    or app.stdout.strip()
-                                    or "git apply --3way produced conflicts",
-                                }
-                            )
-                        return (
-                            "Conflict applying patch via git --3way. Conflicted files: "
-                            + ", ".join(conflicts)
-                        )
-                    # Restore from in-memory snapshots and delete created files
-                    for path_str, existed in existing_before.items():
-                        p = Path(path_str)
-                        if not existed and p.exists():
-                            try:
-                                p.unlink()
-                            except Exception:
-                                pass
-                        elif existed:
-                            snapshot = snapshots.get(str(p))
-                            if snapshot is not None:
-                                try:
-                                    p.write_bytes(snapshot)
-                                except Exception:
-                                    pass
-                    log_path = _log_diff_failure(
-                        "<git-apply-3way>", patch_text, "", str(base)
-                    )
-                    err = (
-                        app.stderr.strip()
-                        or app.stdout.strip()
-                        or "git apply --3way failed"
-                    )
-                    if return_json:
-                        return json.dumps(
-                            {"status": "error", "error": err, "log": log_path}
-                        )
-                    return f"Error applying diff: {err}{(' (' + log_path + ')') if log_path else ''}"
-                else:
-                    # Success via 3-way
-                    for path_str, existed in existing_before.items():
-                        p = Path(path_str)
-                        applied.append(str(p))
-            elif chk.returncode == 0:
-                # Apply (optionally with 3-way)
-                args = ["git", "-C", str(base), "apply"]
-                if three_way:
-                    args.append("--3way")
-                args.append(patch_file)
-                app = subprocess.run(args, env=build_tool_environment(), capture_output=True, text=True)
-                try:
-                    os.unlink(patch_file)
-                except Exception:
-                    pass
-                if app.returncode != 0:
-                    # If conflicts occurred, allow them and return structured info
-                    conflicts = _detect_git_conflicts(base)
-                    if conflicts:
-                        if return_json:
-                            return json.dumps(
-                                {
-                                    "status": "conflict",
-                                    "conflicted": conflicts,
-                                    "message": app.stderr.strip()
-                                    or app.stdout.strip()
-                                    or "git apply produced conflicts",
-                                }
-                            )
-                        return (
-                            "Conflict applying patch via git apply. Conflicted files: "
-                            + ", ".join(conflicts)
-                        )
-                    # Restore from in-memory snapshots and delete created files
-                    for path_str, existed in existing_before.items():
-                        p = Path(path_str)
-                        if not existed and p.exists():
-                            try:
-                                p.unlink()
-                            except Exception:
-                                pass
-                        elif existed:
-                            snapshot = snapshots.get(str(p))
-                            if snapshot is not None:
-                                try:
-                                    p.write_bytes(snapshot)
-                                except Exception:
-                                    pass
-                    log_path = _log_diff_failure(
-                        "<git-apply>", patch_text, "", str(base)
-                    )
-                    err = app.stderr.strip() or app.stdout.strip() or "git apply failed"
-                    if return_json:
-                        return json.dumps(
-                            {"status": "error", "error": err, "log": log_path}
-                        )
-                    return f"Error applying diff: {err}{(' (' + log_path + ')') if log_path else ''}"
-                else:
-                    # Success
-                    for path_str, existed in existing_before.items():
-                        p = Path(path_str)
-                        applied.append(str(p))
-            else:
-                # Preflight failed and no 3-way requested – fall back to internal engine
-                try:
-                    os.unlink(patch_file)
-                except Exception:
-                    pass
-        except Exception:
-            # Fall through to internal engine on any exception
-            pass
-    # Shadow worktree path (optional): apply & commit changes in a dedicated worktree/branch
-    if robust_ok and use_shadow:
-        try:
-            shadow_root = base / ".penguin_shadow_worktree"
-            shadow_root.mkdir(parents=True, exist_ok=True)
-            # Branch naming: env override or default penguin/checkpoints/waddle-<timestamp>
-            from datetime import datetime as _dt
-
-            default_branch = (
-                f"penguin/checkpoints/waddle-{_dt.now().strftime('%Y%m%d_%H%M%S')}"
-            )
-            branch = os.environ.get("PENGUIN_PATCH_BRANCH", default_branch)
-
-            # Ensure branch exists
-            res_branch = subprocess.run(
-                ["git", "-C", str(base), "rev-parse", "--verify", branch],
-                env=build_tool_environment(),
-                capture_output=True,
-                text=True,
-            )
-            if res_branch.returncode != 0:
-                # Create branch from current HEAD
-                subprocess.run(["git", "-C", str(base), "branch", branch], env=build_tool_environment(), check=False)
-
-            # Add or rebind worktree
-            if not (shadow_root / ".git").exists():
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(base),
-                        "worktree",
-                        "add",
-                        str(shadow_root),
-                        branch,
-                    ],
-                    env=build_tool_environment(),
-                    check=False,
-                )
-            else:
-                subprocess.run(
-                    ["git", "-C", str(shadow_root), "checkout", branch],
-                    env=build_tool_environment(),
-                    check=False,
-                )
-                subprocess.run(
-                    ["git", "-C", str(shadow_root), "pull", "--ff-only"],
-                    env=build_tool_environment(),
-                    check=False,
-                )
-
-            # Normalize patch paths to be relative to the git base
-            normalized_text = _normalize_unified_patch_paths(file_patches, base)
-
-            # Write patch
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".patch", delete=False
-            ) as tf:
-                tf.write(normalized_text)
-                tf.flush()
-                patch_file = tf.name
-
-            # Preflight check in shadow
-            chk = subprocess.run(
-                ["git", "-C", str(shadow_root), "apply", "--check", patch_file],
-                env=build_tool_environment(),
-                capture_output=True,
-                text=True,
-            )
-            if chk.returncode != 0:
-                try:
-                    os.unlink(patch_file)
-                except Exception:
-                    pass
-                err = (
-                    chk.stderr.strip()
-                    or chk.stdout.strip()
-                    or "git apply --check failed"
-                )
-                if return_json:
-                    return json.dumps(
-                        {
-                            "status": "error",
-                            "error": err,
-                            "branch": branch,
-                            "worktree": str(shadow_root),
-                        }
-                    )
-                return f"Error applying diff in shadow: {err}"
-
-            # Apply
-            args = ["git", "-C", str(shadow_root), "apply"]
-            if three_way:
-                args.append("--3way")
-            args.append(patch_file)
-            app = subprocess.run(args, env=build_tool_environment(), capture_output=True, text=True)
-            try:
-                os.unlink(patch_file)
-            except Exception:
-                pass
-            if app.returncode != 0:
-                err = app.stderr.strip() or app.stdout.strip() or "git apply failed"
-                if return_json:
-                    return json.dumps(
-                        {
-                            "status": "error",
-                            "error": err,
-                            "branch": branch,
-                            "worktree": str(shadow_root),
-                        }
-                    )
-                return f"Error applying diff in shadow: {err}"
-
-            # Stage & commit
-            subprocess.run(["git", "-C", str(shadow_root), "add", "-A"], env=build_tool_environment(), check=False)
-            commit_msg = os.environ.get(
-                "PENGUIN_PATCH_COMMIT_MSG", "Penguin multiedit checkpoint"
-            )
-            subprocess.run(
-                ["git", "-C", str(shadow_root), "commit", "-m", commit_msg],
-                env=build_tool_environment(),
-                check=False,
-            )
-            sha_res = subprocess.run(
-                ["git", "-C", str(shadow_root), "rev-parse", "HEAD"],
-                env=build_tool_environment(),
-                capture_output=True,
-                text=True,
-            )
-            commit_sha = sha_res.stdout.strip()
-            # Files changed in commit
-            diff_res = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(shadow_root),
-                    "diff-tree",
-                    "--no-commit-id",
-                    "--name-only",
-                    "-r",
-                    commit_sha,
-                ],
-                env=build_tool_environment(),
-                capture_output=True,
-                text=True,
-            )
-            files = [
-                str((shadow_root / f.strip()).resolve())
-                for f in diff_res.stdout.splitlines()
-                if f.strip()
-            ]
-            if return_json:
-                return json.dumps(
-                    {
-                        "status": "success",
-                        "files": files,
-                        "created": [],
-                        "commit": commit_sha,
-                        "branch": branch,
-                        "worktree": str(shadow_root),
-                    }
-                )
-            return f"Successfully applied patch in shadow worktree (branch {branch}, commit {commit_sha[:8]})"
-        except Exception:
-            # Fall back to internal engine if shadow path fails
-            pass
-    for fp in file_patches:
-        to_path = _strip_prefix(fp["to"])
-        # Resolve target path
-        target = Path(to_path)
-        if not target.is_absolute():
-            base = Path(workspace_path or ".")
-            target = (base / to_path).resolve()
-        # Detect new-file semantics from 'from' path
-        from_path = _strip_prefix(fp.get("from", ""))
-        is_new_file_patch = from_path in ("/dev/null", "dev/null")
-
-        if is_new_file_patch and not target.exists():
-            # Create new file from patch content (additions only)
-            try:
-                # Enforce write root policy
-                root_env = os.environ.get("PENGUIN_WRITE_ROOT", "").lower()
-                root_pref = (
-                    root_env
-                    if root_env in ("project", "workspace")
-                    else get_default_write_root()
-                )
-                target = enforce_allowed_path(
-                    target, root_pref=root_pref, cwd_override=workspace_path
-                )
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # Extract added lines from hunks
-                added_lines: list[str] = []
-                seen_hunk = False
-                for line in fp["content"].splitlines():
-                    if line.startswith("@@"):
-                        seen_hunk = True
-                        continue
-                    if not seen_hunk:
-                        # Skip headers until first hunk
-                        continue
-                    if line.startswith("+") and not line.startswith("+++"):
-                        added_lines.append(line[1:])
-                    elif line == r"\ No newline at end of file":
-                        continue
-                    elif line.startswith(" "):
-                        # Some generators may include context lines in new-file patches; treat as additions
-                        added_lines.append(line[1:])
-                    else:
-                        # Ignore deletions for new file
-                        pass
-                content = "\n".join(added_lines)
-                # Preserve trailing newline if patch suggests it
-                if fp["content"].endswith("\n"):
-                    content = content + ("\n" if not content.endswith("\n") else "")
-                target.write_text(content, encoding="utf-8")
-                applied.append(str(target))
-                created.append(str(target))
-                if return_json:
-                    results.append({"status": "created", "file": str(target)})
-                else:
-                    results.append(f"Created new file: {target}")
-            except Exception as e:
-                # Failure to create new file; rollback previously applied files and delete created
-                for prev in applied:
-                    try:
-                        p = Path(prev)
-                        if prev in created and p.exists():
-                            p.unlink()
-                        else:
-                            snapshot = snapshots.get(str(p))
-                            if snapshot is not None:
-                                p.write_bytes(snapshot)
-                    except Exception:
-                        pass
-                log_path = _log_diff_failure(to_path, fp["content"], "", workspace_path)
-                msg = f"Error applying diff: Failed to create new file {target}: {e}"
-                if log_path:
-                    msg += f" (logged at {log_path})"
-                return msg
-        else:
-            # Apply patch to existing file using robust single-file editor
-            res = None
-            if target.exists() and str(target) not in snapshots:
-                try:
-                    snapshots[str(target)] = target.read_bytes()
-                except OSError as exc:
-                    logging.getLogger(__name__).error(
-                        "Failed to snapshot %s before patch: %s",
-                        target,
-                        exc,
-                    )
-                    res = f"Error applying diff: Failed to snapshot {target}: {exc}"
-            if res is None:
-                res = apply_diff_to_file(
-                    str(target),
-                    fp["content"],
-                    backup=backup,
-                    workspace_path=workspace_path,
-                    return_json=return_json,
-                    allow_fallback=False,
-                )
-            results.append(res)
-            if isinstance(res, str) and res.lower().startswith("error"):
-                # rollback previously applied files
-                for prev in applied:
-                    try:
-                        p = Path(prev)
-                        if prev in created and p.exists():
-                            p.unlink()
-                        else:
-                            snapshot = snapshots.get(str(p))
-                            if snapshot is not None:
-                                p.write_bytes(snapshot)
-                    except Exception:
-                        pass
-                return res
-            else:
-                applied.append(str(target))
-
-    if return_json:
-        return json.dumps({"status": "success", "files": applied, "created": created})
-    return f"Successfully applied patch to {len(applied)} file(s)"
+        return f"Error applying diff: {result.error_messages['apply']}"
+    return f"Successfully applied patch to {len(result.files_edited)} file(s)"
 
 
 def generate_diff_patch(original_content, new_content, file_path="file"):
@@ -1886,7 +1073,12 @@ def generate_diff_patch(original_content, new_content, file_path="file"):
         )
     )
 
-    return "".join(diff)
+    # difflib emits unterminated records for files without a final newline.
+    # Keep those records separate and encode the missing newline explicitly.
+    return "".join(
+        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+        for line in diff
+    )
 
 
 def _diff_display_path(
@@ -1894,25 +1086,19 @@ def _diff_display_path(
     resolved_path: Path,
     workspace_path: Optional[str] = None,
 ) -> str:
+    """Render patch paths with Git-compatible separators on every platform."""
+    path = resolved_path
     if isinstance(requested_path, str) and requested_path.strip():
-        candidate = requested_path.strip()
-        if not os.path.isabs(candidate):
-            return candidate
-        if workspace_path:
-            try:
-                workspace_root = Path(workspace_path).resolve()
-                return str(Path(candidate).resolve().relative_to(workspace_root))
-            except Exception:
-                return candidate
-        return candidate
-
+        path = Path(requested_path.strip())
+        if not path.is_absolute():
+            return path.as_posix()
     if workspace_path:
         try:
-            workspace_root = Path(workspace_path).resolve()
-            return str(resolved_path.resolve().relative_to(workspace_root))
-        except Exception:
-            pass
-    return str(resolved_path)
+            return path.resolve().relative_to(Path(workspace_path).resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            # An external file cannot be expressed relative to this workspace.
+            return path.as_posix()
+    return path.as_posix()
 
 
 def edit_file_with_pattern(

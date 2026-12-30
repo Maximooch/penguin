@@ -9,6 +9,13 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from ..core.support import generate_diff_patch
 from .contracts import EditOperation, FileEditResult
+from .transaction import (
+    EditCommitError,
+    FileChange,
+    FileSnapshot,
+    StaleEditError,
+    commit_changes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +257,7 @@ class EditService:
                 parsed_hunks.append((h_old, h_new, h_all))
 
             try:
-                original = self._read_required_text(resolved_path)
+                snapshot, original = self._read_original(resolved_path)
             except ValueError as exc:
                 return self._failure_result(
                     "edit_file",
@@ -296,6 +303,7 @@ class EditService:
                     {
                         "requested_path": operation.path,
                         "resolved_path": resolved_path,
+                        "snapshot": snapshot,
                         "old_content": original,
                         "new_content": working,
                         "existed_before": True,
@@ -339,7 +347,7 @@ class EditService:
             )
 
         try:
-            original = self._read_required_text(resolved_path)
+            snapshot, original = self._read_original(resolved_path)
         except ValueError as exc:
             return self._failure_result(
                 "edit_file",
@@ -381,6 +389,7 @@ class EditService:
                 {
                     "requested_path": operation.path,
                     "resolved_path": resolved_path,
+                    "snapshot": snapshot,
                     "old_content": original,
                     "new_content": new_content,
                     "existed_before": True,
@@ -481,37 +490,26 @@ class EditService:
         warnings: List[str],
         success_message_prefix: str,
     ) -> FileEditResult:
-        if resolved_path.exists() and not resolved_path.is_file():
-            return self._failure_result(
-                tool_name,
-                f"{requested_path or resolved_path} is not a file",
-                requested_paths=[requested_path],
-                warnings=warnings,
-            )
-
         try:
-            old_content = (
-                resolved_path.read_text(encoding="utf-8")
-                if resolved_path.exists()
-                else ""
-            )
-        except (OSError, UnicodeDecodeError) as exc:
+            snapshot, old_content = self._read_original(resolved_path, required=False)
+        except ValueError as exc:
             return self._failure_result(
                 tool_name,
-                f"Failed to read {requested_path or resolved_path}: {exc}",
+                str(exc),
                 requested_paths=[requested_path],
                 warnings=warnings,
             )
         display_path = self._display_path(requested_path, resolved_path)
-        action = "created" if not resolved_path.exists() else "updated"
+        action = "created" if snapshot.data is None else "updated"
         return self._commit_text_changes(
             [
                 {
                     "requested_path": requested_path,
                     "resolved_path": resolved_path,
+                    "snapshot": snapshot,
                     "old_content": old_content,
                     "new_content": new_content,
-                    "existed_before": resolved_path.exists(),
+                    "existed_before": snapshot.data is not None,
                 }
             ],
             tool_name=tool_name,
@@ -530,15 +528,18 @@ class EditService:
             warnings=warnings,
         )
 
-    def _read_required_text(self, resolved_path: Path) -> str:
-        if not resolved_path.exists():
-            raise ValueError(f"{resolved_path} does not exist")
-        if not resolved_path.is_file():
-            raise ValueError(f"{resolved_path} is not a file")
+    @staticmethod
+    def _read_original(
+        path: Path, *, required: bool = True
+    ) -> tuple[FileSnapshot, str]:
+        """Capture the exact preimage at the point the parser reads the text."""
         try:
-            return resolved_path.read_text(encoding="utf-8")
+            snapshot = FileSnapshot.read(path)
+            if required and snapshot.data is None:
+                raise ValueError(f"{path} does not exist")
+            return snapshot, snapshot.text()
         except (OSError, UnicodeDecodeError) as exc:
-            raise ValueError(f"Failed to read {resolved_path}: {exc}") from exc
+            raise ValueError(f"Failed to read {path}: {exc}") from exc
 
     def _commit_text_changes(
         self,
@@ -584,7 +585,7 @@ class EditService:
         display_files: List[str] = []
         resolved_files: List[str] = []
         diffs: List[str] = []
-        snapshots: List[Dict[str, Any]] = []
+        requested_by_target: dict[Path, str] = {}
         started = time.perf_counter()
 
         for change in changes:
@@ -599,13 +600,11 @@ class EditService:
             diff = generate_diff_patch(old_content, diff_new_content, display_path)
             if diff:
                 diffs.append(diff)
-            snapshots.append(
-                {
-                    "resolved_path": resolved_path,
-                    "old_content": old_content,
-                    "existed_before": bool(change.get("existed_before", False)),
-                }
-            )
+            requested_by_target[resolved_path] = requested_path
+
+        def validate_target(path: Path) -> None:
+            if self._resolve_target_path(requested_by_target[path]) != path:
+                raise StaleEditError(path)
 
         logger.info(
             "edit.safe.commit.start tool=%s files=%s warnings=%s",
@@ -613,35 +612,35 @@ class EditService:
             display_files,
             warnings,
         )
-        written: List[Dict[str, Any]] = []
         try:
-            for change, snapshot in zip(changes, snapshots):
-                resolved_path = Path(change["resolved_path"])
-                new_content = change.get("new_content")
-                resolved_path.parent.mkdir(parents=True, exist_ok=True)
-                # Record the file before touching it: a write that fails part
-                # way through must be rolled back as well.
-                written.append(snapshot)
-                if isinstance(new_content, str):
-                    resolved_path.write_text(new_content, encoding="utf-8")
-                else:
-                    resolved_path.unlink()
-        except Exception as exc:
-            for snapshot in reversed(written):
-                path = Path(snapshot["resolved_path"])
-                try:
-                    if snapshot["existed_before"]:
-                        path.write_text(str(snapshot["old_content"]), encoding="utf-8")
-                    elif path.exists():
-                        path.unlink()
-                except Exception:
-                    logger.exception("Failed to rollback safe edit for %s", path)
-            return self._failure_result(
+            planned: list[FileChange] = []
+            for change in changes:
+                snapshot: FileSnapshot = change["snapshot"]
+                target = Path(change["resolved_path"])
+                if snapshot.path != target:
+                    raise StaleEditError(target)
+                new_content = change["new_content"]
+                source = change.get("move_source", snapshot)
+                encoded = (
+                    source.encode(new_content) if new_content is not None else None
+                )
+                mode = source.version.mode if source.version else None
+                planned.append(FileChange(snapshot, encoded, mode=mode))
+            commit_changes(planned, validate=validate_target)
+        except (OSError, ValueError) as exc:
+            result = self._failure_result(
                 tool_name,
                 f"{tool_name} failed while writing files: {exc}",
                 requested_paths=display_files,
                 warnings=warnings,
             )
+            if isinstance(exc, EditCommitError):
+                result.data.update(
+                    rollback_performed=exc.rolled_back,
+                    rollback_failed=[str(path) for path in exc.unrestored],
+                    stale=exc.stale,
+                )
+            return result
 
         after_shapes = {
             display: self._safe_file_shape(Path(resolved))
@@ -826,6 +825,7 @@ class EditService:
         originals: Dict[Path, Dict[str, Any]] = {}
         current_contents: Dict[Path, Optional[str]] = {}
         requested_paths: Dict[Path, str] = {}
+        move_sources: dict[Path, FileSnapshot] = {}
 
         for action in actions:
             kind = action["kind"]
@@ -834,9 +834,10 @@ class EditService:
             requested_paths.setdefault(path, requested_path)
 
             if path not in originals:
-                existed = path.exists()
-                old_content = self._read_required_text(path) if existed else ""
+                snapshot, old_content = self._read_original(path, required=False)
+                existed = snapshot.data is not None
                 originals[path] = {
+                    "snapshot": snapshot,
                     "old_content": old_content,
                     "existed_before": existed,
                 }
@@ -873,11 +874,12 @@ class EditService:
                 target_path = self._resolve_target_path(move_to)
                 requested_paths.setdefault(target_path, move_to)
                 if target_path not in originals:
-                    existed = target_path.exists()
-                    old_content = (
-                        self._read_required_text(target_path) if existed else ""
+                    snapshot, old_content = self._read_original(
+                        target_path, required=False
                     )
+                    existed = snapshot.data is not None
                     originals[target_path] = {
+                        "snapshot": snapshot,
                         "old_content": old_content,
                         "existed_before": existed,
                     }
@@ -886,6 +888,9 @@ class EditService:
                     raise ValueError(f"Move target already exists: {move_to}")
                 current_contents[path] = None
                 current_contents[target_path] = updated_content
+                move_sources[target_path] = move_sources.get(
+                    path, originals[path]["snapshot"]
+                )
             else:
                 current_contents[path] = updated_content
 
@@ -893,11 +898,14 @@ class EditService:
         for path, original in originals.items():
             new_content = current_contents.get(path)
             old_content = str(original["old_content"])
-            if new_content == old_content:
+            prior = old_content if original["existed_before"] else None
+            if new_content == prior:
                 continue
             changes.append(
                 {
                     "requested_path": requested_paths.get(path, str(path)),
+                    "snapshot": original["snapshot"],
+                    "move_source": move_sources.get(path, original["snapshot"]),
                     "resolved_path": path,
                     "old_content": old_content,
                     "new_content": new_content,
