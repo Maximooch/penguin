@@ -10,6 +10,7 @@ from penguin.web import server
 
 @pytest.fixture(autouse=True)
 def disable_web_file_logging(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["penguin-web"])
     monkeypatch.setenv("PENGUIN_LOCAL_AUTH_CACHE_DIR", str(tmp_path / "auth"))
     monkeypatch.setenv("PENGUIN_WEB_LOG_ENABLED", "false")
     yield
@@ -47,6 +48,19 @@ def _mock_uvicorn(monkeypatch, calls):
             )
         ),
     )
+
+
+def test_console_entry_point_honors_process_arguments(monkeypatch):
+    monkeypatch.setenv("HOST", "0.0.0.0")
+    monkeypatch.setenv("PORT", "invalid")
+    monkeypatch.setattr(
+        sys, "argv", ["penguin-web", "--host", "127.0.0.1", "--port", "8080", "--debug"]
+    )
+    start = MagicMock()
+    monkeypatch.setattr(server, "start_server", start)
+
+    assert server.main() == 0
+    start.assert_called_once_with("127.0.0.1", 8080, True)
 
 
 def test_resolve_runtime_settings_prefers_cli_args(monkeypatch):

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """Engine – high‑level coordination layer for Penguin.
 
 The Engine owns the reasoning loop (single‑turn and multi‑step), delegates
@@ -7,24 +9,22 @@ stop‑conditions).  It receives pre‑constructed managers from PenguinCore so 
 remains test‑friendly and avoids hidden globals.
 """
 
-from __future__ import annotations
-
-import asyncio
-import copy
-import inspect
-import json
-import logging
-import os
-import re
-import time
-import uuid
-from contextlib import contextmanager
-from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import inspect
+import json
+import os
+import uuid
+import asyncio
+import copy
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from pathlib import Path
+from penguin.constants import UI_ASYNC_SLEEP_SECONDS
+import re
+import time
+
 from typing import (
-    TYPE_CHECKING,
     Any,
     Awaitable,
     Callable,
@@ -35,14 +35,24 @@ from typing import (
     Sequence,
     Tuple,
 )
+from penguin.utils.errors import LLMEmptyResponseError
 
-from penguin.config import TASK_COMPLETION_PHRASE
-from penguin.constants import UI_ASYNC_SLEEP_SECONDS
-from penguin.core_runtime.process_notifications import process_session_scope
-from penguin.llm.codex_routing import CURRENT_CODEX_ROUTING, CodexRouting
+from penguin.system.conversation import ConversationSystem
+from penguin.system.conversation_manager import ConversationManager
+from penguin.utils.parser import (
+    ActionExecutor,
+    ActionType,
+    CodeActAction,
+    parse_action,
+)
+from penguin.system.state import MessageCategory
+from penguin.llm.api_client import APIClient
 from penguin.llm.contracts import FinishReason, LLMProviderError
+from penguin.system.context_epoch import ContextEpoch
+from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.openai_continuation import Continuation
 from penguin.llm.openai_spending import Spending
+from penguin.llm.codex_routing import CodexRouting, CURRENT_CODEX_ROUTING
 from penguin.llm.provider_transform import native_tool_format
 from penguin.llm.runtime import (
     EagerReadDispatcher,
@@ -54,15 +64,10 @@ from penguin.llm.runtime import (
     handler_has_pending_tool_call,
     prepare_responses_tool_kwargs,
 )
-from penguin.multi.mailbox import AgentMailbox
-from penguin.system.context_epoch import ContextEpoch
-from penguin.system.conversation import ConversationSystem
-from penguin.system.conversation_manager import ConversationManager
-from penguin.system.execution_context import get_current_execution_context
-from penguin.system.request_prefix import RequestPrefix
-from penguin.system.state import MessageCategory
-from penguin.tools import ToolManager
+from penguin.tools import ToolManager  # type: ignore
+from penguin.core_runtime.process_notifications import process_session_scope
 from penguin.tools.process_wait import ProcessWaitGuard
+from penguin.multi.mailbox import AgentMailbox
 from penguin.tools.runtime import (
     DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS,
     ToolCall,
@@ -71,22 +76,16 @@ from penguin.tools.runtime import (
     execute_tool_calls_ordered,
     image_artifacts_from_action_result,
     legacy_action_result_from_tool_result,
-    tool_call_record_from_tool_call,
     tool_call_with_schedule_metadata,
+    tool_call_record_from_tool_call,
     tool_calls_from_codeact_actions,
     tool_result_record_from_tool_result,
     tool_results_loop_identity,
 )
-from penguin.utils.errors import LLMEmptyResponseError
-from penguin.utils.parser import (
-    ActionExecutor,
-    ActionType,
-    CodeActAction,
-    parse_action,
-)
+from penguin.config import TASK_COMPLETION_PHRASE  # Add this import
+from penguin.system.execution_context import get_current_execution_context
 
-if TYPE_CHECKING:
-    from penguin.llm.api_client import APIClient
+import logging
 
 # MessageBus for inter-agent communication (optional import)
 try:

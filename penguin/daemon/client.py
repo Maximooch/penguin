@@ -13,19 +13,43 @@ from uuid import uuid4
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from penguin.daemon.control import DaemonError, Instance, current
+from penguin.daemon.control import probe
+from penguin.daemon.state import (
+    Gateway,
+    GatewayBusy,
+    Layout,
+    gateway_owner,
+    resolve_workspace,
+)
 from penguin.local_auth import read_local_auth_token
+from penguin.utils.errors import PenguinError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-__all__ = ["connect_info", "deliveries", "rpc"]
+__all__ = ["DaemonError", "connect_info", "deliveries", "rpc"]
 
 
-def connect_info() -> tuple[Instance, str]:
+class DaemonError(PenguinError):
+    """The local gateway could not complete a client request."""
+
+
+def _owner() -> Gateway | None:
+    """Resolve only the selected workspace's locked process record."""
+    layout = Layout.for_workspace(resolve_workspace(None))
+    try:
+        owner = gateway_owner(layout)
+        if owner and layout.stop_requested(owner.instance_id):
+            return None
+        return owner
+    except (OSError, GatewayBusy) as exc:
+        raise DaemonError("Cannot verify the workspace daemon owner") from exc
+
+
+def connect_info() -> tuple[Gateway, str]:
     """Resolve a live lock owner before sending credentials to a local port."""
-    info = current()
-    if not info or info.state != "running":
+    info = _owner()
+    if not info or not probe(info)[1]:
         raise DaemonError("Penguin is not ready. Use 'penguin daemon start'.")
     key = os.getenv("PENGUIN_API_KEY") or next(
         (k.strip() for k in os.getenv("PENGUIN_API_KEYS", "").split(",") if k.strip()),
@@ -40,12 +64,12 @@ def connect_info() -> tuple[Instance, str]:
 @asynccontextmanager
 async def _exchange(
     method: str, params: dict[str, Any] | None = None, *, owner: str | None = None
-) -> AsyncIterator[tuple[Instance, Any, Any]]:
+) -> AsyncIterator[tuple[Gateway, Any, Any]]:
     """Authenticate a loopback socket and correlate its first reply."""
-    info, token = connect_info()
-    if owner is not None and info.instance != owner:
+    info, token = await asyncio.to_thread(connect_info)
+    if owner is not None and info.instance_id != owner:
         raise DaemonError("Daemon instance changed. Start a new listener.")
-    uri = f"ws://127.0.0.1:{info.port}/api/v1/gateway/rpc"
+    uri = info.url.replace("http://", "ws://", 1) + "/api/v1/gateway/rpc"
     options: dict[str, Any] = {"open_timeout": 10, "max_size": 16 * 1024 * 1024}
     signature = inspect.signature(websockets.connect).parameters
     header = (
@@ -90,18 +114,17 @@ async def rpc(method: str, params: dict[str, Any] | None = None) -> Any:
         return result
 
 
-async def _wait_for_reload(previous: Instance) -> bool:
+async def _wait_for_reload(previous: Gateway) -> bool:
     """Follow a replacement worker only while the same supervisor holds the lock."""
     async with asyncio.timeout(60):
         while True:
-            active = current()
-            if (
-                not active
-                or active.instance != previous.instance
-                or active.state == "stopping"
-            ):
+            active = await asyncio.to_thread(_owner)
+            if not active or active.instance_id != previous.instance_id:
                 return False
-            if active.state == "running" and active.generation > previous.generation:
+            if (
+                active.generation > previous.generation
+                and (await asyncio.to_thread(probe, active))[1]
+            ):
                 return True
             await asyncio.sleep(0.2)
 
@@ -130,7 +153,7 @@ async def deliveries() -> AsyncIterator[dict[str, Any]]:
         ):
             if ack != {"subscribed": True}:
                 raise DaemonError("Gateway refused the delivery subscription")
-            owner = info.instance
+            owner = info.instance_id
             try:
                 async for frame in socket:
                     yield _delivery(frame)

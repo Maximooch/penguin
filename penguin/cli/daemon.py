@@ -6,25 +6,59 @@ import asyncio
 import json
 import sys
 import webbrowser
-from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import typer
 
-from penguin.constants import DEFAULT_WEB_PORT
-from penguin.daemon import control
-from penguin.daemon.client import connect_info, deliveries, rpc
-from penguin.daemon.units import render_unit
+from penguin.daemon.client import DaemonError, connect_info, deliveries, rpc
+from penguin.daemon.state import Layout, resolve_workspace, workspace_environment
 
-__all__ = ["daemon_app", "prompt", "schedule_app"]
+if TYPE_CHECKING:
+    import argparse
 
-daemon_app = typer.Typer(
-    help="Manage the loopback gateway and its clients.", no_args_is_help=True
-)
+__all__ = ["prompt", "register_daemon_command", "run_client", "schedule_app"]
+
 schedule_app = typer.Typer(
     help="Manage UTC cron jobs and interval heartbeats.", no_args_is_help=True
 )
+
+
+def register_daemon_command(root: typer.Typer) -> None:
+    """Forward the full CLI to the lightweight parser used by user services."""
+
+    @root.command(
+        "daemon",
+        add_help_option=False,
+        context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    )
+    def daemon(ctx: typer.Context) -> None:
+        """Manage the workspace daemon and its local clients."""
+        from penguin.daemon.cli import main
+
+        raise typer.Exit(main(["daemon", *ctx.args]))
+
+
+@schedule_app.callback()
+def schedule(ctx: typer.Context, workspace: str | None = None) -> None:
+    """Select the same workspace used by the daemon and its other clients."""
+    if workspace:
+        layout = Layout.for_workspace(resolve_workspace(workspace))
+        ctx.with_resource(workspace_environment(layout))
+
+
+def run_client(args: argparse.Namespace) -> int:
+    """Run a client operation after the daemon CLI selects the workspace."""
+    try:
+        if args.action == "dashboard":
+            dashboard()
+        elif args.action == "chat":
+            chat(args.message, args.agent, args.resume, args.json)
+        else:
+            listen(args.json)
+    except typer.Exit as exc:
+        return exc.exit_code
+    return 0
 
 
 def _fail(error: Exception) -> None:
@@ -37,71 +71,18 @@ def _call(method: str, params: dict[str, Any] | None = None) -> Any:
     """Run one RPC on this synchronous command's event loop."""
     try:
         return asyncio.run(rpc(method, params))
-    except control.DaemonError as exc:
+    except DaemonError as exc:
         _fail(exc)
 
 
-@daemon_app.command("start")
-def start(port: int = typer.Option(DEFAULT_WEB_PORT, min=1, max=65535)) -> None:
-    """Start the daemon in the current project and wait for readiness."""
-    try:
-        info = control.start(port)
-    except (control.DaemonError, OSError) as exc:
-        _fail(exc)
-    typer.echo(f"Penguin is running at {info.url} (PID {info.pid})")
-    typer.echo("Open the control UI with 'penguin daemon dashboard'.")
-
-
-@daemon_app.command("stop")
-def stop() -> None:
-    """Gracefully stop the active local daemon."""
-    try:
-        stopped = control.stop()
-    except (control.DaemonError, OSError) as exc:
-        _fail(exc)
-    typer.echo("Penguin stopped." if stopped else "Penguin is already stopped.")
-
-
-@daemon_app.command("status")
-def status(as_json: bool = typer.Option(False, "--json")) -> None:
-    """Show process, project, endpoint and worker generation."""
-    info = control.current()
-    if as_json:
-        typer.echo(info.model_dump_json() if info else '{"state":"stopped"}')
-    elif info:
-        typer.echo(f"{info.state}  PID {info.pid}  {info.url}  {info.project}")
-    else:
-        typer.echo("Penguin is stopped.")
-
-
-@daemon_app.command("logs")
-def logs(
-    follow: bool = typer.Option(False, "--follow", "-f"),
-    lines: int = typer.Option(100, "--lines", "-n", min=0),
-) -> None:
-    """Tail supervisor and web worker output."""
-    for line in control.logs(lines, follow=follow):
-        typer.echo(line, nl=False)
-
-
-@daemon_app.command("unit")
-def unit(
-    kind: Literal["systemd", "launchd"],
-    port: int = typer.Option(DEFAULT_WEB_PORT, min=1, max=65535),
-) -> None:
-    """Print a user service definition for the current project."""
-    typer.echo(render_unit(kind, port, Path.cwd()), nl=False)
-
-
-@daemon_app.command("dashboard")
 def dashboard() -> None:
     """Authorize this browser using the local token without printing the token."""
     try:
         info, token = connect_info()
-    except control.DaemonError as exc:
+    except DaemonError as exc:
         _fail(exc)
     if not webbrowser.open(f"{info.url}/dashboard#local_token={quote(token, safe='')}"):
-        _fail(control.DaemonError(f"Open {info.url}/dashboard in a browser."))
+        _fail(DaemonError(f"Open {info.url}/dashboard in a browser."))
 
 
 def prompt(text: str, agent: str, session: str | None, output_format: str) -> str:
@@ -120,12 +101,11 @@ def prompt(text: str, agent: str, session: str | None, output_format: str) -> st
     return result["session_id"]
 
 
-@daemon_app.command("chat")
 def chat(
-    message: str | None = typer.Argument(None),
+    message: str | None = None,
     agent: str = "default",
     resume: str | None = None,
-    as_json: bool = typer.Option(False, "--json"),
+    as_json: bool = False,
 ) -> None:
     """Send one prompt or keep a conversation open. Use /exit to leave."""
     output = "json" if as_json else "text"
@@ -145,8 +125,7 @@ def chat(
         typer.echo(f"Resume with penguin daemon chat --resume {resume}", err=True)
 
 
-@daemon_app.command("listen")
-def listen(as_json: bool = typer.Option(False, "--json")) -> None:
+def listen(as_json: bool = False) -> None:
     """Receive live results from jobs scheduled with --channel cli."""
 
     async def follow() -> None:
@@ -160,7 +139,7 @@ def listen(as_json: bool = typer.Option(False, "--json")) -> None:
         asyncio.run(follow())
     except KeyboardInterrupt:
         return
-    except control.DaemonError as exc:
+    except DaemonError as exc:
         _fail(exc)
 
 

@@ -41,7 +41,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("PENGUIN_WORKSPACE", str(tmp_path / "workspace"))
-    monkeypatch.setenv("PENGUIN_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("PENGUIN_DAEMON_HOME", str(tmp_path / "daemon"))
+    monkeypatch.delenv("PENGUIN_DAEMON_LAUNCH_ID", raising=False)
     monkeypatch.setenv("PENGUIN_LOCAL_AUTH_CACHE_DIR", str(tmp_path / "auth"))
     monkeypatch.setenv("PENGUIN_AUTH_ENABLED", "true")
     monkeypatch.setenv("PENGUIN_AUTH_STARTUP_TOKEN", "temporary-startup-token")

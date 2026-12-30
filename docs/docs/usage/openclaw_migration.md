@@ -29,7 +29,7 @@ project.
 ## 2. Verify one local conversation
 
 Configure a model and credentials for Penguin. From the project directory, run
-the following commands. Use `--port 8080` if port 9000 is occupied.
+the following commands. Use `--port 8080` if port 18789 is occupied.
 
 ```bash
 penguin daemon start

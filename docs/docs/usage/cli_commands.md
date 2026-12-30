@@ -156,7 +156,8 @@ Manage the Penguin configuration file and first-run setup wizard.
 
 | Command | What it does |
 |---------|--------------|
-| `penguin daemon start [--port 8080]` | Start the local gateway and wait for readiness |
+| `penguin daemon start [--workspace PATH] [--project PATH] [--port 8080]` | Start the local gateway and wait for readiness. The default port is 18789. |
+| `penguin daemon run` | Keep the same supervised gateway in the foreground |
 | `penguin daemon status --json` | Show the state, PID, project, port and worker generation |
 | `penguin daemon logs -n 50 --follow` | Tail the detached supervisor and worker log |
 | `penguin daemon dashboard` | Open the local control dashboard |
@@ -170,6 +171,12 @@ Manage the Penguin configuration file and first-run setup wizard.
 | `penguin schedule runs NAME` | Inspect up to 100 recent outcomes |
 | `penguin schedule remove NAME` | Stop future occurrences |
 | `penguin daemon stop` | Drain and stop the daemon |
+| `penguin service install --dry-run` | Preview user services without installing them |
+| `penguin maintenance run --dry-run` | Preview local index and retention maintenance |
+
+For a specific workspace, use `penguin daemon status --workspace PATH`,
+`penguin schedule --workspace PATH list` or set `PENGUIN_WORKSPACE` for all
+commands. See [workspace ownership and timed goals](./daemon.md).
 
 See [Run the Penguin daemon](./gateway.md) for authentication, scheduling options,
 service setup and the WebSocket protocol.
@@ -293,6 +300,11 @@ starting duplicate work.
 
 `/247` is branding for the same session-goal state and commands. It does not
 mean the `--247` / `--continuous` CLI flag described above.
+
+The HTTP chat parser also accepts `/time 5h` on a saved goal, or a trailing
+`/time 5h` on a new objective. See [timed session goals](daemon.md#timed-session-goals)
+for automatic continuation, pause behavior and expiry evidence. Use the API
+for these controls when your terminal client handles slash commands locally.
 
 ### Run Mode (Autonomous Execution)
 ```text

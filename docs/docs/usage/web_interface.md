@@ -16,15 +16,16 @@ authenticated routes and keeps the listener on loopback. Start one server per po
 # Local development
 penguin-web
 
-# Explicit host/port
+# Explicit host/port using flags or environment variables
+penguin-web --host 127.0.0.1 --port 9000
 HOST=127.0.0.1 PORT=9000 penguin-web
 
 # Exposed host (requires auth unless explicitly overridden)
 HOST=0.0.0.0 PORT=9000 penguin-web
 ```
 
-The command is a thin wrapper around `penguin.web.server:main`. Host and port
-selection is controlled by environment variables:
+The command runs `penguin.web.server:main`. The `--host` and `--port` flags
+override the corresponding environment variables. Use `--debug` to enable reload.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -32,14 +33,27 @@ selection is controlled by environment variables:
 | `PORT` | `9000` | HTTP port for API, local dashboard routes, and TUI backend traffic. |
 | `DEBUG` | `false` | Enables development behavior such as reload where supported. |
 
-Do not rely on `penguin-web --host ... --port ...` until that path is explicitly
-verified. Use `HOST` and `PORT` instead.
-
 After startup, the server prints:
 
 - the local server URL
 - API documentation URL at `/api/docs`
 - local authorization guidance when auth is enabled
+
+### Liveness and readiness
+
+`GET /api/v1/health` is public. Check its `ready` flag before sending work.
+
+| Runtime phase | HTTP status | Health fields |
+| --- | --- | --- |
+| Core initializing | 200 | `service: penguin`, `status: starting`, `ready: false` |
+| Serving requests | 200 | `ready: true`, `agent_capacity` and the current health status |
+| Initialization failed | 503 | `status: failed`, `ready: false` |
+
+During startup, authenticated requests that need the runtime receive HTTP 503
+with `Retry-After: 1`. WebSocket connections receive a close request with code
+1013. Authentication still applies. The launcher waits for the existing process
+when it sees Penguin starting. A failed startup requires a restart after
+correcting the configuration. Public health responses omit exception details.
 
 ---
 

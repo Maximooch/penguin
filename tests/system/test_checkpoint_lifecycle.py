@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -134,15 +133,19 @@ async def test_reload_does_not_offer_pruned_automatic_checkpoints(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-async def test_a_failed_write_returns_no_id(tmp_path: Path) -> None:
+async def test_a_failed_write_returns_no_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     manager = _manager(tmp_path)
     session = _session("hello")
-    manager.checkpoints_path.chmod(0o500)
-    try:
+
+    def deny_write(checkpoint_id: str, snapshot: str) -> None:
+        raise PermissionError("checkpoint directory is read-only")
+
+    # chmod cannot reliably deny writes on Windows or when running as root.
+    with monkeypatch.context() as denied:
+        denied.setattr(manager, "_write_checkpoint_file", deny_write)
         failed = await manager.create_checkpoint(session, session.messages[-1])
-    finally:
-        manager.checkpoints_path.chmod(0o700)
 
     later = await manager.create_checkpoint(session, session.messages[-1])
 

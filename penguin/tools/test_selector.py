@@ -13,19 +13,24 @@ Can be invoked as a declarative Penguin tool (``select_tests``) or from CLI:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+import argparse
 import importlib.util
 import json
-from pathlib import Path
+import logging
 import re
+import shlex
 import subprocess
 import sys
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.tools.arbiter import ToolConcurrencyClass
 from penguin.tools.spec_registry import ToolSpec
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = [
     "TestSelectionResult",
@@ -33,6 +38,8 @@ __all__ = [
     "changed_files_from_git",
     "select_impacted_tests",
 ]
+
+logger = logging.getLogger(__name__)
 
 _IMPORT_RE = re.compile(
     r"^\s*(?:from\s+(penguin(?:\.[A-Za-z0-9_]+)*)\s+import|import\s+(penguin(?:\.[A-Za-z0-9_]+)*))",
@@ -64,7 +71,7 @@ class TestSelectionResult:
             flags.append("--testmon")
         elif self.xdist_available and len(self.selected_tests) >= 3:
             flags.extend(["-n", "auto"])
-        joined = " ".join(self.selected_tests)
+        joined = shlex.join(self.selected_tests)
         return f"uv run pytest {' '.join(flags)} {joined}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -94,39 +101,42 @@ def changed_files_from_git(
     """Return tracked modified + untracked workspace files relative to ``repo_root``."""
     root = Path(repo_root).expanduser().resolve()
     files: set[str] = set()
-    try:
-        diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", base_ref],
-            cwd=root,
-            env=build_tool_environment(),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        for line in diff_proc.stdout.splitlines():
-            cleaned = line.strip()
-            if cleaned:
-                files.add(cleaned)
-        untracked = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
-            cwd=root,
-            env=build_tool_environment(),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        for line in untracked.stdout.splitlines():
-            cleaned = line.strip()
-            if cleaned:
-                files.add(cleaned)
-    except Exception:
-        return []
+    if not base_ref or base_ref.startswith("-") or "\0" in base_ref:
+        raise ValueError("Expected a Git revision as the test selection base")
+    environment = build_tool_environment()
+    for args in (
+        [
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-ext-diff",
+            "--end-of-options",
+            base_ref,
+            "--",
+        ],
+        ["ls-files", "-z", "--others", "--exclude-standard"],
+    ):
+        try:
+            result = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", *args],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                encoding="utf-8",
+                errors="surrogateescape",
+                timeout=5,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(
+                "Unable to collect test changes from Git (%s)", type(exc).__name__
+            )
+            continue
+        files.update(name for name in result.stdout.split("\0") if name)
     return sorted(files)
 
 
-def _path_to_module(rel_path: str) -> Optional[str]:
+def _path_to_module(rel_path: str) -> str | None:
     path = Path(rel_path)
     if path.suffix != ".py":
         return None
@@ -141,7 +151,7 @@ def _path_to_module(rel_path: str) -> Optional[str]:
 def select_impacted_tests(
     repo_root: str | Path,
     *,
-    changed_files: Optional[Sequence[str]] = None,
+    changed_files: Sequence[str] | None = None,
     base_ref: str = "HEAD",
     max_tests: int = 25,
 ) -> TestSelectionResult:
@@ -150,9 +160,9 @@ def select_impacted_tests(
     tests_dir = root / "tests"
     all_test_files = (
         sorted(
-            str(p.relative_to(root))
+            p.relative_to(root).as_posix()
             for p in tests_dir.rglob("test_*.py")
-            if p.is_file()
+            if p.is_file() and p.resolve().is_relative_to(root)
         )
         if tests_dir.exists()
         else []
@@ -182,7 +192,7 @@ def select_impacted_tests(
     scores: dict[str, int] = {}
 
     for rel in changed:
-        norm = rel.lstrip("./")
+        norm = Path(rel).as_posix()
         if norm in all_test_files:
             scores[norm] = scores.get(norm, 0) + 100
             reasons.setdefault(norm, []).append("changed_test_file")
@@ -241,7 +251,7 @@ def select_impacted_tests(
 
 
 def build_select_tests_spec(tool_manager: Any) -> ToolSpec:
-    """Create declarative ``select_tests`` ``ToolSpec`` for fast targeted verification."""
+    """Build a read-only tool for selecting impacted tests."""
 
     def _handler(tool_input: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
         root = (
@@ -279,7 +289,10 @@ def build_select_tests_spec(tool_manager: Any) -> ToolSpec:
                 "changed_files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of changed repo-relative paths. Defaults to git diff + untracked files.",
+                    "description": (
+                        "Changed repo-relative paths. Defaults to the Git diff "
+                        "plus untracked files."
+                    ),
                 },
                 "base_ref": {
                     "type": "string",
@@ -304,17 +317,21 @@ def build_select_tests_spec(tool_manager: Any) -> ToolSpec:
 
 
 def _main(argv: Sequence[str]) -> int:
-    run_now = "--run" in argv
-    args = [a for a in argv if a != "--run"]
-    changed = args if args else None
-    result = select_impacted_tests(Path.cwd(), changed_files=changed)
+    parser = argparse.ArgumentParser(description="Select affected local tests.")
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--base", default="HEAD")
+    parser.add_argument("changed_files", nargs="*")
+    args = parser.parse_args(argv)
+    result = select_impacted_tests(
+        Path.cwd(), changed_files=args.changed_files or None, base_ref=args.base
+    )
     print(json.dumps(result.to_dict(), indent=2))
-    if run_now and result.selected_tests:
+    if args.run and result.selected_tests:
         cmd = [sys.executable, "-m", "pytest", "-q"]
         if result.xdist_available and len(result.selected_tests) >= 3:
             cmd.extend(["-n", "auto"])
         cmd.extend(result.selected_tests)
-        return subprocess.call(cmd, env=build_tool_environment())
+        return subprocess.run(cmd, env=build_tool_environment(), check=False).returncode
     return 0
 
 

@@ -7,17 +7,21 @@ Penguin TUI while preserving explicit routes for headless CLI workflows.
 from __future__ import annotations
 
 import sys
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _FORCE_TUI_ALIASES = {"tui", "ptui"}
 _FORCE_CLI_ALIASES = {"cli", "headless"}
+_DAEMON_COMMANDS = {"daemon", "maintenance", "service"}
 
 _CLI_COMMANDS = {
+    *_DAEMON_COMMANDS,
     "agent",
     "chat",
     "config",
     "coord",
-    "daemon",
     "help",
     "mcp",
     "msg",
@@ -119,13 +123,16 @@ def _to_exit_code(value: object) -> int:
 def main_cli(argv: Sequence[str] | None = None) -> int:
     """Run the headless Penguin CLI directly."""
     args = _normalize_argv(argv)
-    first = _first_arg(args)
-    if first in {"daemon", "schedule"}:
-        from .daemon import daemon_app, schedule_app
+    if _first_arg(args) in _DAEMON_COMMANDS:
+        from penguin.daemon.cli import main as daemon_main
 
-        command = daemon_app if first == "daemon" else schedule_app
+        return daemon_main(args)
+
+    if _first_arg(args) == "schedule":
+        from .daemon import schedule_app
+
         try:
-            command(args=args[1:], prog_name=f"penguin {first}")
+            schedule_app(args=args[1:], prog_name="penguin schedule")
         except SystemExit as exc:
             return _to_exit_code(exc.code)
         return 0
@@ -196,7 +203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from penguin.integrations.acp.server import main as acp_main
         except ImportError as exc:
             if exc.name == "acp" or (exc.name or "").startswith("acp."):
-                print("ACP requires the optional extra: pip install 'penguin-ai[acp]'", file=sys.stderr)
+                print(
+                    "ACP requires the optional extra: pip install 'penguin-ai[acp]'",
+                    file=sys.stderr,
+                )
                 return 2
             raise
         return acp_main()

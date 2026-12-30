@@ -19,7 +19,11 @@ from penguin.system.bootstrap import WorkspaceBootstrap
 from penguin.system.execution_context import get_current_execution_context
 from penguin.system.state import Message, MessageCategory
 from penguin.web.middleware.auth import AuthConfig, AuthenticationMiddleware
-from penguin.web.services.gateway import Gateway, install_gateway
+from penguin.web.services.gateway import (
+    Gateway,
+    install_gateway,
+    register_gateway_routes,
+)
 from penguin.web.services.gateway_activity import Activity
 from penguin.web.services.gateway_rpc import _handle
 
@@ -47,6 +51,7 @@ def app(core: Any, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     auth = AuthConfig(daemon=True)
     application.state.auth_config = auth
     application.add_middleware(AuthenticationMiddleware, config=auth)
+    register_gateway_routes(application)
     install_gateway(application, core)
     return application
 
@@ -76,7 +81,7 @@ def test_mandatory_auth_and_distinct_keys(
     application.state.auth_config = AuthConfig(daemon=True)
     application.state.auth_config.auth_enabled = False
     with pytest.raises(RuntimeError, match="requires authentication"):
-        install_gateway(application, core)
+        register_gateway_routes(application)
 
 
 @pytest.mark.parametrize(
@@ -138,6 +143,7 @@ def test_gateway_respects_project_subdirectory_for_execution(
     core.conversation_manager.bootstrap = WorkspaceBootstrap(root)
     application = FastAPI()
     application.state.auth_config = AuthConfig(daemon=True)
+    register_gateway_routes(application)
     gateway = install_gateway(application, core)
 
     async def check_root(**kwargs: Any) -> dict[str, str]:

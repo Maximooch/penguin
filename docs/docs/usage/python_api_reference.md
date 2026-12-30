@@ -167,6 +167,9 @@ remain `None`; Penguin supplies no local default or hard maximum. Positive
 values explicitly supplied by the caller are enforced. Usage is known only
 after a provider response, so the last billed turn can cross an explicitly
 configured threshold before the runtime refuses another turn.
+If the goal has an explicit [wall-clock budget](daemon.md#timed-session-goals),
+each attempt is also limited by the original UTC deadline. On exhaustion the
+result reports `time_budget_reached` and includes an evidence summary.
 Missing state, lifecycle conflicts, and validation failures are exposed as
 typed goal exceptions at this low-level surface and as `404`, `409`, and `422`
 through HTTP.

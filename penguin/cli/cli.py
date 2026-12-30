@@ -345,10 +345,10 @@ logger = setup_logger("penguin_cli.log")  # Setup a logger for the CLI module
 
 def _register_gateway_commands(root: typer.Typer, skills: typer.Typer) -> None:
     """Include the standalone gateway clients in the full CLI's help and routing."""
-    from penguin.cli.daemon import daemon_app, schedule_app
+    from penguin.cli.daemon import register_daemon_command, schedule_app
     from penguin.cli.skill_packages import attach_package_commands
 
-    root.add_typer(daemon_app, name="daemon")
+    register_daemon_command(root)
     root.add_typer(schedule_app, name="schedule")
     attach_package_commands(skills)
 
@@ -1292,9 +1292,13 @@ def main_entry(
 
         if prompt is None or ctx.invoked_subcommand or run_task or continue_last:
             raise typer.BadParameter("Use --daemon with -p and optional --resume")
-        if workspace or root or project or model:
-            raise typer.BadParameter("The daemon owns its workspace, project and model")
-        gateway_prompt(prompt, "default", resume_session, output_format)
+        if root or project or model:
+            raise typer.BadParameter("The daemon owns its project and model")
+        from penguin.daemon.state import Layout, resolve_workspace, workspace_environment
+
+        layout = Layout.for_workspace(resolve_workspace(str(workspace) if workspace else None))
+        with workspace_environment(layout):
+            gateway_prompt(prompt, "default", resume_session, output_format)
         raise typer.Exit()
 
     # Preconfigure environment for root/project overrides so that even
@@ -1312,8 +1316,11 @@ def main_entry(
                 f"[yellow]Warning: unknown root '{root}'. Expected 'project' or 'workspace'.[/yellow]"
             )
 
+    if ctx.invoked_subcommand in {"daemon", "schedule", "skill", "mcp"}:
+        return
+
     # Skip heavy initialization for config commands and certain lightweight commands
-    if ctx.invoked_subcommand in ["config", "daemon", "schedule", "skill", "mcp"]:
+    if ctx.invoked_subcommand in ["config"]:
         return  # Let the subcommand handle its own logic without core initialization
 
     # Create a sync wrapper around our async code

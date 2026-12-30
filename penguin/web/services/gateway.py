@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
-__all__ = ["Gateway", "install_gateway"]
+__all__ = ["Gateway", "install_gateway", "register_gateway_routes"]
 
 logger = logging.getLogger(__name__)
 
@@ -144,18 +144,24 @@ class Gateway:
         return result
 
 
-def install_gateway(app: FastAPI, core: Any) -> Gateway:
-    """Mount local-only controls on the daemon, keeping penguin-web unchanged."""
+def register_gateway_routes(app: FastAPI) -> None:
+    """Install the host filter and local control routes before ASGI starts."""
     from penguin.web.gateway_routes import router
 
     if not app.state.auth_config.auth_enabled:
         raise RuntimeError("Penguin daemon requires authentication")
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    app.add_middleware(
+        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
+    )
+    app.include_router(router)
+
+
+def install_gateway(app: FastAPI, core: Any) -> Gateway:
+    """Build the gateway once the shared core exists and before readiness."""
     project = get_project_config_paths()["project_root"]
     settings = GatewaySettings.model_validate(load_config().get("gateway", {}))
     gateway = Gateway(core, project, settings)
     app.state.gateway = gateway
-    app.include_router(router)
     if settings.mcp:
         gateway.mount_mcp(app)
     return gateway

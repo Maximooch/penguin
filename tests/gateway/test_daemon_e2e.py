@@ -14,6 +14,7 @@ import pytest
 
 from penguin.daemon import control
 from penguin.daemon.client import _exchange, connect_info, rpc
+from penguin.daemon.state import GatewayBusy, Layout, gateway_owner, resolve_workspace
 from penguin.skills import packages
 
 if TYPE_CHECKING:
@@ -213,15 +214,21 @@ async def _receive_heartbeat() -> dict[str, Any]:
 
 
 def test_detached_heartbeat_uses_token_cache_and_private_delivery(
-    project: Path, provider: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    project: Path,
+    provider: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    unused_tcp_port: int,
 ) -> None:
     """An operator can use the default token cache with no extra SDK or API key."""
     monkeypatch.delenv("PENGUIN_API_KEYS")
     workspace = project / ".penguin" / "workspace"
     (workspace / "SYSTEM.md").write_text("initial-instructions")
     (workspace / "MEMORY.md").write_text("private-notes")
-    info = control.start(0)
+    layout = Layout.for_workspace(resolve_workspace(None), project=project)
+    boot = control.start(layout, "127.0.0.1", unused_tcp_port, timeout=60)
     try:
+        info = gateway_owner(layout)
+        assert info and boot["pid"] == info.pid
         assert connect_info()[0] == info
         assert asyncio.run(rpc("status"))["model_ready"]
         (workspace / "SYSTEM.md").write_text("changed-instructions")
@@ -232,10 +239,10 @@ def test_detached_heartbeat_uses_token_cache_and_private_delivery(
         assert "changed-instructions" in prompt
         assert "private-notes" not in prompt and "initial-instructions" not in prompt
         assert asyncio.run(rpc("jobs.list")) == []
-        assert control.current() == info
+        assert gateway_owner(layout) == info
     finally:
-        control.stop()
-    assert not control.current()
+        control.stop(layout, timeout=45)
+    assert not gateway_owner(layout)
 
 
 async def _exercise_mcp(url: str) -> None:
@@ -264,7 +271,7 @@ async def _exercise_mcp(url: str) -> None:
 
 
 def test_detach_auth_rpc_reload_persistence_and_shutdown(
-    project: Path, provider: list[dict[str, Any]]
+    project: Path, provider: list[dict[str, Any]], unused_tcp_port: int
 ) -> None:
     """Reload a live worker and resume a real conversation from the previous one."""
     pytest.importorskip("mcp")
@@ -274,11 +281,17 @@ def test_detach_auth_rpc_reload_persistence_and_shutdown(
     (workspace / "SYSTEM.md").write_text("shared-system-rule")
     (workspace / "MEMORY.md").write_text("main-session-only")
     packages.install(str(packages.create("sample", project)))
-    info = control.start(0)
+    layout = Layout.for_workspace(resolve_workspace(None), project=project)
+    boot = control.start(layout, "127.0.0.1", unused_tcp_port, timeout=60)
     try:
+        info = gateway_owner(layout)
+        assert info and boot["generation"] == 1 and boot["ready"]
         assert info.port and info.project == str(project.resolve())
-        with pytest.raises(control.DaemonError, match="already running"):
-            control.start(0)
+        assert control.start(layout, info.host, info.port, timeout=1)["pid"] == info.pid
+        with pytest.raises(GatewayBusy, match="different project"):
+            control.start(
+                Layout.for_workspace(layout.workspace), info.host, info.port, timeout=1
+            )
         with httpx.Client(base_url=info.url, trust_env=False, timeout=20) as http:
             assert http.get("/api/v1/health").is_success
             assert "control.js" in http.get("/dashboard").text
@@ -322,17 +335,18 @@ def test_detach_auth_rpc_reload_persistence_and_shutdown(
         asyncio.run(rpc("config.save", edit))
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            next_info = control.current()
+            next_info = gateway_owner(layout)
             if (
                 next_info
                 and next_info.generation > info.generation
-                and next_info.state == "running"
+                and control.probe(next_info)[1]
             ):
                 break
             time.sleep(0.1)
         else:
             pytest.fail("The new worker never became ready")
         assert next_info.pid == info.pid and next_info.port == info.port
+        assert next_info.instance_id == info.instance_id
         status = asyncio.run(rpc("status"))
         assert "mcp" not in status["channels"] and status["jobs"][0]["id"] == "persist"
         resumed = asyncio.run(
@@ -344,7 +358,10 @@ def test_detach_auth_rpc_reload_persistence_and_shutdown(
         ) and "relay-question" not in json.dumps(provider[-1])
         assert len(asyncio.run(rpc("sessions.get", {"id": result["session_id"]}))) == 4
     finally:
-        control.stop()
-    assert not control.current()
-    assert not (control.directory() / "daemon.pid").exists()
-    assert not any("operator-test-key" in line for line in control.logs(300))
+        control.stop(layout, timeout=45)
+    assert not gateway_owner(layout)
+    assert not layout.pid.exists()
+    assert not any(
+        "operator-test-key" in line
+        for line in control.log_lines(layout, count=300, follow=False)
+    )

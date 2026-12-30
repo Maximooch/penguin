@@ -3,7 +3,7 @@
 Run the daemon from a trusted project when you want conversations, schedules,
 and the dashboard to share one running Penguin instance. The supervisor holds a
 single-instance lock and starts the existing FastAPI application in a worker.
-The listener is always on `127.0.0.1`. Plain `penguin` still launches the TUI.
+The listener is restricted to loopback. Plain `penguin` still launches the TUI.
 
 ## Start and connect
 
@@ -15,7 +15,7 @@ penguin daemon chat "Which tasks need attention?" --json
 penguin daemon logs -n 30
 ```
 
-The default port is `9000`. If another backend is using it, start this one with
+The default port is `18789`. If another backend is using it, start this one with
 `penguin daemon start --port 8080`. Find the actual address in
 `penguin daemon status`. You can start without a model to inspect the dashboard.
 Configure a model and its credentials before sending prompts or scheduling work.
@@ -39,11 +39,33 @@ Use the same agent when resuming. Different clients can run concurrently. Reques
 for the same session wait for one another. A disconnected client should check
 the transcript before resubmitting a prompt that may have run tools.
 
-For the TUI, pass the running daemon's address explicitly if it uses another port.
+For the TUI, pass the address shown by `penguin daemon status` explicitly.
 
 ```bash
-penguin --url http://127.0.0.1:8080 --no-web-autostart
+penguin --url http://127.0.0.1:18789 --no-web-autostart
 ```
+
+## Workspace and project
+
+One supervisor owns the workspace database and private timed-goal grants.
+An explicit `--workspace` selects the workspace and tool root. Use `--project`
+to run against a separate checkout. Without either flag, the daemon uses the
+configured workspace and runs tools in the launch project.
+
+```bash
+penguin daemon start --workspace ~/penguin_workspace --project ~/code/app
+penguin daemon dashboard --workspace ~/penguin_workspace
+penguin schedule --workspace ~/penguin_workspace list
+penguin --daemon --workspace ~/penguin_workspace -p "Summarize today's work"
+penguin daemon stop --workspace ~/penguin_workspace
+```
+
+The [timed goal supervisor](./daemon.md#timed-session-goals) and scheduler
+start admitting work only after the worker is ready. A goal needs an explicit
+time allowance and a private authorization. Each cron occurrence has a fresh
+session and its own timeout. Adding a schedule never authorizes a timed goal.
+On a configuration reload, both services pause new attempts until active work
+has drained and the replacement worker is ready.
 
 ## Authentication and control dashboard
 
@@ -177,7 +199,7 @@ can use this credential only on the webhook endpoint. A normal operator credenti
 also works.
 
 ```bash
-curl --fail-with-body http://127.0.0.1:9000/api/v1/gateway/webhook \
+curl --fail-with-body http://127.0.0.1:18789/api/v1/gateway/webhook \
   -H 'Content-Type: application/json' \
   -H "X-Penguin-Webhook-Key: $PENGUIN_WEBHOOK_KEY" \
   -d '{"text":"Check the status of this project","session_id":"team_updates"}'
@@ -212,7 +234,7 @@ The default is MCP off and four simultaneous jobs. The concurrency range is
 1 through 16. Use a recent MCP 1.x SDK with Streamable HTTP support. If the
 SDK is missing, the other channels remain available and the daemon logs a warning.
 
-Point a trusted MCP client at `http://127.0.0.1:9000/mcp/`. Configure an
+Point a trusted MCP client at `http://127.0.0.1:18789/mcp/`. Configure an
 `X-API-Key` header with an operator key, using the client's secret storage.
 The server exposes Penguin's existing MCP tool allowlist and `penguin_chat`.
 Call `penguin_chat` with `text` and optional `agent_id` and `session_id`.
@@ -221,7 +243,7 @@ Its tool access differs from a restricted webhook relay.
 
 ## Use the WebSocket API
 
-Connect to `ws://127.0.0.1:9000/api/v1/gateway/rpc` with an `X-API-Key`
+Connect to `ws://127.0.0.1:18789/api/v1/gateway/rpc` with an `X-API-Key`
 header or a same-origin authenticated browser session. Send one JSON-RPC 2.0
 request per text frame with a string or integer `id`. The reply has the same
 `id` and either `result` or `error`. The request limit is 256 KiB.
@@ -278,41 +300,24 @@ penguin daemon logs --follow
 penguin daemon stop
 ```
 
-The detached supervisor stores `daemon.log`, a PID file, lock and state record in
-`~/.penguin/daemon/`. To use another state directory set `PENGUIN_DAEMON_DIR`
-consistently for server and clients. Use a distinct port as well. One scheduler
-owns each project and database. A stale PID alone cannot trigger a process kill.
+The private workspace directory under `~/.penguin/runtime/` contains
+`gateway.log`, the workspace lock and its PID record. Set `PENGUIN_DAEMON_HOME`
+consistently on the server and clients to relocate the directory. Penguin also
+accepts the earlier `PENGUIN_DAEMON_DIR` as a fallback parent directory.
+A status check verifies the responding worker's boot identifier. A stale PID
+alone cannot trigger a process kill. See [daemon operations](./daemon.md) for
+user services, recovery after a crash and maintenance.
 
 ## Start at login
 
-Generate a service from the project directory using a permanently installed
-Penguin environment. The definition captures the current Python executable and
-working directory. It contains no API keys. Configure credentials for the service
-account separately. Stop any manually started daemon before enabling the service.
-Use the platform service manager for its logs and lifecycle.
-
-### Linux user service
+From a permanent install, use `penguin service install --dry-run` to review
+the service files before installing. The preview and `penguin daemon unit`
+use the same isolated interpreter, workspace, project and port settings.
 
 ```bash
-mkdir -p ~/.config/systemd/user
-penguin daemon unit systemd > ~/.config/systemd/user/penguin.service
-systemctl --user daemon-reload
-systemctl --user enable --now penguin.service
-journalctl --user -u penguin.service -f
+penguin daemon unit systemd
+penguin daemon unit launchd
 ```
 
-To disable it, run `systemctl --user disable --now penguin.service`.
-
-### macOS LaunchAgent
-
-```bash
-mkdir -p ~/Library/LaunchAgents
-plist="$HOME/Library/LaunchAgents/dev.penguin.gateway.plist"
-penguin daemon unit launchd > "$plist"
-plutil -lint "$plist"
-launchctl bootstrap "gui/$(id -u)" "$plist"
-```
-
-To unload it, run `launchctl bootout "gui/$(id -u)/dev.penguin.gateway"`.
-Both generation commands accept `--port`. On Windows, use `penguin daemon start`
-and `penguin daemon stop` directly.
+Stop a standalone daemon before installing a service. On Windows use
+`penguin daemon start` and `penguin daemon stop` directly.

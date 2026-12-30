@@ -7,161 +7,75 @@ import os
 import plistlib
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from filelock import FileLock
+import typer
 from typer.testing import CliRunner
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from penguin.cli import daemon as cli, entrypoint
-from penguin.daemon import client, control, supervisor
-from penguin.daemon.control import DaemonError, Instance
-from penguin.daemon.units import render_unit
+from penguin.daemon import client, control
+from penguin.daemon.client import DaemonError
+from penguin.daemon.services import render_units
+from penguin.daemon.state import Gateway, Layout, claim, resolve_workspace
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 
+daemon_app = typer.Typer()
+cli.register_daemon_command(daemon_app)
+
+
 @pytest.fixture
-def record(project: Path) -> Instance:
-    control.directory().mkdir()
-    return Instance(
+def record(project: Path, monkeypatch: pytest.MonkeyPatch) -> Gateway:
+    monkeypatch.setattr(client, "probe", lambda _: ("healthy", True))
+    return Gateway(
         pid=os.getpid(),
+        host="127.0.0.1",
         port=8080,
         project=str(project),
-        instance="a" * 32,
-        state="running",
+        workspace=str(resolve_workspace(None)),
+        instance_id="a" * 32,
+        started_at=1,
     )
 
 
-def test_polling_before_publication_does_not_contend_for_supervisor_lock(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+def test_ready_owner_must_match_the_workspace_and_instance(
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    probe = Mock()
-    monkeypatch.setattr(control, "FileLock", probe)
-    assert control.current() is None
-    probe.assert_not_called()
-
-
-def test_control_follows_lock_owner_only(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = control.directory()
-    (root / "daemon.pid").write_text(str(record.pid))
-    record.publish()
-    assert control.current() is None
-    assert not control.stop()
-    assert not record.stop_file.exists()
-    with FileLock(root / "daemon.lock"):
-        assert control.current() == record
-        with pytest.raises(DaemonError, match="already running"):
-            control.start(8080)
-        with pytest.raises(DaemonError, match="Another Penguin"):
-            supervisor.serve(0)
-        assert control.current() == record
-        with pytest.raises(DaemonError, match="draining"):
-            control.stop(timeout=0)
-        assert record.stop_file.exists()
-        replacement = record.model_copy(update={"instance": "b" * 32})
-        assert not replacement.stop_file.exists()
-
-        def replace(_seconds: float) -> None:
-            replacement.publish()
-
-        monkeypatch.setattr(control.time, "sleep", replace)
-        assert control.stop()
-        assert control.current() == replacement and not replacement.stop_file.exists()
-        (root / "daemon.json").write_text("corrupt")
-        assert control.current() is None
-
-
-def test_supervisor_binds_only_loopback_and_releases_lock_after_failure(
-    record: Instance,
-) -> None:
-    root = control.directory()
-    with supervisor._bind(0) as sock:
-        host, port = sock.getsockname()
-        assert host == "127.0.0.1"
-        with pytest.raises(OSError):
-            supervisor.serve(port)
-    assert not (root / "daemon.json").exists()
-    assert not (root / "daemon.pid").exists()
-    with FileLock(root / "daemon.lock", timeout=0):
-        assert not control.current()
-
-
-def test_start_failure_and_timeout_are_owned_by_launch_nonce(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    child = Mock()
-    launch = Mock(return_value=child)
-    monkeypatch.setattr(control.subprocess, "Popen", launch)
-    child.poll.return_value = None
-    with pytest.raises(DaemonError, match="Timed out"):
-        control.start(8080, timeout=0)
-    argv = launch.call_args.args[0]
-    assert argv[0] == sys.executable and argv[-3:-1] == ["penguin.daemon", "8080"]
-    assert (control.directory() / f"stop-{argv[-1]}").exists()
-    assert "operator-test-key" not in repr(argv)
-    child.poll.return_value = 1
-    with pytest.raises(DaemonError, match="exited"):
-        control.start(8080)
-
-
-def test_start_waits_for_its_worker_not_an_older_record(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    child = Mock()
-    child.poll.return_value = None
-    launch = Mock(return_value=child)
-    monkeypatch.setattr(control.subprocess, "Popen", launch)
-    monkeypatch.setattr(control, "uuid4", lambda: Mock(hex=record.instance))
-    states = [
-        None,
-        record.model_copy(update={"instance": "c" * 32}),
-        record.model_copy(update={"state": "starting"}),
-        record,
-    ]
-    monkeypatch.setattr(control, "current", Mock(side_effect=states))
-    delay = Mock()
-    monkeypatch.setattr(control.time, "sleep", delay)
-    assert control.start(8080) == record
-    launch.assert_called_once()
-    assert delay.call_count == 2
-
-
-def test_log_tail_and_follow(record: Instance, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert not list(control.logs(10))
-    path = control.directory() / "daemon.log"
-    path.write_text("one\ntwo\nthree\n")
-    assert list(control.logs(2)) == ["two\n", "three\n"]
-    follow = control.logs(0, follow=True)
-
-    def append(seconds: float) -> None:
-        with path.open("a") as stream:
-            stream.write("four\n")
-
-    monkeypatch.setattr(control.time, "sleep", append)
-    with FileLock(control.directory() / "daemon.lock"):
-        record.publish()
-        assert next(follow) == "four\n"
-    assert list(follow) == []
+    """Do not even read a cached key on a stale or foreign listener."""
+    layout = Layout.for_workspace(resolve_workspace(None), project=project)
+    cache = Mock()
+    monkeypatch.setattr(client, "read_local_auth_token", cache)
+    monkeypatch.delenv("PENGUIN_API_KEYS")
+    monkeypatch.setattr(client, "probe", lambda _: ("wrong_instance", False))
+    with claim(layout, "::1", 8080) as owner:
+        assert owner.url == "http://[::1]:8080"
+        assert client._owner() == owner
+        with pytest.raises(DaemonError, match="not ready"):
+            client.connect_info()
+        layout.request_stop(owner.instance_id)
+        assert client._owner() is None
+    assert client._owner() is None
+    cache.assert_not_called()
 
 
 def test_credential_selection_requires_ready_owner(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(client, "current", lambda: record)
+    monkeypatch.setattr(client, "_owner", lambda: record)
     cache = Mock(return_value="local-token")
     monkeypatch.setattr(client, "read_local_auth_token", cache)
-    record.state = "reloading"
+    monkeypatch.setattr(client, "probe", lambda _: ("starting", False))
     with pytest.raises(DaemonError, match="not ready"):
         client.connect_info()
-    record.state = "running"
+    monkeypatch.setattr(client, "probe", lambda _: ("healthy", True))
     assert client.connect_info() == (record, "operator-test-key")
     monkeypatch.setenv("PENGUIN_API_KEY", "explicit")
     assert client.connect_info() == (record, "explicit")
@@ -175,9 +89,9 @@ def test_credential_selection_requires_ready_owner(
 
 
 async def test_rpc_correlates_replies_and_does_not_replay_commands(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(client, "current", lambda: record)
+    monkeypatch.setattr(client, "_owner", lambda: record)
     socket = AsyncMock()
     options = []
 
@@ -209,9 +123,9 @@ async def test_rpc_correlates_replies_and_does_not_replay_commands(
 
 
 async def test_rpc_stream_and_error_frames(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(client, "current", lambda: record)
+    monkeypatch.setattr(client, "_owner", lambda: record)
     socket = AsyncMock()
 
     @asynccontextmanager
@@ -246,17 +160,13 @@ async def test_rpc_stream_and_error_frames(
 
 
 async def test_subscription_reconnects_on_reload_and_exits_on_stop(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A planned restart can retry a read-only subscription, never a chat."""
     connections = []
-    updated = record.model_copy(update={"generation": record.generation + 1})
-    states = [
-        record.model_copy(update={"state": "reloading"}),
-        updated,
-        updated.model_copy(update={"state": "stopping"}),
-    ]
-    monkeypatch.setattr(client, "current", Mock(side_effect=states))
+    updated = replace(record, generation=record.generation + 1)
+    states = [record, updated, None]
+    monkeypatch.setattr(client, "_owner", Mock(side_effect=states))
     delay = AsyncMock()
     monkeypatch.setattr(client.asyncio, "sleep", delay)
 
@@ -273,61 +183,70 @@ async def test_subscription_reconnects_on_reload_and_exits_on_stop(
 
     monkeypatch.setattr(client, "_exchange", subscribe)
     results = [item["text"] async for item in client.deliveries()]
-    assert results == ["0", "1"]
-    assert connections == [None, record.instance]
+    assert results == ["1", "2"]
+    assert connections == [None, record.instance_id]
     delay.assert_awaited_once()
 
 
 async def test_listener_does_not_follow_an_unrelated_owner(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    new = record.model_copy(update={"instance": "b" * 32})
-    monkeypatch.setattr(client, "current", lambda: new)
+    new = replace(record, instance_id="b" * 32)
+    monkeypatch.setattr(client, "_owner", lambda: new)
     assert not await client._wait_for_reload(record)
     with pytest.raises(DaemonError, match="instance changed"):
-        async with client._exchange("deliveries.subscribe", owner=record.instance):
+        async with client._exchange("deliveries.subscribe", owner=record.instance_id):
             pytest.fail("Credentials sent to a different supervisor")
 
 
-def test_cli_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_listener(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runner = CliRunner()
 
     async def messages() -> AsyncIterator[dict[str, str]]:
         yield {"job_id": "pulse", "text": "done"}
 
     monkeypatch.setattr(cli, "deliveries", messages)
-    assert runner.invoke(cli.daemon_app, ["listen"]).stdout.strip() == "[pulse] done"
-    data = runner.invoke(cli.daemon_app, ["listen", "--json"])
+    assert runner.invoke(daemon_app, ["listen"]).stdout.strip() == "[pulse] done"
+    data = runner.invoke(daemon_app, ["listen", "--json"])
     assert json.loads(data.stdout) == {"job_id": "pulse", "text": "done"}
     monkeypatch.setattr(cli, "deliveries", Mock(side_effect=DaemonError("offline")))
-    assert runner.invoke(cli.daemon_app, ["listen"]).exit_code == 1
+    assert runner.invoke(daemon_app, ["listen"]).exit_code == 1
     monkeypatch.setattr(cli, "deliveries", Mock(side_effect=KeyboardInterrupt()))
-    assert runner.invoke(cli.daemon_app, ["listen"]).exit_code == 0
+    assert runner.invoke(daemon_app, ["listen"]).exit_code == 0
 
 
 def test_units_preserve_the_selected_environment(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = Path(record.project) / "project with 20% space"
     monkeypatch.setattr(sys, "executable", "/opt/My $folder/uv-python")
-    systemd = render_unit("systemd", 8080, project)
-    assert f"WorkingDirectory={str(project.resolve()).replace('%', '%%')}\n" in systemd
+    layout = Layout.for_workspace(Path(record.workspace), project=project)
+    systemd = render_units(layout, platform="linux", port=8080)[0].data.decode()
     assert 'ExecStart="/opt/My $$folder/uv-python"' in systemd
-    assert '"penguin.daemon" "8080"' in systemd
+    assert '"penguin.daemon" "daemon" "run"' in systemd
+    assert '20%% space"' in systemd
     assert "Restart=on-failure" in systemd and "operator-test-key" not in systemd
-    launchd = plistlib.loads(render_unit("launchd", 8080, project).encode())
+    launchd = plistlib.loads(render_units(layout, platform="darwin", port=8080)[0].data)
     assert launchd["RunAtLoad"] and not launchd["KeepAlive"]["SuccessfulExit"]
-    assert launchd["WorkingDirectory"] == str(project.resolve())
     assert launchd["ProgramArguments"] == [
         sys.executable,
-        "-P",
+        "-I",
         "-m",
         "penguin.daemon",
+        "daemon",
+        "run",
+        "--host",
+        "127.0.0.1",
+        "--port",
         "8080",
+        "--project",
+        str(project.resolve()),
+        "--workspace",
+        record.workspace,
     ]
     monkeypatch.setattr(sys, "executable", "bad\npath")
-    with pytest.raises(ValueError, match="control characters"):
-        render_unit("systemd", 8080, project)
+    with pytest.raises(ValueError, match="Control characters"):
+        render_units(layout, platform="linux")
 
 
 def test_cli_first_run_awaits_setup_and_honors_explicit_skip(
@@ -362,21 +281,21 @@ def test_cli_first_run_awaits_setup_and_honors_explicit_skip(
 
 
 def test_cli_lifecycle_and_lightweight_dispatch(
-    record: Instance,
+    record: Gateway,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     runner = CliRunner()
-    monkeypatch.setattr(control, "start", lambda port: record)
-    assert (
-        record.url in runner.invoke(cli.daemon_app, ["start", "--port", "8080"]).stdout
+    ready = {**record.public_status(), "ready": True}
+    monkeypatch.setattr(control, "start", lambda *args, **kw: ready)
+    assert record.url in runner.invoke(daemon_app, ["start", "--port", "8080"]).stdout
+    assert runner.invoke(daemon_app, ["start", "--port", "65536"]).exit_code != 0
+    stopped = runner.invoke(daemon_app, ["status", "--json"])
+    assert stopped.exit_code == 1 and json.loads(stopped.stdout)["status"] == "stopped"
+    assert "already stopped" in runner.invoke(daemon_app, ["stop"]).stdout
+    monkeypatch.setattr(
+        control, "status", lambda layout: {**record.public_status(), "ready": True}
     )
-    assert runner.invoke(cli.daemon_app, ["start", "--port", "65536"]).exit_code != 0
-    assert json.loads(runner.invoke(cli.daemon_app, ["status", "--json"]).stdout) == {
-        "state": "stopped"
-    }
-    assert "already stopped" in runner.invoke(cli.daemon_app, ["stop"]).stdout
-    monkeypatch.setattr(control, "current", lambda: record)
     assert entrypoint.main(["daemon", "status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["port"] == 8080
     assert entrypoint._routes_to_cli(["schedule", "list"])
@@ -385,31 +304,45 @@ def test_cli_lifecycle_and_lightweight_dispatch(
 
 
 def test_cli_diagnostics_and_browser_authorization(
-    record: Instance, monkeypatch: pytest.MonkeyPatch
+    record: Gateway, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = CliRunner()
-    assert "stopped" in runner.invoke(cli.daemon_app, ["status"]).stdout
-    monkeypatch.setattr(control, "current", lambda: record)
-    assert record.url in runner.invoke(cli.daemon_app, ["status"]).stdout
-    assert "ExecStart=" in runner.invoke(cli.daemon_app, ["unit", "systemd"]).stdout
-    (control.directory() / "daemon.log").write_text("first\nlast\n")
-    assert runner.invoke(cli.daemon_app, ["logs", "-n", "1"]).stdout == "last\n"
+    assert "stopped" in runner.invoke(daemon_app, ["status"]).stdout
+    monkeypatch.setattr(
+        control, "status", lambda layout: {**record.public_status(), "ready": True}
+    )
+    assert record.url in runner.invoke(daemon_app, ["status"]).stdout
+    assert "ExecStart=" in runner.invoke(daemon_app, ["unit", "systemd"]).stdout
+    layout = Layout.for_workspace(Path(record.workspace))
+    layout.prepare()
+    layout.log.write_text("first\nlast\n")
+    assert runner.invoke(daemon_app, ["logs", "-n", "1"]).stdout.splitlines() == [
+        "last"
+    ]
     browser = Mock(return_value=True)
     monkeypatch.setattr(cli.webbrowser, "open", browser)
     monkeypatch.setattr(cli, "connect_info", lambda: (record, "local+token"))
-    result = runner.invoke(cli.daemon_app, ["dashboard"])
+    result = runner.invoke(daemon_app, ["dashboard"])
     browser.assert_called_once_with(f"{record.url}/dashboard#local_token=local%2Btoken")
     assert result.exit_code == 0 and not result.output
     browser.return_value = False
-    result = runner.invoke(cli.daemon_app, ["dashboard"])
+    result = runner.invoke(daemon_app, ["dashboard"])
     assert result.exit_code == 1 and "token" not in result.output
     for owner, method, command in (
         (cli, "connect_info", "dashboard"),
         (control, "start", "start"),
         (control, "stop", "stop"),
     ):
-        monkeypatch.setattr(owner, method, Mock(side_effect=DaemonError("unavailable")))
-        result = runner.invoke(cli.daemon_app, [command])
+        monkeypatch.setattr(
+            owner,
+            method,
+            Mock(
+                side_effect=DaemonError("unavailable")
+                if owner is cli
+                else RuntimeError("unavailable")
+            ),
+        )
+        result = runner.invoke(daemon_app, [command])
         assert result.exit_code == 1 and "unavailable" in result.stderr
 
 
@@ -420,13 +353,13 @@ def test_cli_chat_and_schedule_payloads(
     call = AsyncMock(return_value={"session_id": "reply", "text": "done"})
     monkeypatch.setattr(cli, "rpc", call)
     result = runner.invoke(
-        cli.daemon_app, ["chat", "-", "--agent", "qa", "--json"], input="prompt"
+        daemon_app, ["chat", "-", "--agent", "qa", "--json"], input="prompt"
     )
     assert json.loads(result.stdout)["text"] == "done"
     call.assert_awaited_once_with(
         "chat", {"agent_id": "qa", "text": "prompt", "session_id": None}
     )
-    result = runner.invoke(cli.daemon_app, ["chat"], input="first\nsecond\n/exit\n")
+    result = runner.invoke(daemon_app, ["chat"], input="first\nsecond\n/exit\n")
     assert result.exit_code == 0 and "Resume" in result.stderr
     assert call.await_args.args[1] == {
         "agent_id": "default",
@@ -463,7 +396,7 @@ def test_cli_chat_and_schedule_payloads(
         "Removed pulse" in runner.invoke(cli.schedule_app, ["remove", "pulse"]).stdout
     )
     call.assert_awaited_with("jobs.remove", {"id": "pulse"})
-    assert runner.invoke(cli.daemon_app, ["chat"], input="").exit_code == 0
+    assert runner.invoke(daemon_app, ["chat"], input="").exit_code == 0
     call.side_effect = DaemonError("offline")
     result = runner.invoke(cli.schedule_app, ["list"])
     assert result.exit_code == 1 and "offline" in result.stderr
