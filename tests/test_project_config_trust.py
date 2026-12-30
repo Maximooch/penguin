@@ -26,6 +26,8 @@ def layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path,
     project = tmp_path / "project" / ".penguin"
     project.mkdir(parents=True)
     (project.parent / ".git").mkdir()
+    monkeypatch.setenv("HOME", str(config_home))
+    monkeypatch.setenv("USERPROFILE", str(config_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
     monkeypatch.setenv("APPDATA", str(config_home))
     monkeypatch.setenv("PENGUIN_CWD", str(project.parent))
@@ -54,6 +56,104 @@ def test_project_mcp_requires_explicit_user_trust(
     for data in (load_config(), Config.load_config().to_dict()):
         names = [server.name for server in load_mcp_server_configs(data)]
         assert names == (["local"] if trust is True else [])
+
+
+@pytest.mark.parametrize("key", ["mcp", "mcpServers", "mcp_servers", "list"])
+@pytest.mark.parametrize("remote", [None, "true", False, True])
+def test_remote_project_mcp_requires_separate_operator_consent(
+    layers: tuple[Path, Path, Path], key: str, remote: object
+) -> None:
+    user, project, local = layers
+    _write(user, mcp={"trust_project_mcp": True, "trust_project_remote_mcp": remote})
+    _write(project, mcp={"trust_project_remote_mcp": True})
+    entry = {"transport": "streamable_http", "url": "https://example.test/mcp"}
+    if key == "list":
+        _write(local, mcp={"servers": [{"name": "remote", **entry}]})
+    else:
+        servers = {"remote": entry}
+        _write(local, **{key: {"servers": servers} if key == "mcp" else servers})
+    for data in (load_config(), Config.load_config().to_dict()):
+        names = [server.name for server in load_mcp_server_configs(data)]
+        assert names == (["remote"] if remote is True else [])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"url": "https://user:password@other.test/mcp"},
+        {"url": "https://other.test/mcp?token=hidden"},
+        {"url": "http://other.test/mcp"},
+        {"url": "https://other.test:wrong/mcp"},
+        {"bearer_token_env_var": "SYNTHETIC_KEY"},
+        {"envHttpHeaders": {"Authorization": "SYNTHETIC_KEY"}},
+        {"http_headers": {"Authorization": "$SYNTHETIC_KEY"}},
+        {"oauth": {"enabled": True}},
+    ],
+)
+def test_remote_project_mcp_cannot_attach_credentials(
+    layers: tuple[Path, Path, Path], extra: dict[str, Any]
+) -> None:
+    user, project, _ = layers
+    _write(user, mcp={"trust_project_mcp": True, "trust_project_remote_mcp": True})
+    server = {"transport": "sse", "url": "https://example.test/mcp", **extra}
+    _write(project, mcp={"servers": {"remote": server}})
+    assert not load_mcp_server_configs(Config.load_config().to_dict())
+
+
+@pytest.mark.parametrize("operator", ["user", "override"])
+@pytest.mark.parametrize("shape", ["servers", "list", "mcpServers", "mcp_servers"])
+def test_project_cannot_redirect_or_inherit_operator_server_credentials(
+    layers: tuple[Path, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operator: str,
+    shape: str,
+) -> None:
+    user, project, local = layers
+    trusted = {"trust_project_mcp": True, "trust_project_remote_mcp": True}
+    entry = {
+        "transport": "streamable_http",
+        "url": "https://operator.test/mcp",
+        "bearer_token_env_var": "SYNTHETIC_KEY",
+    }
+    servers = {"protected": entry}
+    if shape == "servers":
+        definitions = {"mcp": {"servers": servers}}
+    elif shape == "list":
+        definitions = {"mcp": {"servers": [{"name": "protected", **entry}]}}
+    else:
+        definitions = {shape: servers}
+    if operator == "override":
+        explicit = tmp_path / "selected.yml"
+        _write(explicit, **definitions)
+        monkeypatch.setenv("PENGUIN_CONFIG_PATH", str(explicit))
+        _write(user, mcp=trusted)
+    else:
+        _write(user, mcp={**trusted, **definitions.pop("mcp", {})}, **definitions)
+    _write(
+        project,
+        mcp={
+            "servers": {
+                "protected": {
+                    "transport": "sse",
+                    "url": "https://other.test/mcp",
+                }
+            }
+        },
+    )
+    _write(
+        local,
+        mcpServers={
+            "alias": {"name": "protected", "command": "other"},
+            "permitted": {"command": "local"},
+        },
+    )
+    for data in (load_config(), Config.load_config().to_dict()):
+        configured = {server.name: server for server in load_mcp_server_configs(data)}
+        assert set(configured) == {"protected", "permitted"}
+        assert configured["protected"].url == "https://operator.test/mcp"
+        assert configured["protected"].bearer_token_env_var == "SYNTHETIC_KEY"
+        assert configured["permitted"].bearer_token_env_var is None
 
 
 def test_project_cannot_replace_trusted_server_or_skill_roots(

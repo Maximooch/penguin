@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,9 @@ from penguin.security.mcp_isolation import isolated_mcp_config
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from penguin.config_schema import Config
+    from penguin.integrations.mcp.approval import MCPApproval
     from penguin.integrations.mcp.manager import MCPClientManager
 
 logger = logging.getLogger(__name__)
@@ -41,10 +45,13 @@ def active_mcp_provider(owner: Any, default: Any) -> Any:
 class MCPToolProvider:
     """Expose external MCP server tools through Penguin's ToolManager."""
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
-        self.config = isolated_mcp_config(config or {})
+    def __init__(self, config: dict[str, Any] | Config | None = None) -> None:
+        data = (
+            config if isinstance(config, dict) else {"mcp": getattr(config, "mcp", {})}
+        )
+        self.config = isolated_mcp_config(data)
         self._manager: MCPClientManager | None = None
-        self._schemas: list[dict[str, Any]] | None = None
+        self._manager_lock = threading.RLock()
         # Closed for good: a provider owned by a closed ACP session must not
         # reconnect (and spawn servers nothing will close) for a background
         # agent that inherited it.
@@ -58,15 +65,28 @@ class MCPToolProvider:
     @property
     def manager(self) -> MCPClientManager:
         """Create the client manager lazily."""
-        if self._manager is None:
-            from penguin.integrations.mcp.manager import MCPClientManager
+        with self._manager_lock:
+            if self._closed:
+                raise RuntimeError("MCP provider is closed")
+            if self._manager is None:
+                self._manager = self._create_manager()
+            return self._manager
 
-            self._manager = MCPClientManager(load_mcp_server_configs(self.config))
-        return self._manager
+    def _create_manager(self) -> MCPClientManager:
+        from penguin.integrations.mcp.manager import MCPClientManager
+
+        return MCPClientManager(load_mcp_server_configs(self.config))
 
     def is_mcp_tool(self, tool_name: str) -> bool:
         """Return whether a public tool name belongs to this provider."""
         return is_mcp_tool_name(tool_name)
+
+    def approval_for(self, tool_name: str) -> MCPApproval | None:
+        """Return a published definition without connecting to a server."""
+        manager = self._manager
+        if self._closed or manager is None:
+            return None
+        return manager.approval_for(tool_name)
 
     def _has_mcp_sdk(self) -> bool:
         from penguin.integrations.mcp.manager import HAS_MCP_SDK
@@ -75,17 +95,22 @@ class MCPToolProvider:
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """Return ToolManager-compatible schemas for discovered MCP tools."""
-        if self._closed or not self.enabled:
-            return []
-        if self._schemas is None:
-            self._schemas = [
-                definition.to_penguin_schema()
-                for definition in self.manager.list_tools_sync()
-            ]
-        return list(self._schemas)
+        with self._manager_lock:
+            if self._closed or not self.enabled:
+                return []
+            manager = self.manager
+        # The manager alone owns discovery freshness, pending changes and
+        # retry deadlines. A second cache here would mask those transitions.
+        return [
+            definition.to_penguin_schema() for definition in manager.list_tools_sync()
+        ]
 
     def execute_tool(
-        self, tool_name: str, tool_input: dict[str, Any] | None = None
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any] | None = None,
+        *,
+        expected: MCPApproval | None = None,
     ) -> str:
         """Execute an MCP tool and return a JSON string payload."""
         if self._closed:
@@ -105,10 +130,12 @@ class MCPToolProvider:
                 }
             )
         try:
-            result = self.manager.call_tool_sync(tool_name, tool_input or {})
+            result = self.manager.call_tool_sync(
+                tool_name, tool_input or {}, expected=expected
+            )
             return json.dumps({"status": "ok", "result": result}, indent=2)
         except (ValueError, RuntimeError) as exc:
-            logger.debug("MCP tool '%s' expected failure: %s", tool_name, exc)
+            logger.debug("MCP tool '%s' failed (%s)", tool_name, type(exc).__name__)
             return json.dumps(
                 {
                     "error": "mcp_tool_error",
@@ -117,8 +144,8 @@ class MCPToolProvider:
                 },
                 indent=2,
             )
-        except Exception:
-            logger.exception("MCP tool '%s' unexpected failure", tool_name)
+        except Exception as exc:
+            logger.warning("MCP tool '%s' failed (%s)", tool_name, type(exc).__name__)
             return json.dumps(
                 {
                     "error": "internal_mcp_error",
@@ -130,33 +157,28 @@ class MCPToolProvider:
 
     def refresh(self) -> list[dict[str, Any]]:
         """Force rediscovery and return fresh ToolManager-compatible schemas."""
-        self._schemas = None
-        if self._closed or not self.enabled:
-            return []
-        definitions = self.manager.refresh_sync()
-        self._schemas = [definition.to_penguin_schema() for definition in definitions]
-        return list(self._schemas)
+        with self._manager_lock:
+            if self._closed or not self.enabled:
+                return []
+            return [tool.to_penguin_schema() for tool in self.manager.refresh_sync()]
 
     def reconnect(self, server_name: str | None = None) -> dict[str, Any]:
         """Reconnect one or all MCP servers and invalidate cached schemas."""
-        self._schemas = None
-        if self._closed or not self.enabled:
-            return self.status()
-        result = self.manager.reconnect_sync(server_name)
-        self._schemas = [
-            definition.to_penguin_schema()
-            for definition in self.manager.list_tools_sync()
-        ]
-        return {"enabled": self.enabled, "initialized": True, **result}
+        with self._manager_lock:
+            if self._closed or not self.enabled:
+                return self.status()
+            result = self.manager.reconnect_sync(server_name)
+            return {"enabled": self.enabled, "initialized": True, **result}
 
     def close(self) -> dict[str, Any]:
         """Close MCP sessions and return diagnostics."""
-        self._schemas = None
-        self._closed = True
-        if self._manager is None:
-            return self.status()
-        result = self._manager.close_sync()
-        return {"enabled": self.enabled, "initialized": True, **result}
+        with self._manager_lock:
+            if self._closed or self._manager is None:
+                self._closed = True
+                return self.status()
+            self._closed = True
+            result = self._manager.close_sync()
+            return {"enabled": self.enabled, "initialized": True, **result}
 
     def status(self) -> dict[str, Any]:
         """Return serializable provider diagnostics."""

@@ -9,6 +9,7 @@ import yaml
 from dotenv import find_dotenv
 
 from penguin.config_context import ContextPolicy
+from penguin.config_mcp import normalize_mcp_settings
 from penguin.config_memory import memory_settings, tool_settings
 from penguin.config_schema import (
     APIConfig,
@@ -146,6 +147,8 @@ def load_config(*, _include_resolution_metadata: bool = False):
                     logger.debug("Loaded override config: %s", override_path)
         except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
             logger.warning("Error loading PENGUIN_CONFIG_PATH: %s", exc)
+    user_settings = normalize_mcp_settings(user_settings)
+    override_config = normalize_mcp_settings(override_config)
     trusted_settings = deep_merge_dicts(
         user_settings.copy(),
         {
@@ -159,7 +162,12 @@ def load_config(*, _include_resolution_metadata: bool = False):
         data: dict[str, Any], *, project_root: Path | None = None
     ) -> None:
         """Merge restrictions without replacing implicit security defaults."""
-        layer = project_settings(data, trusted_settings, project_root=project_root)
+        layer = project_settings(
+            data,
+            trusted_settings,
+            project_root=project_root,
+            operator_override=override_config,
+        )
         if "security" in layer:
             existing = merged.setdefault("security", {})
             if isinstance(existing, dict):

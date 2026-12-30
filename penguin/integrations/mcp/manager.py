@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
-import time
 import threading
+import time
 from concurrent.futures import Future
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from penguin.integrations.mcp.config import MCPServerConfig
+from penguin.integrations.mcp.approval import MCPApproval, risk_label
 from penguin.integrations.mcp.names import make_tool_name
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from penguin.integrations.mcp.config import MCPServerConfig
+
 logger = logging.getLogger(__name__)
+
+_RETRY_DELAYS = (1, 2, 4, 8, 16, 32, 60)
 
 try:  # pragma: no cover - availability depends on optional extra
     from mcp import ClientSession, StdioServerParameters  # type: ignore
@@ -53,6 +60,14 @@ class MCPToolDefinition:
     raw_name: str
     description: str
     input_schema: dict[str, Any]
+    approval: MCPApproval | None = None
+
+    def __post_init__(self) -> None:
+        """Give manually constructed definitions the conservative defaults."""
+        if self.approval is None:
+            self.approval = MCPApproval(
+                self.server_name, self.raw_name, "stdio", "auto", "unknown"
+            )
 
     def to_penguin_schema(self) -> dict[str, Any]:
         """Return ToolManager-compatible schema."""
@@ -64,6 +79,7 @@ class MCPToolDefinition:
                 "provider": "mcp",
                 "mcp_server": self.server_name,
                 "mcp_tool": self.raw_name,
+                "mcp_approval": self.approval.labels() if self.approval else {},
             },
         }
 
@@ -80,16 +96,40 @@ class MCPServerState:
     stack: AsyncExitStack | None = None
     list_changed: bool = False
     last_changed_at: float | None = None
+    failure_count: int = 0
+    retry_at: float | None = None
+
+    def needs_discovery(self, now: float) -> bool:
+        """Retry only on demand, once the previous attempt's delay has elapsed."""
+        if self.status == MCPServerStatus.FAILED:
+            return self.retry_at is not None and now >= self.retry_at
+        if self.status == MCPServerStatus.CONNECTED:
+            return self.list_changed or self.session is None
+        return self.status == MCPServerStatus.DISCONNECTED
 
 
 class MCPClientManager:
     """Manage MCP client sessions and tool discovery."""
 
-    def __init__(self, servers: list[MCPServerConfig]) -> None:
+    def __init__(
+        self,
+        servers: list[MCPServerConfig],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._clock = clock
+        self._actor_lock = threading.RLock()
+        self._discovery_lock = asyncio.Lock()
+        self._closed = False
         self._states = {
-            server.name: MCPServerState(config=server) for server in servers
+            server.name: MCPServerState(config=server)
+            for server in servers
+            if server.enabled and server.default_tools_approval_mode != "deny"
         }
         self._tool_index: dict[str, MCPToolDefinition] = {}
+        # A permission grant names the public tool. Never reassign that name
+        # to a different raw tool after a list change or reconnect.
+        self._public_names: dict[tuple[str, str], str] = {}
         self._discovered = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
@@ -111,6 +151,9 @@ class MCPClientManager:
                 name: {
                     "status": state.status.value,
                     "transport": state.config.transport,
+                    "default_tools_approval_mode": (
+                        state.config.default_tools_approval_mode
+                    ),
                     "command": state.config.command,
                     "url": state.config.url,
                     "tool_count": len(state.tools),
@@ -118,6 +161,12 @@ class MCPClientManager:
                     "tools": sorted(state.tools),
                     "list_changed": state.list_changed,
                     "last_changed_at": state.last_changed_at,
+                    "failure_count": state.failure_count,
+                    "retry_in_seconds": (
+                        max(0.0, state.retry_at - self._clock())
+                        if state.retry_at is not None
+                        else None
+                    ),
                     "output_token_limit": state.config.output_token_limit,
                 }
                 for name, state in self._states.items()
@@ -126,13 +175,31 @@ class MCPClientManager:
 
     def list_tools_sync(self) -> list[MCPToolDefinition]:
         """Discover MCP tools synchronously for ToolManager integration."""
-        if not self._discovered:
-            self._run_async(self.discover())
-        return list(self._tool_index.values())
+        with self._actor_lock:
+            if self._closed:
+                return []
+            if self._discovered and not any(
+                state.needs_discovery(self._clock()) for state in self._states.values()
+            ):
+                return list(self._tool_index.values())
+            return self._run_async(self.discover())
 
-    def call_tool_sync(self, public_name: str, arguments: dict[str, Any]) -> Any:
+    def approval_for(self, public_name: str) -> MCPApproval | None:
+        """Read the published catalog without performing I/O on the caller's loop."""
+        tool = self._tool_index.get(public_name)
+        return tool.approval if tool and not self._closed else None
+
+    def call_tool_sync(
+        self,
+        public_name: str,
+        arguments: dict[str, Any],
+        *,
+        expected: MCPApproval | None = None,
+    ) -> Any:
         """Call an MCP tool synchronously for ToolManager integration."""
-        return self._run_async(self.call_tool(public_name, arguments))
+        return self._run_async(
+            self.call_tool(public_name, arguments, expected=expected)
+        )
 
     def refresh_sync(self) -> list[MCPToolDefinition]:
         """Force rediscovery synchronously."""
@@ -145,110 +212,175 @@ class MCPClientManager:
 
     def close_sync(self) -> dict[str, Any]:
         """Close all MCP sessions synchronously."""
-        self._run_async(self.close())
-        status = self.status()
-        self._stop_actor()
-        return status
+        with self._actor_lock:
+            if self._closed:
+                return self.status()
+            try:
+                if self._loop is not None:
+                    self._run_async(self.close())
+                else:
+                    self._closed = True
+            finally:
+                self._stop_actor()
+            return self.status()
 
     async def discover(self) -> list[MCPToolDefinition]:
-        """Connect to configured servers and discover tools."""
-        if self._discovered:
-            return list(self._tool_index.values())
-        if not HAS_MCP_SDK:
+        """Discover new, changed, or retryable servers without polling them."""
+        async with self._discovery_lock:
+            if self._closed:
+                return []
             for state in self._states.values():
-                state.status = MCPServerStatus.FAILED
-                state.error = (
-                    "MCP SDK is not installed. Install with `penguin-ai[mcp]`."
-                )
-            logger.info("MCP SDK is not installed; no MCP tools discovered")
+                if state.needs_discovery(self._clock()):
+                    await self._discover_server(state)
             self._discovered = True
-            return []
+            return list(self._tool_index.values())
 
-        existing: set[str] = set()
-        for state in self._states.values():
-            await self._connect_and_list_tools(state, existing)
-        self._discovered = True
-        return list(self._tool_index.values())
+    async def _discover_server(self, state: MCPServerState) -> None:
+        if not self.available:
+            await self._disconnect(state)
+            state.status = MCPServerStatus.FAILED
+            state.error = "MCP SDK is not installed. Install with `penguin-ai[mcp]`."
+            # Retrying cannot install a missing optional dependency.
+            return
+        await self._connect_and_list_tools(state, set(self._public_names.values()))
 
     async def refresh(self) -> list[MCPToolDefinition]:
-        """Close sessions and force a fresh tool discovery pass."""
-        await self.close()
-        self._tool_index.clear()
-        for state in self._states.values():
-            state.tools.clear()
-            state.error = None
-        self._discovered = False
-        return await self.discover()
+        """Force immediate fresh connections, including during backoff."""
+        await self.reconnect()
+        return list(self._tool_index.values())
 
     async def reconnect(self, server_name: str | None = None) -> None:
-        """Reconnect one server or all servers and refresh their tool lists."""
-        if server_name is None:
-            await self.refresh()
-            return
-        state = self._states.get(server_name)
-        if state is None:
-            raise ValueError(f"Unknown MCP server: {server_name}")
-        if state.stack is not None:
-            await state.stack.aclose()
-        self._clear_server_tools(state)
-        state.stack = None
-        state.session = None
-        state.error = None
-        state.status = MCPServerStatus.DISCONNECTED
-        existing = set(self._tool_index)
-        await self._connect_and_list_tools(state, existing)
-        self._discovered = True
+        """Force rediscovery of just the selected server or all servers."""
+        async with self._discovery_lock:
+            if self._closed:
+                raise RuntimeError("MCP client manager is closed")
+            if server_name is not None and server_name not in self._states:
+                raise ValueError(f"Unknown MCP server: {server_name}")
+            for name, state in self._states.items():
+                if server_name is None or server_name == name:
+                    await self._disconnect(state)
+                    await self._discover_server(state)
+            self._discovered = True
 
-    async def call_tool(self, public_name: str, arguments: dict[str, Any]) -> Any:
-        """Call a discovered MCP tool by Penguin public name."""
-        if public_name not in self._tool_index:
-            await self.discover()
+    async def call_tool(
+        self,
+        public_name: str,
+        arguments: dict[str, Any],
+        *,
+        expected: MCPApproval | None = None,
+    ) -> Any:
+        """Resolve changes before dispatch. A failed call is never replayed."""
         tool = self._tool_index.get(public_name)
+        if (
+            tool is None
+            or self._states[tool.server_name].status != MCPServerStatus.CONNECTED
+            or self._states[tool.server_name].needs_discovery(self._clock())
+        ):
+            await self.discover()
+            tool = self._tool_index.get(public_name)
         if tool is None:
             raise ValueError(f"Unknown MCP tool: {public_name}")
-
+        if expected is not None and tool.approval is not expected:
+            raise ValueError("MCP tool changed during approval. Refresh and retry.")
+        if tool.approval is None or (
+            expected is None and tool.approval.prompt
+        ):
+            raise ValueError("This MCP tool requires approval through ToolManager.")
         state = self._states[tool.server_name]
-        if state.session is None or state.status != MCPServerStatus.CONNECTED:
-            self._clear_server_tools(state)
-            await self._connect_and_list_tools(state, set(self._tool_index))
-            tool = self._tool_index.get(public_name)
-            if tool is None:
-                raise ValueError(f"Unknown MCP tool after reconnect: {public_name}")
-        if state.session is None:
+        session = state.session
+        if session is None or state.status != MCPServerStatus.CONNECTED:
             raise RuntimeError(f"MCP server '{tool.server_name}' is not connected")
 
-        timeout = state.config.tool_timeout_sec
-        result = await asyncio.wait_for(
-            state.session.call_tool(tool.raw_name, arguments or {}),
-            timeout=timeout,
-        )
+        try:
+            result = await asyncio.wait_for(
+                session.call_tool(tool.raw_name, arguments or {}),
+                timeout=state.config.tool_timeout_sec,
+            )
+        except Exception as exc:
+            # A normal application error does not imply a dead transport.
+            if state.session is session and self._connection_failed(exc):
+                await self._fail(state, exc)
+            raise
         return self._serialize_call_result(result, state.config.output_token_limit)
 
+    @staticmethod
+    def _connection_failed(exc: Exception) -> bool:
+        """Recognize lost streams and the SDK's connection-closed response."""
+        from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
+
+        return (
+            isinstance(
+                exc,
+                (
+                    OSError,
+                    EOFError,
+                    TimeoutError,
+                    BrokenResourceError,
+                    ClosedResourceError,
+                    EndOfStream,
+                ),
+            )
+            or getattr(getattr(exc, "error", None), "code", None) == -32000
+        )
+
     async def close(self) -> None:
-        """Close cached MCP session handles from the actor task that opened them."""
-        for state in self._states.values():
-            if state.stack is not None:
-                try:
-                    await state.stack.aclose()
-                except Exception as exc:  # pragma: no cover - defensive cleanup
-                    logger.warning(
-                        "Failed closing MCP server '%s': %s",
-                        state.config.name,
-                        exc,
-                    )
-            state.stack = None
-            state.session = None
-            state.status = MCPServerStatus.DISCONNECTED
-            state.list_changed = False
+        """Permanently close all sessions and discard all tool definitions."""
+        async with self._discovery_lock:
+            self._closed = True
+            for state in self._states.values():
+                await self._disconnect(state)
+            self._public_names.clear()
+            self._discovered = False
 
     def _clear_server_tools(self, state: MCPServerState) -> None:
-        """Remove cached tool definitions for one server."""
-        for public_name in list(state.tools):
-            self._tool_index.pop(public_name, None)
-        for public_name, tool in list(self._tool_index.items()):
-            if tool.server_name == state.config.name:
-                self._tool_index.pop(public_name, None)
-        state.tools.clear()
+        """Remove only this server's tool definitions."""
+        self._tool_index = {
+            key: tool
+            for key, tool in self._tool_index.items()
+            if tool.server_name != state.config.name
+        }
+        state.tools = {}
+
+    async def _disconnect(self, state: MCPServerState) -> None:
+        """Detach handles before closing, even if cleanup itself fails."""
+        stack, state.stack = state.stack, None
+        state.session = None
+        state.status = MCPServerStatus.DISCONNECTED
+        state.list_changed = False
+        state.last_changed_at = None
+        state.error = None
+        state.retry_at = None
+        state.failure_count = 0
+        self._clear_server_tools(state)
+        if stack is not None:
+            try:
+                await stack.aclose()
+            except Exception:
+                logger.warning(
+                    "MCP cleanup failed for '%s'", state.config.name, exc_info=True
+                )
+
+    async def _fail(self, state: MCPServerState, exc: Exception) -> None:
+        """A failed server owns no connection and publishes no stale schemas."""
+        failures = state.failure_count + 1
+        await self._disconnect(state)
+        self._record_failure(state, failures, exc)
+
+    def _record_failure(
+        self, state: MCPServerState, failures: int, exc: Exception
+    ) -> None:
+        """Schedule a future attempt without starting a timer or reconnecting."""
+        state.status = MCPServerStatus.FAILED
+        state.failure_count = failures
+        state.error = str(exc) or type(exc).__name__
+        delay = _RETRY_DELAYS[min(failures, len(_RETRY_DELAYS)) - 1]
+        state.retry_at = self._clock() + delay
+        logger.warning(
+            "MCP server '%s' failed, retry eligible in %ss: %s",
+            state.config.name,
+            delay,
+            state.error,
+        )
 
     async def _connect_and_list_tools(
         self,
@@ -259,7 +391,13 @@ class MCPClientManager:
         state.error = None
         try:
             session = await self._ensure_session(state)
+            state.session = session
             self._install_list_changed_handlers(state, session)
+            # Clear before requesting the list. A notification during the
+            # request remains pending for the next demand.
+            state.list_changed = False
+            definitions: dict[str, MCPToolDefinition] = {}
+            names: dict[tuple[str, str], str] = {}
             response = await asyncio.wait_for(
                 session.list_tools(),
                 timeout=state.config.startup_timeout_sec,
@@ -268,7 +406,13 @@ class MCPClientManager:
                 raw_name = str(getattr(raw_tool, "name", ""))
                 if not raw_name or not state.config.allows_tool(raw_name):
                     continue
-                public_name = make_tool_name(state.config.name, raw_name, existing)
+                key = state.config.name, raw_name
+                if key in names:
+                    raise ValueError(f"Duplicate MCP tool name '{raw_name}'")
+                public_name = self._public_names.get(key) or make_tool_name(
+                    state.config.name, raw_name, existing
+                )
+                names[key] = public_name
                 existing.add(public_name)
                 input_schema = getattr(raw_tool, "inputSchema", None) or getattr(
                     raw_tool,
@@ -286,25 +430,49 @@ class MCPClientManager:
                         description or f"MCP tool {raw_name} from {state.config.name}"
                     ),
                     input_schema=input_schema,
+                    approval=MCPApproval(
+                        state.config.name,
+                        raw_name,
+                        state.config.transport,
+                        state.config.default_tools_approval_mode,
+                        risk_label(
+                            state.config.name, raw_name,
+                            getattr(raw_tool, "annotations", None),
+                        ),
+                    ),
                 )
-                state.tools[public_name] = definition
-                self._tool_index[public_name] = definition
+                definitions[public_name] = definition
+            # Publish only a complete list. Failed iteration must not leave a
+            # partly updated index or retain tools removed by the server.
+            if state.session is not session:
+                return
+            self._clear_server_tools(state)
+            state.tools = definitions
+            self._public_names.update(names)
+            self._tool_index = {**self._tool_index, **definitions}
             state.status = MCPServerStatus.CONNECTED
+            state.failure_count = 0
+            state.retry_at = None
+        except asyncio.CancelledError:
+            await self._disconnect(state)
+            raise
         except Exception as exc:
-            state.status = MCPServerStatus.FAILED
-            state.error = str(exc)
-            logger.warning(
-                "MCP server '%s' discovery failed: %s",
-                state.config.name,
-                exc,
-            )
+            if state.status != MCPServerStatus.FAILED:
+                await self._fail(state, exc)
 
-    def _install_list_changed_handlers(self, state: MCPServerState, session: Any) -> None:
-        """Install best-effort MCP list-change notification handlers."""
-
-        def mark_changed(*_args: Any, **_kwargs: Any) -> None:
+    @staticmethod
+    def _mark_changed(state: MCPServerState, session: Any) -> None:
+        if state.session is session:
             state.list_changed = True
             state.last_changed_at = time.time()
+
+    def _install_list_changed_handlers(
+        self, state: MCPServerState, session: Any
+    ) -> None:
+        """Also support older transports exposing callback attributes."""
+
+        def mark_changed(*_args: Any, **_kwargs: Any) -> None:
+            self._mark_changed(state, session)
 
         for attr_name in (
             "on_tool_list_changed",
@@ -330,54 +498,92 @@ class MCPClientManager:
                 "MCP SDK is not installed. Install with `penguin-ai[mcp]`."
             )
 
+        from penguin.integrations.mcp.session_owner import owned_session
+
+        def disconnected(session: Any, error: Exception) -> None:
+            # The owner already unwound the resources. An old connection
+            # finishing late must never tear down its replacement.
+            if state.session is not session:
+                return
+            state.session = None
+            state.stack = None
+            state.list_changed = False
+            self._clear_server_tools(state)
+            self._record_failure(state, state.failure_count + 1, error)
+
         stack = AsyncExitStack()
         try:
-            if state.config.transport == "stdio":
-                params = StdioServerParameters(  # type: ignore[misc]
-                    command=state.config.command,
-                    args=state.config.args,
-                    env=state.config.env or None,
-                    cwd=state.config.cwd,
-                )
-                read_stream, write_stream = await stack.enter_async_context(
-                    stdio_client(params)
-                )
-            elif state.config.transport == "streamable_http":
-                if streamablehttp_client is None:
-                    raise RuntimeError("MCP streamable HTTP client is unavailable")
-                read_stream, write_stream, _session_id = await stack.enter_async_context(
-                    streamablehttp_client(
-                        state.config.url or "",
-                        headers=state.config.resolved_http_headers or None,
-                        timeout=state.config.startup_timeout_sec,
-                        sse_read_timeout=state.config.tool_timeout_sec,
-                    )
-                )
-            elif state.config.transport == "sse":
-                if sse_client is None:
-                    raise RuntimeError("MCP SSE client is unavailable")
-                read_stream, write_stream = await stack.enter_async_context(
-                    sse_client(
-                        state.config.url or "",
-                        headers=state.config.resolved_http_headers or None,
-                        timeout=state.config.startup_timeout_sec,
-                        sse_read_timeout=state.config.tool_timeout_sec,
-                    )
-                )
-            else:
-                raise ValueError(f"Unsupported MCP transport: {state.config.transport}")
             session = await stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
+                owned_session(
+                    lambda resources: self._open_session(state, resources),
+                    state.config.startup_timeout_sec,
+                    disconnected,
+                )
             )
-            await asyncio.wait_for(
-                session.initialize(),
-                timeout=state.config.startup_timeout_sec,
-            )
-        except Exception:
+        except BaseException:
             await stack.aclose()
             raise
         state.stack = stack
         state.session = session
+        return session
+
+    async def _open_session(self, state: MCPServerState, stack: AsyncExitStack) -> Any:
+        """Open SDK streams on their dedicated connection owner task."""
+        if state.config.transport == "stdio":
+            params = StdioServerParameters(  # type: ignore[misc]
+                command=state.config.command,
+                args=state.config.args,
+                env=state.config.env or None,
+                cwd=state.config.cwd,
+            )
+            read_stream, write_stream = await stack.enter_async_context(
+                stdio_client(params)
+            )
+        elif state.config.transport == "streamable_http":
+            if streamablehttp_client is None:
+                raise RuntimeError("MCP streamable HTTP client is unavailable")
+            read_stream, write_stream, _session_id = await stack.enter_async_context(
+                streamablehttp_client(
+                    state.config.url or "",
+                    headers=state.config.resolved_http_headers or None,
+                    timeout=state.config.startup_timeout_sec,
+                    sse_read_timeout=state.config.tool_timeout_sec,
+                )
+            )
+        elif state.config.transport == "sse":
+            if sse_client is None:
+                raise RuntimeError("MCP SSE client is unavailable")
+            read_stream, write_stream = await stack.enter_async_context(
+                sse_client(
+                    state.config.url or "",
+                    headers=state.config.resolved_http_headers or None,
+                    timeout=state.config.startup_timeout_sec,
+                    sse_read_timeout=state.config.tool_timeout_sec,
+                )
+            )
+        else:
+            raise ValueError(f"Unsupported MCP transport: {state.config.transport}")
+
+        session = None
+
+        async def on_message(message: Any) -> None:
+            notification = getattr(message, "root", message)
+            if (
+                session is not None
+                and getattr(notification, "method", None)
+                == "notifications/tools/list_changed"
+            ):
+                self._mark_changed(state, session)
+
+        # Older SDKs may only expose the callback attributes installed after
+        # initialization. Do not mask exceptions from the session constructor.
+        options = {}
+        if "message_handler" in inspect.signature(ClientSession).parameters:
+            options["message_handler"] = on_message
+        session = await stack.enter_async_context(
+            ClientSession(read_stream, write_stream, **options)
+        )
+        await session.initialize()
         return session
 
     @staticmethod
@@ -406,11 +612,15 @@ class MCPClientManager:
             serialized = result.dict()
         elif hasattr(result, "content"):
             content = getattr(result, "content")
-            serialized = [MCPClientManager._serialize_call_result(item) for item in content]
+            serialized = [
+                MCPClientManager._serialize_call_result(item) for item in content
+            ]
         elif isinstance(result, (str, int, float, bool)) or result is None:
             serialized = result
         elif isinstance(result, list):
-            serialized = [MCPClientManager._serialize_call_result(item) for item in result]
+            serialized = [
+                MCPClientManager._serialize_call_result(item) for item in result
+            ]
         elif isinstance(result, dict):
             serialized = {
                 key: MCPClientManager._serialize_call_result(value)
@@ -431,16 +641,34 @@ class MCPClientManager:
     def _run_async(self, coro: Any) -> Any:
         """Run manager coroutines on one actor task.
 
-        The MCP SDK stdio transport uses AnyIO cancel scopes that must close in
-        the same task that opened them. A single actor task preserves session
-        state and closes transports cleanly.
+        The actor serializes manager operations. Each connection has its own
+        lifetime task so independent reconnects can close in any order.
         """
-        loop, queue = self._ensure_actor()
-        future: Future[Any] = Future()
-        loop.call_soon_threadsafe(queue.put_nowait, (coro, future))
-        return future.result()
+        if threading.current_thread() is self._loop_thread:
+            coro.close()
+            raise RuntimeError("MCP actor cannot block on itself")
+        with self._actor_lock:
+            try:
+                if self._closed:
+                    raise RuntimeError("MCP client manager is closed")
+                loop, queue = self._ensure_actor()
+                future: Future[Any] = Future()
+                loop.call_soon_threadsafe(queue.put_nowait, (coro, future))
+            except BaseException:
+                coro.close()
+                raise
+            return future.result()
 
     def _ensure_actor(
+        self,
+    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[Any, Future[Any]]]]:
+        """Serialize startup and publish the queue only after the loop runs."""
+        with self._actor_lock:
+            if self._closed:
+                raise RuntimeError("MCP client manager is closed")
+            return self._start_actor()
+
+    def _start_actor(
         self,
     ) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[Any, Future[Any]]]]:
         if (
@@ -456,9 +684,11 @@ class MCPClientManager:
         def run_loop() -> None:
             asyncio.set_event_loop(loop)
             self._actor_queue = asyncio.Queue()
-            ready.set()
-            loop.run_until_complete(self._actor_worker())
-            loop.close()
+            loop.call_soon(ready.set)
+            try:
+                loop.run_until_complete(self._actor_worker())
+            finally:
+                loop.close()
 
         thread = threading.Thread(
             target=run_loop,
@@ -466,8 +696,8 @@ class MCPClientManager:
             daemon=True,
         )
         thread.start()
-        ready.wait(timeout=5)
-        if self._actor_queue is None:
+        if not ready.wait(timeout=5) or self._actor_queue is None:
+            loop.call_soon_threadsafe(loop.stop)
             raise RuntimeError("MCP actor failed to start")
         self._loop = loop
         self._loop_thread = thread

@@ -24,6 +24,7 @@ from penguin.system.execution_context import get_current_execution_context
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from penguin.integrations.mcp.approval import MCPApproval
     from penguin.system.execution_context import ExecutionContext
     from penguin.tools.tool_manager import ToolManager
 
@@ -42,6 +43,7 @@ class PreparedToolCall:
     paths: frozenset[Path]
     client: Any = None
     mcp: Any = None
+    mcp_approval: MCPApproval | None = None
     principal: str | None = field(
         default_factory=approval_owner, init=False, repr=False
     )
@@ -104,6 +106,9 @@ class ToolGrant:
             self._used = True
 
         call = self.call
+        if call.mcp is not None and owner._get_mcp_provider() is not call.mcp:
+            yield call.denied("MCP provider changed before dispatch.")
+            return
         if (
             call.principal != approval_owner()
             or call.execution != get_current_execution_context()
@@ -185,6 +190,9 @@ def approval_identity(
     tool: str, arguments: dict[str, Any], context: dict[str, Any]
 ) -> tuple[str, str, list[str]]:
     """Describe the operation and every target covered by an approval."""
+    if tool.startswith("mcp__") and context.get("_mcp_resource"):
+        target = context["_mcp_resource"]
+        return "network.post", target, [target]
     operation = get_highest_risk_operation(tool)
     resources = extract_resources_from_input(tool, arguments, context)
     if any(op.category == "filesystem" for op in get_tool_operations(tool)):

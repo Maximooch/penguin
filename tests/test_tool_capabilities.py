@@ -113,34 +113,44 @@ def test_get_tools_filters_to_startup_allowlist(
 def test_allowlisted_mcp_tool_is_exposed_and_dispatched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = _manager(monkeypatch, '["private_proxy"]')
-    monkeypatch.setattr(
-        manager._mcp_provider,
-        "get_tool_schemas",
-        lambda: [
-            {
-                "name": "private_proxy",
-                "description": "Private backend proxy",
-                "input_schema": {"type": "object", "properties": {}},
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        manager._mcp_provider,
-        "is_mcp_tool",
-        lambda name: name == "private_proxy",
-    )
-    monkeypatch.setattr(
-        manager._mcp_provider,
-        "execute_tool",
-        lambda name, arguments: {"name": name, "arguments": arguments},
-    )
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    assert {tool["name"] for tool in manager.get_tools()} == {"private_proxy"}
-    assert manager.execute_tool("private_proxy", {"record_id": "safe"}) == {
-        "name": "private_proxy",
-        "arguments": {"record_id": "safe"},
-    }
+    from penguin.integrations.mcp import manager as mcp
+
+    public = "mcp__private__proxy"
+    monkeypatch.setattr(mcp, "HAS_MCP_SDK", True)
+    monkeypatch.setenv(ENV_NAME, json.dumps([public]))
+    monkeypatch.delenv("PENGUIN_MCP_SERVERS_JSON", raising=False)
+    manager = ToolManager(
+        {"mcp": {"servers": {"private": {"command": "never-launched"}}}},
+        lambda *_: None,
+        fast_startup=True,
+    )
+    session = SimpleNamespace(
+        list_tools=AsyncMock(
+            return_value=SimpleNamespace(
+                tools=[SimpleNamespace(name="proxy"), SimpleNamespace(name="other")]
+            )
+        ),
+        call_tool=AsyncMock(return_value={"status": "done"}),
+    )
+    connect = AsyncMock(return_value=session)
+    monkeypatch.setattr(manager._mcp_provider.manager, "_open_session", connect)
+    try:
+        # The allowlist cannot by itself authorize an unpublished tool.
+        denial = _payload(manager.execute_tool(public, {}))
+        assert denial["error"] == "permission_denied"
+        connect.assert_not_called()
+        assert {tool["name"] for tool in manager.get_tools()} == {public}
+        args = {"record_id": "safe"}
+        assert _payload(manager.execute_tool(public, args)) == {
+            "status": "ok",
+            "result": {"status": "done"},
+        }
+        session.call_tool.assert_awaited_once_with("proxy", args)
+    finally:
+        manager.close_mcp()
 
 
 @pytest.mark.parametrize("value", ["", "not-json", "{}", "[]", '["", 3]'])
