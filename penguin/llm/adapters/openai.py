@@ -66,6 +66,9 @@ from ..stream_end import (
     stream_output_state,
 )
 from ..request_state import RequestStateOwner, scoped_request
+from ..responses_capabilities import responses_capabilities
+from ..responses_options import apply_responses_options, supports_prompt_cache_key
+from ..tool_replay import repair_tool_replay
 from .base import BaseAdapter
 from .responses_reasoning import ResponsesReasoningStream
 
@@ -668,6 +671,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             ),
             vision=self.supports_vision(),
             resumable=True,
+            prompt_cache=supports_prompt_cache_key(self.model_config),
             background=True,
             max_context_tokens=getattr(
                 self.model_config,
@@ -677,6 +681,8 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             max_output_tokens=getattr(self.model_config, "max_output_tokens", None),
             provider_data={
                 "api": "responses",
+                **responses_capabilities(vars(self.model_config)),
+                "supports_prompt_cache_key": supports_prompt_cache_key(self.model_config),
                 "native_api": {
                     "websocket": True,
                     "compaction": True,
@@ -705,6 +711,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         tools: Optional[List[Dict[str, Any]]],
         tool_choice: Optional[Union[str, Dict[str, Any]]],
         service_tier: Optional[str],
+        options: dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Build the native Responses API request body."""
 
@@ -739,8 +746,6 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             request_params["previous_response_id"] = previous_response_id
         if conversation_id:
             request_params["conversation"] = conversation_id
-        if response_format:
-            request_params["response_format"] = response_format
         if tools:
             request_params["tools"] = tools
         if tool_choice:
@@ -773,6 +778,10 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         )
         if (
             media
+            or any(
+                msg.get("role") == "tool" or "tool_calls" in msg
+                for msg in processed_messages
+            )
             or CURRENT_CODEX_ROUTING.get()
             or os.getenv("PENGUIN_OPENAI_COMPACT_THRESHOLD")
         ):
@@ -802,6 +811,12 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
                             if video not in request_params.setdefault("tools", []):
                                 request_params["tools"].append(video)
         _apply_persistent_reasoning(request_params)
+        apply_responses_options(
+            request_params,
+            self.model_config,
+            options=options,
+            response_format=response_format,
+        )
         return request_params
 
     async def prepare_request(
@@ -848,6 +863,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
                 tools=tools,
                 tool_choice=tool_choice,
                 service_tier=service_tier,
+                options=kwargs,
             )
             return LLMPreparedRequest(
                 provider=self.provider,
@@ -881,6 +897,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             tools=tools,
             tool_choice=tool_choice,
             service_tier=service_tier,
+            options=kwargs,
         )
         transport = configure_native(request_params)
         return LLMPreparedRequest(
@@ -983,6 +1000,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
                 tools=tools,
                 tool_choice=tool_choice,
                 service_tier=service_tier,
+                options=kwargs,
             )
 
         _log_info(
@@ -1007,6 +1025,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             tools=tools,
             tool_choice=tool_choice,
             service_tier=service_tier,
+            options=kwargs,
         )
 
         transport = configure_native(request_params)
@@ -1511,71 +1530,18 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         messages: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
-        seen_function_call_ids: set[str] = set()
-        for message in messages:
+        for message in repair_tool_replay(messages, defer_running=True):
             raw_role = str(message.get("role", "user") or "user")
             role = self._normalize_codex_role(raw_role)
-
-            if raw_role.strip().lower() == "tool":
-                from penguin.tools.async_tool_bridge import (
-                    is_running_async_tool_message,
+            if raw_role == "tool":
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": message["tool_call_id"],
+                        "output": self._extract_codex_text_content(message["content"]),
+                    }
                 )
-
-                if is_running_async_tool_message(message):
-                    # OpenAI Responses async tools stay open without an
-                    # intermediate function_call_output until final completion.
-                    continue
-                tool_call_id = str(message.get("tool_call_id") or "").strip()
-                output_text = self._extract_codex_text_content(message.get("content"))
-                tool_name = str(message.get("name") or "").strip()
-                tool_arguments = (
-                    str(message.get("tool_arguments") or "{}").strip() or "{}"
-                )
-                if (
-                    tool_call_id
-                    and tool_call_id not in seen_function_call_ids
-                    and tool_name
-                ):
-                    items.append(
-                        {
-                            "type": "function_call",
-                            "call_id": tool_call_id,
-                            "name": tool_name,
-                            "arguments": tool_arguments,
-                        }
-                    )
-                    seen_function_call_ids.add(tool_call_id)
-                if tool_call_id and output_text:
-                    items.append(
-                        {
-                            "type": "function_call_output",
-                            "call_id": tool_call_id,
-                            "output": output_text,
-                        }
-                    )
                 continue
-
-            tool_calls = message.get("tool_calls")
-            if role == "assistant" and isinstance(tool_calls, list):
-                for tool_call in tool_calls:
-                    if not isinstance(tool_call, dict):
-                        continue
-                    function_payload = tool_call.get("function")
-                    if not isinstance(function_payload, dict):
-                        continue
-                    call_id = str(tool_call.get("id") or "").strip()
-                    name = str(function_payload.get("name") or "").strip()
-                    arguments = function_payload.get("arguments") or "{}"
-                    if call_id and name:
-                        items.append(
-                            {
-                                "type": "function_call",
-                                "call_id": call_id,
-                                "name": name,
-                                "arguments": str(arguments),
-                            }
-                        )
-                        seen_function_call_ids.add(call_id)
 
             text_part_type = self._codex_text_part_type_for_role(role)
             content = message.get("content", "")
@@ -1635,63 +1601,19 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             if parts:
                 items.append({"type": "message", "role": role, "content": parts})
 
-        return self._sanitize_codex_input_items(items)
+            # Keep assistant preamble text before its function-call group.
+            if role == "assistant":
+                for call in message.get("tool_calls", []):
+                    items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call["id"],
+                            "name": call["function"]["name"],
+                            "arguments": call["function"]["arguments"],
+                        }
+                    )
 
-    def _sanitize_codex_input_items(
-        self, items: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """Drop malformed replay items that Codex rejects.
-
-        Older transcripts can contain duplicate function-call records or function
-        calls whose tool outputs were truncated away. Keep only function calls
-        that have a matching output later in the replay stream, and drop orphaned
-        outputs that no longer have a call.
-        """
-
-        output_call_ids = {
-            str(item.get("call_id") or "").strip()
-            for item in items
-            if item.get("type") == "function_call_output"
-            and str(item.get("call_id") or "").strip()
-        }
-
-        kept_function_calls: set[str] = set()
-        sanitized: List[Dict[str, Any]] = []
-        dropped_function_calls = 0
-        dropped_outputs = 0
-
-        for item in items:
-            item_type = str(item.get("type") or "").strip()
-            call_id = str(item.get("call_id") or "").strip()
-
-            if item_type == "function_call":
-                if not call_id or call_id not in output_call_ids:
-                    dropped_function_calls += 1
-                    continue
-                if call_id in kept_function_calls:
-                    dropped_function_calls += 1
-                    continue
-                kept_function_calls.add(call_id)
-                sanitized.append(item)
-                continue
-
-            if item_type == "function_call_output":
-                if not call_id or call_id not in kept_function_calls:
-                    dropped_outputs += 1
-                    continue
-                sanitized.append(item)
-                continue
-
-            sanitized.append(item)
-
-        if dropped_function_calls or dropped_outputs:
-            logger.warning(
-                "Sanitized Codex replay items: dropped_function_calls=%s dropped_outputs=%s",
-                dropped_function_calls,
-                dropped_outputs,
-            )
-
-        return sanitized
+        return items
 
     def _build_codex_oauth_payload(
         self,
@@ -1706,6 +1628,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         tools: List[Dict[str, Any]] | None,
         tool_choice: Union[str, Dict[str, Any]] | None,
         service_tier: str | None,
+        options: dict[str, Any] | None = None,
     ) -> tuple[Dict[str, Any], str, bool]:
         """Build the Codex OAuth Responses payload without sending it."""
 
@@ -1739,8 +1662,6 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             payload["previous_response_id"] = previous_response_id
         if conversation_id:
             payload["conversation"] = conversation_id
-        if response_format:
-            payload["response_format"] = response_format
         normalized_tools = normalize_openai_responses_tools(tools)
         normalized_tool_choice = normalize_openai_responses_tool_choice(tool_choice)
         if normalized_tools:
@@ -1758,6 +1679,13 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             payload["temperature"] = temperature
 
         _apply_persistent_reasoning(payload)
+        apply_responses_options(
+            payload,
+            self.model_config,
+            options=options,
+            response_format=response_format,
+            subscription=True,
+        )
         return payload, model_id, model_fallback
 
     async def _create_oauth_codex_completion(
@@ -1777,6 +1705,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         tools: List[Dict[str, Any]] | None,
         tool_choice: Union[str, Dict[str, Any]] | None,
         service_tier: str | None,
+        options: dict[str, Any] | None = None,
     ) -> str:
         diag_id = self._new_codex_diag_id()
         payload, model_id, model_fallback = self._build_codex_oauth_payload(
@@ -1790,6 +1719,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             tools=tools,
             tool_choice=tool_choice,
             service_tier=service_tier,
+            options=options,
         )
 
         access = str(oauth_record.get("access") or "").strip()
@@ -3085,12 +3015,19 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             return reasoning_config
 
         prepared = dict(reasoning_config)
+        exclude = prepared.pop("exclude", False)
         effort = prepared.get("effort")
         if isinstance(effort, str) and effort.strip().lower() == "ultra":
             prepared["effort"] = "max"
 
-        if bool(getattr(self.model_config, "reasoning_exclude", False)):
-            return prepared
+        if (
+            exclude
+            or bool(getattr(self.model_config, "reasoning_exclude", False))
+            or getattr(self.model_config, "supports_reasoning_summaries", None) is False
+        ):
+            prepared.pop("summary", None)
+            prepared.pop("generate_summary", None)
+            return prepared or None
 
         if "summary" not in prepared and "generate_summary" not in prepared:
             prepared["summary"] = "auto"

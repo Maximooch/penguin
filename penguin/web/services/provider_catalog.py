@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from penguin.llm.responses_capabilities import responses_capabilities
 from penguin.web.services.provider_credentials import get_provider_credentials
 from penguin.web.services.reasoning_variants import (
     model_reasoning_levels,
@@ -97,11 +98,12 @@ def _codex_service_tier_ids(item: dict[str, Any]) -> list[str]:
     ``additional_speed_tiers`` strings, and some only set a default tier.
     """
     tiers: list[str] = []
-    raw = [
-        *(item.get("service_tiers") or []),
-        *(item.get("additional_speed_tiers") or []),
-        item.get("default_service_tier"),
-    ]
+    raw: list[Any] = []
+    for name in ("service_tiers", "additional_speed_tiers"):
+        entries = item.get(name)
+        if isinstance(entries, list):
+            raw.extend(entries)
+    raw.append(item.get("default_service_tier"))
     for entry in raw:
         tier = entry.get("id") if isinstance(entry, dict) else entry
         if isinstance(tier, str) and tier.strip():
@@ -371,6 +373,11 @@ def apply_cached_codex_model_metadata(model_config: Any) -> None:
     if not isinstance(metadata, dict):
         return
 
+    # These are independent of reasoning levels. Some models advertise only
+    # text or tool capabilities, or explicitly decline summary parameters.
+    for key, value in responses_capabilities(metadata).items():
+        setattr(model_config, key, value)
+
     raw_levels = metadata.get("supported_reasoning_levels")
     if not isinstance(raw_levels, (list, tuple)):
         return
@@ -543,8 +550,7 @@ def codex_oauth_provider_models(
             conf["supported_reasoning_levels"] = list(supported_reasoning_levels)
         if default_reasoning_level:
             conf["default_reasoning_level"] = default_reasoning_level
-        if isinstance(item.get("supports_reasoning_summaries"), bool):
-            conf["supports_reasoning_summaries"] = item["supports_reasoning_summaries"]
+        conf.update(responses_capabilities(item))
         if isinstance(priority, int):
             conf["priority"] = priority
         service_tiers = _codex_service_tier_ids(item)
