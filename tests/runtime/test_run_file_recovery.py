@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
@@ -12,9 +12,6 @@ from penguin.project import ProjectManager
 from penguin.runtime.execution import execute_attempt
 from penguin.tools.editing.service import EditService
 from penguin.tools.runtime import ToolCall, execute_tool_calls_serially
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 PATCH = """*** Begin Patch
 *** Update File: a.txt
@@ -50,6 +47,46 @@ async def _interrupt_patch(root: Path) -> tuple[str, str]:
     [action] = manager.runs.actions(result["run_id"])
     assert action.state == "unknown" and action.review_required
     return result["run_id"], action.operation_id
+
+
+@pytest.mark.parametrize("crossed_boundary", [False, True])
+async def test_editor_can_only_reject_before_the_first_possible_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crossed_boundary: bool
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Edit", "Patch a file")
+    path = tmp_path / "a.txt"
+    path.write_text("before")
+    edit = EditService(workspace_root=str(tmp_path))
+    if crossed_boundary:
+        original = Path.write_text
+
+        def write_and_raise(target: Path, data: str, **kwargs: str) -> int:
+            size = original(target, data, **kwargs)
+            if data == "after":
+                raise OSError("lost write acknowledgement")
+            return size
+
+        monkeypatch.setattr(Path, "write_text", write_and_raise)
+    old = "before" if crossed_boundary else "missing"
+    args = {"path": "a.txt", "old_string": old, "new_string": "after"}
+
+    def attempt(_: ToolCall) -> str:
+        failure = edit.edit_file(**args)
+        assert not failure.ok
+        return failure.data["legacy_output"]
+
+    async def work() -> dict[str, str]:
+        await execute_tool_calls_serially(
+            [ToolCall("one", "edit_file", args, "internal")], attempt
+        )
+        return {"status": "completed"}
+
+    result = await execute_attempt(manager, task, work)
+    [action] = manager.runs.actions(result["run_id"])
+    assert action.state == ("unknown" if crossed_boundary else "rejected")
+    assert action.review_required is crossed_boundary
+    assert path.read_text() == "before"
 
 
 @pytest.mark.asyncio

@@ -176,6 +176,28 @@ async def test_lost_ack_and_swallowed_error_cannot_finish_or_send_again(
     assert (tmp_path / "recipient").read_bytes() == b"sent\n"
 
 
+async def test_effect_cannot_claim_non_dispatch_through_its_own_output(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Send", "Receipt lost")
+
+    def deliver(_: ToolCall) -> str:
+        _write_recipient(tmp_path)
+        return '{"status":"pending_approval"}'
+
+    async def operation() -> dict[str, str]:
+        await execute_tool_calls_serially([SEND], deliver)
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert result["status"] == "interrupted"
+    [receipt] = manager.runs.actions(result["run_id"])
+    assert receipt.state == "unknown" and receipt.review_required
+    assert not manager.claim_task(task.id, owner="replacement")
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+
+
 @pytest.mark.asyncio
 async def test_real_manager_binds_approved_target_and_denial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_tools: ToolManager

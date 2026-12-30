@@ -96,7 +96,10 @@ def stage_edits(
 ) -> None:
     """Snapshot the real write plan after path validation and before any writes."""
     current = current_dispatch()
-    if not current or not workspace_root:
+    if not current:
+        return
+    current.edit_started = True
+    if not workspace_root:
         return
     root = Path(workspace_root).resolve()
     plan = []

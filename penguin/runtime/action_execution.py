@@ -37,7 +37,9 @@ __all__ = [
 class _Dispatch:
     journal: ActionJournal
     operation_id: str
+    tool: str
     rejected: bool = False
+    edit_started: bool = False
 
 
 _JOURNAL: ContextVar[ActionJournal | None] = ContextVar("action_journal", default=None)
@@ -63,10 +65,14 @@ def current_dispatch() -> _Dispatch | None:
     return _DISPATCH.get()
 
 
-def reject_dispatch() -> None:
-    """Record a denial by the permission gate before the adapter was entered."""
+def reject_dispatch(*, editor: str | None = None) -> None:
+    """Record a trusted permission or validation denial before any effect."""
     current = current_dispatch()
-    if current:
+    if (
+        current
+        and not current.edit_started
+        and (editor is None or editor == current.tool)
+    ):
         current.rejected = True
 
 
@@ -117,7 +123,7 @@ def dispatch_sync(
     )
     op = journal.prepare(call)
     journal.dispatch(op)
-    current = _Dispatch(journal, op)
+    current = _Dispatch(journal, op, name)
     token = _DISPATCH.set(current)
     try:
         try:
@@ -214,7 +220,7 @@ async def dispatch_tool(
     except Exception as exc:
         # A storage error must not be flattened into a model-visible tool error.
         raise stop_actions("action_intent_unavailable") from exc
-    dispatch = _Dispatch(journal, operation_id)
+    dispatch = _Dispatch(journal, operation_id, call.name)
     token = _DISPATCH.set(dispatch)
     try:
         try:
@@ -228,6 +234,11 @@ async def dispatch_tool(
                 )
             except ActionBlocked:
                 logger.debug("Run stopped during action settlement")
+            except Exception as settlement_error:
+                stop = stop_actions("action_receipt_unavailable")
+                if isinstance(exc, Exception):
+                    raise stop from settlement_error
+                logger.warning("Interrupted tool lost its receipt", exc_info=True)
             else:
                 if outcome == "unknown" and isinstance(exc, Exception):
                     raise stop_actions("action_requires_review") from exc
@@ -246,7 +257,9 @@ async def dispatch_tool(
                 operation_id,
                 status=result.status,
                 result_digest=hashlib.sha256(result.output.encode()).hexdigest(),
-                rejected=dispatch.rejected or result.status == "requires_approval",
+                # Even a successful external action can return a status-shaped
+                # payload. Only the trusted gate knows dispatch was rejected.
+                rejected=dispatch.rejected,
             )
         except ActionBlocked:
             raise

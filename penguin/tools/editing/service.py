@@ -695,6 +695,11 @@ class EditService:
         warnings: Optional[List[str]] = None,
         diagnostics: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> FileEditResult:
+        from penguin.runtime.action_execution import reject_dispatch
+
+        # The journal knows whether this invocation entered the write loop.
+        # A rollback attempt cannot prove that every write was undone.
+        reject_dispatch(editor=tool_name)
         files = self._normalize_paths(requested_paths or [])
         unique_warnings = self._unique_strings(warnings or [])
         legacy_payload = {
