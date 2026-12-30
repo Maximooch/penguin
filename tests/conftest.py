@@ -73,6 +73,15 @@ def isolate_provider_credentials(
     """Keep default tests independent from developer/provider credentials."""
     for env_name in _AMBIENT_PROVIDER_ENV_VARS:
         monkeypatch.delenv(env_name, raising=False)
+    # Tests of the default provider store deliberately unset its overrides.
+    # Redirect the underlying profile too. Windows uses USERPROFILE for
+    # Path.home() and APPDATA for the config and setup wizard.
+    home = tmp_path / ".test-home"
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+    for name in ("XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.setenv(name, str(home / ".config"))
+    monkeypatch.delenv("PENGUIN_CONFIG_PATH", raising=False)
     monkeypatch.setenv(
         "PENGUIN_PROVIDER_CREDENTIALS_STORE",
         str(tmp_path / "provider_credentials.json"),
