@@ -193,9 +193,13 @@ class ToolCallAccumulator:
         """The most recently recorded pending call."""
         return self._pending[-1] if self._pending else None
 
+    def snapshot(self) -> list[dict[str, Any]]:
+        """Copy pending tool calls for an explicit per-request result."""
+        return [dict(call) for call in self._pending]
+
     def drain(self) -> list[dict[str, Any]]:
         """Return the pending calls as copies and clear all state."""
-        calls = [dict(call) for call in self._pending]
+        calls = self.snapshot()
         self.discard()
         return calls
 

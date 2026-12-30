@@ -61,6 +61,8 @@ Other entrypoints:
 ### Web Server Logs
 
 `penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Check `GET /api/v1/health` for `ready: true` before submitting work. The
+[web interface guide](docs/docs/usage/web_interface.md) describes startup responses.
 Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
@@ -377,7 +379,7 @@ See [speed-mode configuration](docs/docs/usage/web_interface.md#openai-speed-mod
 ## Documentation
 
 - [Hosted tool environments and security activation gates](docs/docs/security/hosted-tool-environment.md)
-- [GitHub draft contributions and recovery](docs/docs/usage/github_contributions.md)
+- [GitHub drafts, webhook commands and review or CI repair](docs/docs/usage/github_contributions.md)
 
 - [Official Documentation](https://penguin-rho.vercel.app)
 - [Release Notes](https://github.com/Maximooch/penguin/releases)

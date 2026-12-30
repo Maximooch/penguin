@@ -39,7 +39,7 @@ def test_prepare_responses_tools_enables_openai_native_tools() -> None:
         ],
         "tool_choice": "auto",
     }
-    assert engine_like.model_config.interrupt_on_tool_call is True
+    assert engine_like.model_config.interrupt_on_tool_call is False
 
 
 def test_prepare_responses_tools_hides_native_finish_response() -> None:
@@ -138,7 +138,7 @@ def test_prepare_responses_tools_enables_openrouter_chat_tools() -> None:
         "tool_choice": "auto",
         "parallel_tool_calls": False,
     }
-    assert engine_like.model_config.interrupt_on_tool_call is True
+    assert engine_like.model_config.interrupt_on_tool_call is False
 
 
 def test_prepare_responses_tools_enables_modal_chat_tools() -> None:
@@ -186,7 +186,7 @@ def test_prepare_responses_tools_enables_modal_chat_tools() -> None:
         "tool_choice": "auto",
         "parallel_tool_calls": False,
     }
-    assert engine_like.model_config.interrupt_on_tool_call is True
+    assert engine_like.model_config.interrupt_on_tool_call is False
 
 
 def test_prepare_responses_tools_enables_anthropic_tools() -> None:
@@ -230,7 +230,7 @@ def test_prepare_responses_tools_enables_anthropic_tools() -> None:
         ],
         "tool_choice": {"type": "auto"},
     }
-    assert engine_like.model_config.interrupt_on_tool_call is True
+    assert engine_like.model_config.interrupt_on_tool_call is False
 
 
 @pytest.mark.asyncio

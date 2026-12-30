@@ -24,7 +24,7 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
 from urllib.request import Request, urlopen
 
@@ -95,27 +95,40 @@ def _health_url(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/api/v1/health"
 
 
-def _is_server_running(base_url: str, timeout_seconds: float = 1.0) -> bool:
-    """Check whether Penguin web appears reachable.
-
-    Args:
-        base_url: Normalized Penguin web base URL.
-        timeout_seconds: HTTP timeout for the health check request.
-
-    Returns:
-        True if `/api/v1/health` answers HTTP 200 with Penguin's health
-        payload. Another service on the port that also answers 200 is not
-        Penguin.
-    """
+def _server_phase(base_url: str, timeout_seconds: float) -> str:
+    """Recognize ready and booting Penguin servers, including older releases."""
     try:
-        with urlopen(_health_url(base_url), timeout=timeout_seconds) as response:
-            status = getattr(response, "status", response.getcode())
-            if status != 200:
-                return False
-            payload = json.loads(response.read() or b"null")
+        try:
+            response = urlopen(_health_url(base_url), timeout=timeout_seconds)
+        except HTTPError as error:
+            response = error
+        with response:
+            status = response.getcode()
+            payload = json.loads(response.read(65536) or b"null")
     except (URLError, OSError, ValueError):
-        return False
-    return isinstance(payload, dict) and "agent_capacity" in payload
+        return "absent"
+    if isinstance(payload, dict):
+        if payload.get("service") == "penguin" and payload.get("ready") is False:
+            return "starting" if payload.get("status") == "starting" else "failed"
+        if status == 200 and "agent_capacity" in payload:
+            return "ready"
+    return "absent"
+
+
+def _is_server_running(
+    base_url: str, timeout_seconds: float = 1.0, *, startup_timeout: float | None = None
+) -> bool:
+    """Wait for a recognized starting server before considering autostart."""
+    phase = _server_phase(base_url, timeout_seconds)
+    if startup_timeout is None or phase in {"absent", "ready"}:
+        return phase == "ready"
+    deadline = time.monotonic() + startup_timeout
+    while phase == "starting" and time.monotonic() < deadline:
+        time.sleep(0.2)
+        phase = _server_phase(base_url, timeout_seconds)
+    if phase != "ready":
+        raise RuntimeError(f"Penguin web at {base_url} did not finish starting")
+    return True
 
 
 def _is_local_url(base_url: str) -> bool:
@@ -242,13 +255,16 @@ def _wait_for_server(
     Returns:
         True when server is healthy; False if timeout or child exits.
     """
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
         # Our child must still be running: once it has exited, a server on the
         # port belongs to someone else.
         if proc.poll() is not None:
             return False
-        if _is_server_running(base_url, timeout_seconds=0.5):
+        phase = _server_phase(base_url, timeout_seconds=0.5)
+        if phase == "failed":
+            return False
+        if phase == "ready":
             return True
         time.sleep(0.2)
     return False
@@ -1033,7 +1049,11 @@ def _run_launcher(argv: Sequence[str] | None = None) -> int:
     env["PWD"] = str(project_dir)
 
     health_start = time.perf_counter()
-    server_running = _is_server_running(base_url)
+    try:
+        server_running = _is_server_running(base_url, startup_timeout=args.web_timeout)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     _profile_startup(
         "launcher.health.done",
         duration_ms=round((time.perf_counter() - health_start) * 1000),

@@ -51,10 +51,42 @@ trusted launcher. Model input cannot supply this binding.
 
 The broker is responsible for authenticating the requester and enforcing the
 repository ID, workspace, run, agent, session, paths, branch, expiry and allowed
-operations at the point of each side effect. It must create only new refs and
-drafts for the selected contribution, reject revoked runs, and persist its own
+operations at the point of each side effect. Draft creation can only create
+new refs and drafts. The broker must reject revoked runs and persist its own
 authoritative receipts. A local receipt is recovery data. The consuming Link
 service and credential broker require their own deployment and acceptance.
+
+## Review and CI repair
+
+Repair is a separate, optional host operation. A draft grant alone cannot
+update a branch. The trusted host implements `FeedbackBroker` and binds a
+fresh execution for the same contribution. The feedback ID selects one
+authenticated review requesting changes or one failed check. Comment or
+workflow text cannot grant access or select a shell command.
+
+1. Check out the exact reviewed commit in an isolated checkout. In the bound
+   execution call `load_feedback(event_id)` from
+   `penguin.project.contribution_feedback`. Treat the returned summary as
+   untrusted data. The host must verify repository, actor, original event,
+   current PR state and authorization. Fork PRs are outside this contract.
+2. Apply the intended fix, restricted to the granted paths. The host must
+   verify the complete set of required checks on the candidate Git tree.
+   Its `checks` operation returns stable check IDs tied to that tree. Keep
+   commands, logs and access tokens in the host's protected evidence store.
+3. Call `publish_repair(event_id)`. The broker's `advance` operation must
+   recheck the grant and validated commit, confirm the PR remains open on the
+   same base and original head, and update only the owned feature branch
+   using a conditional ref update. Persist the operation ID before submitting.
+   Concurrent writers must never be overwritten. Never merge or release.
+4. Only report success with a `RepairReceipt`. It records the verified PR,
+   previous head, replacement revision, tree and check IDs. A timeout or
+   delayed PR projection leaves the outcome unknown. Preserve the local Git
+   metadata and retry with the same event to read back the result. An
+   unresolved attempt needs operator inspection before further work.
+
+The host must deduplicate updates across replacement checkouts. The local
+receipt prevents blind retries within one checkout. The webhook worker
+does not automatically launch repairs from arbitrary CI or review payloads.
 
 ## Verification
 
@@ -62,6 +94,7 @@ The offline tests use temporary repositories and a local bare Git remote.
 
 ```sh
 uv run pytest -q tests/test_contribution_publication.py tests/test_project_workflow.py tests/test_project_workflow_updated.py
+uv run pytest -q tests/test_contribution_feedback.py tests/api/test_github_durable_delivery.py
 ```
 
 The two live checks create real drafts and leave them for human review. Run them
@@ -71,3 +104,56 @@ to an owner and `penguin-test-repo`, and a dedicated `PENGUIN_GITHUB_TEST_TOKEN`
 The library probe takes `PENGUIN_GITHUB_TEST_CHECKOUT` and uses a disposable copy.
 The API probe takes a loopback `PENGUIN_GITHUB_TEST_SERVER` configured with that
 test checkout. Both confirm the actual draft and commit through GitHub.
+
+## Webhook commands
+
+Configure the managed web application with `GITHUB_WEBHOOK_SECRET` and a
+single `GITHUB_REPOSITORY` such as `owner/project`. Pin the numeric
+`PENGUIN_GITHUB_REPOSITORY_ID` and `GITHUB_APP_INSTALLATION_ID` where available.
+A local worker can use a configured GitHub App installation and protected key
+file, or an explicit `GITHUB_TOKEN`. A hosted application must supply its own
+trusted `app.state.github_authority`. A separate `app.state.github_fixes`
+provider can allocate isolated fix executions. No application private key is
+read in a hosted execution. A hosted authority must check the supplied
+`cancelled` event after authorization and immediately before submitting a
+comment. An HTTP request already in flight may still complete on shutdown.
+
+Use HTTPS and subscribe only to the events required for the integration.
+[GitHub's webhook guidance](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
+describes signature checks, prompt acknowledgement and delivery IDs. Preserve
+the original body through the proxy. With Penguin API authentication enabled,
+use a trusted relay or allow only the exact webhook path in
+`PENGUIN_PUBLIC_ENDPOINTS`. Signature validation always applies.
+
+A new human issue or PR comment must begin with a mention. The worker re-fetches
+the original issue and comment, matches the sender's ID, checks the body digest,
+then verifies current repository write access through the
+[collaborator permission API](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user).
+It checks those identities again before publishing. Bot comments and edited
+commands do not start new work.
+
+| Mention | Result |
+| --- | --- |
+| `@Penguin plan` | Ordered implementation and verification plan |
+| `@Penguin summarize` | Decisions, open questions and next steps |
+| `@Penguin review` | Review of the current PR head with bounded patch context |
+| `@Penguin fix` | Proposed fix, or a verified draft if a trusted fix execution is authorized |
+| Other leading `@Penguin` question | Answer grounded in the issue and discussion |
+
+Automatic review requires `PENGUIN_GITHUB_AUTO_REVIEW=true`. Open, reopen,
+ready-for-review and synchronization events are deduplicated by repository,
+PR and head. The sender must have write access. Review does not run code from
+a pull request. The selected model receives bounded issue text, up to twelve
+comments and up to thirty patch excerpts. Review privacy and model access before
+enabling this integration for private code.
+
+The queue uses `github/deliveries.db` under the user's Penguin configuration
+directory. Workers sharing the database claim pending work once. Rows store
+object identifiers and content hashes, with no raw payload, model response or
+access token. Only non-actionable receipt IDs expire automatically. The process
+owner must be confirmed dead to classify a running job as interrupted. A lost
+publication acknowledgement remains unknown until a matching provider comment
+can be confirmed. On restart the worker checks up to 32 recent unknown replies
+and at most 500 comments per issue. Inspect unresolved writes before issuing a
+new command. Multi-host deployments must coordinate admission in the host
+control plane.

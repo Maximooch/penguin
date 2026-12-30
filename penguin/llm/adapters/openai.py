@@ -65,7 +65,7 @@ from ..stream_end import (
     responses_incomplete_reason,
     stream_output_state,
 )
-from ..tool_call_accumulator import ToolCallAccumulator
+from ..request_state import RequestStateOwner, scoped_request
 from .base import BaseAdapter
 from .responses_reasoning import ResponsesReasoningStream
 
@@ -158,7 +158,7 @@ def _oauth_record_from_env() -> Dict[str, Any] | None:
     return record
 
 
-class OpenAIAdapter(BaseAdapter):
+class OpenAIAdapter(RequestStateOwner, BaseAdapter):
     """Native OpenAI adapter using the Responses API.
 
     This adapter calls OpenAI's Responses API directly for both streaming and
@@ -196,13 +196,6 @@ class OpenAIAdapter(BaseAdapter):
             "base_url": model_config.api_base or None,
             "default_headers": default_headers or None,
         }
-        self._last_usage: Dict[str, Any] = {}
-        self._last_error: Optional[LLMError] = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._last_reasoning_debug: Dict[str, Any] = {}
-        self._last_request_lifecycle: Optional[LLMRequestLifecycle] = None
-        self._reset_tool_call_state()
 
     @property
     def client(self) -> Any:
@@ -224,11 +217,7 @@ class OpenAIAdapter(BaseAdapter):
         return "openai"
 
     def _reset_tool_call_state(self) -> None:
-        existing = getattr(self, "_tool_calls", None)
-        if isinstance(existing, ToolCallAccumulator):
-            existing.discard()
-        else:
-            self._tool_calls = ToolCallAccumulator()
+        self._tool_calls.discard()
 
     def has_pending_tool_call(self) -> bool:
         """Return whether a structured Responses tool call is waiting to run."""
@@ -243,37 +232,29 @@ class OpenAIAdapter(BaseAdapter):
         """Return all pending structured tool calls and clear adapter state."""
         return self._tool_calls.drain()
 
-    def _reset_response_state(self) -> None:
-        self._last_usage = {}
-        self._last_error = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._last_reasoning_debug = {}
-        self._last_request_lifecycle = None
-
     def _set_last_error(self, error: Optional[LLMError]) -> None:
-        self._last_error = error
+        self._response.error = error
 
     def get_last_error(self) -> Optional[LLMError]:
-        if not isinstance(self._last_error, LLMError):
+        if not isinstance(self._response.error, LLMError):
             return None
-        return self._last_error
+        return self._response.error
 
     def get_last_request_lifecycle(self) -> Optional[LLMRequestLifecycle]:
         """Return lifecycle diagnostics for the last provider request."""
 
-        return self._last_request_lifecycle
+        return self._response.lifecycle
 
     def _get_service_tier(self) -> Optional[str]:
         value = getattr(self.model_config, "service_tier", None)
         return normalize_openai_service_tier(value)
 
     def _set_last_finish_reason(self, finish_reason: Any) -> FinishReason:
-        self._last_finish_reason = normalize_finish_reason(finish_reason)
-        return self._last_finish_reason
+        self._response.finish_reason = normalize_finish_reason(finish_reason)
+        return self._response.finish_reason
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def _responses_stream_error_detail(self, event: Any) -> str:
         payload = event if isinstance(event, dict) else {}
@@ -412,18 +393,18 @@ class OpenAIAdapter(BaseAdapter):
 
     def _append_reasoning(self, reasoning_text: str) -> None:
         if reasoning_text:
-            self._last_reasoning += reasoning_text
+            self._response.reasoning += reasoning_text
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
     def get_reasoning_debug_snapshot(self) -> Dict[str, Any]:
-        if not isinstance(self._last_reasoning_debug, dict):
+        if not isinstance(self._response.reasoning_debug, dict):
             return {}
-        return dict(self._last_reasoning_debug)
+        return dict(self._response.reasoning_debug)
 
     def _start_reasoning_debug_snapshot(self, **fields: Any) -> None:
-        self._last_reasoning_debug = {
+        self._response.reasoning_debug = {
             "event_types": [],
             "reasoning_event_types": [],
             **fields,
@@ -432,7 +413,7 @@ class OpenAIAdapter(BaseAdapter):
     def _record_reasoning_debug_event(
         self, event_type: Any, payload: Any = None
     ) -> None:
-        snapshot = self._last_reasoning_debug
+        snapshot = self._response.reasoning_debug
         if not isinstance(snapshot, dict):
             return
 
@@ -461,9 +442,9 @@ class OpenAIAdapter(BaseAdapter):
             snapshot["completed_event_present"] = True
 
     def _finalize_reasoning_debug_snapshot(self, **fields: Any) -> None:
-        if not isinstance(self._last_reasoning_debug, dict):
-            self._last_reasoning_debug = {}
-        self._last_reasoning_debug.update(fields)
+        if not isinstance(self._response.reasoning_debug, dict):
+            self._response.reasoning_debug = {}
+        self._response.reasoning_debug.update(fields)
 
     def _normalize_usage(self, usage: Any) -> Dict[str, Any]:
         payload = self._to_dict(usage)
@@ -498,7 +479,7 @@ class OpenAIAdapter(BaseAdapter):
         if routing and routing.spending is not None and not routing.owner:
             routing.spending.record(response)
             snapshot = routing.spending.snapshot()
-            self._last_reasoning_debug["spending"] = snapshot
+            self._response.reasoning_debug["spending"] = snapshot
             self._update_request_lifecycle(
                 status=ProviderRequestStatus.STREAMING,
                 provider_data={"spending": snapshot},
@@ -506,7 +487,7 @@ class OpenAIAdapter(BaseAdapter):
         if attempt and not response.get("incomplete_details"):
             attempt.commit(response)
             if attempt.deadline:
-                self._last_reasoning_debug["reasoning_deadline"] = attempt.deadline
+                self._response.reasoning_debug["reasoning_deadline"] = attempt.deadline
                 self._update_request_lifecycle(
                     status=ProviderRequestStatus.STREAMING,
                     provider_data={"reasoning_deadline": attempt.deadline},
@@ -521,13 +502,13 @@ class OpenAIAdapter(BaseAdapter):
     def _set_last_usage(self, usage: Any) -> None:
         normalized = self._normalize_usage(usage)
         if normalized:
-            self._last_usage = normalized
+            self._response.usage = normalized
 
     def get_last_usage(self) -> Dict[str, Any]:
         """Return normalized usage from the latest request."""
-        if not isinstance(self._last_usage, dict):
+        if not isinstance(self._response.usage, dict):
             return {}
-        return dict(self._last_usage)
+        return dict(self._response.usage)
 
     def _to_dict(self, value: Any) -> Dict[str, Any]:
         if isinstance(value, dict):
@@ -658,7 +639,8 @@ class OpenAIAdapter(BaseAdapter):
     def _interrupt_on_tool_call(self) -> bool:
         # Replay requires the complete terminal output, not just the first call.
         return _attempt.get() is None and bool(
-            getattr(self.model_config, "interrupt_on_tool_call", False)
+            self._response.tools_enabled
+            or getattr(self.model_config, "interrupt_on_tool_call", False)
         )
 
     def get_capabilities(self) -> LLMProviderCapabilities:
@@ -917,6 +899,7 @@ class OpenAIAdapter(BaseAdapter):
             },
         )
 
+    @scoped_request
     async def create_completion(self, *args: Any, **kwargs: Any) -> Any:
         """Keep replay staging local to this task, including cancellation paths."""
         token = _attempt.set(None)
@@ -949,9 +932,6 @@ class OpenAIAdapter(BaseAdapter):
         legacy_max_tokens = kwargs.pop("max_tokens", None)
         if max_output_tokens is None and legacy_max_tokens is not None:
             max_output_tokens = legacy_max_tokens
-
-        self._reset_tool_call_state()
-        self._reset_response_state()
 
         processed_messages = await self._process_messages_for_vision(messages)
 
@@ -1337,7 +1317,6 @@ class OpenAIAdapter(BaseAdapter):
         access = oauth_record.get("access")
         if isinstance(access, str) and access.strip():
             os.environ["OPENAI_OAUTH_ACCESS_TOKEN"] = access.strip()
-            self.model_config.api_key = access.strip()
 
         account_id = oauth_record.get("accountId")
         if isinstance(account_id, str) and account_id.strip():
@@ -1377,7 +1356,7 @@ class OpenAIAdapter(BaseAdapter):
     ) -> None:
         now = time.time()
         input_payload = payload.get("input")
-        self._last_request_lifecycle = LLMRequestLifecycle(
+        self._response.lifecycle = LLMRequestLifecycle(
             request_id=request_id,
             provider=self.provider,
             model=model_id,
@@ -1407,7 +1386,7 @@ class OpenAIAdapter(BaseAdapter):
         error: LLMError | None = None,
         provider_data: Dict[str, Any] | None = None,
     ) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.advance(
@@ -1916,7 +1895,7 @@ class OpenAIAdapter(BaseAdapter):
     ) -> str:
         started = time.monotonic()
         response: httpx.Response | None = None
-        if self._last_request_lifecycle is None:
+        if self._response.lifecycle is None:
             self._start_request_lifecycle(
                 request_id=diag_id,
                 model_id=model_id,
@@ -2425,11 +2404,11 @@ class OpenAIAdapter(BaseAdapter):
             "reasoning_events=%s event_types=%s parts=%s",
             diag_id,
             model_id,
-            self._last_reasoning_debug.get("visible_reasoning_chars", 0),
-            self._last_reasoning_debug.get("visible_reasoning_summary_returned", False),
+            self._response.reasoning_debug.get("visible_reasoning_chars", 0),
+            self._response.reasoning_debug.get("visible_reasoning_summary_returned", False),
             self.get_last_usage().get("reasoning_tokens", 0),
-            self._last_reasoning_debug.get("reasoning_event_types", []),
-            self._last_reasoning_debug.get("event_types", []),
+            self._response.reasoning_debug.get("reasoning_event_types", []),
+            self._response.reasoning_debug.get("event_types", []),
             reasoning_stream.summary_lengths(),
         )
 

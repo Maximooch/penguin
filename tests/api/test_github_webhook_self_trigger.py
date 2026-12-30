@@ -12,32 +12,18 @@ from penguin.web.integrations import github_webhook
 def _payload(user: dict[str, Any], body: str) -> dict[str, Any]:
     return {
         "action": "created",
-        "comment": {"body": body, "user": user},
+        "comment": {"body": body, "user": user, "id": 11},
         "issue": {"number": 7, "pull_request": {}},
-        "repository": {"full_name": "owner/repo"},
+        "repository": {"full_name": "owner/repo", "id": 31},
         "sender": user,
     }
 
 
-@pytest.fixture
-def handled(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    calls: list[str] = []
-
-    def record(name: str):
-        async def handler(*_args: Any, **_kwargs: Any) -> None:
-            calls.append(name)
-
-        return handler
-
-    for name in (
-        "handle_review_command",
-        "handle_fix_command",
-        "handle_plan_command",
-        "handle_summarize_command",
-        "handle_followup_question",
-    ):
-        monkeypatch.setattr(github_webhook, name, record(name))
-    return calls
+@pytest.fixture(autouse=True)
+def configure_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.delenv("GITHUB_APP_INSTALLATION_ID", raising=False)
+    monkeypatch.delenv("PENGUIN_GITHUB_REPOSITORY_ID", raising=False)
 
 
 OWN_COMMENT = (
@@ -47,7 +33,6 @@ OWN_COMMENT = (
 )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "user",
     [
@@ -56,20 +41,20 @@ OWN_COMMENT = (
         {"login": "dependabot", "type": "Bot"},
     ],
 )
-async def test_bot_comments_are_ignored(
-    handled: list[str], user: dict[str, Any]
-) -> None:
-    await github_webhook.handle_issue_comment(_payload(user, OWN_COMMENT), core=None)
-
-    assert handled == []
-
-
-@pytest.mark.asyncio
-async def test_human_mentions_are_still_handled(handled: list[str]) -> None:
-    user = {"login": "maintainer", "type": "User"}
-
-    await github_webhook.handle_issue_comment(
-        _payload(user, "@Penguin review"), core=None
+def test_bot_comments_are_ignored(user: dict[str, Any]) -> None:
+    assert (
+        github_webhook.parse_delivery("issue_comment", _payload(user, OWN_COMMENT))
+        is None
+    )
+    assert (
+        github_webhook.parse_delivery("issue_comment", _payload(user, "@Penguin fix"))
+        is None
     )
 
-    assert handled == ["handle_review_command"]
+
+def test_human_mentions_are_still_handled() -> None:
+    user = {"login": "maintainer", "type": "User", "id": 9}
+    job = github_webhook.parse_delivery(
+        "issue_comment", _payload(user, "@Penguin review")
+    )
+    assert job is not None and job.command == "review"

@@ -514,7 +514,6 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         normalized_tools = normalize_openai_responses_tools(tools_payload)
         if not normalized_tools:
             return extra_kwargs
-        setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = normalize_openai_responses_tool_choice("auto")
         return extra_kwargs
@@ -523,7 +522,6 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         normalized_tools = normalize_openai_chat_tools(tools_payload)
         if not normalized_tools:
             return extra_kwargs
-        setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = normalize_openai_chat_tool_choice("auto")
         extra_kwargs["parallel_tool_calls"] = model_supports_parallel_tool_calls(
@@ -535,7 +533,6 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         normalized_tools = normalize_anthropic_tools(tools_payload)
         if not normalized_tools:
             return extra_kwargs
-        setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = {"type": "auto"}
         return extra_kwargs
