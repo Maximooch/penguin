@@ -154,6 +154,54 @@ class ToolCallAccumulator:
 
     # --- complete calls ---------------------------------------------------
 
+    def add_complete_batch(self, calls: list[dict[str, Any]]) -> None:
+        """Validate a whole completion before the first eager read can start.
+
+        Unlike streaming fragments, each entry here must already contain its
+        exact identity and complete arguments. A second occurrence of an ID
+        cannot be interpreted as a continuation.
+        """
+        if not calls:
+            return
+        self._observed = True
+        if self._open or self._pending:
+            raise ValueError("Tool completion overlaps a previous group")
+        validated: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for call in calls:
+            call_id = call.get("call_id")
+            name = call.get("name")
+            if (
+                not isinstance(call_id, str)
+                or not call_id
+                or call_id != call_id.strip()
+                or call_id in seen
+                or not isinstance(name, str)
+                or not name
+                or name != name.strip()
+            ):
+                raise ValueError("Tool completion has a missing or ambiguous identity")
+            seen.add(call_id)
+            arguments = call.get("arguments")
+            if isinstance(arguments, dict):
+                arguments = json.dumps(
+                    arguments, separators=(",", ":"), allow_nan=False
+                )
+            if not isinstance(arguments, str) or not isinstance(
+                json.loads(arguments), dict
+            ):
+                raise ValueError("Tool completion requires JSON object arguments")
+            validated.append(
+                {
+                    "item_id": call_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }
+            )
+        for call in validated:
+            self.add(call)
+
     def add(self, call: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Record a complete call, merging it with a pending call of the same id.
 
