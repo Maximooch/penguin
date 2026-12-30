@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
@@ -40,6 +41,7 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_PROJECT_ROOT",
         "PENGUIN_ROOT",
         "PENGUIN_WORKSPACE",
+        "PENGUIN_WRITE_ROOT",
         "PENGUIN_YOLO",
         "USERPROFILE",
         "XDG_CONFIG_HOME",
@@ -73,13 +75,80 @@ def _user_trust(user: dict[str, Any], section: str, key: str) -> bool:
     return isinstance(block, dict) and block.get(key) is True
 
 
-def project_settings(data: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+def _project_workspace(
+    path: object, user: dict[str, Any], project_root: Path | None
+) -> Path | None:
+    """Accept a repository-local workspace only inside the trusted project."""
+    if not project_root or not isinstance(path, str) or not path.strip():
+        return None
+    workspace = user.get("workspace")
+    if (
+        os.getenv("PENGUIN_WORKSPACE")
+        or user.get("workspace_path")
+        or (isinstance(workspace, dict) and workspace.get("path"))
+    ):
+        return None
+    project = user.get("project")
+    strategy = project.get("root_strategy") if isinstance(project, dict) else None
+    override = os.getenv("PENGUIN_PROJECT_ROOT")
+    try:
+        target = (project_root / Path(path).expanduser()).resolve()
+        if not target.is_relative_to(project_root):
+            return None
+        if override or str(strategy).strip().lower() == "cwd":
+            start = override or os.getenv("PENGUIN_CWD") or Path.cwd()
+            if not target.is_relative_to(Path(start).expanduser().resolve()):
+                return None
+        if target.exists() and not target.is_dir():
+            return None
+    except (ValueError, OSError, RuntimeError):
+        return None
+    return target
+
+
+def _restrict_project_roots(
+    settings: dict[str, Any], user: dict[str, Any], project_root: Path | None
+) -> None:
+    """Keep user-selected root settings intact before merging a project layer."""
+    settings.pop("workspace_path", None)
+    requested = settings.get("workspace")
+    mode = settings.get("defaults")
+    for section, blocked in (
+        ("project", {"root_strategy", "additional_directories"}),
+        ("context", {"additional_paths"}),
+        ("workspace", {"path"}),
+        ("defaults", {"write_root"}),
+    ):
+        block = settings.pop(section, None)
+        if isinstance(block, dict):
+            kept = {key: value for key, value in block.items() if key not in blocked}
+            if kept:
+                settings[section] = kept
+    if not isinstance(requested, dict):
+        return
+    workspace = _project_workspace(requested.get("path"), user, project_root)
+    if workspace is None:
+        return
+    settings.setdefault("workspace", {})["path"] = str(workspace)
+    defaults = user.get("defaults")
+    if (
+        isinstance(mode, dict)
+        and str(mode.get("write_root")).strip().lower() == "workspace"
+        and not (isinstance(defaults, dict) and defaults.get("write_root"))
+    ):
+        settings.setdefault("defaults", {})["write_root"] = "workspace"
+
+
+def project_settings(
+    data: dict[str, Any], user: dict[str, Any], *, project_root: Path | None = None
+) -> dict[str, Any]:
     """Remove authority a repository cannot grant itself before merging YAML.
 
     Apply independently to both checked-in and local project files. A project
     cannot use the first layer to opt into commands in the second layer.
     """
     settings = data.copy()
+    _restrict_project_roots(settings, user, project_root)
     if _user_trust(user, "mcp", "trust_project_mcp"):
         mcp = settings.get("mcp")
         if isinstance(mcp, dict):

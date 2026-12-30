@@ -107,9 +107,36 @@ def load_config(*, _include_resolution_metadata: bool = False):
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         logger.warning("Error loading user config %s: %s", user_config_path, exc)
 
-    def merge_project_settings(data: dict[str, Any]) -> None:
+    # An explicit file can also narrow the root strategy. Read it once now,
+    # but merge its contents last. Only root settings influence directory
+    # validation here. MCP and skills trust still come from the user file.
+    override_config: dict[str, Any] = {}
+    override = os.getenv("PENGUIN_CONFIG_PATH")
+    if override:
+        try:
+            override_path = Path(override).expanduser()
+            if override_path.exists():
+                with open(override_path) as f:
+                    layer = yaml.safe_load(f)
+                if isinstance(layer, dict):
+                    override_config = layer
+                    logger.debug("Loaded override config: %s", override_path)
+        except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+            logger.warning("Error loading PENGUIN_CONFIG_PATH: %s", exc)
+    trusted_settings = deep_merge_dicts(
+        user_settings.copy(),
+        {
+            key: override_config[key]
+            for key in ("project", "workspace", "workspace_path", "defaults")
+            if key in override_config
+        },
+    )
+
+    def merge_project_settings(
+        data: dict[str, Any], *, project_root: Path | None = None
+    ) -> None:
         """Merge restrictions without replacing implicit security defaults."""
-        layer = project_settings(data, user_settings)
+        layer = project_settings(data, trusted_settings, project_root=project_root)
         if "security" in layer:
             existing = merged.setdefault("security", {})
             if isinstance(existing, dict):
@@ -144,32 +171,18 @@ def load_config(*, _include_resolution_metadata: bool = False):
         merge_explicit_model_settings(user_settings)
         logger.debug("Loaded user config: %s", user_config_path)
     # 4) Project config + local overrides
-    def find_git_root(start_path: Path) -> Optional[Path]:
-        path = start_path
-        while True:
-            if (path / '.git').exists():
-                return path
-            if path.parent == path:
-                return None
-            path = path.parent
-
-    try:
-        start_dir = Path(os.environ.get('PENGUIN_CWD', os.getcwd())).resolve()
-    except Exception:
-        start_dir = Path.cwd().resolve()
-
-    git_root = find_git_root(start_dir)
-    project_root_for_config = git_root or start_dir
-    project_config_dir = project_root_for_config / '.penguin'
-    project_config_path = project_config_dir / 'config.yml'
-    project_local_path = project_config_dir / 'settings.local.yml'
-
+    paths = get_project_config_paths()
+    project_root_for_config = paths["project_root"]
+    project_config_path = paths["project"]
+    project_local_path = paths["local"]
     try:
         if project_config_path.exists():
             with open(project_config_path) as f:
                 project_config = yaml.safe_load(f) or {}
                 if isinstance(project_config, dict):
-                    merge_project_settings(project_config)
+                    merge_project_settings(
+                        project_config, project_root=project_root_for_config
+                    )
                     merge_explicit_model_settings(project_config)
                 logger.debug(f"Loaded project config: {project_config_path}")
     except Exception as e:
@@ -180,25 +193,18 @@ def load_config(*, _include_resolution_metadata: bool = False):
             with open(project_local_path) as f:
                 project_local = yaml.safe_load(f) or {}
                 if isinstance(project_local, dict):
-                    merge_project_settings(project_local)
+                    merge_project_settings(
+                        project_local, project_root=project_root_for_config
+                    )
                     merge_explicit_model_settings(project_local)
                 logger.debug(f"Loaded project local overrides: {project_local_path}")
     except Exception as e:
         logger.warning(f"Error loading project local settings {project_local_path}: {e}")
 
     # 5) Explicit override (highest single-file override)
-    try:
-        if os.getenv('PENGUIN_CONFIG_PATH'):
-            override_path = Path(os.getenv('PENGUIN_CONFIG_PATH')).expanduser()
-            if override_path.exists():
-                with open(override_path) as f:
-                    override_config = yaml.safe_load(f) or {}
-                    if isinstance(override_config, dict):
-                        merged = deep_merge_dicts(merged, override_config)
-                        merge_explicit_model_settings(override_config)
-                    logger.debug(f"Loaded override config: {override_path}")
-    except Exception as e:
-        logger.warning(f"Error loading override config via PENGUIN_CONFIG_PATH: {e}")
+    if override_config:
+        merged = deep_merge_dicts(merged, override_config)
+        merge_explicit_model_settings(override_config)
 
     # If still empty, try setup wizard (skip in non-interactive/CI)
     if not merged:
@@ -260,10 +266,8 @@ def get_user_config_path() -> Path:
     return base / 'penguin' / 'config.yml'
 
 def get_project_config_paths(cwd_override: Optional[str] = None) -> Dict[str, Path]:
-    try:
-        start_dir = Path(cwd_override or os.environ.get('PENGUIN_CWD') or os.getcwd()).resolve()
-    except Exception:
-        start_dir = Path.cwd().resolve()
+    start_dir = Path(cwd_override or os.getenv("PENGUIN_CWD") or Path.cwd())
+    start_dir = start_dir.expanduser().resolve()
     git_root = _find_git_root(start_dir)
     project_root = git_root or start_dir
     cfg_dir = project_root / '.penguin'
@@ -339,6 +343,17 @@ def set_config_value(key: str, value: Any, scope: str = 'project', cwd_override:
     """
     if scope not in ('project', 'global'):
         raise ValueError("scope must be 'project' or 'global'")
+
+    if (
+        scope == "project"
+        and list_op != "remove"
+        and key in {
+            "project.additional_directories",
+            "context.additional_paths",
+            "project.root_strategy",
+        }
+    ):
+        raise ValueError(f"Only user settings can change {key}. Use /config --global.")
 
     if scope == 'global':
         target_path = get_user_config_path()

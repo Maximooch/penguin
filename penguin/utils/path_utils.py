@@ -90,6 +90,7 @@ def _resolve_tool_roots(
         explicit
         or os.getenv("PENGUIN_WORKSPACE")
         or _section(config, "workspace").get("path")
+        or _section(settings, "workspace").get("path")
         or WORKSPACE_PATH
     )
     configured_mode = _section(config, "defaults").get(
