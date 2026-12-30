@@ -87,6 +87,9 @@ export PENGUIN_WEB_LOG_ENABLED=false
   artifacts, docs cache, and daily journal continuity.
 - Multi-agent execution supports isolated or shared-context subagents, delegation,
   background tasks, and [replay-safe child creation](docs/docs/tools/subagent-reliability.md).
+- [Execution environments](docs/docs/usage/execution_environments.md) let you run
+  a task in a detached Git worktree and inspect the changes before deciding
+  what to keep. Penguin leaves your original checkout untouched.
 - Browser and research support: web search plus browser automation for documentation,
   web workflows, and UI testing.
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running

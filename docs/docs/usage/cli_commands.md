@@ -111,6 +111,14 @@ for the durable `/goal` lifecycle described below. `--247` (also
 
 Most sub-commands are exposed through `penguin-cli`. If you are scripting Penguin, use that binary instead of assuming the interactive TUI launcher will behave like a classic CLI.
 
+### `environment`
+
+Use `penguin environment create --provider worktree` from a Git repository
+root. Copy the returned ID into `penguin environment run ENV_ID "your task"`.
+Inspect the result with `penguin environment handoff ENV_ID`. See
+[execution environments](execution_environments.md) for the dirty-tree
+policy, recovery, credential scope and explicit cleanup.
+
 ### `project`
 Project management helpers (backed by `ProjectManager`).
 

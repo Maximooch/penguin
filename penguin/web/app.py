@@ -351,6 +351,9 @@ def create_app() -> "FastAPI":
     set_core_instance(core)
 
     # Include API routes
+    from penguin.web.environment_routes import environment_router
+
+    app.include_router(environment_router)
     app.include_router(router)
     app.include_router(sse_router)
     app.include_router(github_webhook_router)

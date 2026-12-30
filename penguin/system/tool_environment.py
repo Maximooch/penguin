@@ -6,6 +6,7 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,8 @@ if TYPE_CHECKING:
 __all__ = [
     "build_tool_environment",
     "hosted_tools_enabled",
+    "resolve_tool_cwd",
+    "restricted_tool_environment",
     "tool_environment_capabilities",
     "tool_environment_scope",
 ]
@@ -22,6 +25,7 @@ __all__ = [
 _TRUSTED_ENV: ContextVar[Mapping[str, str]] = ContextVar(
     "trusted_tool_environment", default=MappingProxyType({})
 )
+_RESTRICTED: ContextVar[bool] = ContextVar("restricted_tool_environment", default=False)
 _INHERITED = frozenset(
     {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT", "WINDIR"}
 )
@@ -71,7 +75,7 @@ def hosted_tools_enabled() -> bool:
     mode = os.environ.get("PENGUIN_TOOL_ENVIRONMENT", "local")
     if mode not in {"local", "hosted"}:
         raise ValueError("PENGUIN_TOOL_ENVIRONMENT must be local or hosted")
-    return mode == "hosted"
+    return mode == "hosted" or _RESTRICTED.get()
 
 
 def tool_environment_capabilities() -> dict[str, object]:
@@ -142,3 +146,28 @@ def build_tool_environment(
             raise ValueError("Tool environment override is invalid or reserved")
     inherited = {name: os.environ[name] for name in _INHERITED if name in os.environ}
     return {**inherited, **trusted, **(overrides or {})}
+
+
+@contextmanager
+def restricted_tool_environment() -> Iterator[None]:
+    """Apply the hosted allowlist and clear ambient grants for one isolated run."""
+    token = _RESTRICTED.set(True)
+    try:
+        with tool_environment_scope({}):
+            yield
+    finally:
+        _RESTRICTED.reset(token)
+
+
+def resolve_tool_cwd(cwd: str | None, *, default: str | None = None) -> str:
+    """Use the active checkout as the base for managed terminal commands."""
+    if not _RESTRICTED.get():
+        return str(Path(cwd or default or os.getcwd()).expanduser().resolve())
+    from penguin.security.scoped_paths import enforce_execution_path
+    from penguin.system.execution_context import get_current_execution_context
+
+    context = get_current_execution_context()
+    if not context or not context.directory or not context.allowed_roots:
+        raise ValueError("Missing execution environment directory")
+    target = Path(context.directory) / Path(cwd or ".").expanduser()
+    return str(enforce_execution_path(target))

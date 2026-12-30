@@ -17,6 +17,7 @@ _CLI_COMMANDS = {
     "chat",
     "config",
     "coord",
+    "environment",
     "help",
     "msg",
     "permissions",
@@ -114,6 +115,13 @@ def _to_exit_code(value: object) -> int:
 
 def main_cli(argv: Sequence[str] | None = None) -> int:
     """Run the headless Penguin CLI directly."""
+    if argv is None:
+        argv = sys.argv[1:]
+    if _first_arg(argv) == "environment":
+        from penguin.environments.cli import main as environment_main
+
+        return environment_main(argv[1:])
+
     args = _normalize_argv(argv)
     from .cli import app as cli_app
 
