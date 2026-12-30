@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 from rich.console import Console  # type: ignore
 
 from penguin.core import PenguinCore
+from penguin.prompt.workspace import workspace_session
 from penguin.project.models import TaskStatus
 from penguin.system.conversation_menu import ConversationMenu, ConversationSummary
 from penguin.system.state import MessageCategory, parse_iso_datetime
@@ -303,11 +304,12 @@ class PenguinInterface:
                 # FIXED: Don't use thread pool for now - it causes event loop conflicts
                 # The core.process emits events back to the TUI which expect to be on the same loop
                 # TODO: Revisit this optimization once we fully decouple Core from TUI event loops
-                response = await self.core.process(
-                    input_data_dict,
-                    streaming=streaming_enabled,
-                    stream_callback=None  # Let event system handle display
-                )
+                with workspace_session():
+                    response = await self.core.process(
+                        input_data_dict,
+                        streaming=streaming_enabled,
+                        stream_callback=None,
+                    )
 
                 logger.debug(f"Core.process completed with response keys: {response.keys() if isinstance(response, dict) else 'not a dict'}")
             except Exception as e:

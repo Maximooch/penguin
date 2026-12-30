@@ -9,7 +9,6 @@ could commit its answer to a record that was being retired.
 from __future__ import annotations
 
 import os
-import sys
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -17,17 +16,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from penguin.tools.process_runtime import ProcessRuntime
+from tests.tools.process_commands import QUIET_COMMAND, python_command
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
-
-# Replaces the shell and ignores SIGTERM, so only SIGKILL ends it.
-STUBBORN = (
-    f'exec "{sys.executable}" -c "import signal, time; '
-    'signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(5)"'
-)
 
 
 @pytest.fixture
@@ -48,10 +40,21 @@ def _wait_until(condition, timeout: float = 3.0) -> bool:
 
 def test_a_stop_stays_cancelled_when_the_deadline_fires_during_it(
     runtime: ProcessRuntime,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    process_id = runtime.start(STUBBORN)["process_id"]
-    time.sleep(0.3)  # let the child install its SIGTERM handler
+    process_id = runtime.start(QUIET_COMMAND)["process_id"]
     record = runtime._processes[process_id]
+    signal = runtime._signal
+    deadline_fired = threading.Event()
+
+    def blocked_stop(process, mode):
+        if mode == "terminate":
+            assert deadline_fired.wait(3)
+        elif mode == "kill":
+            deadline_fired.set()
+        signal(process, mode)
+
+    monkeypatch.setattr(runtime, "_signal", blocked_stop)
     stopping = threading.Thread(
         target=runtime.stop, args=(process_id,), kwargs={"timeout": 2.0}
     )
@@ -61,9 +64,11 @@ def test_a_stop_stays_cancelled_when_the_deadline_fires_during_it(
     record.deadline = time.monotonic() - 1
     stopping.join(timeout=5)
 
+    assert deadline_fired.is_set() and not stopping.is_alive()
     assert runtime.poll(process_id)["completion_reason"] == "cancelled"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group PID reuse")
 def test_stop_never_signals_a_reaped_pid_that_was_reused(
     runtime: ProcessRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -88,6 +93,7 @@ def test_stop_never_signals_a_reaped_pid_that_was_reused(
     assert signalled == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows job lifetime is tested separately")
 def test_cleanup_still_ends_children_that_outlived_their_shell(
     runtime: ProcessRuntime,
 ) -> None:
@@ -109,27 +115,40 @@ def test_cleanup_still_ends_children_that_outlived_their_shell(
 
 def test_cleanup_does_not_block_other_calls_while_it_stops_processes(
     runtime: ProcessRuntime,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runtime.start(STUBBORN)
-    other = runtime.start("sleep 5")["process_id"]
-    time.sleep(0.3)  # let the stubborn child install its SIGTERM handler
+    runtime.start(QUIET_COMMAND)
+    other = runtime.start(QUIET_COMMAND)["process_id"]
+    entering = threading.Event()
+    release = threading.Event()
+    stop = runtime.stop
+
+    def blocked_stop(*args, **kwargs):
+        entering.set()
+        assert release.wait(3)
+        return stop(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "stop", blocked_stop)
     cleaning = threading.Thread(target=runtime.cleanup, kwargs={"timeout": 2.0})
     cleaning.start()
-    time.sleep(0.2)
-
-    started = time.monotonic()
-    runtime.status(other)
-    elapsed = time.monotonic() - started
-    cleaning.join(timeout=10)
-
-    assert elapsed < 1.0
+    try:
+        assert entering.wait(2)
+        started = time.monotonic()
+        assert runtime.status(other)["process_status"] == "running"
+        assert time.monotonic() - started < 1.0
+    finally:
+        release.set()
+        cleaning.join(timeout=10)
+    assert not cleaning.is_alive()
 
 
 def test_cleanup_keeps_receipts_so_a_retried_start_does_not_rerun(
     runtime: ProcessRuntime, tmp_path: Path
 ) -> None:
     marker = tmp_path / "runs"
-    command = f"echo run >> {marker}"
+    command = python_command(
+        "import sys; open(sys.argv[1], 'a').write('run')", str(marker)
+    )
     runtime.start(command, process_id="call_1")
     runtime.poll("call_1", wait_ms=3000, wait_for_exit=True)
 

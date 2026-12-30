@@ -154,7 +154,7 @@ class AgentConfig(BaseModel):
             description=persona.description,
             system_prompt=persona.system_prompt,
             model_id=persona.model.id if persona.model else None,
-            tools=list(persona.default_tools) if persona.default_tools else None,
+            tools=list(persona.default_tools) if persona.default_tools is not None else None,
             permissions=persona.permissions,
             share_session_with=persona.share_session_with,
             share_context_window_with=persona.share_context_window_with,

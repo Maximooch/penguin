@@ -1,0 +1,108 @@
+"""Prepare a single tool call under the caller's execution context."""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import TYPE_CHECKING, Any
+
+from penguin.multi.policy import (
+    SUBAGENT_TOOL_NAMES,
+    disabled_subagent_result,
+    subagents_enabled,
+)
+from penguin.security.tool_approval import (
+    PreparedToolCall,
+    filesystem_targets,
+    normalize_process_launch,
+)
+from penguin.tools.providers.client import active_client_tools
+
+if TYPE_CHECKING:
+    from penguin.tools.tool_manager import ToolManager
+
+__all__ = ["prepare_tool_call"]
+
+
+def prepare_tool_call(
+    manager: ToolManager,
+    requested_name: str,
+    tool_input: dict[str, Any] | str,
+    context: dict[str, Any] | None,
+) -> PreparedToolCall | str:
+    """Capture arguments, authority, provider and file targets before approval.
+
+    Both sync and async entry points reject invalid inputs here, before a
+    permission request can be created or any handler can start.
+    """
+    disabled = manager._isolated_tool_error(requested_name)
+    if disabled is not None:
+        return disabled
+    name = manager._canonical_tool_name(requested_name)
+    if not manager.tool_capability_policy.allows(requested_name, name):
+        return manager.tool_capability_policy.denial_json(requested_name)
+    ctx = manager._merged_execution_context(context)
+    agent = ctx.get("agent_id") or "default"
+    ctx["agent_policy_revision"] = manager.agent_policies.revision(agent)
+    if manager._permission_enabled and manager.agent_policies.get(agent) is None:
+        return json.dumps(
+            {
+                "error": "permission_denied",
+                "tool": name,
+                "reason": f"Agent '{agent}' has no registered policy",
+            }
+        )
+    policy = manager.effective_tool_policy(ctx)
+    if not policy.allows(requested_name, name):
+        return policy.denial_json(requested_name)
+    if name == "spawn_sub_agent" and isinstance(tool_input, dict):
+        # The model may select conversation topology but cannot invent a more
+        # privileged parent when spawning from a restricted child.
+        if agent != "default":
+            tool_input = {**tool_input, "parent": agent}
+    if name in SUBAGENT_TOOL_NAMES and not subagents_enabled(ctx):
+        return json.dumps(disabled_subagent_result(name))
+    if "approval_policy" in ctx:
+        ctx["approval_policy"] = copy.deepcopy(ctx["approval_policy"])
+    root = manager._file_root_for_context(ctx)
+    ctx["directory"] = root
+    ctx.setdefault("project_root", root)
+    ctx.setdefault("workspace_root", root)
+    if name == "ordered_tool_batch":
+        try:
+            tool_input = manager._normalize_ordered_batch_input(tool_input)
+        except ValueError as exc:
+            return json.dumps({"status": "error", "error": str(exc)})
+
+    arguments = tool_input if isinstance(tool_input, dict) else {}
+    provider = manager._get_mcp_provider()
+    mcp = provider if provider.is_mcp_tool(name) else None
+    try:
+        if mcp is not None:
+            # Paths in an MCP payload belong to the server's own input schema.
+            arguments = copy.deepcopy(arguments)
+        else:
+            arguments = manager._normalize_tool_input_paths(arguments, root)
+            if name in {"execute_command", "process_start"}:
+                arguments = normalize_process_launch(arguments, root)
+            if name in {"conversation_search", "conversation_open"}:
+                ctx, arguments = manager._archive_permission_input(ctx, arguments)
+        paths = filesystem_targets(name, arguments, ctx)
+    except (ValueError, OSError, RuntimeError):
+        return json.dumps(
+            {
+                "error": "permission_denied",
+                "tool": name,
+                "reason": "Cannot resolve tool targets safely.",
+            }
+        )
+    client = active_client_tools(manager)
+    return PreparedToolCall(
+        requested_name=requested_name,
+        name=name,
+        arguments=arguments,
+        context=ctx,
+        paths=paths,
+        client=client if client is not None and client.handles(name) else None,
+        mcp=mcp,
+    )

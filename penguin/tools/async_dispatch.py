@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from functools import lru_cache
 import json
 import logging
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
-from penguin.multi.policy import (
-    SUBAGENT_TOOL_NAMES,
-    disabled_subagent_result,
-    subagents_enabled,
-)
+from penguin.security.tool_approval import ToolGrant, wait_for_tool_approval
+from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.tools.process_tools import PROCESS_TOOL_NAMES
 from penguin.utils.profiling import profile_operation
 
@@ -48,9 +45,7 @@ def get_sync_tool_executor() -> ThreadPoolExecutor:
     except ValueError:
         workers = DEFAULT_TOOL_THREAD_POOL_SIZE
     workers = max(2, min(workers, 64))
-    return ThreadPoolExecutor(
-        max_workers=workers, thread_name_prefix="penguin-tool"
-    )
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="penguin-tool")
 
 
 async def _run_in_tool_pool(func: Any, *args: Any) -> Any:
@@ -65,6 +60,7 @@ def _preview_for_log(value: Any, max_chars: int = INFO_LOG_PREVIEW_CHARS) -> str
     if len(text) <= max_chars:
         return text
     return f"{text[:max_chars]}... ({len(text)} chars)"
+
 
 ASYNC_TOOL_NAMES = frozenset(
     {
@@ -147,111 +143,61 @@ class AsyncToolDispatcher:
         context: dict[str, Any] | None = None,
     ) -> str | dict[str, Any]:
         """Resolve permissions on the event loop before starting any worker."""
-        from penguin.security.tool_approval import (
-            approval_identity,
-            authorized_call,
-            wait_for_tool_approval,
-        )
-
         manager = self._tool_manager
-        name = manager._canonical_tool_name(tool_name)
-        if not manager.tool_capability_policy.allows(tool_name, name):
-            return manager.tool_capability_policy.denial_json(tool_name)
-        ctx = manager._merged_execution_context(context)
-        if name in SUBAGENT_TOOL_NAMES and not subagents_enabled(ctx):
-            return json.dumps(disabled_subagent_result(name))
-        root = manager._resolve_file_root(ctx)
-        for key in ("directory", "project_root", "workspace_root"):
-            ctx.setdefault(key, root)
-        ctx["directory"] = root
-        if name == "ordered_tool_batch":
-            try:
-                tool_input = manager._normalize_ordered_batch_input(tool_input)
-            except ValueError as exc:
-                return json.dumps({"status": "error", "error": str(exc)})
-        arguments = manager._normalize_tool_input_paths(
-            tool_input if isinstance(tool_input, dict) else {}, root
-        )
-        if name in {"execute_command", "process_start"}:
-            from penguin.security.tool_approval import normalize_process_launch
+        call = prepare_tool_call(manager, tool_name, tool_input, context)
+        if isinstance(call, str):
+            return call
 
-            arguments = normalize_process_launch(arguments, root)
-        if name in {"conversation_search", "conversation_open"}:
-            ctx, arguments = manager._archive_permission_input(ctx, arguments)
-        _, _, resources = approval_identity(name, arguments, ctx)
-        response = manager._permission_response(name, arguments, ctx)
+        response = manager._permission_response(call.name, call.arguments, call.context)
         if response is not None:
             payload = json.loads(response) if isinstance(response, str) else response
-            if payload.get("status") != "pending_approval" or not ctx.get("session_id"):
+            if payload.get("status") != "pending_approval" or not call.context.get(
+                "session_id"
+            ):
                 return response
-            if not await wait_for_tool_approval(response):
-                return json.dumps(
-                    {
-                        "error": "permission_denied",
-                        "tool": name,
-                        "reason": "The permission request was rejected or expired.",
-                    }
+            if not await wait_for_tool_approval(payload):
+                return call.denied("The permission request was rejected or expired.")
+
+        grant = ToolGrant(manager, call, resumed=response is not None)
+        if call.client is not None:
+            with grant.consume(manager) as approved:
+                if isinstance(approved, str):
+                    return approved
+                return await approved.client.execute(
+                    approved.name, approved.arguments, approved.context
                 )
-        with authorized_call(name, arguments, ctx, resources):
-            from penguin.tools.providers.client import active_client_tools
+        from penguin.tools.editing.observation import capture_edits
 
-            client = active_client_tools(manager)
-            if client is not None and client.handles(name):
-                return await client.execute(name, arguments, ctx)
-            from penguin.tools.editing.observation import capture_edits
+        with capture_edits() as edits:
+            try:
+                return await self._execute(grant)
+            finally:
+                core = getattr(manager, "_core", None)
+                emit = getattr(core, "emit_ui_event", None)
+                if edits and callable(emit):
+                    from penguin.system.execution_context import (
+                        get_current_execution_context,
+                    )
 
-            with capture_edits() as edits:
-                try:
-                    return await self._execute(name, arguments, ctx)
-                finally:
-                    core = getattr(manager, "_core", None)
-                    emit = getattr(core, "emit_ui_event", None)
-                    if edits and callable(emit):
-                        from penguin.system.execution_context import (
-                            get_current_execution_context,
-                        )
+                    execution = get_current_execution_context()
+                    await emit(
+                        "file_edit",
+                        {
+                            "session_id": call.context.get("session_id"),
+                            "id": execution.tool_call_id if execution else None,
+                            "action": call.name,
+                            "changes": edits,
+                        },
+                    )
 
-                        execution = get_current_execution_context()
-                        await emit(
-                            "file_edit",
-                            {
-                                "session_id": ctx.get("session_id"),
-                                "id": execution.tool_call_id if execution else None,
-                                "action": name,
-                                "changes": edits,
-                            },
-                        )
-
-    async def _execute(
-        self,
-        tool_name: str,
-        tool_input: dict[str, Any],
-        context: dict[str, Any] | None = None,
-    ) -> str | dict[str, Any]:
-        """Execute a tool without blocking the caller's event loop."""
-
+    async def _execute(self, grant: ToolGrant) -> str | dict[str, Any]:
+        """Send the single-use grant directly to the owning worker or event loop."""
         manager = self._tool_manager
-        requested_name = tool_name
-        canonical_name = manager._canonical_tool_name(tool_name)
-        if not manager.tool_capability_policy.allows(
-            requested_name, canonical_name
-        ):
-            return manager.tool_capability_policy.denial_json(requested_name)
-        effective_context = manager._merged_execution_context(context)
-        if canonical_name in SUBAGENT_TOOL_NAMES and not subagents_enabled(
-            effective_context
-        ):
-            return json.dumps(disabled_subagent_result(canonical_name))
+        canonical_name = grant.call.name
         if canonical_name in PROCESS_TOOL_NAMES:
             cancellation = threading.Event()
-            call_context = {**effective_context, "process_cancel_event": cancellation}
             task = asyncio.create_task(
-                _run_in_tool_pool(
-                    manager.execute_tool,
-                    requested_name,
-                    tool_input,
-                    call_context,
-                )
+                _run_in_tool_pool(manager._dispatch_granted, grant, cancellation)
             )
             try:
                 return await asyncio.shield(task)
@@ -274,31 +220,16 @@ class AsyncToolDispatcher:
                     logger.debug("Cancelled process tool failed", exc_info=True)
                 raise
         if canonical_name not in ASYNC_TOOL_NAMES:
-            return await _run_in_tool_pool(
-                manager.execute_tool,
-                requested_name,
-                tool_input,
-                context,
-            )
+            return await _run_in_tool_pool(manager._dispatch_granted, grant)
 
-        with profile_operation(f"ToolManager.execute_tool_async.{canonical_name}"):
-            file_root = manager._resolve_file_root(effective_context)
-            effective_context.setdefault("directory", file_root)
-            effective_context.setdefault("project_root", file_root)
-            effective_context.setdefault("workspace_root", file_root)
-            normalized_input = manager._normalize_tool_input_paths(
-                tool_input if isinstance(tool_input, dict) else {},
-                file_root,
-            )
-
-            permission_response = manager._permission_response(
-                canonical_name,
-                normalized_input,
-                effective_context,
-            )
-            if permission_response is not None:
-                return permission_response
-
+        with (
+            profile_operation(f"ToolManager.execute_tool_async.{canonical_name}"),
+            grant.consume(manager) as call,
+        ):
+            if isinstance(call, str):
+                return call
+            requested_name = call.requested_name
+            normalized_input = call.arguments
             diagnostic_input = manager._redact_tool_input_for_diagnostics(
                 canonical_name,
                 normalized_input,

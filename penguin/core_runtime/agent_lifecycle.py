@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from penguin.llm.api_client import APIClient
+from penguin.security.agent_registry import agent_registry_for
 from penguin.system.execution_context import (
     ExecutionContext,
     execution_context_scope,
@@ -182,7 +183,7 @@ def register_agent_compat(core: Any, *args: Any, **kwargs: Any) -> None:
             metadata["persona"] = persona_config.name
             if getattr(persona_config, "description", None):
                 metadata["persona_description"] = persona_config.description
-            if getattr(persona_config, "default_tools", None):
+            if getattr(persona_config, "default_tools", None) is not None:
                 metadata["default_tools"] = list(persona_config.default_tools or [])
         metadata["model"] = model_config_metadata(agent_model_config)
 
@@ -214,6 +215,15 @@ def register_agent_compat(core: Any, *args: Any, **kwargs: Any) -> None:
     core._agent_tool_defaults[agent_id] = tuple(
         getattr(persona_config, "default_tools", None) or ()
     )
+    registry = agent_registry_for(core)
+    if registry is not None:
+        registry.register(
+            agent_id,
+            getattr(persona_config, "permissions", None),
+            parent_agent_id=share_session_with,
+            default_tools=kwargs.get("default_tools"),
+            persona_tools=getattr(persona_config, "default_tools", None),
+        )
 
     if getattr(core, "engine", None):
         action_executor = ActionExecutor(
@@ -275,6 +285,10 @@ def ensure_agent_conversation(
     if system_prompt and conv:
         conv.set_system_prompt(system_prompt)
 
+    registry = agent_registry_for(core)
+    if registry is not None and registry.get(agent_id) is None:
+        registry.register(agent_id)
+
     if getattr(core, "engine", None):
         try:
             action_executor = ActionExecutor(
@@ -303,6 +317,9 @@ def delete_agent_conversation(core: Any, agent_id: str) -> bool:
         raise ValueError("Cannot delete the default agent")
 
     removed = core.conversation_manager.remove_agent(agent_id)
+    registry = agent_registry_for(core)
+    if registry is not None:
+        registry.unregister(agent_id)
 
     if getattr(core, "engine", None):
         try:
@@ -424,6 +441,9 @@ def create_sub_agent(
         }
     )
     validate_spawn_request(admission_payload)
+    policies = agent_registry_for(core)
+    if policies is not None and policies.get(parent_agent_id) is None:
+        raise ValueError(f"Agent '{parent_agent_id}' has no registered policy")
 
     config = getattr(core, "config", None)
     base_model_config = getattr(core, "model_config", None)
@@ -448,6 +468,8 @@ def create_sub_agent(
             share_context_window=share_context_window,
             shared_context_window_max_tokens=shared_context_window_max_tokens,
         )
+        if policies is not None:
+            policies.register(agent_id, parent_agent_id=parent_agent_id)
         ensure_agent_conversation(core, agent_id, system_prompt=system_prompt)
         return
 
@@ -605,6 +627,14 @@ def create_sub_agent(
                 tool_manager=core.tool_manager,
                 action_executor=action_executor,
             )
+        if policies is not None:
+            policies.register(
+                agent_id,
+                getattr(persona_config, "permissions", None),
+                parent_agent_id=parent_agent_id,
+                default_tools=default_tools,
+                persona_tools=getattr(persona_config, "default_tools", None),
+            )
     except Exception:
         if created and getattr(core, "engine", None):
             try:
@@ -644,6 +674,9 @@ def unregister_agent(
     """Unregister an agent while preserving compatibility with legacy callers."""
 
     if preserve_conversation:
+        registry = agent_registry_for(core)
+        if registry is not None:
+            registry.unregister(agent_id)
         if getattr(core, "engine", None):
             try:
                 core.engine.unregister_agent(agent_id)
@@ -999,6 +1032,11 @@ async def run_agent_prompt_in_session(
         workspace_root=scope.get("workspace_root"),
         request_id=(f"subagent:{agent_id}:{scope.get('conversation_id') or 'unknown'}"),
         allowed_roots=parent_context.allowed_roots if parent_context else None,
+        subagents_enabled=parent_context.subagents_enabled if parent_context else None,
+        permission_mode=parent_context.permission_mode if parent_context else None,
+        approval_policy=(
+            copy.deepcopy(parent_context.approval_policy) if parent_context else None
+        ),
     )
     if execution_context.allowed_roots is not None:
         from penguin.security.scoped_paths import enforce_execution_path

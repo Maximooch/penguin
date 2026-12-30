@@ -239,6 +239,8 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
             "workspace": PermissionMode.WORKSPACE,
             "full_access": PermissionMode.FULL,
         }.get(requested_mode, self._mode)
+        if self._mode == PermissionMode.READ_ONLY:
+            mode = PermissionMode.READ_ONLY
 
         # FULL mode allows everything (but we still log)
         if mode == PermissionMode.FULL:

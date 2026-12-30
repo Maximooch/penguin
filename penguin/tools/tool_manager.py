@@ -19,10 +19,22 @@ from collections import defaultdict
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import config, WORKSPACE_PATH
+from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import get_allowed_roots, get_default_write_root
 from penguin.memory.summary_notes import SummaryNotes
+from penguin.security import (
+    AgentModePolicy,
+    PermissionEnforcer,
+    PermissionMode,
+    PermissionResult,
+    WorkspaceBoundaryPolicy,
+)
+from penguin.security.agent_registry import AgentPolicyRegistry
+from penguin.security.tool_permissions import check_tool_permission, get_tool_operations
+from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
+from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.utils import FileMap
 from penguin.utils.profiling import profile_operation, profile_startup_phase, profiler
 
@@ -115,7 +127,6 @@ PyDollBrowserScrollTool = None
 from penguin.memory.provider import MemoryProvider
 from penguin.multi.policy import (
     SUBAGENT_TOOL_NAMES,
-    disabled_subagent_result,
     subagents_enabled,
 )
 
@@ -139,52 +150,6 @@ except Exception as _repository_tools_exc:  # pragma: no cover - optional depend
     commit_and_push_changes = None  # type: ignore[assignment]
     create_and_switch_branch = None  # type: ignore[assignment]
     _repository_tools_import_error = _repository_tools_exc
-
-# Security/Permission imports (lazy to avoid circular imports at module load)
-_permission_enforcer_imported = False
-_PermissionEnforcer = None
-_WorkspaceBoundaryPolicy = None
-_AgentModePolicy = None
-_PermissionMode = None
-_PermissionResult = None
-_PermissionDeniedError = None
-_check_tool_permission = None
-
-
-def _ensure_permission_imports():
-    """Lazy import permission modules to avoid circular imports."""
-    global _permission_enforcer_imported, _PermissionEnforcer, _WorkspaceBoundaryPolicy
-    global _AgentModePolicy
-    global \
-        _PermissionMode, \
-        _PermissionResult, \
-        _PermissionDeniedError, \
-        _check_tool_permission
-
-    if not _permission_enforcer_imported:
-        try:
-            from penguin.security import (
-                PermissionEnforcer,
-                WorkspaceBoundaryPolicy,
-                AgentModePolicy,
-                PermissionMode,
-                PermissionResult,
-                PermissionDeniedError,
-            )
-            from penguin.security.tool_permissions import check_tool_permission
-
-            _PermissionEnforcer = PermissionEnforcer
-            _WorkspaceBoundaryPolicy = WorkspaceBoundaryPolicy
-            _AgentModePolicy = AgentModePolicy
-            _PermissionMode = PermissionMode
-            _PermissionResult = PermissionResult
-            _PermissionDeniedError = PermissionDeniedError
-            _check_tool_permission = check_tool_permission
-            _permission_enforcer_imported = True
-        except ImportError as e:
-            logger.warning(f"Permission system not available: {e}")
-            _permission_enforcer_imported = True  # Don't retry
-
 
 logger = logging.getLogger(__name__)  # Add logger
 
@@ -344,9 +309,7 @@ class ToolManager:
             self._process_runtime = None
             self._process_tools = None
             self._process_runtime_lock = threading.RLock()
-            self._permission_enabled = os.environ.get(
-                "PENGUIN_YOLO", ""
-            ).lower() not in ("1", "true", "yes")
+            self._permission_enabled = security_enabled()
 
             self._tool_aliases = {
                 "enhanced_read": "read_file",
@@ -360,6 +323,8 @@ class ToolManager:
                 "multiedit_apply": "patch_files",
                 "multiedit": "patch_files",
             }
+
+            self.agent_policies = AgentPolicyRegistry(self._canonical_tool_name)
 
             # Tool registry - just map names to module paths, no actual loading
             self._tool_registry = {
@@ -736,55 +701,34 @@ class ToolManager:
 
     def _build_permission_enforcer(self) -> None:
         """Build the enforcer from the current mode, roots and config."""
-        _ensure_permission_imports()
-        if _PermissionEnforcer is not None:
-            with profile_operation("ToolManager.lazy_load_permission_enforcer"):
-                logger.debug("Lazy-loading permission enforcer")
-                security_policy = (
-                    self.config.get("security")
-                    if isinstance(self.config, dict)
-                    else getattr(self.config, "security", None)
-                ) or {}
-                if callable(getattr(security_policy, "to_dict", None)):
-                    security_policy = security_policy.to_dict()
-                if not isinstance(security_policy, dict):
-                    raise ValueError("security must be a configuration object")
-                mode = _PermissionMode(
-                    self._security_mode
-                    or security_policy.get("mode", "workspace")
+        with profile_operation("ToolManager.lazy_load_permission_enforcer"):
+            security_policy = (
+                self.config.get("security")
+                if isinstance(self.config, dict)
+                else getattr(self.config, "security", None)
+            ) or {}
+            if callable(getattr(security_policy, "to_dict", None)):
+                security_policy = security_policy.to_dict()
+            if not isinstance(security_policy, dict):
+                raise ValueError("security must be a configuration object")
+            mode = PermissionMode(
+                self._security_mode or security_policy.get("mode", "workspace")
+            )
+            # Re-enabling checks must also work after a PENGUIN_YOLO launch.
+            enforcer = PermissionEnforcer(mode=mode, yolo=False, audit_all=True)
+            enforcer.add_policy(
+                WorkspaceBoundaryPolicy(
+                    workspace_root=self.workspace_root,
+                    project_root=self.project_root,
+                    mode=mode,
+                    allowed_paths=security_policy.get("allowed_paths"),
+                    denied_paths=security_policy.get("denied_paths"),
+                    require_approval=security_policy.get("require_approval"),
                 )
-                yolo = os.environ.get("PENGUIN_YOLO", "").lower() in (
-                    "1",
-                    "true",
-                    "yes",
-                )
-                enforcer = _PermissionEnforcer(mode=mode, yolo=yolo, audit_all=True)
-
-                # Publish only after all configured policies are valid.
-                if _WorkspaceBoundaryPolicy is not None:
-                    boundary_policy = _WorkspaceBoundaryPolicy(
-                        workspace_root=self.workspace_root,
-                        project_root=self.project_root,
-                        mode=mode,
-                        allowed_paths=security_policy.get("allowed_paths"),
-                        denied_paths=security_policy.get("denied_paths"),
-                        require_approval=security_policy.get("require_approval"),
-                    )
-                    enforcer.add_policy(boundary_policy)
-
-                # Add mode-aware plan/build policy (hard block in plan mode).
-                if _AgentModePolicy is not None:
-                    enforcer.add_policy(_AgentModePolicy())
-                self._permission_enforcer = enforcer
-
-                if _WorkspaceBoundaryPolicy is not None:
-                    logger.info(
-                        f"Permission enforcer initialized: mode={mode.value}, "
-                        f"workspace={self.workspace_root}, project={self.project_root}"
-                    )
-
-                # Configure audit logger from config if available
-                self._configure_audit_logger()
+            )
+            enforcer.add_policy(AgentModePolicy())
+            self._permission_enforcer = enforcer
+            self._configure_audit_logger()
 
     def _configure_audit_logger(self) -> None:
         """Configure the audit logger from SecurityConfig if available."""
@@ -822,15 +766,30 @@ class ToolManager:
         Returns:
             Tuple of (PermissionResult, reason) or (None, None) if permissions disabled
         """
-        if not self._permission_enabled or self.permission_enforcer is None:
+        if not self._permission_enabled:
             return None, None
 
-        _ensure_permission_imports()
-        if _check_tool_permission is None:
-            return None, None
-
-        return _check_tool_permission(
-            tool_name, tool_input, self.permission_enforcer, context
+        ctx = context if context is not None else self._merged_execution_context()
+        agent_id = ctx.get("agent_id") or "default"
+        if self.agent_policies.get(agent_id) is None:
+            return PermissionResult.DENY, f"Agent '{agent_id}' has no registered policy"
+        name = self._canonical_tool_name(tool_name)
+        policy = self.effective_tool_policy(ctx)
+        if not policy.allows(tool_name, name):
+            return PermissionResult.DENY, policy.denial_reason
+        enforcer = self.permission_enforcer
+        if enforcer is None:
+            return PermissionResult.DENY, "Permission service is unavailable"
+        return check_tool_permission(
+            name,
+            tool_input,
+            enforcer,
+            ctx,
+            agent_registry=self.agent_policies,
+            mcp_tool=(
+                not get_tool_operations(name)
+                and self._get_mcp_provider().is_mcp_tool(name)
+            ),
         )
 
     def _permission_response(
@@ -877,11 +836,8 @@ class ToolManager:
             return None
 
         result, reason = self.check_tool_permission(tool_name, tool_input, context)
-        if result is None:
-            return None
-
-        _ensure_permission_imports()
-        if result == _PermissionResult.DENY:
+        if result not in (PermissionResult.ALLOW, PermissionResult.ASK):
+            reason = reason or "Permission service returned no decision"
             logger.warning(
                 "permission.denied tool=%s agent=%s mode=%s session=%s "
                 "request=%s reason=%s",
@@ -900,7 +856,7 @@ class ToolManager:
                 }
             )
 
-        if result != _PermissionResult.ASK:
+        if result != PermissionResult.ASK:
             return None
 
         logger.info(
@@ -912,10 +868,7 @@ class ToolManager:
             context.get("session_id"),
             reason,
         )
-        from penguin.security.tool_approval import approval_identity, is_call_authorized
-
-        if is_call_authorized(tool_name, tool_input, context):
-            return None
+        from penguin.security.tool_approval import approval_identity
         operation, resource, resources = approval_identity(
             tool_name, tool_input, context
         )
@@ -931,7 +884,13 @@ class ToolManager:
             # stdin payloads, agents, or policy snapshots.
             if (
                 tool_name not in PROCESS_TOOL_NAMES
-                and approval_manager.check_pre_approved(operation, resource, session_id)
+                and approval_manager.check_pre_approved(
+                    operation,
+                    resource,
+                    session_id,
+                    tool_name=tool_name,
+                    context=context,
+                )
             ):
                 logger.info("Tool '%s' pre-approved for %s", tool_name, resource)
                 return None
@@ -948,6 +907,7 @@ class ToolManager:
                         tool_input,
                     ),
                     "agent_id": context.get("agent_id"),
+                    "agent_policy_revision": context.get("agent_policy_revision"),
                     # Bound into remembered grants (ACP exact grants), so a
                     # grant stops matching when the policy or mode changes.
                     "agent_mode": context.get("agent_mode"),
@@ -1371,6 +1331,17 @@ class ToolManager:
             self._mcp_provider = MCPToolProvider(self.config)
         return active_mcp_provider(self, self._mcp_provider)
 
+    def effective_tool_policy(
+        self, context: dict[str, Any] | None = None
+    ) -> ToolCapabilityPolicy:
+        """Return the startup and agent boundaries for this execution."""
+        ctx = context if context is not None else get_current_execution_context_dict()
+        return self.agent_policies.capabilities(
+            ctx.get("agent_id") or "default",
+            self.tool_capability_policy,
+            require_registered=self._permission_enabled,
+        )
+
     def get_tools(self):
         """Get available tool schemas."""
         tools = list(self.tools)
@@ -1378,14 +1349,17 @@ class ToolManager:
 
         if runtime_isolated():
             tools = [tool for tool in tools if tool.get("name") != "code_execution"]
+        policy = self.effective_tool_policy()
+        if policy.allowed_names == frozenset():
+            return []
         tools.extend(self._get_mcp_provider().get_tool_schemas())
-        if self.tool_capability_policy.restricted:
+        if policy.restricted:
             tools = [
                 tool
                 for tool in tools
                 if isinstance(tool, dict)
                 and isinstance(tool.get("name"), str)
-                and self.tool_capability_policy.allows(tool["name"], tool["name"])
+                and policy.allows(tool["name"], self._canonical_tool_name(tool["name"]))
             ]
         from penguin.tools.providers.client import active_client_tools
 
@@ -1424,7 +1398,12 @@ class ToolManager:
 
     def get_tool_aliases(self) -> Dict[str, str]:
         """Return centralized legacy-to-canonical tool aliases."""
-        return dict(self._tool_aliases)
+        policy = self.effective_tool_policy()
+        return {
+            alias: canonical
+            for alias, canonical in self._tool_aliases.items()
+            if policy.allows(alias, self._canonical_tool_name(canonical))
+        }
 
     def invalidate_runtime_metadata_cache(self) -> None:
         """Clear cached tool runtime metadata after dynamic tool changes."""
@@ -1497,8 +1476,10 @@ class ToolManager:
             name = schema.get("name") if isinstance(schema, dict) else None
             if isinstance(name, str) and name.strip():
                 names.add(self._canonical_tool_name(name.strip()))
-        names.update(self._tool_aliases.keys())
-        names.update(self._tool_aliases.values())
+        names.update(
+            alias for alias in self._tool_aliases
+            if self._canonical_tool_name(alias) in names
+        )
         return names
 
     def get_available_tool_schemas(self) -> dict[str, dict[str, Any]]:
@@ -1543,6 +1524,8 @@ class ToolManager:
         Include the curated file/code/command/process tools by default. Browser
         tools stay restricted to explicitly allowed diagnostics unless requested.
         """
+        if self.effective_tool_policy().allowed_names == frozenset():
+            return []
         # Default curated set for file/code/command edits/executions
         default_allowed = [
             "create_folder",
@@ -1680,7 +1663,7 @@ class ToolManager:
                 }
             )
         # Optionally add built-in Responses web_search tool
-        if include_web_search and self.tool_capability_policy.allows(
+        if include_web_search and self.effective_tool_policy().allows(
             "web_search", "web_search"
         ):
             try:
@@ -1693,7 +1676,7 @@ class ToolManager:
         """Get a tool instance on-demand with caching."""
         requested_tool_name = tool_name
         tool_name = self._canonical_tool_name(tool_name)
-        self.tool_capability_policy.require(requested_tool_name, tool_name)
+        self.effective_tool_policy().require(requested_tool_name, tool_name)
         provider = self._get_mcp_provider()
         if provider.is_mcp_tool(tool_name):
             return lambda **kwargs: provider.execute_tool(tool_name, kwargs)
@@ -2708,7 +2691,9 @@ class ToolManager:
         elif config_key == "security_mode":
             self._security_mode = str(new_value).lower()
         elif config_key == "security_enabled":
-            self._permission_enabled = bool(new_value)
+            if new_value is not True:
+                raise ValueError("Disabling security requires PENGUIN_YOLO at startup")
+            self._permission_enabled = True
         if config_key in (
             "project_root",
             "workspace_root",
@@ -2743,13 +2728,20 @@ class ToolManager:
             merged.update(current)
         if isinstance(context, dict):
             merged.update(context)
+        # Nested calls cannot switch their live caller's identity by supplying
+        # an explicit context dictionary.
+        if current.get("agent_id"):
+            merged["agent_id"] = current["agent_id"]
         from penguin.security.session_access import apply_session_access
 
         return apply_session_access(merged)
 
     def _resolve_file_root(self, context: Optional[dict[str, Any]] = None) -> str:
         """Resolve effective file root for a tool call without global mutation."""
-        merged = self._merged_execution_context(context)
+        return self._file_root_for_context(self._merged_execution_context(context))
+
+    def _file_root_for_context(self, merged: dict[str, Any]) -> str:
+        """Resolve the root from a previously merged execution snapshot."""
         candidate = merged.get("directory") or merged.get("project_root")
         if isinstance(candidate, str) and candidate:
             try:
@@ -2929,10 +2921,12 @@ class ToolManager:
             arguments=tool_input,
             source="internal",
         )
+        policy = self.effective_tool_policy(context)
         plan = parse_ordered_tool_batch_plan(
             parent_call,
             available_tool_names=self.get_available_tool_names(),
             available_tool_schemas=self.get_available_tool_schemas(),
+            can_use_tool=lambda name: policy.allows(name, self._canonical_tool_name(name)),
         )
         if plan.error:
             result = ordered_tool_batch_preflight_error_result(parent_call, plan)
@@ -3000,9 +2994,6 @@ class ToolManager:
         Returns:
             Completed tool output.
         """
-        disabled = self._isolated_tool_error(tool_name)
-        if disabled is not None:
-            return disabled
         return await self._async_tool_dispatcher.execute(
             tool_name,
             tool_input,
@@ -3022,72 +3013,53 @@ class ToolManager:
         return None
 
     def execute_tool(
-        self, tool_name: str, tool_input: dict, context: dict = None
-    ) -> Union[str, dict]:
-        with profile_operation(f"ToolManager.execute_tool.{tool_name}"):
-            disabled = self._isolated_tool_error(tool_name)
-            if disabled is not None:
-                return disabled
-            requested_tool_name = tool_name
-            tool_name = self._canonical_tool_name(tool_name)
-            if not self.tool_capability_policy.allows(
-                requested_tool_name, tool_name
-            ):
-                return self.tool_capability_policy.denial_json(requested_tool_name)
-            from penguin.tools.providers.client import active_client_tools
-
-            client = active_client_tools(self)
-            if client is not None and client.handles(tool_name):
-                return json.dumps(
-                    {"error": "client_tool_requires_async_dispatch", "tool": tool_name}
-                )
-            effective_context = self._merged_execution_context(context)
-            if tool_name in SUBAGENT_TOOL_NAMES and not subagents_enabled(
-                effective_context
-            ):
-                return json.dumps(disabled_subagent_result(tool_name))
-            if tool_name in ASYNC_TOOL_NAMES and self._is_in_async_context():
-                raise RuntimeError(
-                    f"Tool '{tool_name}' is asynchronous; await "
-                    "ToolManager.execute_tool_async() instead"
-                )
-            file_root = self._resolve_file_root(effective_context)
-            effective_context["directory"] = file_root
-            effective_context.setdefault("project_root", file_root)
-            effective_context.setdefault("workspace_root", file_root)
-            if tool_name == ORDERED_TOOL_BATCH_NAME:
-                try:
-                    tool_input = self._normalize_ordered_batch_input(tool_input)
-                except ValueError as exc:
-                    return json.dumps({"status": "error", "error": str(exc)})
-            tool_input = tool_input if isinstance(tool_input, dict) else {}
-            if tool_name in {"conversation_search", "conversation_open"}:
-                effective_context, tool_input = self._archive_permission_input(
-                    effective_context, tool_input
-                )
-
-            if self._get_mcp_provider().is_mcp_tool(tool_name):
-                permission_response = self._permission_response(
-                    tool_name, tool_input, effective_context
-                )
-                if permission_response is not None:
-                    return permission_response
-                return self._get_mcp_provider().execute_tool(tool_name, tool_input)
-
-            tool_input = self._normalize_tool_input_paths(tool_input, file_root)
-            if tool_name in {"execute_command", "process_start"}:
-                from penguin.security.tool_approval import normalize_process_launch
-
-                tool_input = normalize_process_launch(tool_input, file_root)
-
-            permission_response = self._permission_response(
-                tool_name,
-                tool_input,
-                effective_context,
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any] | str,
+        context: dict[str, Any] | None = None,
+    ) -> str | dict[str, Any]:
+        """Check a synchronous call once, returning pending prompts to its caller."""
+        call = prepare_tool_call(self, tool_name, tool_input, context)
+        if isinstance(call, str):
+            return call
+        if call.client is not None:
+            return json.dumps(
+                {"error": "client_tool_requires_async_dispatch", "tool": call.name}
             )
-            if permission_response is not None:
-                return permission_response
+        if call.name in ASYNC_TOOL_NAMES and self._is_in_async_context():
+            raise RuntimeError(
+                f"Tool '{call.name}' is asynchronous; await "
+                "ToolManager.execute_tool_async() instead"
+            )
+        response = self._permission_response(call.name, call.arguments, call.context)
+        if response is not None:
+            return response
+        return self._dispatch_granted(ToolGrant(self, call))
 
+    def _dispatch_granted(
+        self,
+        grant: ToolGrant,
+        cancellation: threading.Event | None = None,
+    ) -> str | dict[str, Any]:
+        """Run one captured grant on the current synchronous worker."""
+        with (
+            profile_operation(f"ToolManager.execute_tool.{grant.call.name}"),
+            grant.consume(self) as call,
+        ):
+            if isinstance(call, str):
+                return call
+            tool_name = call.name
+            requested_tool_name = call.requested_name
+            tool_input = call.arguments
+            effective_context = call.context
+            file_root = effective_context["directory"]
+            if cancellation is not None:
+                effective_context = {
+                    **effective_context,
+                    "process_cancel_event": cancellation,
+                }
+            if call.mcp is not None:
+                return call.mcp.execute_tool(tool_name, tool_input)
             tool_map = {
                 "create_folder": lambda: self._execute_file_operation(
                     "create_folder", tool_input, file_root=file_root
