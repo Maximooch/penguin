@@ -74,16 +74,10 @@ Remaining Penguin behavior:
 
 Codex sends a stable `prompt_cache_key` based on the conversation id.
 
-Penguin currently does not send `prompt_cache_key` for ChatGPT-backed Codex
-requests.
-
-Expected Penguin behavior:
-
-- use a stable session/conversation id as `prompt_cache_key`
-- preserve the same key across a conversation
-- avoid leaking filesystem paths or sensitive local details into the key
-
-This is likely a low-risk latency/cache efficiency improvement.
+Native OpenAI and ChatGPT-backed requests use a stable digest of the
+session or conversation ID. The adapter omits the key for anonymous
+requests and custom compatible endpoints. A request ID, local path, or
+credential is never used as the key.
 
 ### 3. Model Capability Gating
 
@@ -96,45 +90,30 @@ Codex model metadata includes capabilities such as:
 - support for parallel tool calls
 - additional speed tiers
 
-Penguin currently consumes enough catalog data to show and select models, but
-does not fully use these model capabilities to shape every request.
-
-Expected Penguin behavior:
-
-- preserve capability metadata from the authenticated Codex catalog
-- gate request parameters by model capability
-- avoid sending unsupported parameters
-- surface unavailable controls as disabled rather than silently ignoring them
+The authenticated catalog now supplies model-scoped capabilities, including
+models that advertise no reasoning levels. Both provider lists expose them
+under `options`, including advertised `service_tiers`. The UI still needs to
+disable unavailable speed controls and explain the cost of priority service.
 
 ### 4. Verbosity / Text Options
 
-Codex can build a Responses `text` parameter from model verbosity and output
-schema settings when the selected model supports it.
-
-Penguin supports response-format style options in some paths, but does not
-currently expose Codex-style model verbosity for ChatGPT-backed Codex requests.
-
-Expected Penguin behavior:
-
-- add optional `verbosity` support only for models that advertise it
-- avoid applying verbosity globally to providers that do not support it
-- keep structured output behavior separate from verbosity controls
+The Responses formatter accepts `text.verbosity` or `verbosity`, falling back
+to the per-model configuration and then the catalog default. Verbosity needs
+explicit support. Structured responses use a separate `text.format` path.
+An explicit veto of reasoning summaries suppresses both summary fields.
 
 ### 5. Parallel Tool Calls
 
-Codex passes `parallel_tool_calls` when the model and tool runtime can support
-it.
+Both Responses routes check the selected model, scheduler limit and complete
+tool set, including any hosted tools added by the adapter. A catalog-enabled
+model can receive `parallel_tool_calls: true` only for read-only functions.
+An unknown capability leaves the flag unset. Runtime scheduling and result
+ordering remain independent of provider hints.
 
-Penguin currently does not request parallel tool calls for Codex OAuth traffic.
-This should not be enabled blindly. It depends on Penguin's tool runtime being
-able to execute, stream, order, persist, and recover from concurrent tool calls.
-
-Expected Penguin behavior:
-
-- first harden tool execution and result persistence
-- then enable `parallel_tool_calls` only for safe tool subsets
-- gate by model capability and Penguin runtime capability
-- keep a conservative default until the tool loop is proven stable
+`tests/llm/test_responses_options.py` compares prepared requests with
+recordings from the installed native SDK and a fake subscription transport.
+It also covers concurrent session affinity, capability aliases and vetoes,
+configuration overrides, output schemas, and unsafe tool sets.
 
 ### 6. Client Metadata / Installation Identity
 

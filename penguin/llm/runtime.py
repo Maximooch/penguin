@@ -45,6 +45,11 @@ from .contracts import (
     LLMProviderError,
     ProviderRequestStatus,
 )
+from .tool_parallelism import (
+    model_supports_parallel_tool_calls,
+    parallel_tool_concurrency as _parallel_tool_concurrency,
+    responses_parallel_tool_calls,
+)
 from .provider_attempt import (
     _get_response_result as _get_response_result,
     handler_has_pending_tool_call,
@@ -312,72 +317,6 @@ def _filter_native_loop_control_tools(
     return filtered
 
 
-_PARALLEL_TOOL_CALL_ALLOWLIST_MARKERS: tuple[str, ...] = (
-    "claude-3-5",
-    "claude-3.5",
-    "claude-3-7",
-    "claude-3.7",
-    "claude-sonnet-4",
-    "claude-opus-4",
-    "claude-haiku-4",
-    "claude-4",
-    "claude-5",
-    "gpt-4o",
-    "gpt-4.1",
-    "gpt-5",
-    "o3",
-    "o4",
-    "gemini-2.5",
-    "gemini-3",
-    "gemini-4",
-    "deepseek-v3",
-    "deepseek-v4",
-    "deepseek-chat",
-    "deepseek-reasoner",
-    "glm-4.5",
-    "glm-5",
-    "qwen3",
-    "qwen-3",
-    "grok-3",
-    "grok-4",
-)
-
-
-def _parallel_tool_concurrency() -> int:
-    """Return max concurrent tools for read-only/disjoint waves (0 = serial)."""
-    raw = (
-        os.getenv("PENGUIN_PARALLEL_TOOLS")
-        or os.getenv("PENGUIN_PARALLEL_TOOL_CALLS")
-        or ""
-    ).strip().lower()
-    if raw in {"0", "false", "no", "off"}:
-        return 0
-    if raw in {"", "1", "true", "yes", "on"}:
-        return 8
-    try:
-        return max(0, min(int(raw), 32))
-    except ValueError:
-        return 8
-
-
-def model_supports_parallel_tool_calls(model_config: Any) -> bool:
-    """Return whether ``model_config`` is allowlisted for ``parallel_tool_calls``."""
-    raw = (
-        os.getenv("PENGUIN_PARALLEL_TOOLS")
-        or os.getenv("PENGUIN_PARALLEL_TOOL_CALLS")
-        or ""
-    ).strip().lower()
-    if raw in {"0", "false", "no", "off"}:
-        return False
-    if raw in {"1", "true", "yes", "on"} or raw.isdigit():
-        return int(raw) > 0 if raw.isdigit() else True
-
-    model_name = str(getattr(model_config, "model", "") or "").strip().lower()
-    if not model_name:
-        return False
-    return any(marker in model_name for marker in _PARALLEL_TOOL_CALL_ALLOWLIST_MARKERS)
-
-
 def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str, Any]:
     """Build native tool kwargs for providers that support structured tool calls."""
 
@@ -403,6 +342,9 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
             return extra_kwargs
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = normalize_openai_responses_tool_choice("auto")
+        parallel = responses_parallel_tool_calls(model_config, normalized_tools)
+        if parallel is not None:
+            extra_kwargs["parallel_tool_calls"] = parallel
         return extra_kwargs
 
     if tool_format == "openai_chat":
