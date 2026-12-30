@@ -12,8 +12,9 @@ import pytest
 
 from penguin.security.approval import ApprovalScope, get_approval_manager
 from penguin.security.permission_engine import PermissionEnforcer
-from penguin.security.tool_approval import authorized_call, is_call_authorized
+from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_permissions import extract_resources_from_input
+from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.tools.process_tools import ProcessTools
 from penguin.tools.tool_manager import ToolManager
 
@@ -120,16 +121,27 @@ async def test_approval_and_launch_share_resolved_cwd(contract, name, cwd):
     "changed",
     [{"agent_id": "child"}, {"session_id": "two"}, {"permission_mode": "read_only"}],
 )
-def test_dispatch_grant_cannot_transfer(changed):
-    ctx = {"agent_id": "agent", "session_id": "one"}
+def test_dispatch_grant_cannot_transfer(contract, changed):
+    manager, _, ctx, service = contract
+    ctx = dict(ctx)
     args = {"process_id": "p", "text": "yes"}
-    with authorized_call("process_write_stdin", args, ctx, ["p"]):
-        assert is_call_authorized("process_write_stdin", args, ctx)
-        assert not is_call_authorized("process_write_stdin", args, {**ctx, **changed})
-        assert not is_call_authorized(
-            "process_write_stdin", {**args, "text": "no"}, ctx
-        )
-    assert not is_call_authorized("process_write_stdin", args, ctx)
+    prepared = prepare_tool_call(manager, "process_write_stdin", args, ctx)
+    assert not isinstance(prepared, str)
+    grant = ToolGrant(manager, prepared)
+    ctx.update(changed)
+    args["text"] = "no"
+    with pytest.raises(PermissionError, match="another manager"):
+        with grant.consume(object()):
+            pytest.fail("another manager cannot consume the grant")
+    manager._dispatch_granted(grant)
+    _, sent_args, sent_context = service.execute.call_args.args
+    assert sent_args["text"] == "yes"
+    assert sent_context["agent_id"] == "agent"
+    assert sent_context["session_id"] == "one"
+    assert not sent_context.get("permission_mode")
+    with pytest.raises(PermissionError, match="already consumed"):
+        manager._dispatch_granted(grant)
+    service.execute.assert_called_once()
 
 
 @pytest.mark.parametrize(

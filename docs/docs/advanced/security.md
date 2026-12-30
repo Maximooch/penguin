@@ -181,6 +181,10 @@ TOOL_OPERATION_MAP = {
 ## Approval Flow
 
 When an operation returns `ASK`, the user must approve it before execution.
+An interactive call waits at most five minutes. A rejection, cancellation or
+timeout ends the request without running the tool. Approval resumes only the
+original call. A changed filesystem target or a newly imposed hard denial
+blocks dispatch.
 
 ### Web Interface
 
