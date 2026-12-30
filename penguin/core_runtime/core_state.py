@@ -15,6 +15,7 @@ __all__ = [
     "reset_context",
     "reset_state",
     "restore_snapshot",
+    "unregister_progress_callback",
     "validate_path",
 ]
 
@@ -38,6 +39,12 @@ def register_progress_callback(core: Any, callback: ProgressCallback) -> None:
     core.progress_callbacks.append(callback)
 
 
+def unregister_progress_callback(core: Any, callback: ProgressCallback) -> None:
+    """Detach an existing display callback without affecting other subscribers."""
+    if callback in core.progress_callbacks:
+        core.progress_callbacks.remove(callback)
+
+
 def notify_progress(
     core: Any,
     iteration: int,
@@ -45,7 +52,7 @@ def notify_progress(
     message: str | None = None,
 ) -> None:
     """Notify registered progress callbacks."""
-    for callback in core.progress_callbacks:
+    for callback in tuple(core.progress_callbacks):
         callback(iteration, max_iterations, message)
 
 
