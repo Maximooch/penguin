@@ -174,7 +174,15 @@ def build_reference() -> str:
         env = {
             key: value
             for key, value in os.environ.items()
-            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC"}
+            if key.upper()
+            in {
+                "PATH",
+                "SYSTEMROOT",
+                "SYSTEMDRIVE",
+                "WINDIR",
+                "PATHEXT",
+                "COMSPEC",
+            }
         }
         env.update(
             HOME=str(root),

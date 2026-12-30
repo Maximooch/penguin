@@ -122,6 +122,7 @@ from penguin.web.services.session_view import (
     remove_session_info,
     update_session_info,
 )
+from penguin.web.schemas.operations import SERVER_EVENTS, SESSION_EXPORT, SESSION_IMPORT
 from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
     SessionGoalTimeRequest,
@@ -3166,7 +3167,7 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/api/v1/link/session/{session_id}/export")
+@router.get("/api/v1/link/session/{session_id}/export", responses=SESSION_EXPORT)
 async def export_link_session(
     session_id: str, http_request: Request, core: PenguinCore = Depends(get_core)
 ) -> Response:
@@ -3177,7 +3178,15 @@ async def export_link_session(
     return await session_transfer.export_session(core, session_id)
 
 
-@router.put("/api/v1/link/session/{session_id}/import")
+@router.put(
+    "/api/v1/link/session/{session_id}/import",
+    openapi_extra=SESSION_IMPORT,
+    responses={
+        409: {"description": "The stored session conflicts with this snapshot"},
+        413: {"description": "The compressed or decoded body exceeds the limit"},
+        415: {"description": "Unsupported content encoding"},
+    },
+)
 async def import_link_session(
     session_id: str,
     http_request: Request,
@@ -3621,7 +3630,9 @@ async def handle_chat_message(
         )
 
 
-@router.post("/api/v1/link/child-events")
+@router.post(
+    "/api/v1/link/child-events", response_class=Response, responses=SERVER_EVENTS
+)
 async def link_child_events(
     request: MessageRequest,
     http_request: Request,
