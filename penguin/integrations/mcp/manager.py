@@ -15,11 +15,19 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from penguin.integrations.mcp.approval import MCPApproval, risk_label
+from penguin.integrations.mcp.catalogs import (
+    LIST_METHODS,
+    MCPChange,
+    MCPChangeFeed,
+    collect_catalog,
+    install_listeners,
+)
 from penguin.integrations.mcp.names import make_tool_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from penguin.integrations.mcp.catalogs import MCPList
     from penguin.integrations.mcp.config import MCPServerConfig
 
 logger = logging.getLogger(__name__)
@@ -95,9 +103,30 @@ class MCPServerState:
     session: Any = None
     stack: AsyncExitStack | None = None
     list_changed: bool = False
+    revisions: dict[MCPList, int] = field(default_factory=dict)
+    catalogs: dict[MCPList, tuple[int, list[Any]]] = field(default_factory=dict)
     last_changed_at: float | None = None
     failure_count: int = 0
     retry_at: float | None = None
+
+    def cached(self, kind: MCPList) -> list[Any] | None:
+        """Return a current listing without exposing stale or partial entries."""
+        entry = self.catalogs.get(kind)
+        return entry[1] if entry and entry[0] == self.revisions.get(kind, 0) else None
+
+    def catalog_status(self) -> dict[str, Any]:
+        """Status is passive. Keep project/resource metadata out of diagnostics."""
+        return {
+            kind: {
+                "revision": self.revisions.get(kind, 0),
+                "count": len(rows) if rows is not None else None,
+            }
+            for kind, rows in (
+                ("tools", None if self.list_changed else self.tools),
+                ("resources", self.cached("resources")),
+                ("prompts", self.cached("prompts")),
+            )
+        }
 
     def needs_discovery(self, now: float) -> bool:
         """Retry only on demand, once the previous attempt's delay has elapsed."""
@@ -116,8 +145,10 @@ class MCPClientManager:
         servers: list[MCPServerConfig],
         *,
         clock: Callable[[], float] = time.monotonic,
+        changes: MCPChangeFeed | None = None,
     ) -> None:
         self._clock = clock
+        self.changes = changes or MCPChangeFeed()
         self._actor_lock = threading.RLock()
         self._discovery_lock = asyncio.Lock()
         self._closed = False
@@ -154,8 +185,7 @@ class MCPClientManager:
                     "default_tools_approval_mode": (
                         state.config.default_tools_approval_mode
                     ),
-                    "command": state.config.command,
-                    "url": state.config.url,
+                    "catalogs": state.catalog_status(),
                     "tool_count": len(state.tools),
                     "error": state.error,
                     "tools": sorted(state.tools),
@@ -183,6 +213,52 @@ class MCPClientManager:
             ):
                 return list(self._tool_index.values())
             return self._run_async(self.discover())
+
+    def list_resources_sync(self, server_name: str) -> list[Any]:
+        """List resource descriptors without reading resource contents."""
+        return self._run_async(self.list_resources(server_name))
+
+    def list_prompts_sync(self, server_name: str) -> list[Any]:
+        """List prompt descriptors without retrieving a prompt."""
+        return self._run_async(self.list_prompts(server_name))
+
+    async def list_resources(self, server_name: str) -> list[Any]:
+        """List resource descriptors, refreshing only the changed server."""
+        return await self._list_catalog(server_name, "resources")
+
+    async def list_prompts(self, server_name: str) -> list[Any]:
+        """List prompt descriptors, refreshing only the changed server."""
+        return await self._list_catalog(server_name, "prompts")
+
+    async def _list_catalog(self, server_name: str, kind: MCPList) -> list[Any]:
+        async with self._discovery_lock:
+            if self._closed:
+                raise RuntimeError("MCP client manager is closed")
+            state = self._states.get(server_name)
+            if state is None:
+                raise ValueError("Unknown MCP server")
+            if state.session is None and state.needs_discovery(self._clock()):
+                await self._discover_server(state)
+            session = state.session
+            if session is None or state.status != MCPServerStatus.CONNECTED:
+                raise RuntimeError("MCP server is unavailable")
+            cached = state.cached(kind)
+            if cached is not None:
+                return list(cached)
+            revision = state.revisions.get(kind, 0)
+            try:
+                rows = await collect_catalog(
+                    session, kind, state.config.startup_timeout_sec
+                )
+            except Exception as exc:
+                if state.session is session and self._connection_failed(exc):
+                    await self._fail(state, exc)
+                raise
+            if state.session is not session:
+                raise RuntimeError("MCP server was disconnected during discovery")
+            # A concurrent notification must leave the next lookup dirty.
+            state.catalogs[kind] = revision, rows
+            return list(rows)
 
     def approval_for(self, public_name: str) -> MCPApproval | None:
         """Read the published catalog without performing I/O on the caller's loop."""
@@ -348,6 +424,7 @@ class MCPClientManager:
         state.status = MCPServerStatus.DISCONNECTED
         state.list_changed = False
         state.last_changed_at = None
+        state.catalogs.clear()
         state.error = None
         state.retry_at = None
         state.failure_count = 0
@@ -355,10 +432,8 @@ class MCPClientManager:
         if stack is not None:
             try:
                 await stack.aclose()
-            except Exception:
-                logger.warning(
-                    "MCP cleanup failed for '%s'", state.config.name, exc_info=True
-                )
+            except Exception as exc:
+                logger.warning("MCP cleanup failed (%s)", type(exc).__name__)
 
     async def _fail(self, state: MCPServerState, exc: Exception) -> None:
         """A failed server owns no connection and publishes no stale schemas."""
@@ -372,7 +447,8 @@ class MCPClientManager:
         """Schedule a future attempt without starting a timer or reconnecting."""
         state.status = MCPServerStatus.FAILED
         state.failure_count = failures
-        state.error = str(exc) or type(exc).__name__
+        # Transport exceptions often include credential-bearing URLs or headers.
+        state.error = type(exc).__name__
         delay = _RETRY_DELAYS[min(failures, len(_RETRY_DELAYS)) - 1]
         state.retry_at = self._clock() + delay
         logger.warning(
@@ -392,17 +468,18 @@ class MCPClientManager:
         try:
             session = await self._ensure_session(state)
             state.session = session
-            self._install_list_changed_handlers(state, session)
+            install_listeners(
+                session, lambda kind: self._mark_changed(state, session, kind)
+            )
             # Clear before requesting the list. A notification during the
             # request remains pending for the next demand.
             state.list_changed = False
             definitions: dict[str, MCPToolDefinition] = {}
             names: dict[tuple[str, str], str] = {}
-            response = await asyncio.wait_for(
-                session.list_tools(),
-                timeout=state.config.startup_timeout_sec,
+            tools = await collect_catalog(
+                session, "tools", state.config.startup_timeout_sec
             )
-            for raw_tool in getattr(response, "tools", []) or []:
+            for raw_tool in tools:
                 raw_name = str(getattr(raw_tool, "name", ""))
                 if not raw_name or not state.config.allows_tool(raw_name):
                     continue
@@ -460,34 +537,19 @@ class MCPClientManager:
             if state.status != MCPServerStatus.FAILED:
                 await self._fail(state, exc)
 
-    @staticmethod
-    def _mark_changed(state: MCPServerState, session: Any) -> None:
-        if state.session is session:
-            state.list_changed = True
-            state.last_changed_at = time.time()
-
-    def _install_list_changed_handlers(
-        self, state: MCPServerState, session: Any
+    def _mark_changed(
+        self, state: MCPServerState, session: Any, kind: MCPList
     ) -> None:
-        """Also support older transports exposing callback attributes."""
-
-        def mark_changed(*_args: Any, **_kwargs: Any) -> None:
-            self._mark_changed(state, session)
-
-        for attr_name in (
-            "on_tool_list_changed",
-            "on_tools_list_changed",
-            "tools_list_changed_callback",
-        ):
-            if hasattr(session, attr_name):
-                try:
-                    setattr(session, attr_name, mark_changed)
-                except Exception:  # pragma: no cover - SDK-version defensive
-                    logger.debug(
-                        "Unable to install MCP list-changed handler %s",
-                        attr_name,
-                        exc_info=True,
-                    )
+        if self._closed or state.session is not session:
+            return
+        revision = state.revisions.get(kind, 0) + 1
+        state.revisions[kind] = revision
+        if kind == "tools":
+            state.list_changed = True
+        else:
+            state.catalogs.pop(kind, None)
+        state.last_changed_at = time.time()
+        self.changes.publish(MCPChange(state.config.name, kind, revision))
 
     async def _ensure_session(self, state: MCPServerState) -> Any:
         """Open or return a persistent MCP stdio session."""
@@ -508,6 +570,7 @@ class MCPClientManager:
             state.session = None
             state.stack = None
             state.list_changed = False
+            state.catalogs.clear()
             self._clear_server_tools(state)
             self._record_failure(state, state.failure_count + 1, error)
 
@@ -568,12 +631,9 @@ class MCPClientManager:
 
         async def on_message(message: Any) -> None:
             notification = getattr(message, "root", message)
-            if (
-                session is not None
-                and getattr(notification, "method", None)
-                == "notifications/tools/list_changed"
-            ):
-                self._mark_changed(state, session)
+            kind = LIST_METHODS.get(getattr(notification, "method", None))
+            if session is not None and kind is not None:
+                self._mark_changed(state, session, kind)
 
         # Older SDKs may only expose the callback attributes installed after
         # initialization. Do not mask exceptions from the session constructor.

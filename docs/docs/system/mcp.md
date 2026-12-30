@@ -106,17 +106,39 @@ Use `--json` on these commands for machine-readable diagnostics. Status payloads
 include server status, transport, tool count, last error, output cap, pending
 list changes, failure count and seconds until the next eligible retry.
 
+Authenticated web clients have separate MCP connections and approval scopes.
+A browser session shares the scope of the local credential used to sign in.
+Explicit reconnect can reopen that caller's closed web catalog. Other users,
+the CLI and negotiated ACP sessions keep their own connections. Service
+credentials and delegated callers cannot inherit a local user's servers.
+Each web process supports 32 distinct active or closed credential scopes.
+Reaching this limit disables MCP for additional credentials until restart.
+Passive status requests consume no slots. The boundary isolates connections,
+while server-side accounts and files still follow the operator's configuration.
+
 Discovery runs when Penguin needs tools. After a failure, a server is eligible
 for another attempt after 1, 2, 4, 8, 16, 32 and then 60 seconds. A successful
 listing resets the delay. Status reads and elapsed time alone never initiate
 connections. Refresh and reconnect can force an immediate attempt. A missing
 MCP SDK requires installation before discovery can succeed.
 
-A server's `notifications/tools/list_changed` invalidates its list. The next
-lookup refreshes that server on the existing connection. Healthy peers retain
-their tools. A failed server loses its cached tools and open connection.
+A server's `notifications/tools/list_changed` invalidates its tool list.
+`notifications/resources/list_changed` and `notifications/prompts/list_changed`
+invalidate only the corresponding descriptor lists. The next lookup refreshes
+that list on the existing connection. A change during a lookup leaves the next
+lookup pending. Healthy peers retain their tools. A failed server loses its
+catalogs and open connection.
 Penguin never automatically repeats a failed tool invocation. Closing a session
 discards all its tools and prevents background callers from reconnecting it.
+
+Python hosts can request resource or prompt descriptors using
+`MCPClientManager.list_resources_sync(server_name)` and
+`list_prompts_sync(server_name)`. Async hosts can await `list_resources` or
+`list_prompts`. Neither operation retrieves resource bodies or renders a prompt.
+Each listing has one startup timeout across all pages, up to 100 pages or
+10,000 entries. Status reports per-list revisions and counts. A null count
+means a current list is unavailable. Connection URLs, commands and raw
+transport exceptions are omitted from status.
 
 ### Host Tool Policy And Output Caps
 

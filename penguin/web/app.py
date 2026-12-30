@@ -373,6 +373,9 @@ def create_app() -> "FastAPI":
         except Exception:
             logger.warning("Unable to stop background agents", exc_info=True)
         manager = getattr(core, "tool_manager", None)
+        mcp_service = getattr(manager, "mcp_service", None)
+        if mcp_service is not None:
+            await mcp_service.shutdown()
         stop_memory = getattr(manager, "close_memory_provider", None) or getattr(
             manager, "stop_memory_indexing", None
         )
