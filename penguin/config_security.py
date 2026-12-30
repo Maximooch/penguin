@@ -41,10 +41,14 @@ DEFAULT_RESTRICTIONS = {
 _PROCESS_ONLY = frozenset(
     {
         "APPDATA",
+        "BROWSER",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "FORWARDED_ALLOW_IPS",
         "GITHUB_REPOSITORY",
         "GITHUB_TOKEN",
         "GITHUB_WEBHOOK_SECRET",
         "HOME",
+        "KEYCHAIN_PATH",
         "LINK_API_KEY",
         "OPENROUTER_BASE_URL",
         "PENGUIN_API_BASE",
@@ -56,6 +60,7 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_CWD",
         "PENGUIN_LINK_AUTH_REQUIRED",
         "PENGUIN_LOCAL_AUTH_CACHE_DIR",
+        "PENGUIN_LOG_CONTEXT_PREVIEWS",
         "PENGUIN_MCP_HTTP_TOKEN",
         "PENGUIN_MCP_SERVERS_JSON",
         "PENGUIN_OPENCODE_DIR",
@@ -79,9 +84,12 @@ _PROCESS_ONLY = frozenset(
         "PYTHON_DOTENV_DISABLED",
         "USERPROFILE",
         "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
     }
 )
 _AUTH_PREFIXES = (
+    "KEYRING_",
+    "PYTHON_KEYRING_",
     "LINK_INFERENCE_",
     "LINK_INTERNAL_",
     "MODAL_",
