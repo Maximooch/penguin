@@ -1193,7 +1193,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "analyze_project",
-            "description": "Analyze Python project structure and dependencies using AST analysis. Shows file stats, imports, functions, and classes.",
+            "description": (
+                "Inventory project sources by language. Analyze Python syntax "
+                "trees and report skipped directories and parser diagnostics."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1203,7 +1206,15 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "include_external": {
                         "type": "boolean",
-                        "description": "Include external imports in analysis (default: false)",
+                        "description": (
+                            "Include external imports and reference repositories "
+                            "unless ignored by Git (default: false)"
+                        ),
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "json"],
+                        "description": "Return text (default) or structured JSON.",
                     },
                     "respect_gitignore": {
                         "type": "boolean",

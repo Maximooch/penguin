@@ -47,6 +47,7 @@ from penguin.tools.core.lint_python import lint_python
 
 # from penguin.tools.core.memory_search import MemorySearcher  # Import the new memory searcher
 from penguin.tools.core.perplexity_tool import PerplexityProvider
+from penguin.tools.core.project_analysis import parse_python_source
 
 # from penguin.tools.core.workspace_search import CodeIndexer
 from penguin.tools.core.skill_tools import SkillTools
@@ -307,7 +308,7 @@ class ToolManager:
                 "encode_image_to_base64": "penguin.tools.core.support.encode_image_to_base64",
                 # New enhanced tools
                 "enhanced_diff": "penguin.tools.core.support.enhanced_diff",
-                "analyze_project": "penguin.tools.core.support.analyze_project_structure",
+                "analyze_project": "self._analyze_project_tool",
                 "patch_file": "self._execute_patch_file",
                 "patch_files": "self._execute_patch_files",
                 "add_declarative_note": "self.declarative_memory_tool.add_note",
@@ -2345,14 +2346,27 @@ class ToolManager:
             )
         return result_container["result"]
 
-    def _execute_analyze_project(
-        self, tool_input: dict, *, file_root: Optional[str] = None
-    ) -> str:
-        """Execute project analysis with workspace integration."""
-        from penguin.tools.core.support import analyze_project_structure
-        import threading, json
+    def _analyze_project_tool(self, directory: str = ".", **options: Any) -> Any:
+        """Apply dispatch policy to callers using the registry directly."""
+        return self.execute_tool("analyze_project", {"directory": directory, **options})
 
-        effective_root = file_root or self._file_root
+    def _execute_analyze_project(
+        self,
+        tool_input: dict[str, Any],
+        *,
+        file_root: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> str | dict[str, Any]:
+        """Execute project analysis with workspace integration."""
+        from contextvars import copy_context
+
+        from penguin.tools.core.source_files import read_filter
+        from penguin.tools.core.support import analyze_project_structure
+
+        active = context if context is not None else self._merged_execution_context()
+        effective_root = file_root or self._file_root_for_context(active)
+        allowed = read_filter(self, active, "analyze_project")
+        cancelled = threading.Event()
 
         try:
             default_timeout = int(
@@ -2361,30 +2375,34 @@ class ToolManager:
                     os.environ.get("PENGUIN_TOOL_TIMEOUT", "180"),
                 )
             )
-        except Exception:
+        except ValueError:
             default_timeout = 180
 
         result_container = {"done": False, "result": None, "error": None}
 
-        def _runner():
+        def _runner() -> None:
             try:
                 result_container["result"] = analyze_project_structure(
                     directory=tool_input.get("directory", "."),
                     include_external=tool_input.get("include_external", False),
                     workspace_path=effective_root,
                     respect_gitignore=tool_input.get("respect_gitignore", True),
+                    format=tool_input.get("format", "text"),
+                    workspace=Path(self.workspace_root),
+                    allowed=allowed,
+                    cancelled=cancelled.is_set,
                 )
             except Exception as e:
                 result_container["error"] = str(e)
             finally:
                 result_container["done"] = True
 
-        from contextvars import copy_context
         worker_context = copy_context()
         t = threading.Thread(target=lambda: worker_context.run(_runner), daemon=True)
         t.start()
         t.join(timeout=default_timeout)
         if not result_container["done"]:
+            cancelled.set()
             return json.dumps(
                 {
                     "error": "timeout",
@@ -3294,7 +3312,7 @@ class ToolManager:
                 ),
                 "enhanced_diff": lambda: self._execute_enhanced_diff(tool_input),
                 "analyze_project": lambda: self._execute_analyze_project(
-                    tool_input, file_root=file_root
+                    tool_input, file_root=file_root, context=effective_context
                 ),
                 "patch_file": lambda: self._execute_patch_file(
                     tool_input, file_root=file_root
@@ -4212,7 +4230,7 @@ class ToolManager:
                         content = f.read()
 
                     # Parse the AST
-                    tree = ast.parse(content)
+                    tree = parse_python_source(content, file_path)
                     relative_path = str(file_path.relative_to(target_dir))
 
                     # Count lines
@@ -4222,7 +4240,7 @@ class ToolManager:
                     # Extract functions
                     functions = []
                     for node in ast.walk(tree):
-                        if isinstance(node, ast.FunctionDef):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             func_info = {
                                 "name": node.name,
                                 "line": node.lineno,
@@ -4656,12 +4674,12 @@ class ToolManager:
                 try:
                     import ast
 
-                    tree = ast.parse(content)
+                    tree = parse_python_source(content, file_path)
 
                     functions = [
                         node.name
                         for node in ast.walk(tree)
-                        if isinstance(node, ast.FunctionDef)
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     ]
                     classes = [
                         node.name
