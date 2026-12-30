@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from penguin.core_runtime import stream_events
+from penguin.core_runtime import startup, stream_events
 from penguin.core_runtime.model_runtime import build_model_config_for_model
 from penguin.core_runtime.process_lifecycle import SessionRun
 from penguin.llm.adapters.ollama import LocalChatAdapter, OllamaAdapter
@@ -63,6 +63,39 @@ def _client(provider: str, handler: Callable[..., Any]) -> APIClient:
     )
     client.client_handler.client.transport = httpx.MockTransport(handler)
     return client
+
+
+@pytest.mark.parametrize("provider", ["ollama", "local"])
+def test_core_startup_does_not_reuse_cloud_defaults_or_strip_nested_tags(
+    provider: str,
+) -> None:
+    cloud = ModelConfig(
+        model="remote",
+        provider="openrouter",
+        api_base="https://gateway.invalid",
+        max_output_tokens=1234,
+    )
+
+    def build(
+        source: ModelConfig, model: str | None, override: str | None = None
+    ) -> ModelConfig:
+        return startup.build_initial_model_config(
+            SimpleNamespace(model_config=source),
+            model=model,
+            provider=override,
+            default_model="remote",
+            default_provider="openrouter",
+            model_config_factory=ModelConfig,
+        )
+
+    local = build(cloud, f"{provider}/{provider}/tag:Q4")
+    assert local.provider == provider and local.model == f"{provider}/tag:Q4"
+    assert local.client_preference == "native"
+    assert local.api_base is None and local.max_output_tokens != 1234
+    assert build(local, None).model == local.model
+    target = save_endpoint(provider, "http://localhost:1234")
+    select_local_model(target, "saved:Q4")
+    assert build(cloud, None, provider).model == "saved:Q4"
 
 
 @pytest.mark.parametrize("provider", ["ollama", "local"])
