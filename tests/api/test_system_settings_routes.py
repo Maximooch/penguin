@@ -58,9 +58,12 @@ async def test_get_system_settings_returns_runtime_and_paths(tmp_path: Path) -> 
     global_config = locations["global"]["config"]
 
     assert project["root"] == str(tmp_path.resolve())
-    assert project["local"]["path"].endswith(".penguin/settings.local.yml")
-    assert project["config"]["path"].endswith(".penguin/config.yml")
-    assert global_config["path"].endswith("penguin/config.yml")
+    assert Path(project["local"]["path"]).parts[-2:] == (
+        ".penguin",
+        "settings.local.yml",
+    )
+    assert Path(project["config"]["path"]).parts[-2:] == (".penguin", "config.yml")
+    assert Path(global_config["path"]).parts[-2:] == ("penguin", "config.yml")
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ import os
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from penguin.constants import get_catalog_max_output_tokens_cap
+from penguin.llm.local_endpoint import LOCAL_PROVIDERS, validate_local_model
 from penguin.llm.model_config import (
     ModelConfig,
     fetch_model_specs,
@@ -34,7 +35,7 @@ LiteLLMLoader = Callable[[str], Any]
 def provider_credential_available(model_config: ModelConfig) -> bool:
     """Return whether a configured provider can be initialized for a request."""
     provider = str(getattr(model_config, "provider", "") or "").strip().lower()
-    if provider in {"ollama", "local"}:
+    if provider in LOCAL_PROVIDERS:
         return True
     if provider == "modal":
         # The Modal adapter authenticates with proxy tokens and ignores
@@ -389,6 +390,7 @@ def canonicalize_runtime_model_id(
 
     # Native SDK adapters expect provider-local IDs.
     if client_value == "native" and provider_value in {
+        *LOCAL_PROVIDERS,
         "openai",
         "anthropic",
         "modal",
@@ -418,9 +420,14 @@ def resolve_model_provider(
     """Resolve provider and client preference for a model ID."""
 
     configs = _model_configs_dict(model_configs)
+    prefix, separator, _ = model_id.partition("/")
+    if separator and prefix.lower() in LOCAL_PROVIDERS:
+        return prefix.lower(), "native"
     model_conf = configs.get(model_id)
     if model_conf:
         provider = model_conf.get("provider")
+        if str(provider).lower() in LOCAL_PROVIDERS:
+            return str(provider).lower(), "native"
         client_pref = str(model_conf.get("client_preference", "openrouter"))
         return str(provider) if provider else None, client_pref
 
@@ -435,7 +442,7 @@ def resolve_model_provider(
     if provider_part == "openrouter":
         return "openrouter", "openrouter"
 
-    native_providers = {"openai", "anthropic", "google", "ollama", "modal", "runinfra"}
+    native_providers = {"openai", "anthropic", "google", "modal", "runinfra"}
     if provider_part in native_providers:
         return provider_part, "native"
 
@@ -479,11 +486,16 @@ async def build_model_config_for_model(
 
     provider_value = provider.strip().lower()
     client_value = client_pref.strip().lower()
+    if provider_value in LOCAL_PROVIDERS:
+        client_value = client_pref = "native"
     runtime_model_id = canonicalize_runtime_model_id(
         model_id,
         provider_value,
         client_value,
     )
+
+    if provider_value in LOCAL_PROVIDERS:
+        validate_local_model(provider_value, runtime_model_id)
 
     model_lookup_id = (
         runtime_model_id
@@ -506,6 +518,13 @@ async def build_model_config_for_model(
         logger.info("Fetched specs for %s: %s", spec_model_id, model_specs)
 
     model_specific = configs.get(model_lookup_id, {})
+    if provider_value in LOCAL_PROVIDERS and str(
+        model_specific.get("provider", provider_value)
+    ).lower() != provider_value:
+        # The same tag may exist on a different provider with unrelated limits.
+        model_lookup_id = model_id
+        model_specific = {}
+        configs = {}
 
     context_length = _coerce_optional_int(model_specs.get("context_length"))
     if context_length is None:
@@ -549,7 +568,7 @@ async def build_model_config_for_model(
     )
 
     new_model_config.model = runtime_model_id
-    if "service_tier" not in model_specific:
+    if provider_value not in LOCAL_PROVIDERS and "service_tier" not in model_specific:
         inherited_service_tier = (
             getattr(current_model_config, "service_tier", None)
             if current_model_config is not None
@@ -577,7 +596,9 @@ async def build_model_config_for_model(
         new_model_config.max_output_tokens = safe_window
 
     user_explicit_vision = model_specific.get("vision_enabled")
-    if user_explicit_vision is not None:
+    if provider_value in LOCAL_PROVIDERS:
+        new_model_config.vision_enabled = False
+    elif user_explicit_vision is not None:
         new_model_config.vision_enabled = bool(user_explicit_vision)
         logger.info(
             "Model '%s' vision set to %s (user config)",
@@ -600,12 +621,15 @@ def list_available_models(
 
     models: list[dict[str, Any]] = []
     for model_id, conf in _model_configs_dict(model_configs).items():
+        local = str(conf.get("provider") or "").lower() in LOCAL_PROVIDERS
         entry = {
             "id": model_id,
             "name": conf.get("model", model_id),
             "provider": conf.get("provider", "unknown"),
-            "client_preference": conf.get("client_preference", "openrouter"),
-            "vision_enabled": conf.get("vision_enabled", False),
+            "client_preference": (
+                "native" if local else conf.get("client_preference", "openrouter")
+            ),
+            "vision_enabled": False if local else conf.get("vision_enabled", False),
             "max_output_tokens": conf.get("max_output_tokens", conf.get("max_tokens")),
             "temperature": conf.get("temperature"),
             "current": model_id == current_model_name

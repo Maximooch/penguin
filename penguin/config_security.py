@@ -40,13 +40,23 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_A2A_API_KEY",
         "PENGUIN_ALLOW_INSECURE_NO_AUTH",
         "PENGUIN_API_KEYS",
+        "PENGUIN_CACHE_DIR",
         "PENGUIN_CONFIG_PATH",
         "PENGUIN_CWD",
         "PENGUIN_LINK_AUTH_REQUIRED",
+        "PENGUIN_LOCAL_AUTH_CACHE_DIR",
+        "PENGUIN_OPENCODE_DIR",
         "PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION",
         "PENGUIN_PROJECT_ROOT",
+        "PENGUIN_PROVIDER_AUTH_STORE",
+        "PENGUIN_PROVIDER_CREDENTIALS_STORE",
         "PENGUIN_PUBLIC_ENDPOINTS",
         "PENGUIN_ROOT",
+        "PENGUIN_RUNTIME_EVENT_LEDGER_PATH",
+        "PENGUIN_TUI_BIN_PATH",
+        "PENGUIN_TUI_CACHE_DIR",
+        "PENGUIN_WEB_LOG_DIR",
+        "PENGUIN_WEB_LOG_FILE",
         "PENGUIN_WORKSPACE",
         "PENGUIN_WRITE_ROOT",
         "PENGUIN_YOLO",
@@ -159,6 +169,10 @@ def project_settings(
     cannot use the first layer to opt into commands in the second layer.
     """
     settings = data.copy()
+    # Only user settings can enable diagnostics or choose where logs are written.
+    diagnostics = settings.pop("diagnostics", None)
+    if isinstance(diagnostics, dict) and diagnostics.get("enabled") is False:
+        settings["diagnostics"] = {"enabled": False}
     _restrict_project_roots(settings, user, project_root)
     if _user_trust(user, "mcp", "trust_project_mcp"):
         mcp = settings.get("mcp")

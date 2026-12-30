@@ -11,6 +11,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from penguin.llm.local_endpoint import LOCAL_PROVIDERS, local_endpoint
+
 logger = logging.getLogger(__name__)
 
 _CREDENTIALS_STORE_VERSION = 1
@@ -314,6 +316,21 @@ def set_provider_credential(provider_id: str, payload: dict[str, Any]) -> None:
     if not pid:
         raise ValueError("provider_id is required")
 
+    if pid in LOCAL_PROVIDERS:
+        target = local_endpoint(pid, credentials={})
+        if (
+            normalized["type"] != "api"
+            or target.source != "config"
+            or not target.trusted
+            or payload.get("endpoint") != target.url
+        ):
+            raise ValueError("Bind this credential to the saved local endpoint first.")
+        if target.mode != "local" and target.url.startswith("http://"):
+            raise ValueError("Use HTTPS before adding a remote server credential.")
+        if not all("!" <= character <= "~" for character in normalized["key"]):
+            raise ValueError("Invalid bearer token.")
+        normalized["endpoint"] = target.url
+
     with _CREDENTIALS_LOCK:
         store = _load_store()
         providers = store.setdefault("providers", {})
@@ -349,9 +366,10 @@ def _provider_env_candidates(provider_id: str) -> list[str]:
         "openai": ["OPENAI_API_KEY"],
         "anthropic": ["ANTHROPIC_API_KEY"],
         "google": ["GOOGLE_API_KEY", "GEMINI_API_KEY"],
-        "ollama": ["OLLAMA_HOST"],
         "runinfra": ["RUNINFRA_GATEWAY_KEY"],
     }
+    if pid in LOCAL_PROVIDERS:
+        return []
     if pid in mapping:
         return mapping[pid]
     if pid:
@@ -364,7 +382,7 @@ def _credential_record_from_environment(provider_id: str) -> dict[str, Any] | No
     if not pid:
         return None
 
-    if pid == "ollama":
+    if pid in LOCAL_PROVIDERS:
         return None
 
     if pid == "modal":
@@ -473,6 +491,10 @@ def provider_connected(
         return False
 
     all_records = records if records is not None else get_provider_credentials()
+    if pid in LOCAL_PROVIDERS:
+        from penguin.web.services.local_discovery import cached_discovery
+
+        return cached_discovery(pid, credentials=all_records).connected
     record = all_records.get(pid)
     if isinstance(record, dict):
         auth_type = record.get("type")
@@ -508,7 +530,7 @@ def apply_credentials_to_environment(
     )
 
     if auth_type == "api":
-        if pid == "ollama":
+        if pid in LOCAL_PROVIDERS:
             return
         key = credential_record.get("key")
         if not isinstance(key, str) or not key:
@@ -568,6 +590,9 @@ def apply_credentials_to_runtime(
         credential_record.get("type") if isinstance(credential_record, dict) else None
     )
 
+    if pid in LOCAL_PROVIDERS:
+        # Read endpoint-bound tokens when sending, never export them globally.
+        return
     apply_credentials_to_environment(pid, credential_record)
 
     if auth_type == "api":

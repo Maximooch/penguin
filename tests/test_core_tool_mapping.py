@@ -861,6 +861,7 @@ async def test_opencode_status_heartbeat_refreshes_busy_status() -> None:
 async def test_opencode_status_heartbeat_continues_after_emit_failure() -> None:
     core = PenguinCore.__new__(PenguinCore)
     calls = 0
+    recovered = asyncio.Event()
 
     setattr(core, "_opencode_session_runs", {"session_busy": SessionRun(requests=1)})
     setattr(core, "_opencode_status_heartbeats", {})
@@ -870,17 +871,19 @@ async def test_opencode_status_heartbeat_continues_after_emit_failure() -> None:
         calls += 1
         if calls == 1:
             raise RuntimeError("transient emit failure")
+        recovered.set()
 
     setattr(core, "_emit_opencode_session_status", _flaky_emit)
 
     task = asyncio.create_task(
         core._opencode_session_status_heartbeat("session_busy", interval=0.01)
     )
-    await asyncio.sleep(0.035)
-    core._opencode_session_runs.pop("session_busy", None)
-    await task
-
-    assert calls >= 2
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=2)
+        assert calls >= 2
+    finally:
+        core._opencode_session_runs.pop("session_busy", None)
+        await asyncio.wait_for(task, timeout=2)
 
 
 def test_map_action_result_metadata_moves_diff_to_attempted_diff_on_error() -> None:
