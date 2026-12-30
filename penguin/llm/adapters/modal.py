@@ -2,27 +2,26 @@
 
 from __future__ import annotations
 
-import os
+import json
+import logging
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
-from openai import AsyncOpenAI  # type: ignore
+import httpx
+from openai import AsyncOpenAI
 
 from penguin.llm.contracts import LLMPreparedRequest, LLMProviderCapabilities
+from penguin.llm.modal_endpoint import modal_credentials
 
 from .openrouter import OpenRouterGateway
 
 if TYPE_CHECKING:
     from ..model_config import ModelConfig
 
+__all__ = ["ModalAdapter"]
+
 
 class ModalAdapter(OpenRouterGateway):
-    """Native adapter for an existing Modal Auto Endpoint.
-
-    Modal endpoints expose OpenAI Chat Completions at ``/v1`` but authenticate
-    using a Modal proxy-token pair.  This class deliberately reuses the mature
-    Chat Completions stream parser while owning Modal URL/auth semantics.
-    """
+    """Chat Completions for a dedicated Endpoint or an authorized shared Model API."""
 
     def __init__(
         self,
@@ -30,52 +29,61 @@ class ModalAdapter(OpenRouterGateway):
         *,
         proxy_token_id: str | None = None,
         proxy_token_secret: str | None = None,
+        auth_mode: str | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.model_config = model_config
-        self.base_url = self._normalize_endpoint(
-            model_config.api_base or os.getenv("MODAL_ENDPOINT")
+        target = modal_credentials(
+            model_config.model,
+            api_base=model_config.api_base,
+            auth_mode=auth_mode,
+            proxy_token_id=proxy_token_id,
+            proxy_token_secret=proxy_token_secret,
         )
-        self.logger = __import__("logging").getLogger(__name__)
-        self.site_url = None
-        self.site_title = "Penguin"
+        self.model_config = model_config
+        self.base_url = target.url
+        self.auth_mode = target.mode
+        self.logger = logging.getLogger(__name__)
         self._telemetry: dict[str, Any] = {"interrupts": 0, "streamed_bytes": 0}
+        self.extra_headers = target.headers
 
-        token_id = proxy_token_id or os.getenv("MODAL_PROXY_TOKEN_ID")
-        token_secret = proxy_token_secret or os.getenv("MODAL_PROXY_TOKEN_SECRET")
-        if not isinstance(token_id, str) or not token_id.strip():
-            raise ValueError("Modal Auto Endpoint requires a proxy token ID")
-        if not isinstance(token_secret, str) or not token_secret.strip():
-            raise ValueError("Modal Auto Endpoint requires a proxy token secret")
+        async def authorize(request: httpx.Request) -> None:
+            # SDK defaults can contain OpenAI organization IDs or extra headers.
+            # Bind the final serialized request after all SDK overrides.
+            if (
+                request.method == "POST"
+                and str(request.url) == f"{target.url}/chat/completions"
+            ):
+                if (
+                    target.model
+                    and json.loads(await request.aread()).get("model") != target.model
+                ):
+                    raise ValueError("Modal request changed the authorized model.")
+            elif request.method != "GET" or str(request.url) != f"{target.url}/models":
+                raise ValueError("Modal request changed the authorized endpoint.")
+            for name in list(request.headers):
+                if name.lower() not in {
+                    "host",
+                    "accept",
+                    "content-type",
+                    "content-length",
+                    "user-agent",
+                }:
+                    del request.headers[name]
+            request.headers["Host"] = request.url.host
+            request.headers.update(target.headers)
 
-        self.extra_headers = {
-            "Modal-Key": token_id.strip(),
-            "Modal-Secret": token_secret.strip(),
-        }
-        # The OpenAI SDK always emits its api_key as a Bearer credential. Modal
-        # supports the combined proxy token as Bearer auth as well as the two
-        # explicit proxy headers, so keep both forms valid rather than sending
-        # a placeholder Authorization header alongside valid Modal headers.
         self.client = AsyncOpenAI(
             base_url=self.base_url,
-            api_key=f"{token_id.strip()}.{token_secret.strip()}",
+            api_key="modal-header-auth",
             timeout=None,
             max_retries=0,
+            http_client=httpx.AsyncClient(
+                follow_redirects=False,
+                trust_env=False,
+                transport=http_transport,
+                event_hooks={"request": [authorize]},
+            ),
         )
-
-    @staticmethod
-    def _normalize_endpoint(value: str | None) -> str:
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("Modal Auto Endpoint URL is required")
-        parsed = urlparse(value.strip())
-        valid_hostname = bool(
-            parsed.hostname and parsed.hostname.endswith(".modal.direct")
-        )
-        if parsed.scheme != "https" or not valid_hostname:
-            raise ValueError("Modal endpoint must be an HTTPS *.modal.direct URL")
-        path = parsed.path.rstrip("/")
-        if path not in {"", "/v1"} or parsed.query or parsed.fragment:
-            raise ValueError("Modal endpoint URL must be its root or /v1")
-        return f"https://{parsed.netloc}/v1"
 
     @property
     def provider(self) -> str:
@@ -93,7 +101,11 @@ class ModalAdapter(OpenRouterGateway):
             reasoning_efforts=(tuple(reasoning_efforts) if reasoning_efforts else None),
             max_context_tokens=self.model_config.max_context_window_tokens,
             max_output_tokens=self.model_config.max_output_tokens,
-            provider_data={"api": "chat_completions", "base_url": self.base_url},
+            provider_data={
+                "api": "chat_completions",
+                "base_url": self.base_url,
+                "auth_mode": self.auth_mode,
+            },
         )
 
     def _apply_reasoning_request_params(

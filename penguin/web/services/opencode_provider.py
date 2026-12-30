@@ -455,7 +455,29 @@ def _merge_cached_provider_catalog_models(
 ) -> dict[str, dict[str, dict[str, Any]]]:
     merged = _merge_openrouter_cached_catalog_models(provider_models, auth_records)
 
-    if isinstance(auth_records.get("modal"), dict):
+    modal = auth_records.get("modal")
+    if (
+        isinstance(modal, dict)
+        and modal.get("authMode") == "shared_api"
+        and provider_connected("modal", auth_records)
+    ):
+        # The shared gateway selects a particular paid Model API by hostname.
+        # An endpoint alias or a cached public model ID would target another model.
+        model = modal["model"]
+        configured = merged.get("modal", {}).get(model, {})
+        merged = dict(merged)
+        merged["modal"] = {
+            model: {
+                "name": model,
+                "provider": "modal",
+                "model": model,
+                "native_tools": False,
+                "reasoning_enabled": False,
+                "vision_enabled": False,
+                **configured,
+            },
+        }
+    elif isinstance(modal, dict) and provider_connected("modal", auth_records):
         merged = {provider_id: dict(models) for provider_id, models in merged.items()}
         modal_models = merged.setdefault("modal", {})
         modal_models.setdefault(

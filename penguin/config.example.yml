@@ -15,6 +15,10 @@ workspace:
 
 # Optional model examples from recommended-models.yml. Select a route you
 # can access. Use model.default for startup and model.id for a persona.
+# Modal requires provider: modal, client_preference: native, a trusted
+# MODAL_ENDPOINT and the Proxy Token pair in the launching process. For a
+# shared Model API also set MODAL_AUTH_MODE=shared_api and MODAL_MODEL to
+# the same dashboard hostname as model.default. See docs/configuration.
 model:
   default: anthropic/claude-sonnet-5.6
   provider: openrouter
