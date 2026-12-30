@@ -94,7 +94,10 @@ class CatalogServer(FastMCP):
     @asynccontextmanager
     async def _lifetime(self, _server: Any) -> AsyncIterator[_Subscriber]:
         async with AsyncExitStack() as cleanup:
-            if any(tool.native_handler for tool in self._owner._runtime_tools):
+            if any(
+                tool.native_handler and tool.name.startswith("penguin_workflow_")
+                for tool in self._owner._runtime_tools
+            ):
                 from penguin.integrations.mcp.server_tools.dynamic import (
                     workflow_lifespan,
                 )

@@ -58,6 +58,11 @@ def parse_args() -> argparse.Namespace:
         help="Disable default-on session/artifact/checkpoint read tools.",
     )
     parser.add_argument(
+        "--allow-checkpoint-restore",
+        metavar="SESSION_ID",
+        help="Allow a trusted stdio host to confirm restores for one local session.",
+    )
+    parser.add_argument(
         "--allow-runtime-tools",
         action="store_true",
         help="Expose opt-in RunMode, ITUV and enabled read-only workflow tools.",
@@ -72,6 +77,19 @@ def parse_args() -> argparse.Namespace:
         help="Use a bare ToolManager only; PM tools require full PenguinCore.",
     )
     args = parser.parse_args()
+    if args.allow_checkpoint_restore is not None:
+        from penguin.system.session_paths import is_session_id
+
+        if (
+            args.minimal_core
+            or args.no_session_tools
+            or not is_session_id(args.allow_checkpoint_restore)
+            or args.workflow_session not in (None, args.allow_checkpoint_restore)
+        ):
+            parser.error(
+                "--allow-checkpoint-restore requires full Core, session tools "
+                "and one valid local session shared by any dynamic audit."
+            )
     if args.workflow_session is not None:
         from penguin.system.session_paths import is_session_id
 
@@ -97,11 +115,12 @@ async def _serve(args: argparse.Namespace) -> None:
         tool_manager = core.tool_manager
 
     try:
-        if args.workflow_session is not None:
+        selected = args.workflow_session or args.allow_checkpoint_restore
+        if selected is not None:
             if not core or not core.conversation_manager.load(
-                args.workflow_session, require_existing_session=True
+                selected, require_existing_session=True
             ):
-                raise SystemExit("Workflow source session is unavailable.")
+                raise SystemExit("Selected MCP session is unavailable.")
         await _run_stdio(args, tool_manager, core)
     finally:
         if core is not None:
@@ -128,6 +147,7 @@ async def _run_stdio(
         expose_blueprint_tools=not args.no_blueprint_tools,
         expose_runtime_tools=args.allow_runtime_tools,
         expose_session_tools=not args.no_session_tools,
+        checkpoint_restore_session=args.allow_checkpoint_restore,
         expose_resources=not args.no_resources,
         expose_prompts=not args.no_prompts,
     )

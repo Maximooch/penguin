@@ -6,8 +6,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from pydantic import StrictBool
+from pydantic import ValidationError as InputError
+
 from penguin.integrations.mcp.server_tools.base import MCPServerTool
-from penguin.project.models import TaskStatus
+from penguin.project.exceptions import TaskError, ValidationError
+from penguin.project.models import TaskPhase, TaskStatus
+from penguin.project.task_edits import TaskChanges, readiness
 from penguin.web.services.project_payloads import (
     serialize_project_payload,
     serialize_task_payload,
@@ -73,11 +78,26 @@ def build_pm_tools(core: Any) -> list[MCPServerTool]:
 
     def list_tasks(arguments: dict[str, Any]) -> dict[str, Any]:
         status = _parse_status(arguments.get("status"))
+        phase = _optional_str(arguments.get("phase"))
+        filter_by = _optional_str(arguments.get("readiness"))
+        if filter_by and filter_by not in {"ready", "blocked", "not_ready"}:
+            return {"error": "invalid_readiness"}
+        if phase and phase not in {item.value for item in TaskPhase}:
+            return {"error": "invalid_phase"}
         tasks = project_manager.list_tasks(
             project_id=_optional_str(arguments.get("project_id")),
             status=status,
             parent_task_id=_optional_str(arguments.get("parent_task_id")),
         )
+        if phase:
+            tasks = [task for task in tasks if task.phase.value == phase]
+        if filter_by:
+            occupied = project_manager.storage.one_shot_task_ids()
+            tasks = [
+                task
+                for task in tasks
+                if readiness(project_manager, task, occupied) == filter_by
+            ]
         return {"tasks": [serialize_task_payload(task) for task in tasks]}
 
     def create_task(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -98,21 +118,12 @@ def build_pm_tools(core: Any) -> list[MCPServerTool]:
             acceptance_criteria=_optional_str_list(
                 arguments.get("acceptance_criteria")
             ),
+            definition_of_done=_optional_str(arguments.get("definition_of_done")),
+            blueprint_id=_optional_str(arguments.get("blueprint_id")),
+            blueprint_source=_optional_str(arguments.get("blueprint_source")),
+            recipe=_optional_str(arguments.get("recipe")),
             **metadata,
         )
-        changed = False
-        for attr in (
-            "definition_of_done",
-            "blueprint_id",
-            "blueprint_source",
-            "recipe",
-        ):
-            if attr in arguments and arguments[attr] is not None:
-                setattr(task, attr, arguments[attr])
-                changed = True
-        if changed:
-            task.updated_at = datetime.now(timezone.utc).isoformat()
-            project_manager.storage.update_task(task)
         return {"task": serialize_task_payload(task)}
 
     def get_task(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -121,6 +132,56 @@ def build_pm_tools(core: Any) -> list[MCPServerTool]:
         if task is None:
             return {"error": "task_not_found", "task_id": task_id}
         return {"task": serialize_task_payload(task)}
+
+    def update_task(arguments: dict[str, Any]) -> dict[str, Any]:
+        task_id = _required_str(arguments, "task_id")
+        task = project_manager.get_task(task_id)
+        project = _optional_str(arguments.get("project_id"))
+        if task is None or (project and project != task.project_id):
+            return {"error": "task_not_found", "task_id": task_id}
+        dry_run = arguments.get("dry_run")
+        dry_run = True if dry_run is None else dry_run
+        expected = arguments.get("expected_updated_at")
+        if dry_run is True and expected is None:
+            expected = task.updated_at
+        changes = arguments.get("changes")
+        if isinstance(changes, TaskChanges):
+            changes = changes.model_dump(exclude_unset=True, mode="json")
+        try:
+            updated = project_manager.edit_task(
+                task_id,
+                changes,
+                dry_run=dry_run,
+                expected_updated_at=expected,
+            )
+        except InputError as exc:
+            return {
+                "error": "invalid_task_update",
+                "reason": exc.errors(include_input=False)[0]["msg"],
+            }
+        except (TaskError, ValidationError) as exc:
+            return {"error": "task_update_rejected", "reason": str(exc)}
+        return {
+            "status": "dry_run" if dry_run else "applied",
+            "expected_updated_at": task.updated_at if dry_run else updated.updated_at,
+            "task": serialize_task_payload(updated),
+        }
+
+    changes_schema = TaskChanges.model_json_schema()
+    definitions = changes_schema.pop("$defs", {})
+    edit_schema = _schema(
+        {
+            "task_id": {"type": "string"},
+            "project_id": {"type": "string"},
+            "changes": changes_schema,
+            "expected_updated_at": {
+                "type": "string", "description": "Required to apply a preview."
+            },
+            "dry_run": {"type": "boolean", "default": True},
+        },
+        required=["task_id", "changes"],
+    )
+    edit_schema["$defs"] = definitions
 
     return [
         MCPServerTool(
@@ -168,12 +229,20 @@ def build_pm_tools(core: Any) -> list[MCPServerTool]:
         ),
         MCPServerTool(
             name="penguin_pm_list_tasks",
-            description="List Penguin PM tasks by project, status, or parent task.",
+            description="Filter tasks by project, status, parent, phase or readiness.",
             input_schema=_schema(
                 {
                     "project_id": {"type": "string"},
                     "status": {"type": "string"},
                     "parent_task_id": {"type": "string"},
+                    "phase": {
+                        "type": "string",
+                        "enum": [item.value for item in TaskPhase],
+                    },
+                    "readiness": {
+                        "type": "string",
+                        "enum": ["ready", "blocked", "not_ready"],
+                    },
                 }
             ),
             handler=list_tasks,
@@ -207,6 +276,16 @@ def build_pm_tools(core: Any) -> list[MCPServerTool]:
                 required=["title"],
             ),
             handler=create_task,
+        ),
+        MCPServerTool(
+            name="penguin_pm_update_task",
+            description=(
+                "Preview a task update. Apply with dry_run=false and the reviewed "
+                "expected_updated_at. Cannot claim, execute or approve a task."
+            ),
+            input_schema=edit_schema,
+            argument_types={"changes": TaskChanges, "dry_run": StrictBool},
+            handler=update_task,
         ),
         MCPServerTool(
             name="penguin_pm_get_task",

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -18,6 +18,7 @@ class MCPServerTool:
     input_schema: dict[str, Any]
     handler: Callable[[dict[str, Any]], Any]
     native_handler: Callable[..., Any] | None = None
+    argument_types: dict[str, Any] = field(default_factory=dict)
 
 
 __all__ = ["MCPServerTool"]

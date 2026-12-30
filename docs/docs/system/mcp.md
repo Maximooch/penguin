@@ -260,6 +260,13 @@ Project Management tools:
 - `penguin_pm_list_tasks`
 - `penguin_pm_create_task`
 - `penguin_pm_get_task`
+- `penguin_pm_update_task`
+
+Use `phase` and `readiness` to filter tasks before assigning work.
+[`penguin_pm_update_task`](../api_reference/mcp-tools.md#project-management-tools)
+previews edits by default. Applying an edit requires the reviewed
+`expected_updated_at` value. A task claimed in the meantime stays with
+its worker. Execution, review submission and approval have separate commands.
 
 Blueprint tools:
 
@@ -352,8 +359,6 @@ Privacy/safety note: Chrome DevTools MCP can inspect browser state. Use an isola
 
 - STDIO, Streamable HTTP, and legacy SSE host/client transports are implemented. Full OAuth/client-registration remains future work.
 - Runtime job records persist locally in ProjectStorage when a ProjectManager is available; orphaned non-terminal records survive restarts but are not controllable.
-- ITUV artifact writes currently use task storage directly from the MCP tool layer; a ProjectManager helper should be added.
-- Phase transition policy for ITUV mutation tools is currently MCP-local and should move into ProjectManager if it becomes a broader API contract.
 
 ## Related Internal Docs
 
@@ -377,7 +382,38 @@ Penguin MCP also exposes default-on read-only handoff tools:
 - `penguin_artifacts_list`
 - `penguin_checkpoints_list`
 
-These tools do not restore checkpoints or mutate sessions. Restore/rollback remains intentionally gated future work.
+### Restoring a checkpoint
+
+Choose an existing local session and a trusted stdio host that displays MCP
+elicitation requests to a human. A host that automatically accepts requests
+can authorize a restore on the user's behalf. Start the server with
+
+```bash
+uv run --extra mcp python scripts/penguin_mcp_server.py --allow-checkpoint-restore SESSION_ID
+```
+
+This enables `penguin_checkpoint_restore` only for that session. The flag is
+independent of `--allow-runtime-tools` and requires full Core with session
+tools. If a workflow source is supplied, it must name the same session.
+
+1. Get a checkpoint ID from `penguin_checkpoints_list`. Pass it and the
+   selected `session_id` to `penguin_checkpoint_restore` for a preview.
+2. Set `dry_run` to `false` to request approval. The host displays the two
+   IDs and message counts. Declining, cancelling or failing to respond
+   within two minutes leaves the conversation unchanged.
+3. Penguin checks for concurrent edits, saves the current nonempty transcript,
+   and verifies that it can read that backup before replacing the messages.
+   The result includes `backup_checkpoint_id`. Restore it with the same tool
+   and another confirmation to undo the change.
+
+The session retains its ID, settings, goal, tool receipts and provider records.
+Restoring messages cannot undo changes to files, tasks or external services.
+Only an idle, saved default-agent conversation is eligible. If another writer
+changes it, reload the session and review a fresh preview. If a write fails,
+`restore_failed` means the original file was preserved or put back.
+`recovery_required` means that compensation also failed. Stop writes to the
+session, repair storage, restart with the selected session, and review the
+reported backup before restoring it. Do not retry blindly.
 
 
 ### MCP Resources And Prompts
