@@ -950,6 +950,34 @@ async def test_stale_tool_results_get_recovery_before_stopping(mode: str) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["task", "response"])
+@pytest.mark.parametrize("state", ["unknown", "conflict", "unavailable", "completed"])
+async def test_delivery_problem_can_never_complete_a_task(mode: str, state: str) -> None:
+    problem = {
+        "assistant_response": "Completed",
+        "action_results": [
+            {
+                "action": "tool_delivery",
+                "tool": "finish_task",
+                "status": "error",
+                "delivery_state": state,
+            }
+        ],
+    }
+    engine = _ScriptedTaskEngine([problem, problem])
+    result = await (
+        engine.run_task(task_prompt="Continue", enable_events=False)
+        if mode == "task"
+        else engine.run_response("Continue", streaming=False)
+    )
+    assert result["status"] == f"tool_delivery_{state}"
+    assert engine.provider_calls == (2 if state == "completed" else 1)
+    assert result["assistant_response"] != "Completed"
+    if state == "unknown":
+        assert "outcome is unknown" in result["assistant_response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["task", "response"])
 async def test_stale_loop_stops_if_recovery_also_repeats(mode: str) -> None:
     repeated = {
         "assistant_response": "",

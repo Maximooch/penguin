@@ -350,6 +350,27 @@ class ConversationSystem:
             The created Message object for the tool result.
         """
         self._require_writable_session()
+        if tool_call_id:
+            from penguin.tools.runtime import hash_tool_arguments
+
+            # Delivery can be retried after a reconnect, including after the
+            # next user message. Never graft an old result onto the new turn.
+            for previous in reversed(self.session.messages):
+                if previous.role != "tool":
+                    continue
+                prior = previous.metadata or {}
+                if prior.get("tool_call_id") != tool_call_id:
+                    continue
+                if (
+                    prior.get("action_type") != action_type
+                    or prior.get("status") != status
+                    or previous.content != str(result)
+                    or hash_tool_arguments(prior.get("tool_arguments") or "{}")
+                    != hash_tool_arguments(tool_arguments or "{}")
+                ):
+                    raise ValueError("Conflicting result for an existing tool call")
+                return previous
+
         # Only the immediately preceding call group can own a result. A new
         # user message or context note ends that group, even after a silent turn.
         last_assistant_message = None
