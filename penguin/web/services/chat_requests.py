@@ -1,8 +1,7 @@
 """Durable acceptance receipts for Link chat requests.
 
-An accepted receipt never expires. Losing a process does not authorize replay of
-possibly executed tools. In that case the receipt remains recovering until an
-authoritative result can be reconciled.
+An accepted identity never expires. A verified owner crash settles the request
+as interrupted with an unknown outcome, without re-executing any work.
 """
 
 from __future__ import annotations
@@ -11,10 +10,16 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import socket
 import sqlite3
+import time
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -34,11 +39,75 @@ __all__ = [
     "ChatRequestStore",
     "execute_chat_request",
     "get_chat_request_store",
+    "runtime_instance_id",
     "stop_chat_requests",
 ]
 
 logger = logging.getLogger(__name__)
 _tasks: set[asyncio.Task[dict[str, Any]]] = set()
+_HEARTBEAT_INTERVAL = 5.0
+_HEARTBEAT_TIMEOUT = 30.0
+_runtime_id_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def _runtime_id_for_pid(pid: int) -> str:
+    """Give a forked worker its own opaque identity."""
+    return uuid4().hex
+
+
+def runtime_instance_id() -> str:
+    """Identify this serving process without exposing its host or PID."""
+    # lru_cache permits concurrent first calls to compute different values.
+    with _runtime_id_lock:
+        return _runtime_id_for_pid(os.getpid())
+
+
+def _owner_host() -> str:
+    """Avoid probing a PID from another container on a shared Linux host."""
+    host = socket.gethostname()
+    if os.name != "posix":
+        return host
+    try:
+        namespace = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return host
+    return f"{host}/{namespace}"
+
+
+def _owner_exited(row: sqlite3.Row) -> bool:
+    """Confirm a stale claim's owner has exited in our local PID namespace.
+
+    A missed heartbeat can mean an overloaded event loop. Unknown hosts, legacy
+    rows, inaccessible processes and live PIDs are deliberately inconclusive.
+    """
+    heartbeat = row["heartbeat"]
+    pid = row["owner_pid"]
+    if (
+        not isinstance(heartbeat, (int, float))
+        or time.time() - heartbeat < _HEARTBEAT_TIMEOUT
+        or row["owner_host"] != _owner_host()
+        or not row["owner_id"]
+        or row["owner_id"] == runtime_instance_id()
+        or not isinstance(pid, int)
+        or not 0 < pid <= 2**31 - 1
+    ):
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) can terminate a process on Windows.
+        import psutil
+
+        try:
+            return not psutil.pid_exists(pid)
+        except (psutil.Error, OSError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 class ChatRequestStore:
@@ -52,6 +121,17 @@ class ChatRequestStore:
                 "CREATE TABLE IF NOT EXISTS chat_request_cancellations ("
                 "session_id TEXT NOT NULL, request_id TEXT NOT NULL, "
                 "PRIMARY KEY (session_id, request_id))"
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS chat_request_owners (
+                    session_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    owner_host TEXT NOT NULL,
+                    owner_pid INTEGER NOT NULL,
+                    heartbeat REAL NOT NULL,
+                    PRIMARY KEY (session_id, request_id)
+                )"""
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS chat_requests (
@@ -87,13 +167,21 @@ class ChatRequestStore:
         db.execute("PRAGMA synchronous = FULL")
         return db
 
-    def accept(self, session_id: str, request_id: str, payload: dict[str, Any]) -> bool:
+    def accept(
+        self,
+        session_id: str,
+        request_id: str,
+        payload: dict[str, Any],
+        validate_new: Callable[[], None] | None = None,
+    ) -> bool:
         """Claim new work or atomically record its pre-dispatch cancellation.
 
         Args:
             session_id: Exact provider session identity.
             request_id: Durable request identity within the session.
             payload: Request fields used to detect conflicting reuse.
+            validate_new: Admission check for new work only. An exception rolls
+                back the claim, leaving earlier receipts and cancellations intact.
 
         Returns:
             True only for new work that was not already cancelled.
@@ -135,7 +223,31 @@ class ChatRequestStore:
                     (json.dumps(stopped_response(session_id)), session_id, request_id),
                 )
                 return False
-            return inserted == 1
+            if not inserted:
+                return False
+            if validate_new is not None:
+                validate_new()
+            db.execute(
+                "INSERT INTO chat_request_owners VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    request_id,
+                    runtime_instance_id(),
+                    _owner_host(),
+                    os.getpid(),
+                    time.time(),
+                ),
+            )
+            return True
+
+    def heartbeat(self, session_id: str, request_id: str) -> None:
+        """Refresh only the active claim owned by this process."""
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "UPDATE chat_request_owners SET heartbeat=? "
+                "WHERE session_id=? AND request_id=? AND owner_id=?",
+                (time.time(), session_id, request_id, runtime_instance_id()),
+            )
 
     def complete(
         self,
@@ -159,15 +271,52 @@ class ChatRequestStore:
                     request_id,
                 ),
             )
+            db.execute(
+                "DELETE FROM chat_request_owners WHERE session_id=? AND request_id=?",
+                (session_id, request_id),
+            )
+
+    def _settle_interruption(
+        self, session_id: str, request_id: str, observed: sqlite3.Row
+    ) -> sqlite3.Row:
+        """Conditionally settle the exact dead claim observed before the probe."""
+        response = {
+            "session_id": session_id,
+            "response": "",
+            "action_results": [],
+            "status": "interrupted",
+            "outcome_unknown": True,
+            "recoverable": False,
+        }
+        with closing(self._connect()) as db, db:
+            # Never race an authoritative completion or a later heartbeat.
+            deleted = db.execute(
+                "DELETE FROM chat_request_owners WHERE session_id=? AND request_id=? "
+                "AND owner_id=? AND heartbeat=?",
+                (session_id, request_id, observed["owner_id"], observed["heartbeat"]),
+            ).rowcount
+            if deleted:
+                db.execute(
+                    "UPDATE chat_requests SET response=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE session_id=? AND request_id=? AND response IS NULL",
+                    (json.dumps(response), session_id, request_id),
+                )
+            return db.execute(
+                "SELECT response, http_error FROM chat_requests "
+                "WHERE session_id=? AND request_id=?",
+                (session_id, request_id),
+            ).fetchone()
 
     def lookup(self, session_id: str, request_id: str) -> dict[str, Any]:
-        """Read durable acceptance independently of live process ownership."""
+        """Read a receipt and reconcile a verified crash without releasing its ID."""
         with closing(self._connect()) as db:
             # Read acceptance and the tombstone from one snapshot. Otherwise a
             # concurrent accept could be mistaken for never-started work.
             db.execute("BEGIN")
             row = db.execute(
-                "SELECT response, http_error FROM chat_requests "
+                "SELECT response, http_error, owner_id, owner_host, "
+                "owner_pid, heartbeat FROM chat_requests "
+                "LEFT JOIN chat_request_owners USING (session_id, request_id) "
                 "WHERE session_id=? AND request_id=?",
                 (session_id, request_id),
             ).fetchone()
@@ -183,6 +332,8 @@ class ChatRequestStore:
                         "response": stopped_response(session_id),
                     }
                 return {"state": "absent"}
+        if row["response"] is None and _owner_exited(row):
+            row = self._settle_interruption(session_id, request_id, row)
         if row["response"] is None:
             return {"state": "accepted"}
         receipt = {"state": "completed", "response": json.loads(row["response"])}
@@ -269,6 +420,8 @@ async def execute_chat_request(
     request_id: str,
     payload: dict[str, Any],
     execute: Callable[[], Awaitable[dict[str, Any]]],
+    *,
+    validate_new: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Execute only the durable claim winner, independent of HTTP observation."""
 
@@ -276,7 +429,9 @@ async def execute_chat_request(
         # Own initialization and acceptance before either can yield. A lost HTTP
         # observer must not strand a committed claim before execution starts.
         store = await asyncio.to_thread(get_store)
-        if not await asyncio.to_thread(store.accept, session_id, request_id, payload):
+        if not await asyncio.to_thread(
+            store.accept, session_id, request_id, payload, validate_new
+        ):
             receipt = await asyncio.to_thread(store.lookup, session_id, request_id)
             if receipt["state"] == "completed":
                 if "http_error" in receipt:
@@ -303,6 +458,7 @@ async def execute_chat_request(
 
         async def watch_cancellation() -> None:
             # This is a cross-process intent poll, not an execution timeout.
+            next_heartbeat = time.monotonic() + _HEARTBEAT_INTERVAL
             while True:
                 try:
                     if await asyncio.to_thread(
@@ -310,9 +466,12 @@ async def execute_chat_request(
                     ):
                         abort_task(task, AbortReason.USER_INTERRUPTED)
                         return
+                    if time.monotonic() >= next_heartbeat:
+                        await asyncio.to_thread(store.heartbeat, session_id, request_id)
+                        next_heartbeat = time.monotonic() + _HEARTBEAT_INTERVAL
                 except sqlite3.OperationalError:
                     logger.warning(
-                        "Cannot read cancellation intent; retrying", exc_info=True
+                        "Cannot poll durable chat request, retrying", exc_info=True
                     )
                 await asyncio.sleep(0.25)
 
