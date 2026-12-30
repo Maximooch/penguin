@@ -158,10 +158,13 @@ class ProcessRuntime:
             return self._error(
                 process_id or "", "timeout_seconds must be finite and nonnegative"
             )
-        resolved_cwd = str(Path(cwd or os.getcwd()).expanduser().resolve())
-        from penguin.system.tool_environment import build_tool_environment
+        from penguin.system.tool_environment import (
+            build_tool_environment,
+            resolve_tool_cwd,
+        )
 
         try:
+            resolved_cwd = resolve_tool_cwd(cwd)
             effective_env = build_tool_environment(env)
         except ValueError as exc:
             return self._error(process_id or "", str(exc))

@@ -4,7 +4,11 @@ import sys
 
 from penguin.utils.process_manager import ProcessManager
 from penguin.utils import FileMap
-from penguin.system.tool_environment import build_tool_environment, hosted_tools_enabled
+from penguin.system.tool_environment import (
+    build_tool_environment,
+    hosted_tools_enabled,
+    resolve_tool_cwd,
+)
 
 
 class NotebookExecutor:
@@ -132,7 +136,7 @@ class NotebookExecutor:
                 shell=shell,
                 capture_output=True,
                 text=True,
-                cwd=self.active_directory,  # Force workspace context
+                cwd=resolve_tool_cwd(None, default=self.active_directory),
                 env=env,  # Use environment with Rich suppression
             )
 
