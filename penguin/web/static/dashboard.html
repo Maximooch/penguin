@@ -4,9 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Penguin Dashboard</title>
-    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <meta name="referrer" content="no-referrer">
+    <link rel="stylesheet" href="/static/utilities.css">
+    <script src="https://cdn.jsdelivr.net/npm/vue@3.5.35/dist/vue.global.prod.js"
+            integrity="sha384-92TKQHpmyowEKvtWQ5XKenh4t8FXD6KN59zLma0/OrdAMzYRWtCkQAEI6cHw/03N"
+            crossorigin="anonymous"></script>
     <style>
         :root {
             --background: 224 71% 4%;
@@ -24,7 +26,7 @@
         }
 
         body {
-            font-family: 'Inter', sans-serif;
+            font-family: 'Inter', system-ui, sans-serif;
             background-color: hsl(var(--background));
             color: hsl(var(--foreground));
         }
@@ -328,7 +330,7 @@
                 <div class="panel-header">
                     <span>Token Budget</span>
                     <span class="text-xs font-normal">
-                        {{ formatNumber(tokenUsage.total) }} / {{ formatNumber(tokenUsage.max) }}
+                        {{ formatNumber(tokenUsage.total) }} / {{ tokenUsage.max ? formatNumber(tokenUsage.max) : '—' }}
                     </span>
                 </div>
 
@@ -343,10 +345,11 @@
                             }"
                         ></div>
                     </div>
-                    <div class="flex justify-between mt-1 text-xs text-muted-foreground">
+                    <div v-if="tokenUsage.max" class="flex justify-between mt-1 text-xs text-muted-foreground">
                         <span>{{ overallPercentage.toFixed(1) }}% used</span>
                         <span>{{ formatNumber(tokenUsage.max - tokenUsage.total) }} remaining</span>
                     </div>
+                    <p v-else class="mt-1 text-xs text-muted-foreground">Waiting for token budget data</p>
                 </div>
 
                 <!-- Category Breakdown -->
@@ -599,16 +602,22 @@
                     action_failed: 'Action failed',
                 }[browserStatus.value?.connection_state] || 'No recent activity'))
                 let browserRequest = null
+                let disposed = false
+                const reconnectTimers = new Map()
 
                 const defaultAuthMessage = 'This local Penguin dashboard is protected. Paste the startup token printed by penguin-web to authorize this browser.'
 
                 const closeSockets = () => {
+                    for (const timer of reconnectTimers.values()) clearTimeout(timer)
+                    reconnectTimers.clear()
                     for (const socketRef of [ws, eventsWs]) {
                         const socket = socketRef.value
+                        socketRef.value = null
                         if (socket && socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) {
                             socket.close()
                         }
                     }
+                    connected.value = false
                 }
 
                 const setAuthRequired = (message) => {
@@ -740,8 +749,8 @@
                 // Token usage data - matches API response from /api/v1/token-usage
                 const tokenUsage = ref({
                     total: 0,
-                    max: 128000,
-                    available: 128000,
+                    max: 0,
+                    available: 0,
                     usage_percentage: 0,
                     categories: {
                         system: { tokens: 0, budget_pct: 10 },
@@ -988,23 +997,43 @@
                     }
                 }
 
-                // WebSocket connection
-                const connectWebSocket = () => {
-                    if (authRequired.value || authBusy.value) {
-                        return
-                    }
-
+                // Each channel owns at most one socket or one reconnect timer.
+                const mayConnect = () => !disposed && !authRequired.value && !authBusy.value
+                const openChannel = (socketRef, path, reconnect) => {
+                    if (!mayConnect() || socketRef.value || reconnectTimers.has(socketRef)) return null
                     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-                    const wsUrl = `${protocol}//${window.location.host}/api/v1/ws/telemetry?interval=2`
+                    const socket = new WebSocket(`${protocol}//${window.location.host}${path}`)
+                    socketRef.value = socket
+                    socket.onclose = (event) => {
+                        if (socketRef.value !== socket) return
+                        socketRef.value = null
+                        if (socketRef === ws) connected.value = false
+                        if (event.code === 1008) {
+                            setAuthRequired(event.reason || defaultAuthMessage)
+                            return
+                        }
+                        if (!mayConnect()) return
+                        const timer = setTimeout(() => {
+                            if (reconnectTimers.get(socketRef) !== timer) return
+                            reconnectTimers.delete(socketRef)
+                            reconnect()
+                        }, 3000)
+                        reconnectTimers.set(socketRef, timer)
+                    }
+                    return socket
+                }
 
-                    ws.value = new WebSocket(wsUrl)
-
-                    ws.value.onopen = () => {
+                const connectWebSocket = () => {
+                    const socket = openChannel(ws, '/api/v1/ws/telemetry?interval=2', connectWebSocket)
+                    if (!socket) return
+                    socket.onopen = () => {
+                        if (ws.value !== socket) return
                         connected.value = true
                         console.log('Dashboard WebSocket connected')
                     }
 
-                    ws.value.onmessage = (event) => {
+                    socket.onmessage = (event) => {
+                        if (ws.value !== socket) return
                         try {
                             const data = JSON.parse(event.data)
                             updateFromTelemetry(data)
@@ -1013,36 +1042,18 @@
                         }
                     }
 
-                    ws.value.onclose = (event) => {
-                        if (event.code === 1008) {
-                            setAuthRequired(event.reason || defaultAuthMessage)
-                            return
-                        }
-                        connected.value = false
-                        if (authRequired.value || authBusy.value) {
-                            return
-                        }
-                        console.log('Dashboard WebSocket closed, reconnecting...')
-                        setTimeout(connectWebSocket, 3000)
-                    }
-
-                    ws.value.onerror = (err) => {
+                    socket.onerror = (err) => {
+                        if (ws.value !== socket) return
                         console.error('Dashboard WebSocket error:', err)
                     }
                 }
 
                 // Also connect to events WebSocket for tool executions
                 const connectEventsWebSocket = () => {
-                    if (authRequired.value || authBusy.value) {
-                        return
-                    }
-
-                    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-                    const eventsUrl = `${protocol}//${window.location.host}/api/v1/events/ws`
-
-                    eventsWs.value = new WebSocket(eventsUrl)
-
-                    eventsWs.value.onmessage = (event) => {
+                    const socket = openChannel(eventsWs, '/api/v1/events/ws', connectEventsWebSocket)
+                    if (!socket) return
+                    socket.onmessage = (event) => {
+                        if (eventsWs.value !== socket) return
                         try {
                             const data = JSON.parse(event.data)
                             if (data.event === 'tool') {
@@ -1068,67 +1079,23 @@
                             console.error('Error parsing event:', err)
                         }
                     }
-
-                    eventsWs.value.onclose = (event) => {
-                        if (event.code === 1008) {
-                            setAuthRequired(event.reason || defaultAuthMessage)
-                            return
-                        }
-                        if (authRequired.value || authBusy.value) {
-                            return
-                        }
-                        setTimeout(connectEventsWebSocket, 3000)
-                    }
                 }
 
                 // Lifecycle
                 onMounted(async () => {
-                    if (!await bootstrapBrowserAuth()) {
+                    if (!await bootstrapBrowserAuth() || disposed) {
                         return
                     }
                     await fetchInitialData()
-                    if (authRequired.value) {
+                    if (!mayConnect()) {
                         return
                     }
                     connectWebSocket()
                     connectEventsWebSocket()
-
-                    // Demo data fallback - shown when API returns no data
-                    // This helps visualize the dashboard even when Penguin isn't actively running
-                    setTimeout(() => {
-                        if (tokenUsage.value.total === 0) {
-                            // Use updateTokenUsage to properly parse the mock data
-                            updateTokenUsage({
-                                total: 45231,
-                                max: 128000,
-                                available: 82769,
-                                usage_percentage: 35.3,
-                                'MessageCategory.SYSTEM': 2100,
-                                'MessageCategory.CONTEXT': 15800,
-                                'MessageCategory.DIALOG': 22500,
-                                'MessageCategory.SYSTEM_OUTPUT': 4831
-                            })
-                        }
-                        if (agents.value.length === 0) {
-                            agents.value = [
-                                { id: 'default', message_count: 24 },
-                                { id: 'planner', message_count: 8, paused: true },
-                                { id: 'qa', message_count: 3 }
-                            ]
-                            totalMessages.value = 35
-                            totalToolCalls.value = 12
-                        }
-                        if (toolExecutions.value.length === 0) {
-                            toolExecutions.value = [
-                                { name: 'read_file', args: 'src/core.py', duration: '45ms', status: 'success' },
-                                { name: 'grep_search', args: '"def process"', duration: '120ms', status: 'success' },
-                                { name: 'write_file', args: 'src/utils.py', duration: '30ms', status: 'success' }
-                            ]
-                        }
-                    }, 1500)
                 })
 
                 onUnmounted(() => {
+                    disposed = true
                     browserRequest?.abort()
                     closeSockets()
                 })
