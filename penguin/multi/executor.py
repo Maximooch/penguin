@@ -7,6 +7,7 @@ concurrently on one owning event loop.
 import asyncio
 import logging
 import math
+import sqlite3
 import time
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -17,6 +18,7 @@ from uuid import uuid4
 from penguin.llm import provider_limiter
 from penguin.multi.aggregation import active_root_turn, forget_child, record_child
 from penguin.multi.diagnostics import ChildAttempts, ChildMetrics
+from penguin.multi.followups import FollowUpQueue
 from penguin.multi.outcomes import (
     AgentExecutionOutcome,
     AgentState,
@@ -64,6 +66,7 @@ class AgentTask:
     execution_timeout: float | None = None
     runtime_id: str | None = None
     restarts_task_id: str | None = None
+    follow_up_message_id: str | None = None
     persistence_error: bool = False
     stored_outcome: ChildExecutionOutcome | None = None
     ancestors: tuple[str, ...] = ()
@@ -164,6 +167,7 @@ class AgentExecutor:
         self._closing = False
         self.scheduler = scheduler or ChildScheduler(max_concurrent)
         self.metrics = ChildMetrics()
+        self.followups = FollowUpQueue(self)
         self._max_concurrent = self.scheduler.limit
         self._tasks: dict[str, AgentTask] = {}
         self._history: dict[str, AgentTask] = {}
@@ -183,7 +187,17 @@ class AgentExecutor:
     @property
     def pending_count(self) -> int:
         """Number of pending agents."""
-        return sum(1 for t in self._tasks.values() if t.state == AgentState.PENDING)
+        return len(self.followups.records) + sum(
+            1 for t in self._tasks.values() if t.state == AgentState.PENDING
+        )
+
+    @property
+    def closing(self) -> bool:
+        """Block promotions once shutdown has begun."""
+        return self._closing
+
+    def _owned_attempts(self) -> list[AgentTask]:
+        return [*self._tasks.values(), *self.followups.records.values()]
 
     async def spawn_agent(
         self,
@@ -236,7 +250,12 @@ class AgentExecutor:
             return record
 
     def prepare(
-        self, agent_id: str, prompt: str, metadata: dict[str, Any] | None = None
+        self,
+        agent_id: str,
+        prompt: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        queued: bool = False,
     ) -> AgentTask:
         """Reserve an event-loop task privately before publishing any child state."""
         if self._closing:
@@ -246,7 +265,10 @@ class AgentExecutor:
         if self.is_paused(agent_id):
             raise ValueError(f"Agent '{agent_id}' is paused")
         previous = self._tasks.get(agent_id)
-        if previous is not None and not previous.state.terminal:
+        if not queued and (
+            (previous is not None and not previous.state.terminal)
+            or self.followups.has(agent_id)
+        ):
             raise ValueError(f"Agent '{agent_id}' already exists and is busy")
         record = AgentTask(agent_id=agent_id, prompt=prompt, metadata=metadata or {})
         parent = current_agent_task()
@@ -282,11 +304,28 @@ class AgentExecutor:
                     self.owner.store.start_task(
                         AgentTaskRecord.snapshot(record, runtime), record.prompt
                     )
-                    if prior and prior.state.terminal and not prior.persistence_error:
+                    if (
+                        prior
+                        and prior.state.terminal
+                        and not prior.persistence_error
+                        and record.state != AgentState.QUEUED
+                    ):
                         self._history.pop(prior.task_id, None)
         self._history[record.task_id] = record
-        self._tasks[record.agent_id] = record
+        if record.state == AgentState.QUEUED:
+            self.followups.records[record.task_id] = record
+        else:
+            self._tasks[record.agent_id] = record
         record_child(self, record)
+
+    def activate_follow_up(self, record: AgentTask) -> None:
+        """Publish a committed queued-to-pending transition before opening its gate."""
+        prior = self._tasks.get(record.agent_id)
+        if prior and prior.state.terminal and not prior.persistence_error:
+            self._history.pop(prior.task_id, None)
+        record.state = AgentState.PENDING
+        self._tasks[record.agent_id] = record
+        record.ready.set()
 
     def _persist(self, record: AgentTask) -> None:
         """Keep private evidence and the corresponding visible state in one write."""
@@ -305,6 +344,7 @@ class AgentExecutor:
     def _settle(self, record: AgentTask, outcome: AgentExecutionOutcome) -> None:
         if record.finished_at is not None:
             return
+        self.followups.records.pop(record.task_id, None)
         record.state, record.error = outcome.state, outcome.error
         record.outcome = outcome
         record.finished_at = time.time()
@@ -325,6 +365,27 @@ class AgentExecutor:
                 record.task_id,
                 type(error).__name__,
             )
+
+        if not record.persistence_error:
+            if self._tasks.get(record.agent_id) is not record and record.runtime_id:
+                self._history.pop(record.task_id, None)
+            self.followups.wake(record.agent_id)
+
+    def retry_pending_writes(self) -> None:
+        """Keep a transient settlement failure from blocking later admissions."""
+        for record in tuple(self._history.values()):
+            if record.persistence_error:
+                try:
+                    self._persist(record)
+                except (OSError, RuntimeError, sqlite3.Error) as error:
+                    logger.debug(
+                        "Child settlement still blocked task_id=%s cause=%s",
+                        record.task_id,
+                        type(error).__name__,
+                    )
+                    continue
+                if self._tasks.get(record.agent_id) is not record:
+                    self._history.pop(record.task_id, None)
 
     def restore_latest(self, record: AgentTaskRecord) -> None:
         """Make a historical attempt observable without starting a coroutine."""
@@ -351,6 +412,7 @@ class AgentExecutor:
     def discard(self, record: AgentTask) -> None:
         """Roll back an uncommitted admission without affecting another task."""
         forget_child(record)
+        self.followups.records.pop(record.task_id, None)
         self._history.pop(record.task_id, None)
         if self._tasks.get(record.agent_id) is record:
             del self._tasks[record.agent_id]
@@ -403,6 +465,8 @@ class AgentExecutor:
         return await self._dispatch_prompt(agent_task)
 
     async def _dispatch_prompt(self, agent_task: AgentTask) -> Any:
+        if not self.followups.dispatch(agent_task):
+            raise asyncio.CancelledError
         # Execute via core.process
         run_scoped = getattr(self._core, "run_agent_prompt_in_session", None)
         if callable(run_scoped) and asyncio.iscoroutinefunction(run_scoped):
@@ -437,7 +501,7 @@ class AgentExecutor:
         from penguin.multi.disposal import stop_processes
 
         descendants = [
-            task for task in self._tasks.values() if record.task_id in task.ancestors
+            task for task in self._owned_attempts() if record.task_id in task.ancestors
         ]
         if descendants:
             await self._cancel_records(descendants)
@@ -698,20 +762,33 @@ class AgentExecutor:
             return False
         selected = [
             record
-            for record in self._tasks.values()
+            for record in self._owned_attempts()
             if record is target or task_id in record.ancestors
         ]
         await self._cancel_records(selected)
         return target.state == AgentState.CANCELLED
 
     async def cancel(self, agent_id: str) -> bool:
-        """Compatibility lookup for cancelling the latest attempt of one agent."""
-        record = self._tasks.get(agent_id)
-        return await self.cancel_task(record.task_id) if record else False
+        """Cancel a recipient's active and queued work, including descendants."""
+        owned = self._owned_attempts()
+        targets = {
+            item.task_id
+            for item in owned
+            if item.agent_id == agent_id and not item.state.terminal
+        }
+        return bool(
+            await self._cancel_records(
+                [
+                    item
+                    for item in owned
+                    if item.task_id in targets or targets.intersection(item.ancestors)
+                ]
+            )
+        )
 
     async def cancel_all(self) -> int:
         """Signal all tasks before yielding so queued turns cannot slip through."""
-        return await self._cancel_records(list(self._tasks.values()))
+        return await self._cancel_records(self._owned_attempts())
 
     async def shutdown(self) -> int:
         """Cancel and await every unfinished background agent.
@@ -724,7 +801,7 @@ class AgentExecutor:
         cancelled = await self.cancel_all()
         unfinished = [
             agent_task.task
-            for agent_task in self._tasks.values()
+            for agent_task in self._owned_attempts()
             if agent_task.task is not None and not agent_task.task.done()
         ]
         if unfinished:
@@ -751,6 +828,7 @@ class AgentExecutor:
             self._paused.add(agent_id)
         else:
             self._paused.discard(agent_id)
+            self.followups.wake(agent_id)
         return True
 
     def pause(self, agent_id: str) -> bool:
@@ -808,6 +886,7 @@ class AgentExecutor:
         return {
             "max_concurrent": self._max_concurrent,
             "total_agents": len(self._tasks),
+            "queued_follow_ups": len(self.followups.records),
             "state_counts": state_counts,
             "scheduler": scheduler,
             "provider_scheduler": provider_limiter.get_provider_scheduler().stats(),

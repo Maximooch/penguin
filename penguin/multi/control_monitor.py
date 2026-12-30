@@ -76,6 +76,11 @@ class AgentControlMonitor:
         live, requests = await asyncio.to_thread(tree.store.controls, tree.root_id)
         for task_id in requests:
             await tree.executor.cancel_task(task_id)
+        tree.executor.retry_pending_writes()
+        for agent in {
+            task.agent_id for task in tree.executor.followups.records.values()
+        }:
+            tree.executor.followups.wake(agent)
         for spec in observed:
             agent = spec.agent_id
             if (

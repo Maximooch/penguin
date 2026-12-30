@@ -26,6 +26,7 @@ __all__ = [
 class AgentState(Enum):
     """Execution state, independent of whether the agent admits future work."""
 
+    QUEUED = "queued"
     PENDING = "pending"
     RUNNING = "running"
     PAUSED = "paused"  # Retained for legacy status input.
@@ -39,7 +40,7 @@ class AgentState(Enum):
     @property
     def terminal(self) -> bool:
         """An unknown remote outcome is locally settled and must not auto-replay."""
-        return self not in {self.PENDING, self.RUNNING, self.PAUSED}
+        return self not in {self.QUEUED, self.PENDING, self.RUNNING, self.PAUSED}
 
 
 @dataclass(frozen=True)
