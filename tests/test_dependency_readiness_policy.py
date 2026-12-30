@@ -33,8 +33,6 @@ def test_pending_review_dependency_keeps_task_blocked(tmp_path: Path):
         "dep-1",
         "Dependency",
         project_id=project.id,
-        status=TaskStatus.PENDING_REVIEW,
-        phase=TaskPhase.DONE,
     )
     task = make_task(
         "task-1",
@@ -44,6 +42,7 @@ def test_pending_review_dependency_keeps_task_blocked(tmp_path: Path):
     )
 
     manager.storage.create_task(dep)
+    manager.mark_task_execution_ready_for_review(dep.id)
     manager.storage.create_task(task)
 
     loaded = manager.get_task(task.id)
@@ -59,8 +58,6 @@ def test_get_ready_tasks_requires_completed_dependencies_not_pending_review(tmp_
         "dep-review",
         "Dependency Review",
         project_id=project.id,
-        status=TaskStatus.PENDING_REVIEW,
-        phase=TaskPhase.DONE,
     )
     dep_done = make_task(
         "dep-complete",
@@ -84,6 +81,7 @@ def test_get_ready_tasks_requires_completed_dependencies_not_pending_review(tmp_
 
     for task in [dep_review, dep_done, blocked, ready]:
         manager.storage.create_task(task)
+    manager.mark_task_execution_ready_for_review(dep_review.id)
 
     ready_tasks = manager.get_ready_tasks(project.id)
     ready_ids = {task.id for task in ready_tasks}
@@ -99,8 +97,6 @@ def test_review_ready_ok_dependency_unblocks_task(tmp_path: Path):
         "dep-review",
         "Dependency Review",
         project_id=project.id,
-        status=TaskStatus.PENDING_REVIEW,
-        phase=TaskPhase.DONE,
     )
     task = make_task(
         "task-review-ok",
@@ -116,6 +112,7 @@ def test_review_ready_ok_dependency_unblocks_task(tmp_path: Path):
     )
 
     manager.storage.create_task(dep)
+    manager.mark_task_execution_ready_for_review(dep.id)
     manager.storage.create_task(task)
 
     loaded = manager.get_task(task.id)

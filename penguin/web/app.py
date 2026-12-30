@@ -178,6 +178,7 @@ def create_app() -> "FastAPI":
         from fastapi.staticfiles import StaticFiles
         from fastapi.middleware.cors import CORSMiddleware
         from .routes import router, get_capabilities
+        from .run_routes import run_router
         from .integrations.github_webhook import router as github_webhook_router
         from .middleware.auth import AuthenticationMiddleware, AuthConfig
         from .middleware.upload_limit import UploadBodyLimitMiddleware
@@ -213,6 +214,9 @@ def create_app() -> "FastAPI":
             start_vcs_watcher(core)
         except Exception:
             logger.debug("Unable to start VCS watcher", exc_info=True)
+        from penguin.web.services.run_recovery import start_run_recovery
+
+        await start_run_recovery(app, core)
         # Pre-warm TLS keep-alive connection to Link inference broker in background
         # so the first inference request skips TCP + TLS handshake (~100ms).
         prewarm_url = (
@@ -242,7 +246,9 @@ def create_app() -> "FastAPI":
         _setup_question_event_callbacks()
         yield
         from penguin.web.services.chat_requests import stop_chat_requests
+        from penguin.web.services.run_recovery import stop_run_recovery
 
+        await stop_run_recovery(app)
         await stop_chat_requests()
         process_tools = getattr(
             getattr(core, "tool_manager", None), "_process_tools", None
@@ -356,6 +362,7 @@ def create_app() -> "FastAPI":
     app.include_router(environment_router)
     app.include_router(router)
     app.include_router(sse_router)
+    app.include_router(run_router)
     app.include_router(github_webhook_router)
 
     # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
