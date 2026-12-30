@@ -6,6 +6,7 @@ import json
 import uuid
 from typing import TYPE_CHECKING
 
+from .actions import close_actions, ensure_action_schema
 from .runs import public_status
 
 if TYPE_CHECKING:
@@ -28,6 +29,8 @@ _COLUMNS = {
     "process_owner": "TEXT",
     "claim_id": "TEXT",
     "claim_started_at": "TEXT",
+    "action_owner": "TEXT",
+    "action_generation": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -60,6 +63,7 @@ def ensure_run_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_run_events_cursor "
         "ON run_events(run_id, sequence)"
     )
+    ensure_action_schema(db)
 
 
 def append_event(
@@ -103,6 +107,8 @@ def write_job(
             record.terminal or record.cancel_requested
         ):
             return False
+        if record.terminal or record.status == "waiting_input":
+            close_actions(db, record.job_id, record.status, record.updated_at)
     params = vars(record).copy()
     params.update(
         metadata_json=json.dumps(record.metadata, default=str)

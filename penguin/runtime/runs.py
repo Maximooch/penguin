@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
+    from .actions import Action, ActionResolution
     from .evidence import TaskEvidence
 
 __all__ = ["Run", "RunEvent", "Runs", "public_status"]
@@ -85,7 +86,7 @@ class Run:
     def to_dict(self) -> dict[str, Any]:
         """Include stable public links without exposing database identifiers."""
         prefix = f"/api/v1/runs/{quote(self.run_id, safe='')}"
-        links = {"events": f"{prefix}/events", "evidence": f"{prefix}/evidence"}
+        links = {key: f"{prefix}/{key}" for key in ("events", "evidence", "actions")}
         if self.task_id:
             links["task"] = f"/api/v1/tasks/{quote(self.task_id, safe='')}"
         return {**asdict(self), "id": self.run_id, "links": links}
@@ -127,6 +128,32 @@ class Runs:
         """Find one attempt, including attempts started by an older server."""
         record = self.storage.get_runtime_job(run_id)
         return Run.from_record(record) if record else None
+
+    def actions(
+        self, run_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[Action]:
+        """List durable intents and receipts without exposing arguments or output."""
+        from .actions import list_actions
+
+        with self.storage._get_connection() as db:
+            return list_actions(db, run_id, limit=limit, offset=offset)
+
+    def resolve_action(
+        self,
+        run_id: str,
+        operation_id: str,
+        decision: ActionResolution,
+        *,
+        proof: str,
+    ) -> Action:
+        """Settle an uncertain effect after an independent operator observation."""
+        from .actions import resolve_action
+
+        with self.storage._get_connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            action = resolve_action(db, run_id, operation_id, decision, proof)
+            db.commit()
+            return action
 
     def evidence(self, run_id: str) -> list[TaskEvidence]:
         """Read workspace-local evidence including bounded private review details."""

@@ -240,6 +240,10 @@ class JobStore:
                 WHERE scope=? AND due<=? AND NOT EXISTS (
                     SELECT 1 FROM gateway_runs AS r
                     WHERE r.scope=j.scope AND r.job_id=j.id AND r.finished IS NULL
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM run_actions AS a
+                    WHERE a.work_key='schedule:' || j.scope || ':' || j.id
+                      AND a.review_required=1
                 ) ORDER BY due,id LIMIT ?""",
                 (self.scope, now, limit),
             ).fetchall()

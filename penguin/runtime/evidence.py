@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from .actions import action_hold
 from .attempts import claim_attempt
 from .lifecycle.review import Evidence, ReviewPolicy, evaluate_review_readiness
 from .persistence import append_event, write_job
@@ -457,6 +458,8 @@ def admit_review(
     def rejected(reason: str) -> StateTransitionError:
         return StateTransitionError(reason, previous, "pending_review", task.id)
 
+    if action_hold(db, f"task:{task.id}"):
+        raise rejected("An action still needs reconciliation")
     if context is None or not task.execution_history or task.phase != TaskPhase.DONE:
         raise rejected(
             "Submit a completed execution and review evidence through ProjectManager"

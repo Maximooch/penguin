@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from penguin.system.process_owner import local_process_owner
 
+from .actions import action_hold
 from .attempts import settle_attempt
 from .automation_policy import (
     AutomationBudget,
@@ -244,6 +245,10 @@ class Automations:
                 ), False
             state = _state(db, name)
             reason = evaluate_trigger(state, maximum)
+            if action_hold(db, f"automation:{name}") or (
+                task_id and action_hold(db, f"task:{task_id}")
+            ):
+                reason = reason or "action_requires_review"
             project_id = None
             if task_id:
                 task = db.execute(

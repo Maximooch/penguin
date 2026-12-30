@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
+from penguin.runtime.actions import action_hold
 from penguin.runtime.attempts import begin_attempt, record_task_transition
 from penguin.runtime.automations import ensure_automation_schema
 from penguin.runtime.evidence import admit_review, ensure_evidence_schema
@@ -434,7 +435,7 @@ class ProjectStorage:
                 ).fetchone()
                 if dependency is not None:
                     dependencies[dependency_id] = self._row_to_task(dependency)
-            if not ready(task, dependencies):
+            if action_hold(conn, f"task:{task.id}") or not ready(task, dependencies):
                 return None
             if not task.transition_to(TaskStatus.RUNNING, reason, owner):
                 return None

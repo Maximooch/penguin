@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from penguin.system.process_owner import local_process_owner
 
+from .actions import action_hold
 from .attempts import (
     active_run,
     begin_attempt,
@@ -56,6 +57,8 @@ def _begin(
 ) -> RuntimeJobRecord:
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        if action_hold(db, f"task:{task.id}"):
+            raise RunStopped(Decision("interrupted", "action_requires_review"))
         if answer_version is not None:
             changed = db.execute(
                 "UPDATE tasks SET metadata=?, updated_at=? WHERE id=? AND updated_at=? "
