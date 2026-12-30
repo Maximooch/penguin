@@ -272,7 +272,7 @@ def _resolve_runtime_settings(
 ) -> tuple[str, int, bool]:
     """Resolve host/port/debug from CLI args first, then env vars."""
     parser = _build_arg_parser()
-    args = parser.parse_args(list(argv) if argv is not None else [])
+    args = parser.parse_args(argv)
 
     host = args.host or os.environ.get("HOST", DEFAULT_HOST)
 

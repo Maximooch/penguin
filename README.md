@@ -60,7 +60,8 @@ Other entrypoints:
 
 ### Web Server Logs
 
-`penguin-web` writes one server log file per web server run by default:
+`penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
 {PENGUIN_WORKSPACE:-~/penguin_workspace}/server-logs/penguin-web-<timestamp>-<pid>.txt

@@ -24,12 +24,26 @@ def _nx():
 
     return nx
 
+from .models import (
+    ArtifactEvidence,
+    Blueprint,
+    BlueprintItem,
+    DependencyPolicy,
+    ExecutionResult,
+    Project,
+    Task,
+    TaskDependency,
+    TaskPhase,
+    TaskStatus,
+)
+from .storage import ProjectStorage
+from .runtime_jobs import RuntimeJobRecord
+from .exceptions import (
+    ProjectError, ValidationError, ProjectNotFoundError,
+    TaskNotFoundError, StateTransitionError, DependencyError
+)
 
-def _nx_optional():
-    try:
-        return _nx()
-    except ModuleNotFoundError:
-        return None
+logger = logging.getLogger(__name__)
 
 
 def _find_dependency_cycles(
@@ -81,27 +95,6 @@ def _find_dependency_cycles(
                 state[popped] = 2
 
     return cycles
-
-from .models import (
-    ArtifactEvidence,
-    Blueprint,
-    BlueprintItem,
-    DependencyPolicy,
-    ExecutionResult,
-    Project,
-    Task,
-    TaskDependency,
-    TaskPhase,
-    TaskStatus,
-)
-from .storage import ProjectStorage
-from .runtime_jobs import RuntimeJobRecord
-from .exceptions import (
-    ProjectError, ValidationError, ProjectNotFoundError, 
-    TaskNotFoundError, StateTransitionError, DependencyError
-)
-
-logger = logging.getLogger(__name__)
 
 
 class ProjectManager:
@@ -873,37 +866,25 @@ class ProjectManager:
         else:
             tasks = self.list_tasks(project_id)
 
-        task_map = {task.id: task for task in tasks}
-        nodes: list[str] = list(dependency_overrides.keys())
-        nodes.extend(task.id for task in tasks)
+        graph = {task.id: task.dependencies for task in tasks}
+        graph.update(dependency_overrides)
+        self._check_dependency_cycles(graph)
 
-        edges: list[tuple[str, str]] = []
-        for task in tasks:
-            effective_dependencies = dependency_overrides.get(task.id, task.dependencies)
-            for dep_id in effective_dependencies:
-                edges.append((dep_id, task.id))
-
-        for override_task_id, dependencies in dependency_overrides.items():
-            if override_task_id not in task_map:
-                for dep_id in dependencies:
-                    edges.append((dep_id, override_task_id))
-
-        nx = _nx_optional()
-        if nx is not None:
-            dag = nx.DiGraph()
-            for node in nodes:
-                dag.add_node(node)
-            for src, dst in edges:
-                dag.add_edge(src, dst)
-            if not nx.is_directed_acyclic_graph(dag):
-                cycles = list(nx.simple_cycles(dag))
-                raise DependencyError(f"Dependency cycle detected: {cycles[:3]}")
-            return
-
-        cycles = _find_dependency_cycles(nodes, edges)
+    @staticmethod
+    def _check_dependency_cycles(
+        graph: dict[str, list[str]], *, project_id: str | None = None
+    ) -> None:
+        """Validate the current scheduling snapshot without optional graph tools."""
+        edges = [
+            (dependency, task_id)
+            for task_id, dependencies in graph.items()
+            for dependency in dependencies
+        ]
+        cycles = _find_dependency_cycles(list(graph), edges)
         if cycles:
-            raise DependencyError(f"Dependency cycle detected: {cycles[:3]}")
-    
+            scope = f" in project {project_id}" if project_id else ""
+            raise DependencyError(f"Dependency cycle detected{scope}: {cycles}")
+
     def _is_dependency_satisfied(
         self,
         dependency: TaskDependency,
@@ -1066,22 +1047,10 @@ class ProjectManager:
             List of ready tasks, sorted by tie-breakers.
         """
         tasks = self.list_tasks(project_id)
+        self._check_dependency_cycles(
+            {task.id: task.dependencies for task in tasks}, project_id=project_id
+        )
         task_map = {t.id: t for t in tasks}
-        if _nx_optional() is not None:
-            self.build_dag(project_id)
-        else:
-            nodes = [task.id for task in tasks]
-            edges = [
-                (dep_id, task.id)
-                for task in tasks
-                for dep_id in task.dependencies
-                if dep_id in task_map
-            ]
-            cycles = _find_dependency_cycles(nodes, edges)
-            if cycles:
-                raise DependencyError(
-                    f"Dependency cycle detected in project {project_id}: {cycles[:3]}"
-                )
         
         ready = []
         for task in tasks:
@@ -1542,4 +1511,4 @@ class ProjectManager:
         context_file.write_text(wrapped_content)
         
         logger.info(f"Added context to project {project_id}: {filename}")
-        return context_file 
+        return context_file
