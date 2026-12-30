@@ -1,5 +1,6 @@
-"""Module entry for `python -m penguin.penguin.cli`."""
-from penguin.penguin.cli.cli import app
+"""Module entry for the headless Penguin CLI."""
+
+from penguin.cli.entrypoint import main_cli
 
 if __name__ == "__main__":
-    app()
+    raise SystemExit(main_cli())

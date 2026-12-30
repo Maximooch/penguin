@@ -112,7 +112,27 @@ penguin-cli -p "Explain async/await in Python"
 
 # Read the prompt from stdin (use "-" as the placeholder)
 echo "Give me a limerick about penguins" | penguin-cli -p -
+
+# Read newline-delimited JSON while the answer is being generated
+penguin-cli -p "Explain this project" --output-format stream-json
 ```
+
+Use `--output-format json` for one result object or `stream-json` for one
+object per line. An `assistant_chunk` record contains a visible text delta.
+The last record is a `result` with the complete response or an `error` with
+a safe message and a nonzero exit code. Use the final response as the complete
+answer. Appending it to the deltas would duplicate text. `--no-streaming`
+keeps only the terminal record. Diagnostic output goes to stderr.
+
+```json
+{"type":"assistant_chunk","text":"Hello"}
+{"type":"result","assistant_response":"Hello","action_results":[]}
+```
+
+Add `--continue` to select the most recent saved conversation or
+`--resume <SESSION_ID>` to open a specific conversation. A missing resume ID
+stops the command. Omitting the prompt opens interactive chat after selection.
+Use a separate invocation for RunMode flags or a subcommand.
 
 The following global flags can be combined with either interactive or non-interactive mode:
 
@@ -124,7 +144,7 @@ The following global flags can be combined with either interactive or non-intera
 | `--root project\|workspace` | Choose where file operations and commands run |
 | `--no-streaming`        | Disable token-by-token streaming output |
 | `--fast-startup`        | Skip memory indexing for faster launch |
-| `--continue/-c`         | Continue the most recent conversation in interactive mode |
+| `--continue/-c`         | Continue the most recent conversation, optionally with `-p` |
 | `--resume <SESSION_ID>` | Resume a specific saved conversation |
 | `--run <TASK_NAME>`     | Start autonomous execution for a specific task/project target |
 | `--247 / --continuous`  | Run continuously (24/7 mode); project-scoped runs work the ready frontier, while non-project runs may continue exploratorily |

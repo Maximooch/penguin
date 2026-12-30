@@ -7,6 +7,7 @@ Penguin TUI while preserving explicit routes for headless CLI workflows.
 from __future__ import annotations
 
 import sys
+from contextlib import redirect_stdout
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -142,7 +143,10 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
 
         return daemon_main(args)
 
-    from .cli import app as cli_app
+    # Optional integrations can emit diagnostics at import time. Keep them
+    # separate from command results, including redirected JSON output.
+    with redirect_stdout(sys.stderr):
+        from .cli import app as cli_app
 
     try:
         cli_app(args=list(args), prog_name="penguin-cli")
