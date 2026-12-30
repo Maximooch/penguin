@@ -80,6 +80,7 @@ import { QuestionPrompt } from "./question"
 import { ElasticWaveInline } from "./elastic-wave"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { formatTranscript } from "../../util/transcript"
+import { exportTranscript, TranscriptExportError } from "../../util/transcript-export"
 import { formatReasoningLabel, isReasoningComplete, parseReasoningSummary } from "../../util/reasoning-summary"
 import { coerceToolInputRecord, formatPrimitiveToolInput } from "../../util/tool-input"
 import { assistantDurationMs, isAssistantSettled } from "./message-duration"
@@ -845,7 +846,7 @@ export function Session() {
           if (!sessionData) return
           const sessionMessages = messages()
 
-          const defaultFilename = `session-${sessionData.id.slice(0, 8)}.md`
+          const defaultFilename = `session-${sessionData.id.slice(-8)}.md`
 
           const options = await DialogExportOptions.show(
             dialog,
@@ -872,22 +873,18 @@ export function Session() {
             // Just open in editor without saving
             await Editor.open({ value: transcript, renderer })
           } else {
-            const exportDir = process.cwd()
-            const filename = options.filename.trim()
-            const filepath = path.join(exportDir, filename)
-
-            await Bun.write(filepath, transcript)
-
-            // Open with EDITOR if available
-            const result = await Editor.open({ value: transcript, renderer })
-            if (result !== undefined) {
-              await Bun.write(filepath, result)
-            }
+            const filename = await exportTranscript({
+              directory: sessionData.directory,
+              filename: options.filename,
+              transcript,
+              edit: () => Editor.open({ value: transcript, renderer }),
+            })
 
             toast.show({ message: `Session exported to ${filename}`, variant: "success" })
           }
         } catch (error) {
-          toast.show({ message: "Failed to export session", variant: "error" })
+          const message = error instanceof TranscriptExportError ? error.message : "Failed to export session"
+          toast.show({ message, variant: "error" })
         }
         dialog.clear()
       },
