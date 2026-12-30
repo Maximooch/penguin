@@ -58,6 +58,75 @@ supply an alternate store or override a user opt-out.
   does not insert it into the next prompt. Retrieval and context attachment
   remain explicit operations.
 
+## Finding a previous conversation
+
+Use `conversation_search` to find literal text in visible user and assistant
+messages. For example, a model can narrow a search to a date range and role.
+
+```json
+{
+  "query": "release checklist",
+  "date_from": "2025-04-01",
+  "date_to": "2025-04-30",
+  "roles": ["user"],
+  "limit": 5
+}
+```
+
+Dates include the entire UTC day. Timestamps with a UTC offset are also
+accepted. A missing message timestamp inherits the session creation time.
+Use `case_sensitive`, `session_id` or `agent_id` to narrow the search further.
+The result includes the session reference, original message index, excerpt
+and non-overlapping match count. The score adds the fraction of matched text
+to the count. Ties favor the more recently written file, then its path and
+the original position.
+
+Pass the saved reference and index to `conversation_open` to read nearby
+messages without switching sessions.
+
+```json
+{
+  "session_id": "release_notes",
+  "around_message": 17,
+  "context_messages": 2,
+  "include_metadata": false
+}
+```
+
+The centered window allows 0–14 messages per side and defaults to five.
+To page forward, use `message_start` and an optional exclusive `message_end`
+instead. Forward pages default to 10 records and are capped at 30. Internal
+records keep their index with a redaction marker. No prompt attachment or
+conversation write occurs during either lookup.
+
+The tools require read access to the workspace's `conversations/` directory.
+Detached child sessions and authenticated callers cannot use this local
+archive because older transcripts have no verifiable per-user owner. Shell
+and Python commands have their own execution permissions.
+
+### Optional local archive index
+
+Direct lookup works without an index. To speed up repeated searches of large
+archives, run `penguin archive refresh`. Pass `--workspace PATH` to select a
+different Penguin data workspace, or `--json` for counts. This local command
+requires a Python SQLite build with FTS5 trigram and in-memory database
+snapshot support. It does not contact a provider.
+
+The derived database, private integrity key and signature live under
+`~/.config/penguin/archive-index/`. The contentless index stores trigrams,
+relative file names and message positions. Treat it as sensitive even though
+it omits complete message bodies. It can contain terms from a deleted message
+until the next refresh. `penguin archive clear` removes this workspace's
+database, key and signature without changing transcripts. A coordination
+lock file can remain.
+
+Search verifies the database before opening it in memory. It reads each
+source through checked file handles and compares the exact bytes with the
+indexed digest. Unchanged files with no matches can skip JSON parsing. A
+changed or new file gets a direct scan, and results always come from the
+current JSON. Short queries, unsupported SQLite builds and failed integrity
+checks also use the direct scanner. A refresh never happens during a search.
+
 ## Access boundaries
 
 The local HTTP surface supports `POST /api/v1/memory/store`,
