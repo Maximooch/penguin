@@ -43,13 +43,31 @@ class RunStopped(RuntimeError):
 
 
 def _begin(
-    storage: ProjectStorage,
+    manager: ProjectManager,
     task: Task,
     resume: str | None,
     answer_version: str | None,
 ) -> RuntimeJobRecord:
+    storage = manager.storage
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        if answer_version is None:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE id=? AND project_id IS ? AND updated_at=? "
+                "AND status IN ('active','running') AND phase != 'blocked'",
+                (task.id, task.project_id, task.updated_at),
+            ).fetchone()
+            if row is None or storage.one_shot_active(db, task.id):
+                raise RunStopped(Decision("failed", "task_unavailable"))
+            current = storage._row_to_task(row)
+            if (
+                claim_attempt(db, storage, task.id)
+                or manager._waiting_for_answer(current)
+                or manager.get_unsatisfied_dependencies(
+                    current, storage.dependency_tasks(db, current)
+                )
+            ):
+                raise RunStopped(Decision("failed", "task_unavailable"))
         if answer_version is not None:
             changed = db.execute(
                 "UPDATE tasks SET metadata=?, updated_at=? WHERE id=? AND updated_at=? "
@@ -226,7 +244,7 @@ async def execute_attempt(
         if record and record.task_id == task.id and record.claim_started_at:
             return {**await operation(), "run_id": parent}
     opening = asyncio.create_task(
-        asyncio.to_thread(_begin, manager.storage, task, resume, answer_version)
+        asyncio.to_thread(_begin, manager, task, resume, answer_version)
     )
     try:
         run = await asyncio.shield(opening)

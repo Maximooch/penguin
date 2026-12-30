@@ -9,14 +9,14 @@ from penguin.project.models import ArtifactEvidence, Project, Task, TaskDependen
 from penguin.web.routes import get_project, get_task, list_tasks
 
 
-def make_task(task_id: str = "task-1") -> Task:
+def make_task(task_id: str = "task-1", *, active: bool = False) -> Task:
     now = datetime.utcnow().isoformat()
     return Task(
         id=task_id,
         title="Task Title",
         description="Task Description",
-        status=TaskStatus.RUNNING,
-        phase=TaskPhase.IMPLEMENT,
+        status=TaskStatus.ACTIVE if active else TaskStatus.RUNNING,
+        phase=TaskPhase.PENDING if active else TaskPhase.IMPLEMENT,
         created_at=now,
         updated_at=now,
         priority=2,
@@ -39,7 +39,7 @@ def make_task(task_id: str = "task-1") -> Task:
             )
         ],
         recipe="happy-path",
-        metadata={
+        metadata={} if active else {
             "clarification_requests": [
                 {
                     "task_id": task_id,
@@ -206,11 +206,7 @@ async def test_resume_task_clarification_returns_404_when_task_missing():
 @pytest.mark.asyncio
 async def test_start_task_reports_active_state_honestly():
     task = make_task()
-    task.status = TaskStatus.RUNNING
-    task.phase = TaskPhase.IMPLEMENT
-    updated_task = make_task()
-    updated_task.status = TaskStatus.ACTIVE
-    updated_task.phase = TaskPhase.PENDING
+    updated_task = make_task(active=True)
 
     core = SimpleNamespace(
         project_manager=SimpleNamespace(
@@ -229,12 +225,8 @@ async def test_start_task_reports_active_state_honestly():
 
 @pytest.mark.asyncio
 async def test_execute_task_from_project_preserves_waiting_input_truth():
-    task = make_task()
-    task.status = TaskStatus.ACTIVE
-    task.phase = TaskPhase.IMPLEMENT
+    task = make_task(active=True)
     updated_task = make_task()
-    updated_task.status = TaskStatus.RUNNING
-    updated_task.phase = TaskPhase.IMPLEMENT
 
     core = SimpleNamespace(
         project_manager=SimpleNamespace(
@@ -273,12 +265,8 @@ async def test_execute_task_from_project_preserves_waiting_input_truth():
 
 @pytest.mark.asyncio
 async def test_execute_task_from_project_preserves_time_limit_truth():
-    task = make_task()
-    task.status = TaskStatus.ACTIVE
-    task.phase = TaskPhase.IMPLEMENT
+    task = make_task(active=True)
     updated_task = make_task()
-    updated_task.status = TaskStatus.RUNNING
-    updated_task.phase = TaskPhase.IMPLEMENT
 
     core = SimpleNamespace(
         project_manager=SimpleNamespace(
@@ -314,12 +302,8 @@ async def test_execute_task_from_project_preserves_time_limit_truth():
 
 @pytest.mark.asyncio
 async def test_execute_task_from_project_preserves_idle_no_ready_work_truth():
-    task = make_task()
-    task.status = TaskStatus.ACTIVE
-    task.phase = TaskPhase.IMPLEMENT
-    updated_task = make_task()
-    updated_task.status = TaskStatus.ACTIVE
-    updated_task.phase = TaskPhase.PENDING
+    task = make_task(active=True)
+    updated_task = make_task(active=True)
 
     core = SimpleNamespace(
         project_manager=SimpleNamespace(

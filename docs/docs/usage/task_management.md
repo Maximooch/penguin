@@ -25,6 +25,21 @@ Think of task status and task phase as related but distinct:
 - status answers **where the task is in its lifecycle**
 - phase answers **where the task is in execution/verification flow**
 
+Claiming an eligible task sets `running` and `implement` together. Use
+`manager.validate_phase_transition(task, next_phase, claim_id=owner)` to check
+a proposed move and `manager.update_task_phase(task.id, next_phase, claim_id=owner)`
+to apply it. A named worker must still own the claim. An unsuccessful conditional
+write returns `False`. Reload before making another decision. Repeating the same
+phase preserves its start time.
+
+An eligible `active` task starts in `pending`. A `blocked` phase or open
+question prevents execution. Reopening a reviewed task restores `pending`.
+Only a successful evidence submission sets `done` and `pending_review`.
+Approve that submission with `penguin task complete TASK_ID`,
+`POST /api/v1/tasks/{task_id}/complete` or
+`manager.approve_task(task.id, reviewer="alice")`. Approving an already
+completed task preserves the original reviewer and notes.
+
 For concrete, currently supported CLI commands, prefer:
 - `docs/docs/usage/cli_commands.md`
 - `docs/docs/usage/project_management.md`

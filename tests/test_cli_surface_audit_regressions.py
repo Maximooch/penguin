@@ -298,13 +298,10 @@ def test_task_start_reports_active_state_honestly():
 def test_task_complete_docstring_and_message_reflect_review_approval():
     from penguin.cli import cli as cli_module
 
-    task = make_task("task-1", TaskStatus.PENDING_REVIEW)
     updated_task = make_task("task-1", TaskStatus.COMPLETED)
-    task.approve = Mock()
     core = SimpleNamespace(
         project_manager=SimpleNamespace(
-            get_task_async=AsyncMock(side_effect=[task, updated_task]),
-            storage=SimpleNamespace(update_task=Mock()),
+            approve_task_async=AsyncMock(return_value=updated_task),
         )
     )
 
@@ -313,6 +310,9 @@ def test_task_complete_docstring_and_message_reflect_review_approval():
     ), patch.object(cli_module, "console") as console_mock:
         cli_module.task_complete("task-1")
 
+    core.project_manager.approve_task_async.assert_awaited_once_with(
+        "task-1", reviewer="cli", notes="Approved via CLI"
+    )
     printed = " ".join(str(call.args[0]) for call in console_mock.print.call_args_list if call.args)
     assert "approved" in printed.lower()
     assert "bypass" not in (cli_module.task_complete.__doc__ or "").lower()

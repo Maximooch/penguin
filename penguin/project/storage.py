@@ -7,6 +7,7 @@ SQLite with ACID transactions, supporting both sync and async operations.
 import sqlite3
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
@@ -303,6 +304,7 @@ class ProjectStorage:
 
     def create_task(self, task: Task) -> None:
         """Create a new task in the database."""
+        task.validate_state()
         if task.status == TaskStatus.PENDING_REVIEW:
             raise StateTransitionError(
                 "Create the task before submitting review evidence",
@@ -395,6 +397,28 @@ class ProjectStorage:
 
             return self._row_to_task(row, execution_rows, transition_rows)
 
+    def dependency_tasks(
+        self, conn: sqlite3.Connection, task: Task
+    ) -> dict[str, Task]:
+        """Read upstream records from the same snapshot as the task."""
+        dependencies = {}
+        for dependency_id in task.dependencies:
+            dependency = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (dependency_id,)
+            ).fetchone()
+            if dependency is not None and dependency["project_id"] == task.project_id:
+                dependencies[dependency_id] = self._row_to_task(dependency)
+        return dependencies
+
+    @staticmethod
+    def one_shot_active(conn: sqlite3.Connection, task_id: str) -> bool:
+        """A one-shot RunMode worker can own an otherwise active task."""
+        return conn.execute(
+            "SELECT 1 FROM runtime_jobs WHERE task_id=? AND kind='runmode_task' "
+            "AND status IN ('running','waiting_input','cancelling') LIMIT 1",
+            (task_id,),
+        ).fetchone() is not None
+
     def claim_task(
         self,
         task_id: str,
@@ -427,21 +451,16 @@ class ProjectStorage:
                     (task_id,),
                 ).fetchall(),
             )
-            dependencies = {}
-            for dependency_id in task.dependencies:
-                dependency = conn.execute(
-                    "SELECT * FROM tasks WHERE id = ?", (dependency_id,)
-                ).fetchone()
-                if dependency is not None:
-                    dependencies[dependency_id] = self._row_to_task(dependency)
-            if not ready(task, dependencies):
+            if self.one_shot_active(conn, task_id) or not ready(
+                task, self.dependency_tasks(conn, task)
+            ):
                 return None
             if not task.transition_to(TaskStatus.RUNNING, reason, owner):
                 return None
             updated = conn.execute(
-                "UPDATE tasks SET status = 'running', updated_at = ? "
+                "UPDATE tasks SET status='running', phase=?, phase_started_at=?, updated_at=? "
                 "WHERE id = ? AND status = 'active'",
-                (task.updated_at, task_id),
+                (task.phase.value, task.phase_started_at, task.updated_at, task_id),
             )
             if updated.rowcount != 1:
                 return None
@@ -459,10 +478,11 @@ class ProjectStorage:
         review_context: dict[str, Any] | None = None,
     ) -> bool:
         """Write a task and its history only if the supplied snapshot still owns it."""
+        task.validate_state()
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute(
-                "SELECT status,updated_at FROM tasks WHERE id=?", (task.id,)
+                "SELECT status,phase,updated_at FROM tasks WHERE id=?", (task.id,)
             ).fetchone()
             if (
                 previous is None
@@ -470,6 +490,28 @@ class ProjectStorage:
                 or (expected_updated_at and previous["updated_at"] != expected_updated_at)
             ):
                 return False
+            old_status, old_phase = TaskStatus(previous["status"]), TaskPhase(
+                previous["phase"] or "pending"
+            )
+            if (old_status, old_phase) != (task.status, task.phase):
+                if self.one_shot_active(conn, task.id):
+                    raise StateTransitionError(
+                        "An active Run owns the task",
+                        old_status.value, task.status.value, task.id,
+                    )
+                if old_status == task.status:
+                    replace(task, phase=old_phase).validate_phase_transition(task.phase)
+                elif task.status == TaskStatus.RUNNING:
+                    raise StateTransitionError(
+                        "Use claim_task to start a task",
+                        old_status.value, task.status.value, task.id,
+                    )
+            if task.status == TaskStatus.COMPLETED and previous["status"] != "completed":
+                if previous["status"] != "pending_review" or previous["phase"] != "done":
+                    raise StateTransitionError(
+                        "Only a pending_review task can be approved",
+                        previous["status"], task.status.value, task.id,
+                    )
             if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
                 admit_review(conn, self, task, previous["status"], review_context)
             updated = conn.execute("""
