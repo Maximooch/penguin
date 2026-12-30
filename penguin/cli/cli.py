@@ -346,9 +346,11 @@ logger = setup_logger("penguin_cli.log")  # Setup a logger for the CLI module
 def _register_gateway_commands(root: typer.Typer, skills: typer.Typer) -> None:
     """Include the standalone gateway clients in the full CLI's help and routing."""
     from penguin.cli.daemon import register_daemon_command, schedule_app
+    from penguin.cli.runs import runs_app
     from penguin.cli.skill_packages import attach_package_commands
 
     register_daemon_command(root)
+    root.add_typer(runs_app, name="runs")
     root.add_typer(schedule_app, name="schedule")
     attach_package_commands(skills)
 
@@ -1316,7 +1318,7 @@ def main_entry(
                 f"[yellow]Warning: unknown root '{root}'. Expected 'project' or 'workspace'.[/yellow]"
             )
 
-    if ctx.invoked_subcommand in {"daemon", "schedule", "skill", "mcp"}:
+    if ctx.invoked_subcommand in {"daemon", "schedule", "runs", "skill", "mcp"}:
         return
 
     # Skip heavy initialization for config commands and certain lightweight commands

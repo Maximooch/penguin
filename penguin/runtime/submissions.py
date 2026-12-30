@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
-__all__ = ["await_verification", "submit_verified_run"]
+__all__ = ["approve_submission", "await_verification", "submit_verified_run"]
 
 
 def await_verification(
@@ -84,7 +84,8 @@ def submit_verified_run(manager: ProjectManager, run_id: str) -> Task:
             """SELECT r.kind, r.task_id, r.claim_id, s.request_json
                FROM runtime_jobs r LEFT JOIN verification_submissions s
                ON s.run_id=r.job_id AND s.task_id=r.task_id
-               WHERE r.job_id=? AND r.status IN ('completed','succeeded')
+               WHERE r.job_id=?
+                 AND r.status IN ('completed','succeeded','pending_review')
                  AND NOT EXISTS (SELECT 1 FROM run_reviews WHERE run_id=r.job_id)""",
             (run_id,),
         ).fetchone()
@@ -99,3 +100,32 @@ def submit_verified_run(manager: ProjectManager, run_id: str) -> Task:
         claim_id=row["claim_id"],
         context={**request.get("context", {}), "run_id": run_id},
     )
+
+
+def approve_submission(manager: ProjectManager, run_id: str, reviewer: str) -> Task:
+    """Approve exactly the reviewed generation after inspecting its evidence."""
+    from penguin.project.models import TaskStatus
+
+    require_local_operator()
+    run = manager.runs.get(run_id)
+    task = manager.get_task(run.task_id) if run and run.task_id else None
+    if (
+        not task
+        or task.status != TaskStatus.PENDING_REVIEW
+        or not 1 <= len(reviewer.strip()) <= 128
+    ):
+        raise ValueError("A pending review and named reviewer are required")
+    with manager.storage._get_connection() as db:
+        if not db.execute(
+            "SELECT 1 FROM run_reviews WHERE run_id=? AND task_id=? "
+            "AND decision='pending'",
+            (run_id, task.id),
+        ).fetchone():
+            raise ValueError("This Run has no pending submission")
+    version = task.updated_at
+    task.approve(reviewer.strip())
+    if not manager.storage.update_task(
+        task, expected_status=TaskStatus.PENDING_REVIEW, expected_updated_at=version
+    ):
+        raise ValueError("Review changed before approval")
+    return task

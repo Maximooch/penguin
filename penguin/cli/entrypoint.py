@@ -30,6 +30,7 @@ _CLI_COMMANDS = {
     "perf_test",
     "profile",
     "project",
+    "runs",
     "schedule",
     "skill",
 }
@@ -128,11 +129,14 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
 
         return daemon_main(args)
 
-    if _first_arg(args) == "schedule":
-        from .daemon import schedule_app
+    if (command := _first_arg(args)) in {"runs", "schedule"}:
+        if command == "runs":
+            from .runs import runs_app as client
+        else:
+            from .daemon import schedule_app as client
 
         try:
-            schedule_app(args=args[1:], prog_name="penguin schedule")
+            client(args=args[1:], prog_name=f"penguin {command}")
         except SystemExit as exc:
             return _to_exit_code(exc.code)
         return 0

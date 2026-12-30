@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from penguin.daemon.state import Layout, indirect
 from penguin.system.atomic_storage import atomic_write_text
@@ -41,6 +41,7 @@ __all__ = [
     "CheckResult",
     "OperatorCheckRequired",
     "approve_checks",
+    "approve_checks_file",
     "assess",
     "ensure_verification_schema",
     "verify",
@@ -190,6 +191,20 @@ def _load_plan(storage: ProjectStorage, root: Path, row: sqlite3.Row) -> _Plan:
     ):
         raise ValueError("Verification plan does not match the project")
     return plan
+
+
+def approve_checks_file(storage: ProjectStorage, task_id: str, path: Path) -> str:
+    """Load an operator's JSON array from outside both worker roots."""
+    require_local_operator()
+    path = path.expanduser().absolute()
+    with storage._get_connection() as db:
+        root, _ = _task(db, storage, task_id)
+    if path.is_relative_to(root) or path.is_relative_to(
+        storage.db_path.parent.resolve()
+    ):
+        raise ValueError("Keep the approved check file outside worker roots")
+    checks = TypeAdapter(list[Check]).validate_json(read_input(path, limit=1024 * 1024))
+    return approve_checks(storage, task_id, checks)
 
 
 def approve_checks(
