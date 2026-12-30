@@ -1,15 +1,15 @@
 import inspect
 import sys
-from pathlib import Path
-import importlib
 
-# Ensure repo root (one level above tests/) is first on import path so we
-# import the *local* penguin package rather than any globally-installed one.
-root_dir = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(root_dir))
+import penguin as pkg
 
-sys.modules.pop("penguin", None)  # ensure fresh import from local path
-pkg = importlib.import_module("penguin")
+
+def test_imports_keep_the_same_package_owner() -> None:
+    """Collecting public API tests must not detach already imported submodules."""
+    from penguin import runtime
+
+    assert sys.modules["penguin"] is pkg
+    assert pkg.runtime is runtime is sys.modules["penguin.runtime"]
 
 
 def test_public_surface_symbols_present():
@@ -146,4 +146,4 @@ if __name__ == "__main__":
     test_import_basic_usage()
     test_version_string()
     test_package_structure()
-    print("🎉 All public API surface tests passed!") 
+    print("🎉 All public API surface tests passed!")

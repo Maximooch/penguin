@@ -91,15 +91,13 @@ This is not a rewrite spec. It is a drift-detection and remediation file.
 
 ### Library / Programmatic Surface
 
-#### 7. `PenguinAPI` is stale relative to backend progress
-- File: `penguin/web/app.py`
-- Problem:
-  - wrapper supports chat/conversation/run_task basics
-  - no helpers for:
-    - project/task lifecycle
-    - clarification resume
-    - richer task/project inspection
-- Priority: likely separate follow-up after web API truth is fixed
+#### 7. Python embedding surface
+
+The [Python surface audit](penguinapi-surface-refresh-plan.md) records the
+verified ownership rules, result shapes, project inspection and clarification
+behavior. Cross-surface tests cover restart, stale answers and duplicate
+submission. See the [usage guide](../../docs/docs/usage/python_api_reference.md)
+for current entry points.
 
 ## Recommended Fix Order
 
@@ -109,7 +107,7 @@ This is not a rewrite spec. It is a drift-detection and remediation file.
 4. fix task start semantics or endpoint messaging
 5. revisit `/api/v1/tasks/{task_id}/execute` to stop collapsing lifecycle truth
 6. audit SSE bridging for clarification events
-7. audit and modernize `PenguinAPI` wrapper
+7. maintain Python embedding parity with the documented offline checks
 
 ## Notes
 

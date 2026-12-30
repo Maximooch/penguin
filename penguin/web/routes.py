@@ -47,6 +47,7 @@ from penguin.llm.runtime import (
     resolve_reasoning_payload,
 )
 from penguin.run_mode import RunMode
+from penguin.runtime.task_scope import TaskScopeError, task_scope
 from penguin.core_runtime.session_goals import (
     GoalConflictError,
     GoalNotFoundError,
@@ -5074,6 +5075,7 @@ class TaskCreateRequest(BaseModel):
 class ClarificationAnswerRequest(BaseModel):
     answer: str
     answered_by: Optional[str] = None
+    question_id: Optional[str] = None
     session_id: Optional[str] = None
     directory: Optional[str] = None
 
@@ -5342,15 +5344,10 @@ async def resume_task_clarification(
         project = None
         if task.project_id and hasattr(core.project_manager, "get_project_async"):
             project = await core.project_manager.get_project_async(task.project_id)
-        resolved_directory = normalize_directory(
-            request.directory
-        ) or normalize_directory(getattr(project, "workspace_path", None))
-        execution_context = ExecutionContext(
+        execution_context = task_scope(
+            project,
             session_id=request.session_id,
-            conversation_id=request.session_id,
-            directory=resolved_directory,
-            project_root=resolved_directory,
-            workspace_root=resolved_directory,
+            directory=request.directory,
             request_id=f"task-resume:{task_id}",
         )
 
@@ -5360,6 +5357,7 @@ async def resume_task_clarification(
                 task_id=task_id,
                 answer=request.answer,
                 answered_by=request.answered_by,
+                **({"question_id": request.question_id} if request.question_id else {}),
             )
 
         updated_task = await core.project_manager.get_task_async(task_id)
@@ -5372,6 +5370,8 @@ async def resume_task_clarification(
         }
     except HTTPException:
         raise
+    except TaskScopeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error resuming task clarification: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -5426,36 +5426,22 @@ async def start_task(task_id: str, core: PenguinCore = Depends(get_core)):
 @router.post("/api/v1/tasks/{task_id}/complete")
 async def complete_task(task_id: str, core: PenguinCore = Depends(get_core)):
     """Approve a review-ready task into completed status."""
+    from penguin.project.exceptions import StateTransitionError, TaskNotFoundError
+
     try:
-        from penguin.project.models import TaskStatus
-
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        if task.status == TaskStatus.COMPLETED:
-            approved_task = task
-        elif task.status == TaskStatus.PENDING_REVIEW:
-            task.approve("api", notes="Approved via API")
-            core.project_manager.storage.update_task(task)
-            approved_task = await core.project_manager.get_task_async(task_id)
-        else:
-            raise HTTPException(
-                status_code=409,
-                detail="Task must be pending_review before it can be approved",
-            )
-
-        return {
-            "id": approved_task.id,
-            "title": approved_task.title,
-            "status": approved_task.status.value,
-            "message": "Task approved successfully",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error completing task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        task = await core.project_manager.approve_task_async(
+            task_id, reviewer="api", notes="Approved via API"
+        )
+    except TaskNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "id": task.id,
+        "title": task.title,
+        "status": task.status.value,
+        "message": "Task approved successfully",
+    }
 
 
 @router.post("/api/v1/tasks/{task_id}/execute")
@@ -5485,15 +5471,10 @@ async def execute_task_from_project(
                 if asyncio.iscoroutine(project_candidate)
                 else project_candidate
             )
-        resolved_directory = normalize_directory(
-            payload.directory
-        ) or normalize_directory(getattr(project, "workspace_path", None))
-        execution_context = ExecutionContext(
+        execution_context = task_scope(
+            project,
             session_id=payload.session_id,
-            conversation_id=payload.session_id,
-            directory=resolved_directory,
-            project_root=resolved_directory,
-            workspace_root=resolved_directory,
+            directory=payload.directory,
             request_id=f"task-execute:{task_id}",
         )
 
@@ -5508,9 +5489,9 @@ async def execute_task_from_project(
                     "task_id": task_id,
                     "project_id": task.project_id,
                     "priority": task.priority,
-                    "session_id": payload.session_id,
-                    "conversation_id": payload.session_id,
-                    "directory": resolved_directory,
+                    "session_id": execution_context.session_id,
+                    "conversation_id": execution_context.conversation_id,
+                    "directory": execution_context.directory,
                 },
             )
 
@@ -5525,6 +5506,8 @@ async def execute_task_from_project(
 
     except HTTPException:
         raise
+    except TaskScopeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error executing task: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))

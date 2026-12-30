@@ -38,6 +38,22 @@ They are not interchangeable.
 
 ## Status Definitions
 
+### Mapping to persisted Penguin tasks
+
+The tables below describe the conceptual states. The current storage format
+represents pending work as `ACTIVE + PENDING` with outstanding dependencies.
+It represents a blocked task with `phase=BLOCKED`, preserving `ACTIVE` or
+`RUNNING` for the worker that needs to resume it. No scheduler may claim a
+blocked task or a task awaiting an answer. Cancellation, archiving and failure
+clear `DONE`. Reopening work resets the phase to `PENDING`.
+
+`Task.transition_to` changes both axes at once. `ProjectManager.claim_task`
+checks dependency readiness in the transaction that starts `IMPLEMENT`.
+`ProjectManager.mark_task_execution_ready_for_review` owns the transition to
+`PENDING_REVIEW + DONE` after checking evidence. Use
+`ProjectManager.approve_task` to record review identity and notes against the
+current generation. The local web and CLI completion commands share this path.
+
 ### `PENDING`
 
 Task exists but is not yet eligible for active execution.

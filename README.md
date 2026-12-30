@@ -93,7 +93,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   web workflows, and UI testing.
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running
   task continuity.
-- Project and task orchestration backed by SQLite, including todo tracking and Run Mode.
+- Project and task orchestration backed by SQLite, including todo tracking, Run Mode,
+  and [workflow checks before review](docs/docs/system/orchestration.md).
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 
 ## Interfaces
@@ -113,6 +114,9 @@ Penguin exposes the same runtime through several surfaces:
 - Isolated runtimes can use [run-scoped Link inference](docs/docs/api/link-runtime-inference.md) without a server-wide service secret.
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
+- Inspect durable [Run history](docs/docs/usage/task_management.md#run-history) at `GET /api/v1/runs` or through `ProjectManager.runs`.
+- [Answer a suspended task](docs/docs/usage/task_management.md#answering-a-question) with `penguin project task answer TASK_ID` to resume its original Run.
+- Use [local automations](docs/docs/usage/task_management.md#local-automations) to deduplicate task deliveries and limit concurrent Runs and spending.
   - Task payloads include `status`, `phase`, `dependencies`, `dependency_specs`, `artifact_evidence`, `recipe`, `metadata`, and `clarification_requests` where relevant.
 - `POST /api/v1/tasks/{task_id}/execute` now routes through `RunMode`, so non-terminal outcomes like `waiting_input` and clarification-needed results are preserved instead of being flattened into fake completion/failure states.
 - `POST /api/v1/tasks/{task_id}/clarification/resume` answers the latest open clarification request and resumes execution through the same `RunMode` lifecycle.
@@ -121,9 +125,10 @@ Penguin exposes the same runtime through several surfaces:
   Goal control and run operations use explicit `404`, `409`, and `422` responses
   for missing state, lifecycle conflicts, and invalid input.
 - `GET /api/v1/events/sse` streams OpenCode-compatible events and now includes session-scoped clarification status visibility for web clients.
-- `PenguinAPI.run_task(...)` and `PenguinAPI.resume_with_clarification(...)` are aligned with the web route behavior so programmatic callers see the same lifecycle truth.
-
-These surfaces are still under active audit, but the current direction is explicit: web/API consumers should receive the same task/clarification truth that the backend runtime uses internally.
+- [PenguinAPI](docs/docs/usage/python_api_reference.md#penguinapi) can inspect
+  projects and tasks, run an existing task by ID, and resume a pending
+  clarification with the original question ID. A task awaiting review still
+  requires separate approval.
 
 ### Quick Python Example
 
@@ -131,9 +136,11 @@ These surfaces are still under active audit, but the current direction is explic
 from penguin import PenguinAgent
 
 with PenguinAgent() as agent:
-    response = agent.chat("Summarize the current task charter")
-    print(response["assistant_response"])
+    print(agent.chat("Summarize the current task charter", tools_enabled=False))
 ```
+
+Use [PenguinClient](docs/docs/api_reference/python_api_reference.md) or
+`PenguinAgentAsync` in an application with a running event loop.
 
 ## Installation
 
