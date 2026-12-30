@@ -14,7 +14,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from penguin.gateway.channels import DeliveryConfig, OutboundMessage
+from penguin.gateway.channels import DeliveryConfig, ScheduledResult
+from penguin.gateway.jobs import JobStore, ScheduledJob
 from penguin.system.bootstrap import WorkspaceBootstrap
 from penguin.system.execution_context import get_current_execution_context
 from penguin.system.state import Message, MessageCategory
@@ -186,6 +187,34 @@ def test_rpc_validation_keeps_connection_usable(client: TestClient, core: Any) -
         assert socket.receive()["code"] == 1003
 
 
+def test_cancel_is_limited_to_a_scheduled_run_in_this_project(
+    app: FastAPI, client: TestClient, project: Path
+) -> None:
+    scheduler = app.state.gateway.scheduler
+    scheduler.paused = True
+    current = scheduler.store
+    other = JobStore(current.storage, project.parent)
+    job = ScheduledJob(id="ping", prompt="sensitive", interval_seconds=30)
+    for instance in (current, other):
+        instance.add(job, 0)
+    (claim,) = current.claim(30, 1)
+    (foreign,) = other.claim(30, 1)
+    with client.websocket_connect(_RPC, headers=_OPERATOR) as socket:
+        assert rpc(socket, "jobs.cancel", run_id="../")["error"]["code"] == -32602
+        blocked = rpc(socket, "jobs.cancel", run_id=foreign.run_id)
+        assert blocked["error"]["data"] == "UNKNOWN_RUN"
+        assert other.history("ping")[0]["status"] == "running"
+        first = rpc(socket, "jobs.cancel", run_id=claim.run_id)["result"]
+        assert first["status"] == "cancelling"
+        assert rpc(socket, "jobs.cancel", run_id=claim.run_id)["result"] == first
+        assert (
+            rpc(socket, "jobs.runs", id="ping")["result"][0]["status"] == "cancelling"
+        )
+        assert rpc(socket, "jobs.list")["result"][0]["next_run"] == 60
+    current.recover(31)
+    assert current.history("ping")[0]["status"] == "cancelled"
+
+
 def test_rpc_schedule_and_config(client: TestClient, project: Path) -> None:
     with client.websocket_connect(_RPC, headers=_OPERATOR) as socket:
         assert rpc(socket, "jobs.list")["result"] == []
@@ -294,8 +323,12 @@ def test_repeated_subscription_shutdown_reclaims_both_streams(app: FastAPI) -> N
 
 def test_result_subscription_is_separate_from_activity(app: FastAPI) -> None:
     dispatcher = app.state.gateway.dispatcher
-    job = OutboundMessage(
-        session_id="source", agent_id="qa", text="private", job_id="review"
+    job = ScheduledResult(
+        session_id="source",
+        agent_id="qa",
+        text="private",
+        job_id="review",
+        run_id="a" * 32,
     )
     destination = DeliveryConfig(channel="channel", target="cli")
     with (
@@ -313,6 +346,7 @@ def test_result_subscription_is_separate_from_activity(app: FastAPI) -> None:
         activity = events.receive_json()
         assert activity["params"]["event"] == "gateway.delivery"
         assert activity["params"]["channel"] == "cli"
+        assert activity["params"]["run_id"] == job.run_id
         assert "private" not in json.dumps(activity)
     assert not dispatcher.cli._listeners
 

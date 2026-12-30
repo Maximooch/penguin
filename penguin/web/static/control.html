@@ -92,6 +92,20 @@
       <div class="form-actions"><button type="button" data-action="close">Cancel</button><button class="primary">Create schedule</button></div>
     </form>
   </dialog>
+  <dialog id="attempt" aria-labelledby="attempt-title">
+    <form method="dialog">
+      <div class="fields">
+        <h2 id="attempt-title">Run events</h2>
+        <code id="attempt-id"></code>
+        <div id="timeline" aria-live="polite"></div>
+      </div>
+      <div class="form-actions">
+        <a class="link" id="attempt-link" target="_blank" rel="noopener">Run JSON</a>
+        <button type="button" data-action="refresh-run">Refresh</button>
+        <button class="primary" autofocus>Close</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="confirm">
     <form method="dialog">
       <div class="fields">

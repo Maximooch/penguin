@@ -25,7 +25,7 @@ from penguin.gateway.channels import (
     session_prefix,
 )
 from penguin.project.storage import ProjectStorage
-from penguin.runtime.runs import public_status
+from penguin.runtime.runs import Run, Runs, public_status
 from penguin.system.atomic_storage import atomic_write_text
 
 if TYPE_CHECKING:
@@ -161,6 +161,26 @@ class JobStore:
             )
             if not removed.rowcount:
                 raise GatewayError("Unknown job", code="UNKNOWN_JOB")
+
+    def cancel(self, run_id: str) -> Run:
+        """Ask the Run owner to stop one occurrence in the current project."""
+        with self._connection() as db:
+            owned = db.execute(
+                """SELECT 1 FROM gateway_runs g JOIN runtime_jobs r
+                   ON r.job_id=g.run_id AND r.session_id IS g.session_id
+                   WHERE g.scope=? AND g.run_id=? AND r.kind='scheduled_job'""",
+                (self.scope, run_id),
+            ).fetchone()
+        if owned:
+            try:
+                run = Runs(self.storage).cancel(run_id)
+            except ValueError as exc:
+                raise GatewayError(
+                    "Run cannot accept cancellation", code="NOT_CANCELLABLE"
+                ) from exc
+            if run is not None:
+                return run
+        raise GatewayError("Unknown scheduled Run", code="UNKNOWN_RUN")
 
     def entries(self) -> list[dict[str, Any]]:
         """Return definitions and next run times in deterministic order."""

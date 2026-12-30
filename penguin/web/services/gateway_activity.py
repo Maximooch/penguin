@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -85,6 +86,7 @@ class Activity:
                 "job_id": metadata.get("job_id")
                 if kind.startswith("gateway.")
                 else None,
+                "run_id": metadata.get("run_id"),
             },
         )
 
@@ -111,6 +113,9 @@ class Activity:
             item["channel"] = channel[:32]
         if event.startswith("gateway.") and isinstance(data.get("job_id"), str):
             item["job_id"] = data["job_id"][:96]
+            run_id = data.get("run_id")
+            if isinstance(run_id, str) and re.fullmatch("[0-9a-f]{32}", run_id):
+                item["run_id"] = run_id
         if event.startswith(("action", "tool")):
             name = (
                 data.get("tool_name")

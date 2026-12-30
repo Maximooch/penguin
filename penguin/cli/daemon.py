@@ -186,8 +186,14 @@ def list_jobs() -> None:
 
 @schedule_app.command("runs")
 def runs(name: str) -> None:
-    """Show the last 100 run outcomes, most recent first."""
+    """Show execution and delivery separately for up to 100 recent Runs."""
     typer.echo(json.dumps(_call("jobs.runs", {"id": name}), indent=2))
+
+
+@schedule_app.command("cancel")
+def cancel_run(run_id: str) -> None:
+    """Request a stop for one Run ID. Leave future ticks scheduled."""
+    typer.echo(json.dumps(_call("jobs.cancel", {"run_id": run_id}), indent=2))
 
 
 @schedule_app.command("remove")

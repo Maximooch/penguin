@@ -392,6 +392,8 @@ def test_cli_chat_and_schedule_payloads(
     }
     assert runner.invoke(cli.schedule_app, ["runs", "pulse"]).exit_code == 0
     call.assert_awaited_with("jobs.runs", {"id": "pulse"})
+    assert runner.invoke(cli.schedule_app, ["cancel", "a" * 32]).exit_code == 0
+    call.assert_awaited_with("jobs.cancel", {"run_id": "a" * 32})
     assert (
         "Removed pulse" in runner.invoke(cli.schedule_app, ["remove", "pulse"]).stdout
     )

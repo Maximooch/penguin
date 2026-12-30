@@ -116,6 +116,14 @@ header { height: 68px; padding: 0 clamp(20px, 3.3vw, 56px); background: white; b
 .job p { max-width: 80ch; overflow-wrap: anywhere; color: var(--ink); margin: 6px 0 }
 .job .flex { min-width: 160px }
 .run { flex-wrap: wrap }
+.run-summary { display: grid; min-width: min(100%, 265px); gap: 6px }
+.outcomes, .run .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px }
+.run-summary code, #attempt-id, .transition small { color: var(--muted); overflow-wrap: anywhere }
+.pill.amber { color: #805110; background: #fff3d9 }
+.transition { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-block: 11px; border-top: 1px solid var(--rule) }
+.transition small { display: block; margin-top: 2px }
+#attempt-link { margin-right: auto }
+#history h2, .job h3 { overflow-wrap: anywhere }
 #notice, #form-error, .advisory { border-radius: 8px; padding: 11px 14px; font-size: 13px }
 #notice, .advisory { margin-bottom: 18px; color: #805110; background: #fff3d9 }
 .gate { height: 100dvh; display: grid; place-items: center; padding: 20px }

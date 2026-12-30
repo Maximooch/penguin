@@ -61,6 +61,8 @@ let editorRevision;
 let editorDraft;
 let selectedSession;
 let selectedJob;
+let historyRequest = 0;
+let timelineRequest = 0;
 let online = false;
 let paused = false;
 let viewing = 0;
@@ -141,6 +143,7 @@ async function connect(token = "") {
     }
     $("#gate").hidden = false;
     $("#shell").hidden = true;
+    document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
     data = undefined;
     events = [];
     $("#view").replaceChildren();
@@ -186,8 +189,8 @@ function eventRows() {
       .map(k => `${item[k].toLocaleString()} ${k.replaceAll("_", " ")}`).join(" · ");
     const label = kind.replaceAll(".", " ").replaceAll("_", " ");
     const session = item.session_id?.startsWith("gw_") ? item.session_id.slice(-8) : item.session_id;
-    const detail = [item.job_id || item.channel, item.agent_id, session].filter(Boolean).join("  /  ");
-    const color = /error|fail|warning|timed_out/.test(kind) ? "red" : tokens ? "purple" : "teal";
+    const detail = [item.job_id || item.channel, item.agent_id, item.run_id?.slice(-8) || session].filter(Boolean).join("  /  ");
+    const color = /error|fail|warning|timed_out|unknown/.test(kind) ? "red" : tokens ? "purple" : "teal";
     return `<div class="row">${tile("activity", color)}
       <div class="flex"><div class="ellipsis"><b>${escapeHtml(label[0].toUpperCase() + label.slice(1))}</b>
       ${escapeHtml(item.tool || tokens)}</div><span class="sub ellipsis" title="${escapeHtml(item.session_id)}">${escapeHtml(detail)}</span></div>
@@ -314,18 +317,85 @@ function schedules() {
   return `<div class="stack"><div class="box">${heading("Recurring jobs")}${rows}</div><div id="history"></div></div>`;
 }
 
+function runStatus(value, delivery = false) {
+  const labels = {
+    not_attempted: "Not sent", pending: "Sending", delivered: "Delivered",
+    unknown: "Delivery unknown", failed: delivery ? "Delivery failed" : "Failed",
+  };
+  const text = Object.hasOwn(labels, value) ? labels[value] : value.replaceAll("_", " ");
+  const color = ["succeeded", "delivered"].includes(value) ? "green"
+    : ["failed", "timed_out", "interrupted"].includes(value) ? "red"
+    : ["unknown", "pending_review"].includes(value) ? "amber" : "";
+  return `<span class="pill ${color}">${escapeHtml(text[0].toUpperCase() + text.slice(1))}</span>`;
+}
+
+function runRow(run) {
+  const runId = escapeHtml(run.run_id);
+  const note = run.delivery_status === "unknown" ? "Check with the recipient before sending again."
+    : run.delivery_status === "failed" ? "Check the destination or listener."
+    : run.status === "interrupted" ? "Review any changes before starting new work."
+    : run.error;
+  const transcript = data.sessions.some(s => s.id === run.session_id);
+  return `<article class="row run">
+    <div class="run-summary flex">
+      <div class="outcomes">${runStatus(run.status)}${runStatus(run.delivery_status, true)}${clock(run.started)}</div>
+      <code>${runId}</code>
+      ${note ? `<small>${escapeHtml(note)}</small>` : ""}
+    </div>
+    <div class="actions">
+      ${run.status === "running" ? `<button data-stop="${runId}">Stop run</button>` : ""}
+      ${transcript ? `<button class="link" data-transcript="${escapeHtml(run.session_id)}">Transcript</button>` : ""}
+      <button data-attempt="${runId}">Events</button>
+    </div></article>`;
+}
+
 async function loadRuns(id) {
   selectedJob = id;
   const element = $("#history");
   if (!element) return;
+  const request = ++historyRequest;
   const runs = await rpc("jobs.runs", { id });
-  if (selectedJob !== id) return;
-  const rows = runs.map(run => `<div class="row run">
-    <span class="pill ${run.status === "completed" ? "green" : run.status === "running" ? "" : "red"}">${escapeHtml(run.status.replaceAll("_", " "))}</span>
-    ${clock(run.started)}<small class="flex">${escapeHtml(run.error)}</small>
-    ${data.sessions.some(s => s.id === run.session_id) ? `<button class="link" data-transcript="${escapeHtml(run.session_id)}">Transcript</button>` : ""}</div>`).join("");
+  if (request !== historyRequest || element !== $("#history") || selectedJob !== id) return;
+  const rows = runs.map(runRow).join("");
   element.innerHTML = `<section class="box">${heading(`Run history · ${escapeHtml(id)}`)}
     ${rows || empty("schedules", "No runs yet")}</section>`;
+}
+
+const eventNames = {
+  "run.running": "Execution started", "run.cancelling": "Stop requested",
+  "run.cancelled": "Execution cancelled", "run.timed_out": "Time limit reached",
+  "run.interrupted": "Execution interrupted", "run.failed": "Execution failed",
+  "run.succeeded": "Execution succeeded", "run.pending_review": "Awaiting review",
+  "delivery.pending": "Delivery started", "delivery.delivered": "Delivery confirmed",
+  "delivery.unknown": "Delivery unconfirmed", "delivery.failed": "Delivery failed",
+};
+
+async function showRun(id) {
+  const dialog = $("#attempt");
+  const request = ++timelineRequest;
+  const base = `/api/v1/runs/${encodeURIComponent(id)}`;
+  const timeline = $("#timeline");
+  $("#attempt-id").textContent = id;
+  $("#attempt-link").href = base;
+  timeline.textContent = "Loading events…";
+  if (!dialog.open) dialog.showModal();
+  try {
+    const response = await fetch(`${base}/events`, { cache: "no-store", credentials: "same-origin" });
+    if (!response.ok) throw new Error("Run history is unavailable.");
+    const { events } = await response.json();
+    if (!dialog.open || request !== timelineRequest) return;
+    timeline.innerHTML = events.map(event => {
+      const name = event.type === "run.imported" ? `Imported · ${event.status}`
+        : Object.hasOwn(eventNames, event.type) ? eventNames[event.type] : event.type;
+      const label = name.replaceAll(".", " ").replaceAll("_", " ");
+      return `<div class="transition">
+        <div><b>${escapeHtml(label)}</b>
+        ${event.reason ? `<small>${escapeHtml(event.reason)}</small>` : ""}</div>
+        ${clock(event.timestamp, true)}</div>`;
+    }).join("") || "No recorded events.";
+  } catch {
+    if (request === timelineRequest) timeline.textContent = "Could not load events. Check your connection and refresh.";
+  }
 }
 
 async function editConfig(version) {
@@ -461,6 +531,15 @@ document.addEventListener("click", async event => {
       await loadTranscript(button.dataset.session);
     } else if (button.dataset.runs) {
       await loadRuns(button.dataset.runs);
+    } else if (button.dataset.attempt || action === "refresh-run") {
+      await showRun(button.dataset.attempt || $("#attempt-id").textContent);
+    } else if (button.dataset.stop) {
+      const id = selectedJob;
+      if (!confirm(`Stop this run of ${id}? Future runs will stay scheduled.`)) return;
+      button.disabled = true;
+      const run = await rpc("jobs.cancel", { run_id: button.dataset.stop });
+      announce(run.status === "cancelling" ? "Stop requested. Future runs are still scheduled." : "This run has already ended.");
+      if (page === "schedules" && id === selectedJob) await loadRuns(id);
     } else if (button.dataset.transcript) {
       selectedSession = button.dataset.transcript;
       location.hash = "sessions";
@@ -484,7 +563,7 @@ document.addEventListener("click", async event => {
   } catch (error) {
     announce(error.message);
   } finally {
-    if (action === "save") button.disabled = false;
+    if (action === "save" || button.dataset.stop) button.disabled = false;
   }
 });
 
@@ -515,7 +594,7 @@ window.addEventListener("beforeunload", event => {
   }
 });
 setInterval(() => {
-  if (!document.hidden && !$("#schedule").open && !$("#confirm").open) refresh();
+  if (!document.hidden && !$("dialog[open]")) refresh();
 }, 12000);
 const bootstrap = new URLSearchParams(location.hash.slice(1)).get("local_token");
 if (bootstrap) history.replaceState(null, "", location.pathname);

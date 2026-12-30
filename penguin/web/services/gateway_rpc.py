@@ -49,6 +49,10 @@ class _JobId(BaseModel):
     id: AgentId
 
 
+class _RunId(BaseModel):
+    run_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class _Session(BaseModel):
     id: SessionId
 
@@ -82,6 +86,10 @@ async def _invoke(gateway: Gateway, call: _Request) -> Any:
         case "jobs.runs":
             job = _JobId.model_validate(params)
             return await asyncio.to_thread(scheduler.store.history, job.id)
+        case "jobs.cancel":
+            attempt = _RunId.model_validate(params)
+            run = await asyncio.to_thread(scheduler.store.cancel, attempt.run_id)
+            return run.to_dict()
         case "config.read":
             return gateway.config.read()
         case "config.save":
