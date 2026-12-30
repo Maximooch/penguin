@@ -63,7 +63,9 @@ def _workspace(core: Any) -> Path:
 
 
 _OPEN_STATUSES = frozenset({"recovering", "accepted", "working"})
-_FAILED_STATUSES = frozenset({"error", "provider_error", "llm_empty_response_error"})
+_FAILED_STATUSES = frozenset(
+    {"error", "provider_error", "llm_empty_response_error", "interrupted"}
+)
 
 
 def settled_task_state(response: dict[str, Any]) -> TaskState | None:
