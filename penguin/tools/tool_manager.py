@@ -26,6 +26,7 @@ from penguin.config_memory import memory_settings
 from penguin.memory.access import MemoryScope, memory_tool_allowed
 from penguin.memory.providers.base import MemoryProvider
 from penguin.memory.summary_notes import SummaryNotes
+from penguin.tools.core.archive_access import archive_tool_allowed, execute_archive_tool
 from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
 from penguin.multi.policy import (
     AGENT_CONTROL_TOOLS,
@@ -1274,7 +1275,10 @@ class ToolManager:
     def get_tools(self, *, include_mcp: bool = True) -> list[dict[str, Any]]:
         """Get available tool schemas."""
         tools = [
-            tool for tool in self.tools if memory_tool_allowed(self, tool.get("name"))
+            tool
+            for tool in self.tools
+            if memory_tool_allowed(self, tool.get("name"))
+            and archive_tool_allowed(self, tool.get("name"))
         ]
         from penguin.core_runtime.isolation import runtime_isolated
 
@@ -3085,8 +3089,12 @@ class ToolManager:
                     scope=tool_input.get("scope"),
                     context=effective_context,
                 ),
-                "conversation_search": lambda: self._search_conversations(tool_input),
-                "conversation_open": lambda: self._open_conversation(tool_input),
+                "conversation_search": lambda: execute_archive_tool(
+                    self, tool_name, tool_input, effective_context
+                ),
+                "conversation_open": lambda: execute_archive_tool(
+                    self, tool_name, tool_input, effective_context
+                ),
                 "memory_search": lambda: self._execute_async_tool(
                     self.perform_memory_search(
                         tool_input["query"],
@@ -3477,53 +3485,6 @@ class ToolManager:
         return (
             {**context, "workspace_root": self.workspace_root},
             {**params, "_archive_root": archive_root},
-        )
-
-    def _search_conversations(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Search configured archive with validated parameters.
-
-        Args:
-            params: Tool arguments including required query.
-
-        Returns:
-            Bounded archive search results.
-
-        Raises:
-            KeyError: If query is missing.
-            ValueError: If query or identifiers are invalid.
-        """
-        from penguin.tools.core.conversation_archive import search
-
-        return search(
-            self.workspace_root,
-            params["query"],
-            limit=params.get("limit", 10),
-            agent_id=params.get("agent_id"),
-            session_id=params.get("session_id"),
-            case_sensitive=params.get("case_sensitive", False),
-        )
-
-    def _open_conversation(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Open one session from the configured archive.
-
-        Args:
-            params: Tool arguments including required session_id.
-
-        Returns:
-            Bounded dialog slice or structured error.
-
-        Raises:
-            KeyError: If session_id is missing.
-            ValueError: If identifiers or message_start are invalid.
-        """
-        from penguin.tools.core.conversation_archive import open_session
-
-        return open_session(
-            self.workspace_root,
-            params["session_id"],
-            agent_id=params.get("agent_id"),
-            message_start=params.get("message_start", 0),
-            limit=params.get("limit", 10),
         )
 
     def _grep_tool(self, pattern: str, **options: Any) -> Any:
