@@ -1,18 +1,22 @@
 import json
-import os
+import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Dict
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.websockets import WebSocketState
+
+from penguin.system.session_paths import is_session_id, session_path
+
+logger = logging.getLogger(__name__)
 
 
 class WebInterface:
     def __init__(self, cli):
         self.app = FastAPI()
         self.cli = cli
-        self.active_connections: Dict[str, WebSocket] = {}
+        self.active_connections: dict[str, WebSocket] = {}
 
         # Setup CORS middleware
         self.app.add_middleware(
@@ -37,6 +41,8 @@ class WebInterface:
             try:
                 conversations = []
                 for file in self.conversations_path.glob("*.json"):
+                    if not is_session_id(file.stem) or file.is_symlink():
+                        continue
                     try:
                         with open(file) as f:
                             data = json.load(f)
@@ -79,7 +85,7 @@ class WebInterface:
                     "messages": [],
                 }
 
-                conversation_file = self.conversations_path / f"{session_id}.json"
+                conversation_file = session_path(self.conversations_path, session_id)
                 with open(conversation_file, "w") as f:
                     json.dump(conversation_data, f, indent=2)
 
@@ -103,10 +109,10 @@ class WebInterface:
         """Handle WebSocket connection for a chat session."""
         try:
             # Load existing messages from conversation file
-            conversation_file = os.path.join(
-                self.cli.core.workspace_path, "conversations", f"{session_id}.json"
+            conversation_file = session_path(
+                Path(self.cli.core.workspace_path) / "conversations", session_id
             )
-            if os.path.exists(conversation_file):
+            if conversation_file.is_file():
                 with open(conversation_file) as f:
                     data = json.load(f)
                     # Add existing messages to conversation system
@@ -144,12 +150,12 @@ class WebInterface:
                 except WebSocketDisconnect:
                     break
                 except Exception as e:
-                    logger.error(f"Error handling message: {str(e)}")
+                    logger.error(f"Error handling message: {e!s}")
                     await websocket.send_json(
-                        {"error": f"Error processing message: {str(e)}"}
+                        {"error": f"Error processing message: {e!s}"}
                     )
 
         except Exception as e:
-            logger.error(f"WebSocket error: {str(e)}")
+            logger.error(f"WebSocket error: {e!s}")
             if not websocket.client_state == WebSocketState.DISCONNECTED:
                 await websocket.close()

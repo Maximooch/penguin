@@ -94,6 +94,27 @@ def _reply(socket: Any) -> tuple[str, list[dict[str, Any]]]:
             return text, tools
 
 
+def test_invalid_id_alias_rejected_before_stream_and_socket_stays_usable(
+    connect,
+) -> None:
+    calls = []
+
+    async def process(stream_callback: Any, input_data: dict, **_kw: Any) -> dict:
+        calls.append(input_data["text"])
+        await stream_callback("ok", "assistant")
+        return {"assistant_response": "ok"}
+
+    with connect(process) as socket:
+        socket.send_json({"text": "bad", "session_id": "A", "conversation_id": "../x"})
+        assert socket.receive_json() == {
+            "event": "error",
+            "data": {"code": "invalid_session_id"},
+        }
+        socket.send_json({"text": "valid", "session_id": "A"})
+        assert _reply(socket)[0] == "ok"
+    assert calls == ["valid"]
+
+
 def test_a_late_chunk_from_one_reply_does_not_reach_the_next(connect) -> None:
     async def process(stream_callback: Any, input_data: dict, **_kw: Any) -> dict:
         if input_data["text"] == "first":

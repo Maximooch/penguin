@@ -113,6 +113,9 @@ class Message:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Message":
         """Create a Message instance from a dictionary."""
+        # Older session files omit category. Never modify a caller's snapshot.
+        data = dict(data)
+        data.setdefault("category", MessageCategory.DIALOG)
         # Convert category string back to enum
         if "category" in data and isinstance(data["category"], str):
             try:
