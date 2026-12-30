@@ -60,7 +60,7 @@ def public_model_settings(model: Any) -> dict[str, Any]:
     for field, flag in (
         ("reasoning_enabled", "_reasoning_enabled_explicit"),
         ("reasoning_effort", "_reasoning_effort_explicit"),
-        ("reasoning_max_tokens", "_reasoning_enabled_explicit"),
+        ("reasoning_max_tokens", "_reasoning_max_tokens_explicit"),
     ):
         if setting(model, flag, True):
             value = setting(model, field, _MISSING)

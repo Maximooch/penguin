@@ -224,6 +224,16 @@ else:
     from prompt_toolkit.formatted_text import HTML  # type: ignore
 
 from penguin._version import __version__
+# Re-export the legacy private projection helpers while callers migrate.
+from penguin.cli.bootstrap import (
+    build_runtime,
+    compatible_config as _ensure_config_compatible,
+)
+from penguin.cli.model_runtime import (
+    project_reasoning_config as _project_reasoning_config,
+    resolve_cli_reasoning_config as _resolve_cli_reasoning_config,
+)
+from penguin.cli.environment import bind_roots, configure_roots, set_workspace
 from penguin.cli.interface import PenguinInterface
 from penguin.config import (
     DEFAULT_MODEL,
@@ -393,297 +403,43 @@ _loaded_config: Optional[Union[Dict[str, Any], Config]] = (
 _interactive_session_manager: Optional[Any] = None  # For PenguinCLI instance
 
 
-def _ensure_config_compatible(config_data: Any) -> Any:
-    """
-    Ensure the config is compatible with PenguinCore expectations.
-    If it's a dictionary, wrap it with attribute-like access.
-    """
-    if isinstance(config_data, dict):
-        # Create a simple object that wraps the dictionary with attribute access
-        class ConfigWrapper:
-            def __init__(self, data):
-                self._data = data
-
-                # Add diagnostics attribute if not present
-                if "diagnostics" not in data:
-                    data["diagnostics"] = {"enabled": False}
-
-            def __getattr__(self, name):
-                if name in self._data:
-                    value = self._data[name]
-                    if isinstance(value, dict):
-                        return ConfigWrapper(value)
-                    return value
-                raise AttributeError(
-                    f"'{self.__class__.__name__}' object has no attribute '{name}'"
-                )
-
-            # Support dictionary-like access too
-            def get(self, key, default=None):
-                return self._data.get(key, default)
-
-            def __contains__(self, key):
-                return key in self._data
-
-        return ConfigWrapper(config_data)
-    return config_data
-
-
-def _project_reasoning_config(model_config: ModelConfig) -> dict[str, Any]:
-    """Project reasoning fields without converting implicit state to explicit off."""
-
-    reasoning_enabled_explicit = bool(
-        getattr(model_config, "_reasoning_enabled_explicit", False)
-    )
-    reasoning_effort_explicit = bool(
-        getattr(model_config, "_reasoning_effort_explicit", False)
-    )
-    return {
-        "reasoning_enabled": (
-            model_config.reasoning_enabled
-            if reasoning_enabled_explicit
-            else None
-        ),
-        "reasoning_effort": (
-            model_config.reasoning_effort if reasoning_effort_explicit else None
-        ),
-        "reasoning_max_tokens": (
-            model_config.reasoning_max_tokens
-            if reasoning_enabled_explicit
-            else None
-        ),
-        "reasoning_exclude": model_config.reasoning_exclude,
-        "supports_reasoning": model_config.supports_reasoning,
-        "supported_reasoning_levels": model_config.supported_reasoning_levels,
-    }
-
-
-def _resolve_cli_reasoning_config(model_dict: dict[str, Any]) -> dict[str, Any]:
-    """Resolve flat or nested CLI reasoning configuration without inventing values."""
-
-    nested = model_dict.get("reasoning")
-    reasoning = nested if isinstance(nested, dict) else {}
-    if "enabled" in reasoning:
-        reasoning_enabled: bool | None = bool(reasoning.get("enabled"))
-    elif "reasoning_enabled" in model_dict:
-        configured_enabled = model_dict.get("reasoning_enabled")
-        reasoning_enabled = (
-            None if configured_enabled is None else bool(configured_enabled)
-        )
-    else:
-        reasoning_enabled = None
-    reasoning_effort = reasoning.get(
-        "effort", model_dict.get("reasoning_effort")
-    )
-    return {
-        "reasoning_enabled": reasoning_enabled,
-        "reasoning_effort": reasoning_effort,
-        "reasoning_max_tokens": reasoning.get(
-            "max_tokens", model_dict.get("reasoning_max_tokens")
-        ),
-        "reasoning_exclude": bool(
-            reasoning.get("exclude", model_dict.get("reasoning_exclude", False))
-        ),
-        "supports_reasoning": model_dict.get("supports_reasoning"),
-        "supported_reasoning_levels": model_dict.get(
-            "supported_reasoning_levels"
-        ),
-    }
-
-
 async def _initialize_core_components_globally(
-    model_override: Optional[str] = None,
-    workspace_override: Optional[Path] = None,
+    model_override: str | None = None,
+    workspace_override: Path | None = None,
     no_streaming_override: bool = False,
     fast_startup_override: bool = False,
-):
+) -> None:
+    """Publish a complete runtime once, after all startup stages succeed."""
     global _core, _interface, _model_config, _api_client, _tool_manager, _loaded_config
 
     if _core is not None:
-        logger.debug("Core components already initialized globally.")
-        # Here you could add logic to update components if overrides change,
-        # e.g., if model_override is different from _model_config.model.
-        # For now, first initialization is sticky for simplicity.
         return
 
-    logger.info("Initializing core components globally...")
-    init_start_time = time.time()
+    started = time.monotonic()
+    workspace = workspace_override or os.environ.get("PENGUIN_WORKSPACE")
+    if workspace:
+        _set_cli_workspace_path(workspace)
 
-    workspace_source = workspace_override or os.environ.get("PENGUIN_WORKSPACE")
-    if workspace_source:
-        _set_cli_workspace_path(workspace_source)
-
-    _loaded_config = Config.load_config()  # Use Config object with parsed agent_personas
-
-    effective_workspace = Path(
-        workspace_override or os.environ.get("PENGUIN_WORKSPACE", str(WORKSPACE_PATH))
-    ).expanduser().resolve()
-    logger.debug(f"Effective workspace path for global init: {effective_workspace}")
-    # Note: PenguinCore itself uses WORKSPACE_PATH from config for ProjectManager.
-    # A more direct way to override this in Core would be needed if ProjectManager path needs to change.
-
-    # Access _loaded_config as a dictionary or using property access
-    streaming_enabled = not no_streaming_override
-
-    # Try both attribute-style and dict-style access to handle different Config implementations
-    if hasattr(_loaded_config, "model") and callable(
-        getattr(_loaded_config, "model", None)
-    ):
-        # Config.model() returns a dict-like object
-        model_dict = _loaded_config.model()
-        streaming_enabled = not no_streaming_override and model_dict.get(
-            "streaming_enabled", True
-        )
-    elif hasattr(_loaded_config, "model") and not callable(
-        getattr(_loaded_config, "model", None)
-    ):
-        # Config.model is a property that returns a dict-like object
-        model_dict = _loaded_config.model
-        streaming_enabled = not no_streaming_override and model_dict.get(
-            "streaming_enabled", True
-        )
-    elif isinstance(_loaded_config, dict) and "model" in _loaded_config:
-        # _loaded_config is a dict with a model key
-        streaming_enabled = not no_streaming_override and _loaded_config["model"].get(
-            "streaming_enabled", True
-        )
-
-    # Create ModelConfig with safe access
-    # Check for Config dataclass FIRST (before generic model checks)
-    if hasattr(_loaded_config, "model_config"):
-        # It's a Config dataclass object (from Config.load_config())
-        _model_cfg = _loaded_config.model_config
-        if _model_cfg:
-            model_dict = {
-                "default": getattr(_model_cfg, "model", None),
-                "provider": getattr(_model_cfg, "provider", None),
-                "client_preference": getattr(_model_cfg, "client_preference", None),
-                "streaming_enabled": getattr(_model_cfg, "streaming_enabled", True),
-                "temperature": getattr(_model_cfg, "temperature", 0.7),
-                "vision_enabled": getattr(_model_cfg, "vision_enabled", False),
-                "max_output_tokens": getattr(_model_cfg, "max_output_tokens", None),
-                "context_window": getattr(_model_cfg, "max_context_window_tokens", None),
-                **_project_reasoning_config(_model_cfg),
-            }
-        else:
-            model_dict = {}
-        api_obj = getattr(_loaded_config, "api", None)
-        api_base = getattr(api_obj, "base_url", None) if api_obj else None
-    elif hasattr(_loaded_config, "model") and callable(
-        getattr(_loaded_config, "model", None)
-    ):
-        # Model is a method that returns a dict-like object
-        model_dict = _loaded_config.model()
-        api_dict = getattr(_loaded_config, "api", {})
-        if isinstance(api_dict, dict):
-            api_base = api_dict.get("base_url")
-        else:
-            api_base = getattr(api_dict, "base_url", None)
-    elif hasattr(_loaded_config, "model") and not callable(
-        getattr(_loaded_config, "model", None)
-    ):
-        # Model is a property that returns a dict-like object
-        model_dict = _loaded_config.model
-        api_dict = getattr(_loaded_config, "api", {})
-        if isinstance(api_dict, dict):
-            api_base = api_dict.get("base_url")
-        else:
-            api_base = getattr(api_dict, "base_url", None)
-    elif isinstance(_loaded_config, dict):
-        # Direct dictionary access
-        model_dict = _loaded_config.get("model", {})
-        api_dict = _loaded_config.get("api", {})
-        api_base = api_dict.get("base_url") if isinstance(api_dict, dict) else None
-    else:
-        # Fallback for unknown config type
-        model_dict = {}
-        api_base = None
-
-    reasoning_config = _resolve_cli_reasoning_config(model_dict)
-    from penguin.llm.local_endpoint import resolve_local_selector
-
-    selected_provider = model_dict.get("provider", DEFAULT_PROVIDER)
-    selected_model = model_override or model_dict.get("default", DEFAULT_MODEL)
-    if local := resolve_local_selector(selected_provider, selected_model):
-        selected_provider, selected_model = local
-        api_base = None
-    _model_config = ModelConfig(
-        model=selected_model,
-        provider=selected_provider,
-        api_base=api_base,  # Use the api_base we determined above
-        client_preference=model_dict.get("client_preference", "openrouter"),
-        streaming_enabled=streaming_enabled,
-        vision_enabled=model_dict.get("vision_enabled", False),
-        max_output_tokens=model_dict.get(
-            "max_output_tokens", model_dict.get("max_tokens", 8000)
-        ),
-        max_context_window_tokens=model_dict.get(
-            "max_context_window_tokens",
-            model_dict.get("context_window"),
-        ),
-        temperature=model_dict.get("temperature", 0.7),
-        reasoning_enabled=reasoning_config["reasoning_enabled"],
-        reasoning_effort=reasoning_config["reasoning_effort"],
-        reasoning_max_tokens=reasoning_config["reasoning_max_tokens"],
-        reasoning_exclude=reasoning_config["reasoning_exclude"],
-        supports_reasoning=reasoning_config["supports_reasoning"],
-        supported_reasoning_levels=reasoning_config[
-            "supported_reasoning_levels"
-        ],
-        service_tier=model_dict.get("service_tier"),
+    runtime = await build_runtime(
+        load_config=Config.load_config,
+        ensure_env=_ensure_env_loaded,
+        default_model=DEFAULT_MODEL,
+        default_provider=DEFAULT_PROVIDER,
+        model_override=model_override,
+        no_streaming=no_streaming_override,
+        fast_startup=fast_startup_override,
+        client_factory=APIClient,
+        tool_factory=ToolManager,
+        core_factory=PenguinCore,
+        interface_factory=PenguinInterface,
+        register_core=_command_registry.set_core,
+        system_prompt=SYSTEM_PROMPT,
+        log_error=log_error,
     )
-
-    # Ensure .env files are loaded before API client needs API keys
-    _ensure_env_loaded()
-    _api_client = APIClient(model_config=_model_config)
-    _api_client.set_system_prompt(SYSTEM_PROMPT)
-
-    # Determine fast startup setting from config or override
-    config_fast_startup = False
-    try:
-        if hasattr(_loaded_config, "fast_startup"):
-            config_fast_startup = _loaded_config.fast_startup
-        elif isinstance(_loaded_config, dict):
-            config_fast_startup = _loaded_config.get("performance", {}).get(
-                "fast_startup", False
-            )
-    except Exception:
-        pass
-
-    effective_fast_startup = fast_startup_override or config_fast_startup
-
-    # Convert config to dict format for ToolManager while preserving typed fields
-    # like `skills` that are not present in a raw dataclass `__dict__` shape.
-    config_dict = (
-        _loaded_config.to_dict()
-        if hasattr(_loaded_config, "to_dict")
-        else (_loaded_config.__dict__ if hasattr(_loaded_config, "__dict__") else _loaded_config)
-    )
-    _tool_manager = ToolManager(
-        config_dict, log_error, fast_startup=effective_fast_startup
-    )
-
-    # Make sure our config is compatible with what PenguinCore expects
-    wrapped_config = _ensure_config_compatible(_loaded_config)
-
-    # PenguinCore's __init__ will use its passed config to set up ProjectManager with WORKSPACE_PATH
-    _core = PenguinCore(
-        config=wrapped_config,
-        api_client=_api_client,
-        tool_manager=_tool_manager,
-        model_config=_model_config,
-    )
-    # If workspace_override needs to directly influence PenguinCore's ProjectManager path,
-    # PenguinCore would need to accept a workspace_path argument or have a setter.
-
-    _interface = PenguinInterface(_core)
-
-    # Set core on command registry for unified command handling
-    _command_registry.set_core(_core)
-
-    logger.info(
-        f"Core components initialized globally in {time.time() - init_start_time:.2f}s"
-    )
+    _loaded_config, _model_config = runtime.config, runtime.model
+    _api_client, _tool_manager = runtime.client, runtime.tools
+    _core, _interface = runtime.core, runtime.interface
+    logger.info("Initialized CLI runtime in %.2fs", time.monotonic() - started)
 
 
 async def _run_penguin_direct_prompt(prompt_text: str, output_format: str):
@@ -1120,69 +876,26 @@ async def _run_interactive_chat():
 _previous_main_callback = app.registered_callback
 
 
-def _set_cli_workspace_path(workspace_path: Union[str, Path]) -> Path:
-    """Normalize and propagate a CLI workspace override before core initialization."""
+def _set_cli_workspace_path(workspace_path: str | Path) -> Path:
+    """Keep the module's legacy workspace value synchronized."""
     global WORKSPACE_PATH
-
-    resolved_workspace = Path(workspace_path).expanduser().resolve()
-    os.environ["PENGUIN_WORKSPACE"] = str(resolved_workspace)
-    WORKSPACE_PATH = resolved_workspace
-
-    try:
-        import importlib
-
-        config_module = importlib.import_module("penguin.config")
-        config_module.WORKSPACE_PATH = resolved_workspace
-    except Exception:
-        logger.debug("Unable to sync workspace override into penguin.config", exc_info=True)
-
-    return resolved_workspace
+    WORKSPACE_PATH = set_workspace(workspace_path)
+    return WORKSPACE_PATH
 
 
 def _preconfigure_cli_environment(
-    workspace: Optional[Path],
-    project: Optional[str],
-    root: Optional[str],
-) -> Tuple[Optional[Path], Path]:
-    """Normalize root/workspace env hints before config- and core-level initialization."""
-    workspace_source: Union[str, Path] = workspace or os.environ.get(
-        "PENGUIN_WORKSPACE", WORKSPACE_PATH
+    workspace: Path | None,
+    project: str | None,
+    root: str | None,
+) -> tuple[Path | None, Path]:
+    """Resolve the CLI workspace before configuration and core initialization."""
+    global WORKSPACE_PATH
+    selected, WORKSPACE_PATH = configure_roots(
+        workspace or os.environ.get("PENGUIN_WORKSPACE") or WORKSPACE_PATH,
+        project,
+        root,
     )
-    resolved_workspace = _set_cli_workspace_path(workspace_source)
-
-    current_cwd = Path.cwd().resolve()
-    os.environ["PENGUIN_CWD"] = str(current_cwd)
-    os.environ.pop("PENGUIN_PROJECT_ROOT", None)
-
-    resolved_project_path: Optional[Path] = None
-    if project:
-        candidates = []
-        try:
-            candidates.append(Path(project).expanduser())
-        except Exception:
-            pass
-        candidates.append(resolved_workspace / "projects" / project)
-
-        for candidate in candidates:
-            try:
-                if candidate.exists() and candidate.is_dir():
-                    resolved_project_path = candidate.resolve()
-                    os.environ["PENGUIN_PROJECT_ROOT"] = str(resolved_project_path)
-                    os.environ["PENGUIN_CWD"] = str(resolved_project_path)
-                    logger.info("CLI env: PENGUIN_PROJECT_ROOT=%s", resolved_project_path)
-                    break
-            except Exception:
-                continue
-
-    root_mode = (root or "project").lower()
-    if root_mode in ("project", "workspace"):
-        os.environ["PENGUIN_WRITE_ROOT"] = root_mode
-        if root_mode == "workspace":
-            os.environ["PENGUIN_CWD"] = str(resolved_workspace)
-        elif resolved_project_path is not None:
-            os.environ["PENGUIN_CWD"] = str(resolved_project_path)
-
-    return resolved_project_path, resolved_workspace
+    return selected, WORKSPACE_PATH
 
 
 @app.callback(invoke_without_command=True)
@@ -1268,20 +981,12 @@ def main_entry(
         console.print(f"Penguin {__version__}")
         raise typer.Exit()
 
-    # Preconfigure environment for root/project overrides so that even
-    # early-return paths (e.g. launching the TUI) honour the requested roots.
-    resolved_project_path, _resolved_workspace = _preconfigure_cli_environment(
-        workspace=workspace,
-        project=project,
-        root=root,
-    )
-
-    if root:
-        root_mode = root.lower()
-        if root_mode not in ("project", "workspace"):
-            console.print(
-                f"[yellow]Warning: unknown root '{root}'. Expected 'project' or 'workspace'.[/yellow]"
-            )
+    try:
+        resolved_project_path, _ = _preconfigure_cli_environment(
+            workspace=workspace, project=project, root=root
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     # Skip heavy initialization for config commands and certain lightweight commands
     if ctx.invoked_subcommand in ["config", "agent"]:
@@ -1367,109 +1072,24 @@ def main_entry(
         if isinstance(output_format, str) and output_format.lower() == "text":
             _print_ascii_banner(console)
 
-        logger.info(
-            "CLI args resolved: root=%s project=%s prompt=%s run_task=%s",
-            root,
-            project,
-            bool(prompt),
-            run_task,
-        )
         try:
-            console.print(
-                f"[dim]CLI args resolved root={root} project={project} prompt={'set' if prompt else 'none'} run={run_task}[/dim]"
+            await bind_roots(
+                _core, _tool_manager, project, resolved_project_path, root
             )
-        except Exception:
-            pass
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--project/--root") from exc
 
-        # Bind tool manager to the requested project workspace, if provided
-        if project:
-            try:
-                project_path_override: Optional[Path] = None
-                pm = getattr(_core, "project_manager", None)
-                if pm:
-                    try:
-                        project_obj = await pm.get_project_async(project)
-                    except Exception:
-                        project_obj = None
-                    if not project_obj:
-                        loop = asyncio.get_running_loop()
-                        project_obj = await loop.run_in_executor(
-                            None, pm.get_project_by_name, project
-                        )
-                    if not project_obj:
-                        loop = asyncio.get_running_loop()
-                        project_obj = await loop.run_in_executor(
-                            None, pm.get_project, project
-                        )
-                    if project_obj and getattr(project_obj, "workspace_path", None):
-                        project_path_override = Path(project_obj.workspace_path)
-
-                if project_path_override is None:
-                    candidate = (
-                        Path(_tool_manager.workspace_root) / "projects" / project
-                    )
-                    if candidate.exists():
-                        project_path_override = candidate
-                    else:
-                        direct = Path(project).expanduser()
-                        if direct.exists():
-                            project_path_override = direct
-
-                if project_path_override is not None:
-                    msg = _tool_manager.set_project_root(project_path_override)
-                    console.print(f"[dim]{msg}[/dim]")
-                else:
-                    console.print(
-                        f"[yellow]Warning: could not resolve project '{project}' workspace; using default root.[/yellow]"
-                    )
-            except Exception as e:
-                console.print(
-                    f"[yellow]Warning: failed to configure project root '{project}': {e}[/yellow]"
+        if output_format == "text":
+            if _tool_manager is not None:
+                logger.debug(
+                    "Execution root mode is %s",
+                    getattr(_tool_manager, "file_root_mode", None),
                 )
-
-        # Apply execution root toggle if requested
-        if root:
-            try:
-                msg = _tool_manager.set_execution_root(root)
-                console.print(f"[dim]{msg}[/dim]")
-            except Exception as e:
+            if _model_config is not None:
                 console.print(
-                    f"[yellow]Warning: failed to set execution root: {e}[/yellow]"
+                    f"[dim]Model: {_model_config.provider}/{_model_config.model} "
+                    f"via {_model_config.client_preference}[/dim]"
                 )
-
-        # Log the resolved roots for diagnostics
-        try:
-            logger.info(
-                "CLI ToolManager id=%s mode=%s file_root=%s project_root=%s workspace_root=%s",
-                hex(id(_tool_manager)) if _tool_manager else None,
-                getattr(_tool_manager, "file_root_mode", None),
-                getattr(_tool_manager, "_file_root", None),
-                getattr(_tool_manager, "project_root", None),
-                getattr(_tool_manager, "workspace_root", None),
-            )
-        except Exception:
-            pass
-
-        # Always show the current execution root for clarity
-        try:
-            console.print(
-                f"[dim]Execution root: {_tool_manager.file_root_mode} ({_tool_manager._file_root})[/dim]"
-            )
-        except Exception:
-            pass
-
-        # Show current model/provider/adapter for visibility
-        try:
-            adapter_name = (
-                _api_client.client_handler.__class__.__name__
-                if _api_client and getattr(_api_client, "client_handler", None)
-                else "unknown"
-            )
-            console.print(
-                f"[dim]Model: {_model_config.provider}/{_model_config.model} via {_model_config.client_preference} ({adapter_name})[/dim]"
-            )
-        except Exception:
-            logger.debug("Unable to display model/adapter info", exc_info=True)
 
         # Record project flag for downstream commands
         ctx.obj = ctx.obj or {}
@@ -3721,7 +3341,7 @@ Welcome to Penguin!
 
                                 # Normalize drag-and-drop input
                                 # Remove line continuation backslashes and join multiline paths
-                                raw = raw.replace("\ ", " ")
+                                raw = raw.replace(r"\ ", " ")
                                 raw = " ".join(raw.split())
                                 try:
                                     tokens = shlex.split(raw)
