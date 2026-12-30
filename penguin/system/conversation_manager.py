@@ -727,12 +727,20 @@ class ConversationManager:
             self.set_current_agent(agent_id)
         return ok
 
+    def _forget_prompt(self, conversation_id: str) -> None:
+        from penguin.prompt.session import prompt_sessions
+
+        registry = prompt_sessions(getattr(self, "core", None))
+        if registry is not None:
+            registry.forget(conversation_id)
+
     def delete_agent_conversation(self, agent_id: str, conversation_id: str) -> bool:
         """Delete a specific conversation for a given agent."""
         self._ensure_agent(agent_id)
         sm = self.agent_session_managers[agent_id]
         success = sm.delete_session(conversation_id)
         if success:
+            self._forget_prompt(conversation_id)
             try:
                 conv = self.agent_sessions[agent_id]
                 if conv.session and conv.session.id == conversation_id:
@@ -1387,6 +1395,8 @@ class ConversationManager:
             True if successful, False otherwise
         """
         success = self.session_manager.delete_session(conversation_id)
+        if success:
+            self._forget_prompt(conversation_id)
 
         # If we deleted the current session, reset
         if (

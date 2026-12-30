@@ -389,18 +389,21 @@ class APIClient(RequestStateOwner):
         Inject the system prompt while preserving other system‑role
         messages (e.g. action results, iteration markers).
         """
-        if not self.system_prompt:
+        from penguin.prompt.request import request_system_prompt
+
+        prompt = request_system_prompt(self)
+        if not prompt:
             return messages[:]  # nothing to do
 
         # A user row with matching text is still user input. Keep exactly one
         # authoritative system prompt, including for a system-only packet.
         return [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": prompt},
             *(
                 message
                 for message in messages
                 if message.get("role") != "system"
-                or message.get("content") != self.system_prompt
+                or message.get("content") != prompt
             ),
         ]
 

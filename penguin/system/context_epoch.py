@@ -19,6 +19,7 @@ from penguin.system.tool_result_compactor import ToolResultCompactor
 from penguin.utils.errors import ContextWindowExceededError
 
 if TYPE_CHECKING:
+    from penguin.prompt.request import RequestPrompt
     from penguin.system.context_window import ContextWindowManager
     from penguin.system.state import Message
 
@@ -38,6 +39,7 @@ class ContextEpoch:
     generation: int = 0
     reason: str = "initial"
     limits: str | None = None
+    prompt: RequestPrompt | None = field(default=None, repr=False)
 
     @staticmethod
     def _limits(manager: ContextWindowManager | None) -> str | None:

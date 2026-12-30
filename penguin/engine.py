@@ -3888,6 +3888,8 @@ class Engine:
             epoch=epoch,
             replay=turn.replay,
             artifact_dir=self._tool_output_artifact_dir(cm),
+            core=getattr(cm, "core", None),
+            agent_id=agent_id or self.current_agent_id or self.default_agent_id,
         )
         messages = packet.messages
         if isinstance(cm, _ScopedConversationManager):
@@ -3971,7 +3973,7 @@ class Engine:
                     eager_accumulator = acc
 
             try:
-                with turn.activate():
+                with turn.activate(), packet.activate(api_client):
                     assistant_response = await self._call_llm_with_retry(
                         api_client,
                         messages,
@@ -4234,12 +4236,15 @@ class Engine:
                     tool_kwargs={},
                     apply_notice=self._apply_agent_mode_notice,
                     artifact_dir=self._tool_output_artifact_dir(cm),
+                    core=getattr(cm, "core", None),
+                    agent_id=agent_id or self.current_agent_id or self.default_agent_id,
                 )
-                full_response = await api_client.get_response(
-                    packet.messages,
-                    stream=True,
-                    stream_callback=_cb,
-                )
+                with packet.activate(api_client):
+                    full_response = await api_client.get_response(
+                        packet.messages,
+                        stream=True,
+                        stream_callback=_cb,
+                    )
                 if closing:
                     return
 

@@ -528,10 +528,13 @@ class ConversationSystem:
         *,
         epoch: Optional[ContextEpoch] = None,
         request_window: Optional[ContextWindowManager] = None,
+        request_session: Optional[Session] = None,
     ) -> List[Dict[str, Any]]:
         """Derive a budgeted model request without changing persisted history."""
         selection = epoch or ContextEpoch()
-        packet = selection.select(self.session, request_window or self.context_window)
+        packet = selection.select(
+            request_session or self.session, request_window or self.context_window
+        )
         return format_messages(packet, prefix_ids=selection.prefix_ids)
 
     def _format_session_messages(self, session: Session) -> List[Dict[str, Any]]:
