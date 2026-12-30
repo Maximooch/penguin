@@ -42,6 +42,7 @@ The wrapper builds a `runtime_event`, then projects the public OpenCode fields
 | Area | Owner |
 |------|-------|
 | Envelope construction, normalization, redaction | `penguin.system.runtime_events` |
+| Fields retained on disk | `penguin.system.runtime_event_projection` |
 | Durable append/replay/retention | `penguin.system.runtime_event_ledger` |
 | EventBus recording hook and SSE replay | `penguin.web.sse_events` |
 | OpenCode event normalization and recording helpers | `penguin.web.services.opencode_events` |
@@ -56,9 +57,17 @@ OpenCode payload shaping.
 
 ## Durable Ledger
 
-The durable runtime event ledger is a SQLite-backed store for redacted public
-`RuntimeEvent` envelopes. It is not the conversation transcript, not private
-diagnostics, and not a replacement for persisted session state.
+The SQLite ledger stores a metadata projection of each `RuntimeEvent`. It keeps
+event and routing IDs, timing, status, numeric usage, cost, and tool names. It
+omits message text, deltas, reasoning, tool arguments and output, raw
+directories, and unrecognized extension fields. Directory filters compare a
+digest of the normalized path. Secret-shaped identifiers are replaced with
+opaque digests. Treat this database as private workspace metadata.
+
+The first open of an older ledger rewrites existing rows in one transaction.
+Allow time and disk space for the migration on a large database. Stop older
+writers before upgrading. Copies made before the migration may still contain
+transcript data. Conversation files are unaffected.
 
 Default path:
 
@@ -100,6 +109,13 @@ after that id and then resumes live streaming.
 If the requested cursor is no longer retained, Penguin emits a
 `server.replay_gap` event with the missing `lastEventID`, oldest retained event
 id, newest retained event id, and `reason="last_event_id_not_available"`.
+
+Live delivery includes the original public message content. When replay would
+need omitted content, the server sends `server.replay_gap` with
+`reason="content_not_retained"` and the last omitted event ID. Consecutive
+omissions within a replay page can share one gap. Refresh the authorized
+session history and pending requests before applying later updates. Do not
+resubmit the turn.
 
 ## Testing Expectations
 
