@@ -25,6 +25,7 @@ from penguin.system.execution_context import get_current_execution_context
 from penguin.system.process_owner import local_process_owner
 
 from .attempts import active_run, begin_attempt, claim_attempt, settle_attempt
+from .clarification_view import audience_tag
 from .lifecycle.decisions import active_seconds
 from .persistence import append_event, write_job
 
@@ -171,6 +172,7 @@ def record_question(
             "reason": "input_required",
             "options": [],
         }
+        question["_audience"] = audience_tag(question["question_id"])
         due_at = deadline(task, question).isoformat(timespec="microseconds")
         question["due_at"] = due_at
         task.metadata.setdefault("clarification_requests", []).append(question)

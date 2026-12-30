@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any
+
+from penguin.runtime.clarification_view import public_task_metadata
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+__all__ = ["serialize_project_payload", "serialize_task_payload"]
 
 
 def _enum_value(value: Any) -> Any:
@@ -24,7 +30,7 @@ def serialize_task_payload(
     task: Any, *, include_metadata: bool = True
 ) -> dict[str, Any]:
     """Serialize a task without flattening current lifecycle/runtime truth."""
-    metadata = dict(getattr(task, "metadata", {}) or {})
+    metadata = public_task_metadata(getattr(task, "metadata", None))
     payload: dict[str, Any] = {
         "id": task.id,
         "project_id": getattr(task, "project_id", None),
@@ -60,7 +66,7 @@ def serialize_task_payload(
 def serialize_project_payload(
     project: Any,
     *,
-    tasks: Optional[Sequence[Any]] = None,
+    tasks: Sequence[Any] | None = None,
     include_metadata: bool = True,
 ) -> dict[str, Any]:
     """Serialize a project with richer PM fields than the legacy route subset."""

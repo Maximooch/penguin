@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 from penguin.llm.provider_events import public_provider_error
 from penguin.project.clarification_policy import open_question
 from penguin.project.models import TaskStatus
-from penguin.runtime.task_scope import TaskScopeError, task_scope
+from penguin.runtime.clarification_view import public_question
+from penguin.runtime.task_scope import TaskScopeError
 from penguin.system.execution_context import (
     ExecutionContext,
     execution_context_scope,
@@ -19,10 +20,12 @@ from penguin.system.execution_context import (
 )
 from penguin.system.session_paths import is_session_id
 from penguin.system.task_cancellation import preserve_cancellation
+from penguin.web.services.project_execution import bound_task
 from penguin.web.services.project_payloads import (
     serialize_project_payload,
     serialize_task_payload,
 )
+from penguin.web.services.session_admission import SessionAdmissionError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -323,34 +326,34 @@ async def run_project_task(
         if project is None:
             return reject("Project not found.")
     try:
-        scope = task_scope(
-            project,
-            request_id=f"python-task:{task_id or 'lookup'}",
-            session_id=session_id,
-            directory=directory,
-        )
-    except TaskScopeError:
+        # Use the same admitted transcript, actor and writer gate as HTTP. A
+        # transport-specific context would change the durable question scope.
+        async with bound_task(
+            core, project, session_id=session_id, directory=directory
+        ):
+            if resume:
+                raw = await run_mode.resume_with_clarification(
+                    task_id=task_id,
+                    answer=answer,
+                    answered_by=answered_by,
+                    **({"question_id": question_id} if question_id is not None else {}),
+                )
+            else:
+                context = {}
+                if project_id:
+                    context["project_id"] = project_id
+                if task_id:
+                    context["task_id"] = task_id
+                raw = await run_mode.start(
+                    name=title, description=None, context=context
+                )
+    except SessionAdmissionError:
         return reject("Task scope conflicts with the current caller.")
-    with execution_context_scope(scope):
-        if resume:
-            raw = await run_mode.resume_with_clarification(
-                task_id=task_id,
-                answer=answer,
-                answered_by=answered_by,
-                **({"question_id": question_id} if question_id is not None else {}),
-            )
-        else:
-            context = {}
-            if project_id:
-                context["project_id"] = project_id
-            if task_id:
-                context["task_id"] = task_id
-            raw = await run_mode.start(name=title, description=None, context=context)
     result = _task_result(raw, task_id=task_id, project_id=project_id)
     if result["status"] == "waiting_input" and task is not None:
         latest = await manager.get_task_async(task.id)
         question = open_question(latest) if latest is not None else None
         if question and question.get("run_id") == result.get("run_id"):
-            result["clarification"] = _question(question)
+            result["clarification"] = _question(public_question(question))
             result["question_id"] = question.get("question_id")
     return result
