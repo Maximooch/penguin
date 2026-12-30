@@ -57,6 +57,11 @@ def restore_agent_tree(tree: AgentTreeController) -> None:
     attached = []
     try:
         for spec in sorted(specs, key=lambda item: item.depth):
+            if spec.single_turn:
+                # No nonterminal owners remain. Preserve attempt history but do
+                # not reopen this isolated session or make it restartable.
+                store.archive(spec)
+                continue
             with tree.reserve(
                 spec.agent_id,
                 spec.parent_execution_id,

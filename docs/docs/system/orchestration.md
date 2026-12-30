@@ -1,5 +1,9 @@
 # Project workflows
 
+For an operator-approved review with independent readers and reviewers, see
+[Read-only audit workflows](dynamic-workflows.md). Audit runs leave project
+task status and review decisions unchanged.
+
 A workflow runs one active project task through implementation, tests, usage
 checks and verification. A successful run submits the task for review.
 Only a separate project review can mark the task `COMPLETED`.

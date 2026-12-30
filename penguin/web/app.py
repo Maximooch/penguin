@@ -354,6 +354,12 @@ def create_app() -> "FastAPI":
         except Exception:
             logger.debug("Unable to stop VCS watcher", exc_info=True)
         try:
+            from penguin.orchestration.dynamic.service import close_workflows
+
+            await close_workflows(core)
+        except Exception:
+            logger.warning("Unable to drain dynamic workflows", exc_info=True)
+        try:
             shutdown_agents = getattr(
                 getattr(core, "tool_manager", None),
                 "shutdown_background_agents",
@@ -461,8 +467,10 @@ def create_app() -> "FastAPI":
 
     # Include API routes
     from penguin.web.browser_routes import browser_router
+    from penguin.web.dynamic_routes import dynamic_router
     from penguin.web.environment_routes import environment_router
 
+    app.include_router(dynamic_router)
     app.include_router(browser_router)
     app.include_router(environment_router)
     app.include_router(router)

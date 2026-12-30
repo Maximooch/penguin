@@ -68,6 +68,7 @@ class AgentTask:
     created_at: float = field(default_factory=time.time)
     outcome: AgentExecutionOutcome | None = None
     execution_timeout: float | None = None
+    token_budget: int | None = None
     runtime_id: str | None = None
     restarts_task_id: str | None = None
     follow_up_message_id: str | None = None
@@ -266,6 +267,9 @@ class AgentExecutor:
             raise RuntimeError("Agent executor is shutting down")
         if self.owner and agent_id in self.owner.retiring:
             raise ValueError("Agent is being deleted")
+        runtime = self.owner.runtimes.get(agent_id) if self.owner else None
+        if runtime is not None and runtime.single_turn:
+            raise ValueError("A single-turn agent cannot accept more tasks")
         if self.is_paused(agent_id):
             raise ValueError(f"Agent '{agent_id}' is paused")
         previous = self._tasks.get(agent_id)

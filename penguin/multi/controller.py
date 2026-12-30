@@ -25,6 +25,7 @@ __all__ = [
     "active_agent_tree",
     "agent_tree_for",
     "agent_trees_for",
+    "check_single_turn_owner",
     "pending_agents",
     "shutdown_agent_trees",
 ]
@@ -243,6 +244,30 @@ def agent_trees_for(core: Any) -> tuple[AgentTreeController, ...]:
         return ()
     with registry.lock:
         return tuple(registry.by_root.values())
+
+
+def check_single_turn_owner(
+    core: Any, agent_id: str | None, session_id: str | None
+) -> None:
+    """Allow only the admitted executor task to use its private conversation."""
+    if not getattr(core, "__dict__", {}).get("_agent_trees"):
+        return
+    for tree in agent_trees_for(core):
+        for spec in tuple(tree.runtimes.values()):
+            if not spec.single_turn or (
+                spec.agent_id != agent_id and spec.session_id != session_id
+            ):
+                continue
+            current = tree.executor.latest(spec.agent_id)
+            if (
+                not current
+                or current.task is not asyncio.current_task()
+                or current.task_id != spec.initial_task_id
+                or current.runtime_id != spec.runtime_id
+                or agent_id != spec.agent_id
+                or session_id != spec.session_id
+            ):
+                raise ValueError("Only the assigned single-turn task may execute")
 
 
 def pending_agents(core: Any) -> frozenset[str]:

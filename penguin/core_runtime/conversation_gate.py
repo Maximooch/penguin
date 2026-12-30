@@ -101,7 +101,9 @@ async def resolved_turn(
 ) -> AsyncIterator[Any]:
     """Protect the selected transcript even under a different transport ID."""
     from penguin.core_runtime.process_lifecycle import get_session_request_gate
+    from penguin.multi.controller import check_single_turn_owner
 
+    check_single_turn_owner(owner, agent_id, conversation_id)
     with _request_scope(owner, conversation_id):
         base = getattr(owner, "conversation_manager", None)
         mutable = not getattr(owner, "engine", None) and callable(

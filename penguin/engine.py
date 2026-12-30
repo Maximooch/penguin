@@ -1849,11 +1849,21 @@ class Engine:
         finish_summary: str | None = None
         provider_error: dict[str, Any] | None = None
 
+        from penguin.multi.executor import current_agent_task
+
+        child = current_agent_task()
+        token_budget = config.token_budget
+        if child is not None and child.token_budget is not None:
+            token_budget = (
+                child.token_budget
+                if token_budget is None
+                else min(token_budget, child.token_budget)
+            )
+
         def budget_spent() -> bool:
             return (
-                config.token_budget is not None
-                and int(cumulative_usage.get("total_tokens", 0) or 0)
-                >= config.token_budget
+                token_budget is not None
+                and int(cumulative_usage.get("total_tokens", 0) or 0) >= token_budget
             )
 
         # Reset loop state for this run

@@ -114,6 +114,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   [Markdown project runs](docs/docs/usage/project_management.md#run-a-markdown-project),
   [checked task artifacts](docs/docs/usage/project_management.md#checked-task-artifacts)
   and [workflow checks before review](docs/docs/system/orchestration.md).
+- Optional [read-only audit workflows](docs/docs/system/dynamic-workflows.md)
+  with plan approval, isolated child agents and a report of reviewed findings.
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 
 ## Interfaces

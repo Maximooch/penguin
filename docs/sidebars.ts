@@ -41,6 +41,7 @@ const sidebars: SidebarsConfig = {
         'system/state-management',
         'system/blueprints',
         'system/orchestration',
+        'system/dynamic-workflows',
       ],
     },
     {
