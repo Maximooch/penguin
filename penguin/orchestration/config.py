@@ -5,6 +5,7 @@ to get the configured backend instance.
 """
 
 import logging
+from threading import RLock
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, TYPE_CHECKING
@@ -128,14 +129,16 @@ class OrchestrationConfig:
 
 # Global config instance (set by Penguin config system)
 _config: Optional[OrchestrationConfig] = None
-_backend: Optional["OrchestrationBackend"] = None
+_backends: dict[Path, "OrchestrationBackend"] = {}
+_backend_lock = RLock()
 
 
 def set_config(config: OrchestrationConfig) -> None:
     """Set the global orchestration config."""
-    global _config, _backend
-    _config = config
-    _backend = None  # Reset backend when config changes
+    global _config
+    with _backend_lock:
+        _config = config
+        _backends.clear()
     logger.info(f"Orchestration config set: backend={config.backend}")
 
 
@@ -161,43 +164,33 @@ def get_backend(
     Returns:
         Configured OrchestrationBackend instance.
     """
-    global _backend, _config
-    
-    if config is not None:
-        _config = config
-        _backend = None
-    
-    if _backend is not None:
-        return _backend
-    
-    cfg = get_config()
-    
-    # Determine storage path
-    storage_path = cfg.storage_path
-    if storage_path is None and workspace_path:
-        storage_path = workspace_path / "workflow_state.db"
-    elif storage_path is None:
-        storage_path = Path.cwd() / "workflow_state.db"
-    
+    with _backend_lock:
+        if config is not None:
+            set_config(config)
+        cfg = get_config()
+        root = Path(workspace_path) if workspace_path else Path.cwd()
+        storage_path = Path(cfg.storage_path or root / "workflow_state.db").resolve()
+        if storage_path not in _backends:
+            _backends[storage_path] = _create_backend(cfg, storage_path)
+        return _backends[storage_path]
+
+
+def _create_backend(
+    cfg: OrchestrationConfig, storage_path: Path
+) -> "OrchestrationBackend":
     if cfg.backend == "temporal":
         try:
             from .temporal import TemporalBackend
-            _backend = TemporalBackend(cfg, storage_path)
-            logger.info("Using Temporal orchestration backend")
-        except ImportError as e:
-            logger.warning(f"Temporal not available ({e}), falling back to native backend")
-            from .native import NativeBackend
-            _backend = NativeBackend(cfg, storage_path)
-    else:
-        from .native import NativeBackend
-        _backend = NativeBackend(cfg, storage_path)
-        logger.info("Using native orchestration backend")
-    
-    return _backend
+
+            return TemporalBackend(cfg, storage_path)
+        except ImportError:
+            logger.warning("Temporal unavailable. Using the native workflow backend.")
+    from .native import NativeBackend
+
+    return NativeBackend(cfg, storage_path)
 
 
 def reset_backend() -> None:
-    """Reset the backend instance (for testing)."""
-    global _backend
-    _backend = None
-
+    """Reset the backend cache for tests."""
+    with _backend_lock:
+        _backends.clear()

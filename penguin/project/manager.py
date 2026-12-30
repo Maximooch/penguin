@@ -16,6 +16,10 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from penguin.runtime import Runs
+from penguin.runtime.attempts import claim_attempt
+from penguin.runtime.automations import Automations
+
 if TYPE_CHECKING:
     import networkx as nx
 
@@ -71,6 +75,8 @@ class ProjectManager:
         # Initialize storage
         db_path = self.workspace_path / "projects.db"
         self.storage = ProjectStorage(db_path)
+        self.runs = Runs(self.storage)
+        self.automations = Automations(self.storage)
         
         # Event system integration
         self._event_bus = None
@@ -392,7 +398,85 @@ class ProjectManager:
     def get_task_by_title(self, title: str, project_id: Optional[str] = None) -> Optional[Task]:
         """Get a task by title, optionally within a specific project."""
         return self.storage.get_task_by_title(title, project_id)
-    
+
+    def claim_task(
+        self,
+        task_id: str,
+        *,
+        owner: str | None = None,
+        reason: str | None = None,
+    ) -> Task | None:
+        """Acquire an eligible task once, even across independent schedulers."""
+        claimed = self.storage.claim_task(
+            task_id,
+            owner=owner,
+            reason=reason,
+            ready=lambda task, dependencies: (
+                not self._waiting_for_answer(task)
+                and not self._get_unsatisfied_dependencies(task, dependencies)
+            ),
+        )
+        if claimed is not None:
+            self._publish_status_change(claimed, TaskStatus.ACTIVE, reason)
+        return claimed
+
+    def _publish_status_change(
+        self, task: Task, previous: TaskStatus, reason: str | None
+    ) -> None:
+        self._publish_event(
+            "task_status_changed",
+            {
+                "task_id": task.id,
+                "old_status": previous.value,
+                "new_status": task.status.value,
+                "reason": reason,
+            },
+        )
+
+    @staticmethod
+    def owns_task(task: Task, owner: str) -> bool:
+        """Check the current claim, including after a task has been requeued."""
+        return bool(
+            task.status == TaskStatus.RUNNING
+            and task.transition_history
+            and task.transition_history[-1].to_state == TaskStatus.RUNNING
+            and task.transition_history[-1].user_id == owner
+        )
+
+    def release_task_claim(
+        self,
+        task_id: str,
+        owner: str,
+        *,
+        failed: bool = False,
+        reason: str | None = None,
+    ) -> bool:
+        """Settle exactly this worker's claim, without disturbing a newer run."""
+        task = self.storage.get_task(task_id)
+        if task is None or not self.owns_task(task, owner):
+            return False
+        version = task.updated_at
+        target = TaskStatus.FAILED if failed else TaskStatus.ACTIVE
+        with self.storage._get_connection() as db:
+            run = claim_attempt(db, self.storage, task.id)
+        if run and run.claim_id == owner:
+            if run.status == "waiting_input":
+                return False
+            if run.status in {"timed_out", "stale"}:
+                target = TaskStatus.FAILED
+            elif run.cancel_requested:
+                target = TaskStatus.CANCELLED
+        if not task.transition_to(target, reason, owner):
+            return False
+        if target == TaskStatus.ACTIVE:
+            task.set_phase(TaskPhase.PENDING)
+        if not self.storage.update_task(
+            task, expected_status=TaskStatus.RUNNING, expected_updated_at=version
+        ):
+            return False
+        self._publish_status_change(task, TaskStatus.RUNNING, reason)
+        return True
+
     def update_task_status(
         self, 
         task_id: str, 
@@ -427,7 +511,13 @@ class ProjectManager:
                 task_id,
             )
 
-        # Attempt transition
+        if new_status == TaskStatus.RUNNING:
+            if task.status == TaskStatus.RUNNING:
+                return False
+            if task.status == TaskStatus.ACTIVE:
+                return self.claim_task(task_id, owner=user_id, reason=reason) is not None
+        previous = task.status
+        version = task.updated_at
         if not task.transition_to(new_status, reason, user_id):
             raise StateTransitionError(
                 f"Invalid transition from {task.status.value} to {new_status.value}",
@@ -436,25 +526,11 @@ class ProjectManager:
                 task_id
             )
         
-        # Update in storage
-        self.storage.update_task(task)
-        
-        # Get old status for event publishing
-        old_status = None
-        if task.transition_history:
-            # Get the most recent transition's from_state
-            old_status = task.transition_history[-1].from_state.value
-        else:
-            # If no transition history, this is the first transition
-            old_status = "unknown"
-        
-        # Publish event
-        self._publish_event("task_status_changed", {
-            "task_id": task.id,
-            "old_status": old_status,
-            "new_status": new_status.value,
-            "reason": reason
-        })
+        if not self.storage.update_task(
+            task, expected_status=previous, expected_updated_at=version
+        ):
+            return False
+        self._publish_status_change(task, previous, reason)
         
         logger.info(f"Task {task_id} status changed to {new_status.value}")
         return True
@@ -466,6 +542,7 @@ class ProjectManager:
         response: str = "",
         task_prompt: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
+        claim_id: str | None = None,
     ) -> Task:
         """Mark a successful task execution as DONE and ready for review.
 
@@ -479,6 +556,14 @@ class ProjectManager:
             raise TaskNotFoundError(f"Task '{task_id}' not found", task_id)
 
         if task.status in {TaskStatus.PENDING_REVIEW, TaskStatus.COMPLETED}:
+            if claim_id is not None and not any(
+                entry.to_state == TaskStatus.RUNNING and entry.user_id == claim_id
+                for entry in task.transition_history[-2:]
+            ):
+                raise StateTransitionError(
+                    "Task was finalized by another worker",
+                    task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
+                )
             return task
 
         if task.status not in {TaskStatus.ACTIVE, TaskStatus.RUNNING}:
@@ -489,11 +574,30 @@ class ProjectManager:
                 task_id,
             )
 
+        if claim_id is not None and not self.owns_task(task, claim_id):
+            raise StateTransitionError(
+                "Task claim is no longer current",
+                task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
+            )
+        if (
+            claim_id is None
+            and task.status == TaskStatus.RUNNING
+            and task.transition_history
+            and task.transition_history[-1].user_id
+        ):
+            raise StateTransitionError(
+                "Only the current task owner can submit this execution",
+                task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
+            )
+        previous, version = task.status, task.updated_at
         if not task.get_current_execution():
             task.start_execution(
                 executor_id=executor_id,
                 task_prompt=task_prompt or f"Project task execution: {task.title}",
-                context=context or {},
+                context={
+                    key: value for key, value in (context or {}).items()
+                    if key != "task_evidence"
+                },
             )
 
         task.complete_current_execution(
@@ -501,7 +605,14 @@ class ProjectManager:
             response=response,
         )
 
-        self.storage.update_task(task)
+        if not self.storage.update_task(
+            task, expected_status=previous, expected_updated_at=version,
+            review_context=context or {},
+        ):
+            raise StateTransitionError(
+                "Task changed before review could be recorded",
+                previous.value, TaskStatus.PENDING_REVIEW.value, task_id,
+            )
         self._publish_event("task_status_changed", {
             "task_id": task.id,
             "old_status": TaskStatus.RUNNING.value,
@@ -517,6 +628,7 @@ class ProjectManager:
         response: str = "",
         task_prompt: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
+        claim_id: str | None = None,
     ) -> Task:
         """Async version of mark_task_execution_ready_for_review."""
         return await asyncio.get_event_loop().run_in_executor(
@@ -527,6 +639,7 @@ class ProjectManager:
                 response=response,
                 task_prompt=task_prompt,
                 context=context,
+                claim_id=claim_id,
             ),
         )
 
@@ -547,6 +660,8 @@ class ProjectManager:
         task_id: str,
         new_phase: TaskPhase,
         reason: Optional[str] = None,
+        *,
+        claim_id: str | None = None,
     ) -> bool:
         """Update a task's ITUV phase and persist the change."""
         task = self.storage.get_task(task_id)
@@ -561,9 +676,15 @@ class ProjectManager:
                 task_id,
             )
 
+        if claim_id is not None and not self.owns_task(task, claim_id):
+            return False
+        version = task.updated_at
         old_phase = task.phase
         task.set_phase(new_phase, reason)
-        self.storage.update_task(task)
+        if not self.storage.update_task(
+            task, expected_status=task.status, expected_updated_at=version
+        ):
+            return False
 
         self._publish_event("task_phase_changed", {
             "task_id": task.id,
@@ -580,10 +701,12 @@ class ProjectManager:
         task_id: str,
         new_phase: TaskPhase,
         reason: Optional[str] = None,
+        *,
+        claim_id: str | None = None,
     ) -> bool:
         """Async version of update_task_phase."""
-        return await asyncio.get_event_loop().run_in_executor(
-            None, self.update_task_phase, task_id, new_phase, reason
+        return await asyncio.to_thread(
+            self.update_task_phase, task_id, new_phase, reason, claim_id=claim_id
         )
     
     def resolve_task_recipe(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -606,7 +729,10 @@ class ProjectManager:
         if not blueprint_path.is_absolute():
             blueprint_path = self.workspace_path / blueprint_path
 
-        if not blueprint_path.exists():
+        blueprint_path = blueprint_path.resolve()
+        if not blueprint_path.is_relative_to(self.workspace_path.resolve()):
+            raise ValidationError("Blueprint lies outside the project workspace")
+        if not blueprint_path.is_file():
             raise ValidationError(
                 f"Blueprint source not found for task '{task.id}': {blueprint_path}",
                 field="blueprint_source",
@@ -911,9 +1037,17 @@ class ProjectManager:
 
         return blockers
 
+    @staticmethod
+    def _waiting_for_answer(task: Task) -> bool:
+        """An open clarification is resumed explicitly, never by the scheduler."""
+        return any(
+            isinstance(item, dict) and item.get("status") == "open"
+            for item in (task.metadata or {}).get("clarification_requests", []) or []
+        )
+
     def _is_task_blocked(self, task: Task) -> bool:
         """Check if a task is blocked by incomplete dependencies."""
-        return bool(self._get_unsatisfied_dependencies(task))
+        return self._waiting_for_answer(task) or bool(self._get_unsatisfied_dependencies(task))
     
     def _publish_event(self, event_type: str, data: Dict[str, Any]) -> None:
         """Publish an event if EventBus is available."""
@@ -996,7 +1130,7 @@ class ProjectManager:
         
         ready = []
         for task in tasks:
-            if task.status != TaskStatus.ACTIVE:
+            if task.status != TaskStatus.ACTIVE or self._waiting_for_answer(task):
                 continue
 
             dependency_specs = task.dependency_specs or [

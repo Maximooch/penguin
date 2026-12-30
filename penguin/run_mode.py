@@ -17,6 +17,10 @@ from penguin.config import (
     TASK_COMPLETION_PHRASE,
     NEED_USER_CLARIFICATION_PHRASE,
 )
+from penguin.project.claims import scheduled_task
+from penguin.runtime.attempts import active_run
+from penguin.runtime.evidence import observed_changes
+from penguin.runtime.execution import execute_attempt, execute_claim
 from penguin.system.state import MessageCategory
 
 logger = logging.getLogger(__name__)
@@ -446,7 +450,11 @@ class RunMode:
 
             # Execute the task
             task_context = context or {}
-            task_result = await self._execute_task(name, description, task_context)
+            task_result = await execute_attempt(
+                project_manager,
+                task,
+                lambda: self._execute_task(name, description, task_context),
+            )
 
             # If task execution completed successfully, emit completion events.
             # Project-managed terminal state transitions belong to the orchestrator,
@@ -544,6 +552,7 @@ class RunMode:
 
         clarification = {
             "task_id": task.id,
+            "run_id": active_run(),
             "task_status": task.status.value
             if hasattr(task.status, "value")
             else str(task.status),
@@ -560,14 +569,16 @@ class RunMode:
         clarification_requests.append(clarification)
         metadata["clarification_requests"] = clarification_requests
 
+        version = task.updated_at
         task.metadata = metadata
         task.updated_at = datetime.utcnow().isoformat()
-
-        await asyncio.get_event_loop().run_in_executor(
-            None,
+        if not await asyncio.to_thread(
             project_manager.storage.update_task,
             task,
-        )
+            expected_status=task.status,
+            expected_updated_at=version,
+        ):
+            raise RuntimeError("Task changed before clarification was recorded")
         return clarification
 
     async def resume_with_clarification(
@@ -616,28 +627,9 @@ class RunMode:
         clarification_requests[open_index] = clarification
         metadata["clarification_requests"] = clarification_requests
 
+        version = task.updated_at
         task.metadata = metadata
         task.updated_at = datetime.utcnow().isoformat()
-
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            project_manager.storage.update_task,
-            task,
-        )
-
-        await self._emit_event(
-            {
-                "type": "status",
-                "status_type": "clarification_answered",
-                "data": {
-                    "task_id": task.id,
-                    "prompt": clarification.get("prompt"),
-                    "answer": answer,
-                    "answered_by": answered_by,
-                },
-            }
-        )
-
         resumed_context = {
             "task_id": task.id,
             "project_id": getattr(task, "project_id", None),
@@ -647,11 +639,28 @@ class RunMode:
             "clarification_answered_by": answered_by,
         }
 
+        async def resume_task() -> Dict[str, Any]:
+            await self._emit_event(
+                {
+                    "type": "status",
+                    "status_type": "clarification_answered",
+                    "data": {
+                        "task_id": task.id,
+                        "prompt": clarification.get("prompt"),
+                        "answer": answer,
+                        "answered_by": answered_by,
+                    },
+                }
+            )
+            return await self._execute_task(task.title, task.description, resumed_context)
+
         try:
-            result = await self._execute_task(
-                task.title,
-                task.description,
-                resumed_context,
+            result = await execute_attempt(
+                project_manager,
+                task,
+                resume_task,
+                resume=clarification.get("run_id"),
+                answer_version=version,
             )
         finally:
             logger.debug("Cleaning up run mode state")
@@ -836,31 +845,46 @@ class RunMode:
                         "context": {},
                     }
 
-                # Execute the task
-                task_result = await self._execute_task(
-                    task_data["name"], task_data["description"], task_data["context"]
-                )
-
                 task_id = (task_data.get("context") or {}).get("id")
-                project_task = bool(
-                    project_id and task_id and task_id != "user_specified"
-                )
-
-                if (
-                    project_task
-                    and task_result.get("completion_type") == "pending_review"
-                ):
-                    project_manager = getattr(self.core, "project_manager", None)
-                    if project_manager:
-                        await (
-                            project_manager.mark_task_execution_ready_for_review_async(
-                                task_id=task_id,
-                                executor_id="runmode",
-                                response=task_result.get("message", ""),
-                                task_prompt=f"RunMode execution: {task_data['name']}",
-                                context={"source": "runmode_continuous"},
-                            )
+                project_manager = getattr(self.core, "project_manager", None)
+                async with scheduled_task(project_manager, task_id) as claim:
+                    if not claim.acquired:
+                        # A stale selection must never enter the Engine. Re-select
+                        # the frontier without racing the successful claimant.
+                        if specified_task_name:
+                            self._shutdown_requested = True
+                            break
+                        continue
+                    task_result = await execute_claim(
+                        project_manager,
+                        task_id,
+                        claim.owner,
+                        lambda: self._execute_task(
+                            task_data["name"], task_data["description"], task_data["context"]
+                        ),
+                    )
+                    project_task = bool(
+                        (project_id or claim.owner)
+                        and task_id
+                        and task_id != "user_specified"
+                    )
+                    review_ready = (
+                        project_task
+                        and task_result.get("completion_type") == "pending_review"
+                    )
+                    if review_ready and project_manager:
+                        await project_manager.mark_task_execution_ready_for_review_async(
+                            task_id=task_id,
+                            executor_id="runmode",
+                            response=task_result.get("message", ""),
+                            task_prompt=f"RunMode execution: {task_data['name']}",
+                            context={
+                                "source": "runmode_continuous",
+                                **observed_changes(task_result),
+                            },
+                            **({"claim_id": claim.owner} if claim.owner else {}),
                         )
+                if review_ready:
                     await self._emit_event(
                         {
                             "type": "status",
