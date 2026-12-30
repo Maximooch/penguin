@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from penguin.llm.local_endpoint import LOCAL_PROVIDERS
 from penguin.llm.responses_capabilities import responses_capabilities
 from penguin.web.services.provider_credentials import get_provider_credentials
 from penguin.web.services.reasoning_variants import (
@@ -53,6 +54,18 @@ _PROVIDER_METADATA: dict[str, dict[str, Any]] = {
         "name": "Ollama",
         "env": ["OLLAMA_HOST"],
         "api_url": "http://localhost:11434/v1",
+        "api_npm": "@ai-sdk/openai-compatible",
+    },
+    "local": {
+        "name": "Local Chat Completions",
+        "env": ["PENGUIN_LOCAL_ENDPOINT"],
+        "api_url": "http://localhost:1234/v1",
+        "api_npm": "@ai-sdk/openai-compatible",
+    },
+    "ollama_cloud": {
+        "name": "Ollama Cloud",
+        "env": [],
+        "api_url": "https://ollama.com/v1",
         "api_npm": "@ai-sdk/openai-compatible",
     },
     "modal": {
@@ -580,7 +593,7 @@ def canonical_model_id(provider_id: str, model_id: str) -> str:
     provider_value = str(provider_id or "").strip().lower()
     if not model_value:
         return model_value
-    if not provider_value:
+    if not provider_value or provider_value in LOCAL_PROVIDERS:
         return model_value
 
     if "/" not in model_value:
@@ -615,6 +628,10 @@ def model_provider(model_id: str, conf: dict[str, Any]) -> str:
 
 def model_limit(conf: dict[str, Any]) -> tuple[int, int]:
     """Resolve context and output token limits with safe defaults."""
+    if conf.get("source") == "local":
+        # The compatibility schema expects numbers. Zero denotes an unknown
+        # server limit, independent of Penguin's own configured request budget.
+        return (conf.get("context_window") or 0, 0)
     context = (
         conf.get("context_window") or conf.get("max_context_window_tokens") or 131072
     )
@@ -748,6 +765,8 @@ def env_connected_provider_ids() -> set[str]:
     """Return providers with connection hints present in environment."""
     ids: set[str] = set()
     for provider_id in _PROVIDER_METADATA:
+        if provider_id in LOCAL_PROVIDERS:
+            continue
         candidates = provider_env(provider_id)
         if any(os.getenv(name) for name in candidates):
             ids.add(provider_id)

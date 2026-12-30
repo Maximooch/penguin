@@ -498,6 +498,15 @@ def provider_auth_methods(
                 {"type": "oauth", "label": "ChatGPT Pro/Plus (headless)"},
                 {"type": "api", "label": "Manually enter API key"},
             ]
+        elif provider_id in {"ollama", "local"}:
+            methods[provider_id] = [
+                {"type": "local", "label": "Discover installed models"},
+                {"type": "remote", "label": "Connect a trusted server"},
+            ]
+        elif provider_id == "ollama_cloud":
+            methods[provider_id] = [
+                {"type": "api", "label": "Ollama Cloud API key"}
+            ]
         elif provider_id == "modal":
             methods[provider_id] = [
                 {"type": "modal", "label": "Connect an existing Auto Endpoint"}

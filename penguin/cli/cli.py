@@ -600,9 +600,16 @@ async def _initialize_core_components_globally(
         api_base = None
 
     reasoning_config = _resolve_cli_reasoning_config(model_dict)
+    from penguin.llm.local_endpoint import resolve_local_selector
+
+    selected_provider = model_dict.get("provider", DEFAULT_PROVIDER)
+    selected_model = model_override or model_dict.get("default", DEFAULT_MODEL)
+    if local := resolve_local_selector(selected_provider, selected_model):
+        selected_provider, selected_model = local
+        api_base = None
     _model_config = ModelConfig(
-        model=model_override or model_dict.get("default", DEFAULT_MODEL),
-        provider=model_dict.get("provider", DEFAULT_PROVIDER),
+        model=selected_model,
+        provider=selected_provider,
         api_base=api_base,  # Use the api_base we determined above
         client_preference=model_dict.get("client_preference", "openrouter"),
         streaming_enabled=streaming_enabled,

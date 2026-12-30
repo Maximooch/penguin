@@ -13,8 +13,10 @@ from threading import RLock, Thread
 from typing import Any
 
 from penguin.config import load_config
+from penguin.llm.local_endpoint import LOCAL_PROVIDERS
 from penguin.llm.responses_capabilities import responses_capabilities
 from penguin.web.services import provider_auth as provider_auth_service
+from penguin.web.services.local_discovery import LocalDiscovery, cached_discovery, discover_local
 from penguin.web.services.provider_auth import (
     _OPENAI_OAUTH_DEVICE_URL,
     _PENDING_OAUTH,
@@ -211,7 +213,7 @@ def _model_variants_payload(
     reasoning_enabled: bool,
     conf: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
-    if not reasoning_enabled:
+    if not reasoning_enabled or provider_id in LOCAL_PROVIDERS:
         return None
 
     metadata_efforts = model_reasoning_levels(
@@ -634,6 +636,8 @@ def _sorted_model_items(
 
 def _model_options(provider_id: str, conf: dict[str, Any]) -> dict[str, Any]:
     """Expose only model-level Responses capabilities and advertised speed tiers."""
+    if provider_id in LOCAL_PROVIDERS:
+        return {"local": dict(conf.get("local") or {})}
     if provider_id != "openai":
         return {}
     options = responses_capabilities(conf)
@@ -881,6 +885,66 @@ def build_config_payload(core: Any) -> dict[str, Any]:
     return payload
 
 
+def _local_payload(
+    provider: str,
+    snapshot: LocalDiscovery,
+    current: str,
+    *,
+    config: bool,
+) -> dict[str, Any]:
+    """Use discovery as the sole source of installed model identities."""
+    local = snapshot.payload(current)
+    api = local["endpoint"] or ""
+    if api and provider != "local":
+        api += "/v1"
+    _, npm = provider_api(provider)
+    mapper = _config_model_payload if config else _provider_list_model_payload
+    models = {
+        model: mapper(model, provider, conf)
+        for model, conf in _sorted_model_items(snapshot.models)
+    }
+    if config:
+        for item in models.values():
+            item["api"]["url"] = api
+    source = snapshot.endpoint.source if snapshot.endpoint else "custom"
+    if source == "default":
+        source = "custom"
+    return {
+        "id": provider,
+        "name": provider_name(provider),
+        "source": source,
+        "connected": snapshot.connected,
+        "env": provider_env(provider),
+        "catalog": _provider_catalog_state(
+            connected=snapshot.connected,
+            model_count=len(models),
+            refresh_scheduled=False,
+            source=source,
+        ),
+        "local": local,
+        "models": models,
+        **({"options": {}} if config else {"api": api, "npm": npm}),
+    }
+
+
+async def local_provider_payload(
+    core: Any, provider: str, *, refresh: bool = False
+) -> dict[str, Any]:
+    """Probe only configured server roots and honor the normal provider filters."""
+    config = load_config()
+    filters = _provider_filters(config if isinstance(config, dict) else {})
+    if provider not in LOCAL_PROVIDERS or not _provider_visible(provider, *filters):
+        raise ValueError("Unknown or disabled local inference provider.")
+    snapshot = await discover_local(provider, refresh=refresh)
+    current = core.get_current_model() if hasattr(core, "get_current_model") else None
+    model = (
+        str(current.get("model") or "")
+        if isinstance(current, dict) and current.get("provider") == provider
+        else ""
+    )
+    return _local_payload(provider, snapshot, model, config=False)
+
+
 def build_config_providers_payload(core: Any) -> dict[str, Any]:
     """Build OpenCode-compatible ``config.providers`` payload."""
     config_data = load_config()
@@ -890,7 +954,9 @@ def build_config_providers_payload(core: Any) -> dict[str, Any]:
     providers: list[dict[str, Any]] = []
     default: dict[str, str] = {}
     auth_records = get_provider_credentials()
-    refresh_scheduled = (
+    current = core.get_current_model() if hasattr(core, "get_current_model") else None
+    local_active = isinstance(current, dict) and current.get("provider") in LOCAL_PROVIDERS
+    refresh_scheduled = not local_active and (
         _schedule_provider_catalog_refresh(auth_records)
         or _provider_catalog_refresh_active()
     )
@@ -924,6 +990,17 @@ def build_config_providers_payload(core: Any) -> dict[str, Any]:
 
     for provider_id in sorted(provider_set):
         if not _provider_visible(provider_id, enabled_filters, disabled_filters):
+            continue
+        if provider_id in LOCAL_PROVIDERS:
+            local = _local_payload(
+                provider_id,
+                cached_discovery(provider_id, credentials=auth_records),
+                current_model_id if current_provider == provider_id else "",
+                config=True,
+            )
+            providers.append(local)
+            if selected := local["local"]["selected_model"]:
+                default[provider_id] = selected
             continue
         models = provider_models.get(provider_id, {})
         mapped_models = {
@@ -979,7 +1056,9 @@ def build_provider_list_payload(core: Any) -> dict[str, Any]:
     """Build OpenCode-compatible ``provider.list`` payload."""
     config_provider_models = collect_provider_models(core)
     auth_records = get_provider_credentials()
-    refresh_scheduled = (
+    current = core.get_current_model() if hasattr(core, "get_current_model") else None
+    local_active = isinstance(current, dict) and current.get("provider") in LOCAL_PROVIDERS
+    refresh_scheduled = not local_active and (
         _schedule_provider_catalog_refresh(auth_records)
         or _provider_catalog_refresh_active()
     )
@@ -1020,6 +1099,19 @@ def build_provider_list_payload(core: Any) -> dict[str, Any]:
 
     for provider_id in sorted(provider_set):
         if not _provider_visible(provider_id, enabled_filters, disabled_filters):
+            continue
+        if provider_id in LOCAL_PROVIDERS:
+            local = _local_payload(
+                provider_id,
+                cached_discovery(provider_id, credentials=auth_records),
+                current_model_id if current_provider == provider_id else "",
+                config=False,
+            )
+            all_providers.append(local)
+            if selected := local["local"]["selected_model"]:
+                default[provider_id] = selected
+            if local["connected"]:
+                connected.append(provider_id)
             continue
         models = provider_models.get(provider_id, {})
         mapped_models = {
@@ -1126,6 +1218,7 @@ __all__ = [
     "build_config_providers_payload",
     "build_provider_list_payload",
     "get_provider_auth_records",
+    "local_provider_payload",
     "get_provider_credential",
     "provider_auth_methods",
     "provider_oauth_authorize",
