@@ -74,6 +74,7 @@ class ManagedProcess:
     write_lock: threading.Lock = field(default_factory=threading.Lock)
     completion_reason: str | None = None
     owner: tuple[str, str] = ("", "agent")
+    agent_task_id: str | None = None
     deadline: float | None = None
     on_event: Callable[[str, dict[str, Any]], None] | None = None
     notify_on_complete: bool = False
@@ -143,6 +144,7 @@ class ProcessRuntime:
         env: dict[str, str] | None = None,
         process_id: str | None = None,
         owner: tuple[str, str] = ("", "agent"),
+        agent_task_id: str | None = None,
         stdin: bool = False,
         timeout_seconds: float | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -277,6 +279,7 @@ class ProcessRuntime:
                 owns_group=os.name == "posix",
                 log_path=log_path,
                 owner=owner,
+                agent_task_id=agent_task_id,
                 on_event=on_event,
                 notify_on_complete=notify_on_complete,
                 expected_long_running=bool(expected_long_running),
@@ -317,16 +320,19 @@ class ProcessRuntime:
                 )
 
     def list_processes(
-        self, *, owner: tuple[str, str] | None = None
+        self,
+        *,
+        owner: tuple[str, str] | None = None,
+        agent_task_id: str | None = None,
     ) -> dict[str, str]:
-        """Return each live process id and its status, optionally for one owner."""
+        """List process handles by trusted session, agent and originating turn."""
         with self._lock:
             return {
                 process_id: record.status()
                 for process_id, record in self._processes.items()
-                if owner is None or record.owner == owner
+                if (owner is None or record.owner == owner)
+                and (agent_task_id is None or record.agent_task_id == agent_task_id)
             }
-
     def _retired_path(self, process_id: str) -> Path | None:
         if self._retired_dir is None:
             return None

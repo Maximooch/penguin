@@ -13,6 +13,7 @@ import re
 import time
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from html import unescape
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Callable, Awaitable
@@ -21,6 +22,7 @@ import base64
 from penguin.system.tool_environment import build_tool_environment
 from penguin.local_task.manager import ProjectManager
 from penguin.multi.policy import (
+    AGENT_CONTROL_TOOLS,
     SUBAGENT_TOOL_NAMES,
     disabled_subagent_result,
     subagents_enabled,
@@ -157,6 +159,10 @@ class ActionType(Enum):
     # Sub-agent tools (agents-as-tools)
     SPAWN_SUB_AGENT = "spawn_sub_agent"
     STOP_SUB_AGENT = "stop_sub_agent"
+    PAUSE_SUB_AGENT = "pause_sub_agent"
+    CANCEL_AGENT_TASK = "cancel_agent_task"
+    RESTART_AGENT_TASK = "restart_agent_task"
+    DELETE_SUB_AGENT = "delete_sub_agent"
     RESUME_SUB_AGENT = "resume_sub_agent"
     GET_AGENT_STATUS = "get_agent_status"
     WAIT_FOR_AGENTS = "wait_for_agents"
@@ -1815,8 +1821,10 @@ class ActionExecutor:
             ActionType.PYDOLL_DEBUG_TOGGLE: self._pydoll_debug_toggle,
             # Sub-agent tools
             ActionType.SPAWN_SUB_AGENT: self._spawn_sub_agent,
-            ActionType.STOP_SUB_AGENT: self._stop_sub_agent,
-            ActionType.RESUME_SUB_AGENT: self._resume_sub_agent,
+            **{
+                ActionType(operation): partial(self._control_agent, operation)
+                for operation in AGENT_CONTROL_TOOLS
+            },
             ActionType.GET_AGENT_STATUS: self._get_agent_status,
             ActionType.WAIT_FOR_AGENTS: self._wait_for_agents,
             ActionType.GET_CONTEXT_INFO: self._get_context_info,
@@ -2624,61 +2632,16 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
             _logger.error(f"delegate_explore_task failed: {e}", exc_info=True)
             return f"delegate_explore_task failed: {e}"
 
-    async def _stop_sub_agent(self, params: str) -> str:
-        """Stop/pause a sub-agent. Also cancels background tasks if running."""
+    async def _control_agent(self, operation: str, params: str) -> str:
+        """Use the same authenticated dispatch and ownership checks as native tools."""
         try:
-            payload = json.loads(params) if params.strip() else {}
-        except Exception as e:
-            return f"Invalid JSON for stop_sub_agent: {e}"
-        agent_id = str(payload.get("id") or "").strip()
-        if not agent_id:
-            return "stop_sub_agent requires 'id'"
-        conversation = self.conversation_system
-        core = getattr(conversation, "core", None)
-        if core is None:
-            return "Core unavailable for stop_sub_agent"
-
-        cancelled_background = False
-        try:
-            # Try to cancel background task if running in executor
-            executor = self._agent_executor(core, create=False)
-            if executor:
-                status = executor.get_status(agent_id)
-                if status and status.get("state") in ("pending", "running"):
-                    cancelled_background = await executor.cancel(agent_id)
-        except Exception as e:
-            logger.debug(f"Failed to cancel background task for '{agent_id}': {e}")
-
-        try:
-            # Also pause in conversation manager
-            if hasattr(core, "set_agent_paused"):
-                core.set_agent_paused(agent_id, True)
-
-            if cancelled_background:
-                return f"Stopped sub-agent '{agent_id}' (background task cancelled)"
-            return f"Paused sub-agent '{agent_id}'"
-        except Exception as e:
-            return f"Failed to pause sub-agent '{agent_id}': {e}"
-
-    async def _resume_sub_agent(self, params: str) -> str:
-        try:
-            payload = json.loads(params) if params.strip() else {}
-        except Exception as e:
-            return f"Invalid JSON for resume_sub_agent: {e}"
-        agent_id = str(payload.get("id") or "").strip()
-        if not agent_id:
-            return "resume_sub_agent requires 'id'"
-        conversation = self.conversation_system
-        core = getattr(conversation, "core", None)
-        if core is None:
-            return "Core unavailable for resume_sub_agent"
-        try:
-            if hasattr(core, "set_agent_paused"):
-                core.set_agent_paused(agent_id, False)
-            return f"Resumed sub-agent '{agent_id}'"
-        except Exception as e:
-            return f"Failed to resume sub-agent '{agent_id}': {e}"
-
+            data = json.loads(params) if isinstance(params, str) else params
+        except json.JSONDecodeError:
+            return json.dumps({"error": "invalid_agent_control_json"})
+        if not isinstance(data, dict):
+            return json.dumps({"error": "invalid_agent_control"})
+        result = await self.tool_manager.execute_tool_async(operation, data)
+        return result if isinstance(result, str) else json.dumps(result)
     async def _get_agent_status(self, params: str) -> str:
         status_started_at = time.monotonic()
         try:

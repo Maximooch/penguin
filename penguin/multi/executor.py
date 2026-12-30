@@ -59,6 +59,7 @@ class AgentTask:
     outcome: AgentExecutionOutcome | None = None
     execution_timeout: float | None = None
     runtime_id: str | None = None
+    restarts_task_id: str | None = None
     persistence_error: bool = False
     stored_outcome: ChildExecutionOutcome | None = None
     ancestors: tuple[str, ...] = ()
@@ -81,6 +82,8 @@ class AgentTask:
             prompt="",
             state=AgentState(record.state),
             runtime_id=record.runtime_id,
+            restarts_task_id=record.restarts_task_id,
+            execution_timeout=record.execution_timeout,
             started_at=record.started_at,
             finished_at=record.ended_at,
             created_at=record.created_at,
@@ -200,6 +203,7 @@ class AgentExecutor:
         metadata: dict[str, Any] | None = None,
         *,
         execution_timeout: float | None = None,
+        restarts_task_id: str | None = None,
     ) -> AgentTask:
         """Start a new, independently tracked turn for a non-busy agent."""
         if execution_timeout is not None and (
@@ -211,6 +215,7 @@ class AgentExecutor:
         async with self._lock:
             record = self.prepare(agent_id, prompt, metadata)
             record.execution_timeout = execution_timeout
+            record.restarts_task_id = restarts_task_id
             try:
                 self.register(record)
             except BaseException:
@@ -225,7 +230,9 @@ class AgentExecutor:
         """Reserve an event-loop task privately before publishing any child state."""
         if self._closing:
             raise RuntimeError("Agent executor is shutting down")
-        if agent_id in self._paused:
+        if self.owner and agent_id in self.owner.retiring:
+            raise ValueError("Agent is being deleted")
+        if self.is_paused(agent_id):
             raise ValueError(f"Agent '{agent_id}' is paused")
         previous = self._tasks.get(agent_id)
         if previous is not None and not previous.state.terminal:
@@ -370,6 +377,27 @@ class AgentExecutor:
             raise RuntimeError("Core cannot execute child prompts")
         return result
 
+    async def _stop_work(self, record: AgentTask) -> None:
+        """Stop owned descendants and processes before acknowledging cancellation."""
+        from penguin.multi.disposal import stop_processes
+
+        descendants = [
+            task for task in self._tasks.values() if record.task_id in task.ancestors
+        ]
+        if descendants:
+            await self._cancel_records(descendants)
+        spec = self.owner.runtimes.get(record.agent_id) if self.owner else None
+        if spec and spec.runtime_id == record.runtime_id:
+            try:
+                await stop_processes(self._core, spec, task_id=record.task_id)
+            except Exception as error:
+                record.metadata["cleanup_failed"] = True
+                logger.error(
+                    "Child process cleanup failed task_id=%s cause=%s",
+                    record.task_id,
+                    type(error).__name__,
+                )
+
     async def _run_agent(self, agent_task: AgentTask) -> None:
         """Hold capacity only for active work. Deadlines start after admission."""
         token = _CURRENT_AGENT_TASK.set(agent_task)
@@ -380,15 +408,30 @@ class AgentExecutor:
                 agent_task.state = AgentState.RUNNING
                 agent_task.started_at = time.time()
                 self._persist(agent_task)
-                async with asyncio.timeout(agent_task.execution_timeout):
+                async with asyncio.timeout(agent_task.execution_timeout) as deadline:
                     result = await self._execute_turn(agent_task)
+                # A transport may suppress CancelledError while closing its stream.
+                if deadline.expired():
+                    raise TimeoutError
+                if agent_task.task and agent_task.task.cancelling():
+                    raise asyncio.CancelledError
                 agent_task.raw_result = result
                 agent_task.result = str(result) if result else ""
-                self._settle(agent_task, classify_agent_result(result))
+                outcome = classify_agent_result(result)
+                if outcome.state in (
+                    AgentState.CANCELLED,
+                    AgentState.TIMED_OUT,
+                    AgentState.ABORTED,
+                ):
+                    await self._stop_work(agent_task)
+                self._settle(agent_task, outcome)
         except asyncio.CancelledError as error:
+            await self._stop_work(agent_task)
             self._settle(agent_task, classify_agent_result(error))
             raise
         except Exception as error:
+            if isinstance(error, TimeoutError):
+                await self._stop_work(agent_task)
             self._settle(agent_task, classify_agent_result(error))
             logger.error(
                 "Child task ended agent_id=%s task_id=%s state=%s cause=%s",
@@ -523,7 +566,9 @@ class AgentExecutor:
         agent_id = agent_task.agent_id
         return {
             "outcome": ChildExecutionOutcome.observe(agent_task).to_dict(),
-            "paused": agent_id in self._paused,
+            "paused": self.is_paused(agent_id),
+            "restarts_task_id": agent_task.restarts_task_id,
+            "cleanup_failed": bool(agent_task.metadata.get("cleanup_failed")),
             "persistence_error": agent_task.persistence_error,
             "created_at": agent_task.created_at,
             "agent_id": agent_task.agent_id,
@@ -616,40 +661,37 @@ class AgentExecutor:
                 self._persist(record)
         return cancelled
 
-    def pause(self, agent_id: str) -> bool:
-        """Pause an agent.
+    def is_paused(self, agent_id: str) -> bool:
+        """Read a runtime admission gate independent of a turn's actual state."""
+        spec = self.owner.runtimes.get(agent_id) if self.owner else None
+        if spec and self.owner and self.owner.store:
+            return self.owner.store.paused(spec.runtime_id)
+        return agent_id in self._paused
 
-        This marks the task as paused; actual execution control depends on the
-        agent implementation.
-
-        Args:
-            agent_id: The agent to pause
-
-        Returns:
-            True if marked as paused
-        """
-        agent_task = self._tasks.get(agent_id)
-        if not agent_task or agent_task.state != AgentState.RUNNING:
+    def _set_paused(self, agent_id: str, paused: bool) -> bool:
+        spec = self.owner.runtimes.get(agent_id) if self.owner else None
+        if spec is None and agent_id not in self._tasks:
             return False
-
-        agent_task.state = AgentState.PAUSED
+        if spec and self.owner and self.owner.store:
+            self.owner.store.set_paused(spec.runtime_id, paused)
+        if paused:
+            self._paused.add(agent_id)
+        else:
+            self._paused.discard(agent_id)
         return True
+
+    def pause(self, agent_id: str) -> bool:
+        """Close admission without signalling currently running work."""
+        return self._set_paused(agent_id, True)
 
     def resume(self, agent_id: str) -> bool:
-        """Resume a paused agent.
+        """Allow new tasks without replaying any prior assignment."""
+        return self._set_paused(agent_id, False)
 
-        Args:
-            agent_id: The agent to resume
-
-        Returns:
-            True if marked as running
-        """
-        agent_task = self._tasks.get(agent_id)
-        if not agent_task or agent_task.state != AgentState.PAUSED:
-            return False
-
-        agent_task.state = AgentState.RUNNING
-        return True
+    def detach(self, agent_id: str) -> None:
+        """Drop a retired agent's latest handle while preserving attempt history."""
+        self.cleanup(agent_id)
+        self._paused.discard(agent_id)
 
     def cleanup(self, agent_id: str) -> bool:
         """Remove a completed agent from tracking.

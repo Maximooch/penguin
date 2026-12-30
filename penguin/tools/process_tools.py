@@ -307,12 +307,16 @@ class ProcessTools:
                             timeout_seconds=timeout,
                         )
                     return retired
+                from penguin.multi.executor import current_agent_task
+
+                task = current_agent_task()
                 started = self.runtime.start(
                     arguments["command"],
                     cwd=arguments.get("cwd") or context.get("directory"),
                     env=arguments.get("env"),
                     process_id=process_id,
                     owner=owner,
+                    agent_task_id=task.task_id if task else None,
                     stdin=stdin,
                     timeout_seconds=timeout,
                     on_event=self._on_event,

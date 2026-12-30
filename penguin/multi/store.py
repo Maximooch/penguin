@@ -116,6 +116,48 @@ class AgentStore:
         with self.transaction() as db:
             db.execute("DELETE FROM agent_runtimes WHERE runtime = ?", (runtime_id,))
 
+    def set_paused(self, runtime_id: str, paused: bool) -> None:
+        """Gate new turns on the runtime without changing an in-flight turn."""
+        with self.transaction() as db:
+            updated = db.execute(
+                "UPDATE agent_runtimes SET paused = ? WHERE runtime = ?",
+                (int(paused), runtime_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("Agent runtime no longer exists")
+
+    def paused(self, runtime_id: str) -> bool:
+        """Return authoritative availability, including changes from another CLI."""
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT paused FROM agent_runtimes WHERE runtime = ?", (runtime_id,)
+            ).fetchone()
+        if row is None:
+            raise ValueError("Agent runtime no longer exists")
+        return bool(row["paused"])
+
+    def archive(self, spec: AgentRuntimeSpec) -> None:
+        """Retire an idle leaf runtime without erasing conversations or attempts."""
+        with self.transaction() as db:
+            retired = db.execute(
+                """DELETE FROM agent_runtimes
+                   WHERE runtime = ? AND root = ? AND agent = ?
+                   AND NOT EXISTS (SELECT 1 FROM agent_tasks WHERE runtime = ?
+                                   AND state IN ('pending', 'running'))
+                   AND NOT EXISTS (SELECT 1 FROM agent_runtimes WHERE root = ?
+                                   AND json_extract(spec, '$.parent_agent_id') = ?)""",
+                (
+                    spec.runtime_id,
+                    spec.root_session_id,
+                    spec.agent_id,
+                    spec.runtime_id,
+                    spec.root_session_id,
+                    spec.agent_id,
+                ),
+            )
+            if retired.rowcount != 1:
+                raise ValueError("Agent has active tasks, children or no longer exists")
+
     def start_task(self, record: AgentTaskRecord, prompt: str) -> None:
         """Claim at most one active task per admitted runtime, across processes."""
         try:

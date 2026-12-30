@@ -68,6 +68,11 @@ from penguin.web.services.agent_admission import (
     AgentSpawnRequest,
     create_agent as create_agent_service,
 )
+from penguin.web.services.agent_control import (
+    AgentControlRequest,
+    apply_agent_control,
+    remove_agent as remove_agent_service,
+)
 from penguin.web.services.configuration import (
     runtime_config_payload,
     settings_locations_payload,
@@ -2477,6 +2482,18 @@ async def create_agent(req: AgentSpawnRequest, core: PenguinCore = Depends(get_c
         raise HTTPException(status_code=500, detail="Failed to create agent") from error
 
 
+@router.post("/api/v1/agents/{agent_id}/control")
+async def control_child_agent(
+    agent_id: str, req: AgentControlRequest, core: PenguinCore = Depends(get_core)
+) -> dict[str, Any]:
+    """Pause, resume or delete a child, or cancel or restart a specific task."""
+    _validate_agent_id(agent_id)
+    try:
+        return await apply_agent_control(core, agent_id, req)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @router.delete("/api/v1/agents/{agent_id}")
 async def delete_agent(
     agent_id: str,
@@ -2485,13 +2502,7 @@ async def delete_agent(
 ):
     _validate_agent_id(agent_id)
     try:
-        # Block removal if parent has children (core enforces)
-        removed = core.unregister_agent(
-            agent_id, preserve_conversation=preserve_conversation
-        )
-        if asyncio.iscoroutine(removed):
-            removed = await removed
-        return {"removed": bool(removed)}
+        return await remove_agent_service(core, agent_id, preserve_conversation)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
@@ -2518,6 +2529,8 @@ async def patch_agent(
     try:
         core.set_agent_paused(agent_id, bool(req.paused))
         return core.get_agent_profile(agent_id) or {"id": agent_id}
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as e:
         logger.error(f"patch_agent error: {e}")
         raise HTTPException(status_code=500, detail="Failed to update agent")

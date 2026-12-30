@@ -126,6 +126,7 @@ PyDollBrowserScrollTool = None
 # from penguin.llm.model_manager import ModelManager
 from penguin.memory.provider import MemoryProvider
 from penguin.multi.policy import (
+    AGENT_CONTROL_TOOLS,
     SUBAGENT_TOOL_NAMES,
     subagents_enabled,
 )
@@ -1572,8 +1573,7 @@ class ToolManager:
             "browser_switch_tab",
             # Multi-agent orchestration
             "spawn_sub_agent",
-            "stop_sub_agent",
-            "resume_sub_agent",
+            *AGENT_CONTROL_TOOLS,
             "get_agent_status",
             "wait_for_agents",
             "get_context_info",
@@ -3348,12 +3348,12 @@ class ToolManager:
                 "spawn_sub_agent": lambda: self._execute_async_tool(
                     self._execute_spawn_sub_agent(tool_input)
                 ),
-                "stop_sub_agent": lambda: self._execute_async_tool(
-                    self._execute_stop_sub_agent(tool_input)
-                ),
-                "resume_sub_agent": lambda: self._execute_async_tool(
-                    self._execute_resume_sub_agent(tool_input)
-                ),
+                **{
+                    name: lambda name=name: self._execute_async_tool(
+                        self._execute_agent_control(name, tool_input)
+                    )
+                    for name in AGENT_CONTROL_TOOLS
+                },
                 "get_agent_status": lambda: self._execute_async_tool(
                     self._execute_get_agent_status(tool_input)
                 ),
@@ -5112,77 +5112,24 @@ class ToolManager:
             return json.dumps({"error": "child_admission_failed"})
         return json.dumps(receipt.payload())
 
-    async def _execute_stop_sub_agent(self, tool_input: Dict[str, Any]) -> str:
-        """Execute stop_sub_agent tool.
+    async def _execute_agent_control(
+        self, operation: str, tool_input: Dict[str, Any]
+    ) -> str:
+        """Apply the root-scoped task and runtime lifecycle contract."""
+        from penguin.multi.control import control_agent
 
-        Args:
-            tool_input: Dict with agent id
-
-        Returns:
-            JSON string with result
-        """
-        agent_id = tool_input.get("id", "").strip()
-        if not agent_id:
-            return json.dumps({"error": "stop_sub_agent requires 'id'"})
-
-        if self._core is None:
-            return json.dumps({"error": "Core unavailable"})
-
-        cancelled_background = False
         try:
-            # Try to cancel background task if running in executor
-            executor = self._get_agent_executor(create=False)
-            if executor:
-                status = executor.get_status(agent_id)
-                if status and status.get("state") in ("pending", "running"):
-                    cancelled_background = await executor.cancel(agent_id)
+            return json.dumps(await control_agent(self._core, operation, tool_input))
+        except ValueError as error:
+            return json.dumps({"error": "invalid_agent_control", "details": str(error)})
 
-            # Also pause in conversation manager
-            if hasattr(self._core, "set_agent_paused"):
-                self._core.set_agent_paused(agent_id, True)
-            elif hasattr(self._core, "conversation_manager"):
-                cm = self._core.conversation_manager
-                if hasattr(cm, "set_agent_paused"):
-                    cm.set_agent_paused(agent_id, True)
-
-            return json.dumps(
-                {
-                    "status": "ok",
-                    "agent_id": agent_id,
-                    "paused": True,
-                    "background_cancelled": cancelled_background,
-                }
-            )
-        except Exception as e:
-            return json.dumps({"error": f"Failed to pause agent: {e}"})
+    async def _execute_stop_sub_agent(self, tool_input: Dict[str, Any]) -> str:
+        """Compatibility alias for pause and cancel."""
+        return await self._execute_agent_control("stop_sub_agent", tool_input)
 
     async def _execute_resume_sub_agent(self, tool_input: Dict[str, Any]) -> str:
-        """Execute resume_sub_agent tool.
-
-        Args:
-            tool_input: Dict with agent id
-
-        Returns:
-            JSON string with result
-        """
-        agent_id = tool_input.get("id", "").strip()
-        if not agent_id:
-            return json.dumps({"error": "resume_sub_agent requires 'id'"})
-
-        if self._core is None:
-            return json.dumps({"error": "Core unavailable"})
-
-        try:
-            if hasattr(self._core, "set_agent_paused"):
-                self._core.set_agent_paused(agent_id, False)
-            elif hasattr(self._core, "conversation_manager"):
-                cm = self._core.conversation_manager
-                if hasattr(cm, "set_agent_paused"):
-                    cm.set_agent_paused(agent_id, False)
-            return json.dumps({"status": "ok", "agent_id": agent_id, "resumed": True})
-        except Exception as e:
-            return json.dumps({"error": f"Failed to resume agent: {e}"})
-
+        """Allow future turns without replaying prior work."""
+        return await self._execute_agent_control("resume_sub_agent", tool_input)
     async def _execute_get_agent_status(self, tool_input: Dict[str, Any]) -> str:
         """Read a bounded, root-scoped snapshot by agent or task ID."""
         from penguin.multi.observation import agent_status

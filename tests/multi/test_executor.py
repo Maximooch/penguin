@@ -9,24 +9,22 @@ Tests the concurrent agent execution system including:
 """
 
 import asyncio
-import pytest
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
-from typing import Any, Dict
 
+import pytest
+
+from penguin.multi.executor import (
+    AgentExecutor,
+    AgentState,
+    get_executor,
+    set_executor,
+)
 from penguin.system.execution_context import (
     ExecutionContext,
     execution_context_scope,
     get_current_execution_context,
 )
-
-from penguin.multi.executor import (
-    AgentExecutor,
-    AgentState,
-    AgentTask,
-    get_executor,
-    set_executor,
-)
-
 
 # =============================================================================
 # FIXTURES
@@ -38,7 +36,7 @@ def mock_core():
     """Create a mock PenguinCore for testing."""
     core = MagicMock()
 
-    async def mock_process(input_data: Dict[str, Any], agent_id: str = None):
+    async def mock_process(input_data: dict[str, Any], agent_id: str | None = None):
         # Simulate some processing time
         await asyncio.sleep(0.01)
         return {"assistant_response": f"Response from {agent_id}", "agent_id": agent_id}
@@ -559,7 +557,9 @@ class TestPauseResume:
         assert success is True
 
         status = executor.get_status("pause-test")
-        assert status["state"] == AgentState.PAUSED.value
+        assert status["state"] == AgentState.RUNNING.value
+        assert status["paused"] is True
+        await executor.shutdown()
 
     @pytest.mark.asyncio
     async def test_resume_paused_agent(self, mock_core):
@@ -581,6 +581,9 @@ class TestPauseResume:
         assert success is True
         status = executor.get_status("resume-test")
         assert status["state"] == AgentState.RUNNING.value
+
+        assert status["paused"] is False
+        await executor.shutdown()
 
     def test_pause_nonexistent_agent(self, executor):
         """Test pausing nonexistent agent returns False."""
