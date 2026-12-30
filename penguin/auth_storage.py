@@ -9,7 +9,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
-__all__ = ["auth_directory", "check_auth_file"]
+__all__ = ["auth_directory", "check_auth_file", "desktop_credentials_enabled"]
+
+
+def desktop_credentials_enabled() -> bool:
+    """Select the explicit provider store without a plaintext error fallback."""
+    backend = os.getenv("PENGUIN_AUTH_CREDENTIAL_BACKEND", "file").strip().lower()
+    if backend not in {"file", "keyring"}:
+        raise ValueError("PENGUIN_AUTH_CREDENTIAL_BACKEND must be file or keyring.")
+    return backend == "keyring"
 
 
 def _indirect(details: os.stat_result) -> bool:

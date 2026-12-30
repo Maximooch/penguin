@@ -5,6 +5,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from penguin.auth_storage import desktop_credentials_enabled
+
 from .link_boundary import reject_link_credentials
 from .model_config import ModelConfig
 from .provider_transform import (
@@ -88,6 +90,12 @@ class ProviderRegistry:
         if preference != "link":
             if context.link_context is not None:
                 raise ValueError("A Link inference context requires the Link provider.")
+            if (
+                not prepared.api_key
+                and not (context.base_url or prepared.api_base)
+                and desktop_credentials_enabled()
+            ):
+                self._load_desktop_key(prepared, preference)
             reject_link_credentials(
                 endpoint=context.base_url or prepared.api_base,
                 api_key=prepared.api_key,
@@ -110,6 +118,26 @@ class ProviderRegistry:
 
         self._apply_extra_headers(handler, context.extra_headers)
         return prepared, handler
+
+    @staticmethod
+    def _load_desktop_key(config: ModelConfig, preference: str) -> None:
+        """Use a saved setup credential for a direct call to a built-in provider."""
+        if preference == "openrouter":
+            provider = "openrouter"
+        elif preference == "native" and config.provider in {
+            "openai",
+            "anthropic",
+            "google",
+            "openrouter",
+        }:
+            provider = config.provider
+        else:
+            return
+        from penguin.web.services.provider_credentials import get_provider_credential
+
+        record = get_provider_credential(provider)
+        if record and record.get("type") == "api" and not record.get("endpoint"):
+            config.api_key = record["key"]
 
     def _create_link_handler(
         self,
