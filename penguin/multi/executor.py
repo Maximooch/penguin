@@ -6,7 +6,6 @@ concurrently on one owning event loop.
 
 import asyncio
 import logging
-import os
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -15,6 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+
+from penguin.multi.scheduler import ChildScheduler, ChildSlot
 
 if TYPE_CHECKING:
     from penguin.multi.controller import AgentTreeController
@@ -26,6 +27,7 @@ __all__ = [
     "AgentTask",
     "classify_agent_result",
     "current_agent_task",
+    "ensure_child_slot",
     "get_executor",
     "set_executor",
 ]
@@ -92,6 +94,8 @@ class AgentTask:
     started_at: float | None = None
     finished_at: float | None = None
     task_id: str = field(default_factory=lambda: uuid4().hex)
+    ancestors: tuple[str, ...] = ()
+    slot: ChildSlot | None = field(default=None, repr=False)
     raw_result: Any = None
     ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
@@ -106,11 +110,17 @@ def current_agent_task() -> AgentTask | None:
     return _CURRENT_AGENT_TASK.get()
 
 
+async def ensure_child_slot() -> None:
+    """A timed wait may return to its caller before a slot becomes available."""
+    current = current_agent_task()
+    if current and current.slot:
+        await current.slot.resume()
+
+
 class AgentExecutor:
     """Executes multiple agents in parallel with concurrency control.
 
-    This class owns background tasks and bounds concurrent child execution
-    with an asyncio semaphore.
+    This class owns background tasks and shares a FIFO scheduler across roots.
 
     Usage:
         executor = AgentExecutor(core, max_concurrent=5)
@@ -135,6 +145,8 @@ class AgentExecutor:
         self,
         core: Any,
         max_concurrent: int | None = None,
+        *,
+        scheduler: ChildScheduler | None = None,
     ):
         """Initialize the executor.
 
@@ -145,10 +157,8 @@ class AgentExecutor:
         self._core = core
         self.owner: AgentTreeController | None = None
         self._closing = False
-        self._max_concurrent = max_concurrent or int(
-            os.getenv("PENGUIN_MAX_CONCURRENT_TASKS", "10")
-        )
-        self._semaphore = asyncio.Semaphore(self._max_concurrent)
+        self.scheduler = scheduler or ChildScheduler(max_concurrent)
+        self._max_concurrent = self.scheduler.limit
         self._tasks: dict[str, AgentTask] = {}
         self._lock = asyncio.Lock()
 
@@ -201,6 +211,9 @@ class AgentExecutor:
         if agent_id in self._tasks:
             raise ValueError(f"Agent '{agent_id}' already exists")
         record = AgentTask(agent_id=agent_id, prompt=prompt, metadata=metadata or {})
+        parent = current_agent_task()
+        if parent and self._tasks.get(parent.agent_id) is parent:
+            record.ancestors = (*parent.ancestors, parent.task_id)
         with self.owner.activate() if self.owner else nullcontext():
             coroutine = self._run_agent(record)
             try:
@@ -249,7 +262,7 @@ class AgentExecutor:
         return agent_ids
 
     async def _run_agent(self, agent_task: AgentTask) -> None:
-        """Internal method to run an agent with semaphore control.
+        """Run a child only after both publication and scheduler admission.
 
         Args:
             agent_task: The AgentTask to execute
@@ -257,7 +270,8 @@ class AgentExecutor:
         token = _CURRENT_AGENT_TASK.set(agent_task)
         try:
             await agent_task.ready.wait()
-            async with self._semaphore:
+            agent_task.slot = ChildSlot(self.scheduler)
+            async with agent_task.slot:
                 agent_task.state = AgentState.RUNNING
                 agent_task.started_at = time.time()
                 logger.info(f"Agent '{agent_task.agent_id}' started execution")
@@ -337,15 +351,8 @@ class AgentExecutor:
         if not agent_task or not agent_task.task:
             return None
 
-        if timeout is None:
-            await agent_task.task
-        else:
-            done, _pending = await asyncio.wait(
-                {agent_task.task},
-                timeout=timeout,
-            )
-            if not done:
-                raise asyncio.TimeoutError
+        if not await self._observe([agent_task], timeout=timeout):
+            raise asyncio.TimeoutError
 
         return agent_task.result
 
@@ -364,23 +371,46 @@ class AgentExecutor:
             Dict mapping agent_id to result
         """
         if agent_ids is None:
-            agent_ids = list(self._tasks.keys())
+            agent_ids = self.observable_agents()
+        records = {aid: self._tasks[aid] for aid in agent_ids if aid in self._tasks}
+        if not await self._observe(list(records.values()), timeout=timeout):
+            raise asyncio.TimeoutError
+        return {aid: record.result for aid, record in records.items()}
 
-        tasks = []
-        for aid in agent_ids:
-            agent_task = self._tasks.get(aid)
-            if agent_task and agent_task.task:
-                tasks.append(agent_task.task)
+    def observable_agents(self) -> list[str]:
+        """Exclude a parent and its ancestors from an implicit wait-all."""
+        current = current_agent_task()
+        if current is None or self._tasks.get(current.agent_id) is not current:
+            return list(self._tasks)
+        return [
+            key
+            for key, record in self._tasks.items()
+            if current.task_id in record.ancestors
+        ]
 
-        if tasks:
-            if timeout is None:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            else:
-                _done, pending = await asyncio.wait(tasks, timeout=timeout)
-                if pending:
-                    raise asyncio.TimeoutError
-
-        return {aid: self._tasks[aid].result for aid in agent_ids if aid in self._tasks}
+    async def _observe(
+        self, records: list[AgentTask], *, timeout: float | None, first: bool = False
+    ) -> bool:
+        """Wait without chaining observer cancellation into an owned child."""
+        tasks = {record.task for record in records if record.task is not None}
+        if not tasks or all(task.done() for task in tasks):
+            return True
+        current = current_agent_task()
+        slot = None
+        if current is not None and self._tasks.get(current.agent_id) is current:
+            if any(
+                record is current or record.task_id in current.ancestors
+                for record in records
+            ):
+                raise ValueError("A child cannot wait on itself or an ancestor")
+            slot = current.slot
+        async with slot.observe(bounded=timeout is not None) if slot else nullcontext():
+            done, pending = await asyncio.wait(
+                tasks,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED if first else asyncio.ALL_COMPLETED,
+            )
+        return bool(done) if first else not pending
 
     async def wait_for_change(
         self, agent_ids: list[str], timeout: float | None = None
@@ -391,15 +421,8 @@ class AgentExecutor:
         Snapshotting and subscribing happen without an intervening await, so a
         completion between the caller's status read and this call is not lost.
         """
-        tasks = {
-            record.task
-            for aid in agent_ids
-            if (record := self._tasks.get(aid)) is not None and record.task is not None
-        }
-        if tasks:
-            await asyncio.wait(
-                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-            )
+        records = [self._tasks[aid] for aid in agent_ids if aid in self._tasks]
+        await self._observe(records, timeout=timeout, first=True)
 
     def get_status(self, agent_id: str) -> dict[str, Any] | None:
         """Get status of a specific agent.
@@ -420,6 +443,10 @@ class AgentExecutor:
         return {
             "agent_id": agent_task.agent_id,
             "task_id": agent_task.task_id,
+            "parent_task_id": agent_task.ancestors[-1]
+            if agent_task.ancestors
+            else None,
+            "scheduler_phase": agent_task.slot.phase if agent_task.slot else None,
             "state": agent_task.state.value,
             "result": agent_task.result,
             "error": agent_task.error,
@@ -578,11 +605,13 @@ class AgentExecutor:
         for agent_task in self._tasks.values():
             state_counts[agent_task.state.value] += 1
 
+        scheduler = self.scheduler.stats()
         return {
             "max_concurrent": self._max_concurrent,
             "total_agents": len(self._tasks),
             "state_counts": state_counts,
-            "semaphore_value": self._semaphore._value,
+            "scheduler": scheduler,
+            "semaphore_value": scheduler["available"],
         }
 
 

@@ -180,6 +180,8 @@ class AgentAdmissionService:
             raise ValueError("spawn_sub_agent requires 'id'")
         context = get_current_execution_context()
         current = current_agent_task()
+        if current and self.tree.executor.latest(current.agent_id) is not current:
+            current = None
         actor = (current.agent_id if current else None) or getattr(
             context, "agent_id", None
         )

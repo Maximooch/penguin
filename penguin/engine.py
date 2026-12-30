@@ -67,6 +67,7 @@ from penguin.llm.runtime import (
 from penguin.tools import ToolManager  # type: ignore
 from penguin.core_runtime.process_notifications import process_session_scope
 from penguin.tools.process_wait import ProcessWaitGuard
+from penguin.multi.executor import ensure_child_slot
 from penguin.multi.mailbox import AgentMailbox
 from penguin.tools.runtime import (
     DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS,
@@ -3765,6 +3766,7 @@ class Engine:
         Returns:
             Dict with 'assistant_response' and 'action_results' keys
         """
+        await ensure_child_slot()
         # Resolve components for target agent
         cm, api_client, tool_manager, action_executor = self._resolve_components(
             agent_id or self.current_agent_id

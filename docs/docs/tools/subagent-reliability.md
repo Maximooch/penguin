@@ -11,6 +11,14 @@ when starting work. A call with no root session uses the core's unscoped
 tree. The no-argument `get_executor()` lookup is available only for services
 explicitly injected into an isolated runtime.
 
+The root sessions on a core share a first-in, first-out child queue. Set
+`PENGUIN_MAX_CONCURRENT_TASKS` to a positive integer to change its default
+of 10 active child turns. Additional turns wait for capacity. A parent
+waiting for its descendants returns its slot so even a single-slot runtime
+can run a nested child. A wait deadline returns immediately, and the parent
+rejoins the queue before its next model call. The `scheduler` section of
+`get_agent_status` shows running, queued and waiting turns.
+
 ## Spawning a child
 
 HTTP, native tools, ActionXML and the Python facade all reserve an agent ID

@@ -5321,7 +5321,10 @@ class ToolManager:
         }
 
         if agent_ids is None:
-            ids_to_check = list(executor.get_all_status().keys())
+            observable = getattr(executor, "observable_agents", None)
+            ids_to_check = (
+                observable() if callable(observable) else list(executor.get_all_status())
+            )
         else:
             ids_to_check = [
                 str(agent_id).strip() for agent_id in agent_ids if str(agent_id).strip()

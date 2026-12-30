@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from penguin.multi.executor import AgentExecutor
+from penguin.multi.scheduler import ChildScheduler
 from penguin.multi.store import store_for
 from penguin.system.execution_context import get_current_execution_context
 
@@ -34,14 +35,20 @@ _ACTIVE_TREE: ContextVar[AgentTreeController | None] = ContextVar(
 class AgentTreeController:
     """A root's children share this controller even in separate conversations."""
 
-    def __init__(self, core: Any, root_session_id: str | None) -> None:
+    def __init__(
+        self,
+        core: Any,
+        root_session_id: str | None,
+        *,
+        scheduler: ChildScheduler | None = None,
+    ) -> None:
         self.core = core
         self.root_session_id = root_session_id
         self.root_id = root_session_id or f"runtime-{uuid4().hex}"
         self.store = store_for(core)
         self.runtimes: dict[str, AgentRuntimeSpec] = {}
         self._requests: dict[tuple[str, str], AgentRuntimeSpec] = {}
-        self.executor = AgentExecutor(core)
+        self.executor = AgentExecutor(core, scheduler=scheduler)
         self.executor.owner = self
         self._shutdown: asyncio.Task[int] | None = None
 
@@ -138,6 +145,7 @@ class _AgentTrees:
         self.lock = RLock()
         self.by_root: dict[str | None, AgentTreeController] = {}
         self.pending: set[str] = set()
+        self.scheduler = ChildScheduler()
         self.closing = False
 
 
@@ -174,7 +182,9 @@ def agent_tree_for(
         if create and registry.closing:
             raise RuntimeError("Agent trees are shutting down")
         if tree is None and create:
-            tree = AgentTreeController(core, root_session_id)
+            tree = AgentTreeController(
+                core, root_session_id, scheduler=registry.scheduler
+            )
             registry.by_root[root_session_id] = tree
         return tree
 
