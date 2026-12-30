@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 from acp.helpers import text_block
@@ -12,6 +13,18 @@ from acp.schema import ContentToolCallContent, ToolCallProgress, ToolCallStart
 from penguin.integrations.acp.events import bounded
 
 __all__ = ["ProcessTracker"]
+
+
+def _generation(payload: dict[str, Any]) -> tuple[str, str] | None:
+    """A deterministic tool call ID is insufficient to identify a process."""
+    supervisor = payload.get("process_supervisor_id")
+    instance = payload.get("process_instance_id")
+    if all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value)
+        for value in (supervisor, instance)
+    ):
+        return supervisor, instance
+    return None
 
 
 class ProcessTracker:
@@ -86,7 +99,20 @@ class ProcessTracker:
         current = self.states.get(key)
         child = self.owner._children.children.get(sid)
         root = child.root if child else (current or {}).get("root", sid)
-        if current and current.get("completed") and not force:
+        generation = _generation(payload)
+        agent = payload.get("agent_id") or (current or {}).get("agent") or "agent"
+        if not isinstance(agent, str):
+            return
+        if (
+            current
+            and not force
+            and (
+                current.get("completed")
+                or current.get("generation") != generation
+                or current.get("agent") != agent
+                or current.get("root", sid) != root
+            )
+        ):
             return
         if root not in self.owner.sessions:
             # The session was closed while this process ran. Record the
@@ -110,7 +136,14 @@ class ProcessTracker:
                         "penguin_process": {
                             "id": pid,
                             "session": sid,
-                            "agent": payload.get("agent_id") or "agent",
+                            "agent": agent,
+                            "root": root,
+                            "process_supervisor_id": generation[0]
+                            if generation
+                            else None,
+                            "process_instance_id": generation[1]
+                            if generation
+                            else None,
                         }
                     },
                 ),
@@ -131,7 +164,8 @@ class ProcessTracker:
         snapshot = {
             "completed": completed,
             "output": output,
-            "agent": payload.get("agent_id") or (current or {}).get("agent") or "agent",
+            "agent": agent,
+            "generation": generation or (current or {}).get("generation"),
             "root": root,
         }
         if snapshot == current and not force:
@@ -154,7 +188,7 @@ class ProcessTracker:
     def unresolved(self, root: str) -> bool:
         """Return whether a process started in ``root`` has not completed."""
         return any(
-            sid == root and not state.get("completed")
+            state.get("root", sid) == root and not state.get("completed")
             for (sid, _), state in self.states.items()
         )
 
@@ -192,19 +226,31 @@ class ProcessTracker:
     def _restore(
         self, root: str, target: str, call_id: str, status: Any, process: Any
     ) -> None:
-        if isinstance(process, dict) and isinstance(process.get("id"), str):
-            sid = process.get("session") or target
-            self.states[(sid, process["id"])] = {
-                "agent": process.get("agent") or "agent",
-                "root": root,
-            }
-            self.owner._children.adopt(sid, root, process.get("agent"))
-        # A root process is "process:<pid>"; a child's, outside native mode,
-        # is "<child>:process:<pid>"; a native child envelope targets the child.
-        sid, marker, pid = call_id.rpartition("process:")
-        if not marker or not pid:
+        # Root and native child cards use process:<id>. A compatibility
+        # child card is prefixed with its session ID. Metadata must agree.
+        prefix, marker, pid = call_id.rpartition("process:")
+        if not marker or not pid or (prefix and not prefix.endswith(":")):
             return
-        sid = sid.removesuffix(":") or target
+        sid = prefix.removesuffix(":") or target
+        if prefix and target != root:
+            return
+        if isinstance(process, dict):
+            agent = process.get("agent") or "agent"
+            if (
+                process.get("session", target) != sid
+                or process.get("id") != pid
+                or not isinstance(agent, str)
+                or process.get("root", root) != root
+            ):
+                return
+            self.states[(sid, pid)] = {
+                "agent": agent,
+                "root": root,
+                "generation": _generation(process)
+                if process.get("root") == root
+                else None,
+            }
+            self.owner._children.adopt(sid, root, agent)
         if status in {"completed", "failed"} and (sid, pid) in self.states:
             self.states[(sid, pid)]["completed"] = True
 
@@ -216,14 +262,19 @@ class ProcessTracker:
                 continue
             if state.get("completed"):
                 continue
-            record = runtime._processes.get(pid) if runtime is not None else None
-            if record is not None and record.owner == (sid, state["agent"]):
-                payload = runtime.status(pid)
-                with record.changed:
-                    payload["output_tail"] = "".join(
-                        event.text for event in record.events
-                    )[-8192:]
-                payload.update(session_id=sid, agent_id=state["agent"])
+            generation = state.get("generation")
+            inspect = getattr(runtime, "owned_snapshot", None)
+            session = self.owner.sessions.get(root)
+            payload = None
+            if generation and callable(inspect) and session is not None:
+                payload = inspect(
+                    pid,
+                    owner=(sid, state["agent"]),
+                    supervisor_id=generation[0],
+                    instance_id=generation[1],
+                    roots=session.roots or (session.cwd,),
+                )
+            if payload is not None:
                 await self.update(
                     payload,
                     completed=payload.get("process_status") == "exited",

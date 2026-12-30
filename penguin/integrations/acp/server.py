@@ -755,9 +755,9 @@ class PenguinACPAgent:
             if not self._questions.tasks.get(sid):
                 self._questions.tasks.pop(sid, None)
         if deleted:
-            owned = {root, *finished}
-            for key in [key for key in self._processes.states if key[0] in owned]:
-                self._processes.states.pop(key, None)
+            for key, state in list(self._processes.states.items()):
+                if state.get("root", key[0]) == root:
+                    self._processes.states.pop(key, None)
 
     async def delete_session(self, session_id: str) -> DeleteSessionResponse:
         """Delete only indexed ACP-owned history; reject all busy sessions."""

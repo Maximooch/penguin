@@ -88,6 +88,7 @@ class ManagedProcess:
     retired: bool = False
     expected_long_running: bool = False
     log_identity: tuple[int, int] | None = None
+    instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     log_ref_id: str = field(default_factory=lambda: f"process_{uuid.uuid4().hex}")
     windows_job: WindowsJob | None = None
 
@@ -129,6 +130,7 @@ class ProcessRuntime:
         log_dir: str | Path | None = None,
         max_processes: int = 128,
     ) -> None:
+        self.supervisor_id = uuid.uuid4().hex
         self._processes: dict[str, ManagedProcess] = {}
         self._max_events_per_process = max(1, max_events_per_process)
         self._max_processes = max_processes
@@ -343,6 +345,56 @@ class ProcessRuntime:
                     next_sequence=record.next_sequence - 1,
                 )
 
+    def owned_snapshot(
+        self,
+        process_id: str,
+        *,
+        owner: tuple[str, str],
+        supervisor_id: str,
+        instance_id: str,
+        roots: tuple[Path, ...],
+    ) -> dict[str, Any] | None:
+        """Inspect exactly one live supervisor record, without advancing a cursor.
+
+        Stable request IDs can be replayed across runtimes. Require both
+        generation IDs, the owner and a still-authorized working directory.
+        Hold the registry lock until the snapshot is complete so retirement
+        cannot substitute a different record or an archived receipt.
+        """
+        if supervisor_id != self.supervisor_id:
+            return None
+        with self._lock:
+            record = self._processes.get(process_id)
+            if (
+                record is None
+                or record.retired
+                or record.instance_id != instance_id
+                or record.owner != owner
+                or not any(Path(record.cwd).is_relative_to(root) for root in roots)
+            ):
+                return None
+            with record.changed:
+                payload = self._snapshot(
+                    record,
+                    output="",
+                    since_sequence=0,
+                    next_sequence=record.next_sequence - 1,
+                )
+                payload["output_tail"] = self._tail(record)
+                payload["session_id"], payload["agent_id"] = record.owner
+                return payload
+
+    @staticmethod
+    def _tail(record: ManagedProcess, limit: int = 8192) -> str:
+        """Bound work by the visible tail instead of copying every retained event."""
+        chunks = []
+        for event in reversed(record.events):
+            if not limit:
+                break
+            chunks.append(event.text[-limit:])
+            limit -= len(chunks[-1])
+        return "".join(reversed(chunks))
+
     def list_processes(
         self,
         *,
@@ -357,6 +409,7 @@ class ProcessRuntime:
                 if (owner is None or record.owner == owner)
                 and (agent_task_id is None or record.agent_task_id == agent_task_id)
             }
+
     def _retired_path(self, process_id: str) -> Path | None:
         if self._retired_dir is None:
             return None
@@ -879,9 +932,7 @@ class ProcessRuntime:
                 since_sequence=0,
                 next_sequence=record.next_sequence - 1,
             )
-            payload["output_tail"] = "".join(event.text for event in record.events)[
-                -8192:
-            ]
+            payload["output_tail"] = self._tail(record)
             payload["session_id"], payload["agent_id"] = record.owner
         try:
             record.on_event(kind, payload)
@@ -930,6 +981,8 @@ class ProcessRuntime:
             "status": "error" if error else "completed",
             "result": result,
             "process_id": record.process_id,
+            "process_supervisor_id": self.supervisor_id,
+            "process_instance_id": record.instance_id,
             "process_status": status,
             "returncode": returncode,
             "command": record.command,

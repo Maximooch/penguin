@@ -195,12 +195,13 @@ client-specific goal extensions remain separate work.
 
 Real scoped process events create separate execution cards that remain live after
 the initiating model turn. They show a bounded output tail, exit status and
-capture failures. They do not poll or advance the model's output cursor. Reload
-checks an existing root-session process handle without consuming output; absent
-handles produce an explicitly unknown outcome, never a claimed successful exit.
-Historical child-process cards replay, but reconnecting child process activity is
-not reconstructed without a live observed child. These cards are ACP tool updates,
-not a claim to implement a client-specific task panel or terminal RPC.
+capture failures. Replaying a saved root or child card reads a non-consuming
+snapshot only if the supervisor and process instance IDs still match, the
+session and agent own it, and its working directory remains authorized.
+A legacy card without that evidence, a recycled process ID or a restarted
+supervisor yields an unknown outcome. A saved card grants no authority to
+issue a signal or resume work. Verify the command's effects before rerunning.
+A closed root stays reserved while an owned child process remains unresolved.
 
 The producer regression runs a real subprocess on Windows and Linux. It includes
 the separate Windows ProcessRuntime capture fix (#146) as an explicit dependency.
