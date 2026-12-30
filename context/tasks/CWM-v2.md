@@ -2,7 +2,7 @@
 
 ## Status
 
-- State: core policy and deterministic tool previews implemented. Later phases remain proposals.
+- State: core policy, deterministic tool previews and selective project references implemented.
 - Created: 2026-05-23
 - Research revision: 2026-07-29
 - Owner: Maximus / Penguin
@@ -10,7 +10,7 @@
 
 ## Implemented scope and evidence
 
-Phases 1 and 3 now run during request assembly. See the
+Phases 1, 3 and 4 now run during request assembly. See the
 [configuration reference](../../docs/docs/configuration.md#context-budgets)
 for the supported settings. The larger YAML sketch below includes future
 features. Penguin uses category and recency trimming plus deterministic
@@ -34,9 +34,14 @@ tool previews. It does not call a model to summarize dialogue.
   deterministic recovery and 785 batch allocation boundaries.
   `tests/llm/openrouter_wire/test_context_*.py` and
   `test_tool_output_budget.py` cover both HTTP encoders.
+* `ProjectReferences` reads bounded, permission-checked documents once per
+  user turn and ranks passages against the latest user request. See
+  `tests/system/test_conversation_manager_autoload.py` and
+  `tests/system/test_context_hygiene.py` for explicit attachment priority,
+  historical opt-in, budget pressure and a stable inner loop.
 * Live cache hit rates and provider billing deltas still need measurement.
-  The remaining Phase 2 provider-specific cache controls, selective
-  retrieval, optional summarization, optical representations and graph
+  The remaining Phase 2 provider-specific cache controls,
+  optional summarization, optical representations and graph
   work are outside this change.
 
 ## Original problem

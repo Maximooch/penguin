@@ -45,12 +45,12 @@ This report is based on these primary files and docs:
    - Context messages are stored directly in the active `Session` in `penguin/system/state.py`.
 
 2. **Context folder autoload**
-   - `SimpleContextLoader` in `penguin/system/context_loader.py` loads files listed in `context/context_config.yml` and adds them as `CONTEXT` messages.
-   - These are loaded at `ConversationManager` initialization (`load_core_context()`).
+   - `ContextFiles` in `penguin/system/context_loader.py` checks operator-listed files from `context/context_config.yml` against active roots and read permissions.
+   - `ProjectReferences` ranks passages against the latest user message and inserts detached `CONTEXT` rows after reserving fixed input costs and explicit attachment space. The session retains only deliberately attached files.
 
 3. **Project docs autoload**
-   - `ConversationManager` calls `ContextWindowManager.load_project_instructions()` when `context.autoload_project_docs` is enabled (default in `penguin/config.yml`).
-   - `load_project_instructions()` in `penguin/system/context_window.py` loads `PENGUIN.md`, `AGENTS.md`, or `README.md` from the workspace root and adds the result as a single `CONTEXT` message (with size caps).
+   - `context.autoload_project_docs` controls the first available `PENGUIN.md`, `AGENTS.md` or `README.md` from approved project and workspace roots.
+   - `context.project_context.retrieval` accepts `selective`, `eager` or `off`. Selection runs once per user turn, with a default maximum of 4,096 tokens and 10% of the remaining input allowance. The same excerpts remain available through tool iterations.
 
 ### Session boundaries and continuity
 
