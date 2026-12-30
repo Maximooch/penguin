@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from .actions import ActionBlocked, ActionJournal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from penguin.project.storage import ProjectStorage
     from penguin.tools.runtime import ToolCall, ToolResult
@@ -104,6 +104,36 @@ def authorize_sync_dispatch(
         authorize_dispatch(name, arguments, resources)
 
 
+@contextmanager
+def _journal_boundary(failure: str) -> Iterator[None]:
+    """Latch a failed write even if the caller catches the dispatch exception."""
+    try:
+        yield
+    except ActionBlocked as exc:
+        raise stop_actions(str(exc)) from exc
+    except Exception as exc:
+        raise stop_actions(failure) from exc
+
+
+def _settle_exception(dispatch: _Dispatch, cause: BaseException) -> None:
+    """Preserve cancellation and fail closed if recording a tool error fails."""
+    try:
+        outcome = dispatch.journal.finish(
+            dispatch.operation_id, rejected=dispatch.rejected
+        )
+    except ActionBlocked as exc:
+        stop_actions(str(exc))
+        logger.debug("Dispatch authority was revoked before settlement")
+    except Exception as exc:
+        stop = stop_actions("action_receipt_unavailable")
+        if isinstance(cause, Exception):
+            raise stop from exc
+        logger.warning("Interrupted tool lost its receipt", exc_info=True)
+    else:
+        if outcome == "unknown" and isinstance(cause, Exception):
+            raise stop_actions("action_requires_review") from cause
+
+
 def dispatch_sync(
     name: str, arguments: dict[str, Any], invoke: Callable[[], Any]
 ) -> Any:
@@ -121,25 +151,24 @@ def dispatch_sync(
     call = tool_call_with_schedule_metadata(
         ToolCall("direct", name, arguments, "internal")
     )
-    op = journal.prepare(call)
-    journal.dispatch(op)
+    with _journal_boundary("action_intent_unavailable"):
+        op = journal.prepare(call)
+        journal.dispatch(op)
     current = _Dispatch(journal, op, name)
     token = _DISPATCH.set(current)
     try:
         try:
             output = invoke()
-        except BaseException:
-            try:
-                journal.finish(op)
-            except ActionBlocked:
-                logger.debug("Dispatch authority was revoked before settlement")
+        except BaseException as exc:
+            _settle_exception(current, exc)
             raise
-        journal.finish(
-            op,
-            status="error" if current.rejected else tool_status_from_output(output),
-            result_digest=hash_tool_output(output),
-            rejected=current.rejected,
-        )
+        with _journal_boundary("action_receipt_unavailable"):
+            journal.finish(
+                op,
+                status="error" if current.rejected else tool_status_from_output(output),
+                result_digest=hash_tool_output(output),
+                rejected=current.rejected,
+            )
         return output
     finally:
         _DISPATCH.reset(token)
@@ -212,14 +241,9 @@ async def dispatch_tool(
     journal = _JOURNAL.get()
     if journal is None or call.name == "ordered_tool_batch":
         return await invoke(call)
-    try:
+    with _journal_boundary("action_intent_unavailable"):
         operation_id = await asyncio.to_thread(journal.prepare, call)
         await asyncio.to_thread(journal.dispatch, operation_id)
-    except ActionBlocked as exc:
-        raise stop_actions(str(exc)) from exc
-    except Exception as exc:
-        # A storage error must not be flattened into a model-visible tool error.
-        raise stop_actions("action_intent_unavailable") from exc
     dispatch = _Dispatch(journal, operation_id, call.name)
     token = _DISPATCH.set(dispatch)
     try:
@@ -228,20 +252,7 @@ async def dispatch_tool(
         except BaseException as exc:
             # A hard process exit skips this path. The persisted dispatch marker
             # then drives the identical conservative decision during recovery.
-            try:
-                outcome = await asyncio.to_thread(
-                    journal.finish, operation_id, rejected=dispatch.rejected
-                )
-            except ActionBlocked:
-                logger.debug("Run stopped during action settlement")
-            except Exception as settlement_error:
-                stop = stop_actions("action_receipt_unavailable")
-                if isinstance(exc, Exception):
-                    raise stop from settlement_error
-                logger.warning("Interrupted tool lost its receipt", exc_info=True)
-            else:
-                if outcome == "unknown" and isinstance(exc, Exception):
-                    raise stop_actions("action_requires_review") from exc
+            await asyncio.to_thread(_settle_exception, dispatch, exc)
             raise
         if dispatch.rejected:
             result = replace(result, status="error")
@@ -251,7 +262,7 @@ async def dispatch_tool(
             status = tool_status_from_output(result.output)
             if status != "completed":
                 result = replace(result, status=status)
-        try:
+        with _journal_boundary("action_receipt_unavailable"):
             state = await asyncio.to_thread(
                 journal.finish,
                 operation_id,
@@ -261,10 +272,6 @@ async def dispatch_tool(
                 # payload. Only the trusted gate knows dispatch was rejected.
                 rejected=dispatch.rejected,
             )
-        except ActionBlocked:
-            raise
-        except Exception as exc:
-            raise stop_actions("action_receipt_unavailable") from exc
         return replace(result, operation_id=operation_id, action_state=state)
     finally:
         _DISPATCH.reset(token)

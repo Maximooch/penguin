@@ -16,8 +16,8 @@ import pytest
 from penguin.llm.runtime import execute_pending_tool_calls
 from penguin.project import ProjectManager
 from penguin.runtime import action_execution
-from penguin.runtime.action_execution import current_dispatch
-from penguin.runtime.actions import ActionJournal
+from penguin.runtime.action_execution import current_dispatch, dispatch_sync
+from penguin.runtime.actions import ActionBlocked, ActionJournal
 from penguin.runtime.attempts import active_run
 from penguin.runtime.execution import execute_attempt
 from penguin.runtime.recovery import recovery_sweep
@@ -266,15 +266,17 @@ async def test_lost_ack_and_swallowed_error_cannot_finish_or_send_again(
     assert (tmp_path / "recipient").read_bytes() == b"sent\n"
 
 
+@pytest.mark.parametrize("status", ["pending_approval", "failed", "timed_out"])
 async def test_effect_cannot_claim_non_dispatch_through_its_own_output(
     tmp_path: Path,
+    status: str,
 ) -> None:
     manager = ProjectManager(tmp_path)
     task = manager.create_task("Send", "Receipt lost")
 
     def deliver(_: ToolCall) -> str:
         _write_recipient(tmp_path)
-        return '{"status":"pending_approval"}'
+        return '{"status":"' + status + '"}'
 
     async def operation() -> dict[str, str]:
         await execute_tool_calls_serially([SEND], deliver)
@@ -286,6 +288,38 @@ async def test_effect_cannot_claim_non_dispatch_through_its_own_output(
     assert receipt.state == "unknown" and receipt.review_required
     assert not manager.claim_task(task.id, owner="replacement")
     assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+
+
+@pytest.mark.asyncio
+async def test_lost_sync_receipt_blocks_retries_even_when_plugin_catches_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Delivery", "Send one notification")
+
+    def fail_to_commit(*args: Any, **kwargs: Any) -> None:
+        raise OSError("receipt disk full")
+
+    def invoke() -> str:
+        _write_recipient(tmp_path)
+        return "sent"
+
+    monkeypatch.setattr(ActionJournal, "finish", fail_to_commit)
+
+    async def operation() -> dict[str, str]:
+        for attempt in (1, 2):
+            try:
+                dispatch_sync("send", {"attempt": attempt}, invoke)
+            except (OSError, ActionBlocked):
+                continue
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+    assert result["message"] == "action_receipt_unavailable"
+    [action] = manager.runs.actions(result["run_id"])
+    assert action.state == "unknown" and action.review_required
+    assert not manager.claim_task(task.id, owner="replacement")
 
 
 @pytest.mark.asyncio

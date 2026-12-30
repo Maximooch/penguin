@@ -33,7 +33,13 @@ ToolResultStatus = Literal["completed", "error", "cancelled", "requires_approval
 
 _CHILD_STATUS_ALIASES: dict[str, ToolResultStatus] = {
     "error": "error",
+    "failed": "error",
+    "aborted_by_watchdog": "error",
+    "timed_out": "error",
+    "timeout": "error",
+    "unknown": "error",
     "cancelled": "cancelled",
+    "canceled": "cancelled",
     "pending_approval": "requires_approval",
     "requires_approval": "requires_approval",
 }
