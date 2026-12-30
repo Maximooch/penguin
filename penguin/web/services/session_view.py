@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -22,6 +23,7 @@ from penguin.core_runtime.session_goals import (
 )
 from penguin.core_runtime import session_lookup
 from penguin.core_runtime.process_lifecycle import busy_session_ids
+from penguin.system.session_paths import is_session_id, session_path
 from penguin.system.state import MessageCategory
 from penguin.web.services.provider_catalog import canonical_model_id
 
@@ -291,22 +293,17 @@ def _manager_session_ids(manager: Any) -> list[str]:
     """Return unique cached, indexed, and file-backed session ids."""
     ids: list[str] = []
     seen: set[str] = set()
-    sources = (
-        getattr(manager, "sessions", {}),
-        getattr(manager, "session_index", {}),
-        _session_file_ids(manager),
-    )
+    with getattr(manager, "_store_lock", nullcontext()):
+        sources = (
+            list(getattr(manager, "sessions", {})),
+            list(getattr(manager, "session_index", {})),
+            _session_file_ids(manager),
+        )
 
     for source in sources:
-        if isinstance(source, dict):
-            values = source.keys()
-        elif isinstance(source, list):
-            values = source
-        else:
-            continue
-        for value in values:
+        for value in source:
             session_id = str(value)
-            if not session_id or session_id in seen:
+            if not is_session_id(session_id) or session_id in seen:
                 continue
             seen.add(session_id)
             ids.append(session_id)
@@ -314,14 +311,15 @@ def _manager_session_ids(manager: Any) -> list[str]:
 
 
 def _session_index(manager: Any) -> dict[str, dict[str, Any]]:
-    index = getattr(manager, "session_index", {})
-    if not isinstance(index, dict):
-        return {}
-    return {
-        str(session_id): metadata
-        for session_id, metadata in index.items()
-        if isinstance(metadata, dict)
-    }
+    with getattr(manager, "_store_lock", nullcontext()):
+        index = getattr(manager, "session_index", {})
+        if not isinstance(index, dict):
+            return {}
+        return {
+            str(session_id): metadata.copy()
+            for session_id, metadata in index.items()
+            if isinstance(metadata, dict) and is_session_id(session_id)
+        }
 
 
 def _indexed_session_updated(metadata: dict[str, Any]) -> int:
@@ -346,7 +344,7 @@ def _session_file_updated_ms(manager: Any, session_id: str) -> int:
     if not isinstance(session_format, str) or not session_format.strip():
         session_format = "json"
     try:
-        path = Path(base_path) / f"{session_id}.{session_format}"
+        path = session_path(Path(base_path), session_id, session_format)
         return int(path.stat().st_mtime * 1000)
     except (OSError, TypeError, ValueError):
         return 0
@@ -417,20 +415,25 @@ def _hydrate_index_entry_from_session(
     index: dict[str, dict[str, Any]],
     session_id: str,
 ) -> dict[str, Any] | None:
-    session = _load_session_view_only(manager, session_id)
-    if session is None:
-        return None
-    entry = _index_entry_from_session(session)
-    explicit_directory, _directory_source = _explicit_session_directory(core, session)
-    if explicit_directory.strip():
-        entry["directory"] = explicit_directory.strip()
-    else:
-        entry[DIRECTORY_MISSING_KEY] = True
-    manager_index = getattr(manager, "session_index", None)
-    if isinstance(manager_index, dict):
-        manager_index[session_id] = entry
-    index[session_id] = entry
-    return entry
+    with getattr(manager, "_store_lock", nullcontext()):
+        session = _load_session_view_only(manager, session_id)
+        if session is None:
+            return None
+        entry = _index_entry_from_session(session)
+        explicit_directory, _directory_source = _explicit_session_directory(
+            core, session
+        )
+        if explicit_directory.strip():
+            entry["directory"] = explicit_directory.strip()
+        else:
+            entry[DIRECTORY_MISSING_KEY] = True
+        manager_index = getattr(manager, "session_index", None)
+        if isinstance(manager_index, dict):
+            # Keep file stamps and continuation links maintained by the writer.
+            entry = {**manager_index.get(session_id, {}), **entry}
+            manager_index[session_id] = entry
+        index[session_id] = entry
+        return entry
 
 
 def _indexed_limited_session_ids(
@@ -668,6 +671,12 @@ def _find_session(core: Any, session_id: str) -> tuple[Optional[Any], Optional[A
 
 def _load_session_view_only(manager: Any, session_id: str) -> Optional[Any]:
     """Load a session for inspection without changing shared current_session."""
+    with getattr(manager, "_store_lock", nullcontext()):
+        return _read_session_preserving_current(manager, session_id)
+
+
+def _read_session_preserving_current(manager: Any, session_id: str) -> Any | None:
+    """Restore the previous session before releasing the store lock."""
     previous = getattr(manager, "current_session", None)
     try:
         session = manager.load_session(session_id)
@@ -1892,6 +1901,14 @@ def get_session_messages(
     if session is None:
         return None
 
+    return messages_for_session(core, session, limit=limit)
+
+
+def messages_for_session(
+    core: Any, session: Any, *, limit: Optional[int] = None
+) -> list[dict[str, Any]]:
+    """Project an already validated snapshot without activating another session."""
+    session_id = session.id
     metadata = getattr(session, "metadata", {})
     transcript = metadata.get(TRANSCRIPT_KEY) if isinstance(metadata, dict) else None
     rows: list[dict[str, Any]] = []

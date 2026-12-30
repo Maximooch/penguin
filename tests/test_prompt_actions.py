@@ -48,7 +48,13 @@ def test_tool_guide_uses_schema_derived_aliases_and_required_fields() -> None:
     schemas = get_edit_tool_schema_map()
 
     assert "Required fields: `path`, `content`" in guide
-    assert "Required fields: `path`, `old_string`, `new_string`" in guide
+    edit_section = guide.split("### edit_file\n")[1].split("\n### ")[0]
+    assert "- Required fields: `path`\n" in edit_section
+    assert "For one replacement supply `old_string`, `new_string`." in edit_section
+    assert "For an atomic batch supply `edits`" in edit_section
+    assert schemas["edit_file"]["input_schema"]["properties"]["edits"]["items"][
+        "required"
+    ] == ["old_string", "new_string"]
     assert "Required fields: `patch`" in guide
 
     for tool_name, schema in schemas.items():

@@ -188,6 +188,9 @@ async def process(
                 conversation_manager,
                 conversation_id,
                 log=log,
+                require_existing_session=bool(
+                    getattr(execution_context, "require_existing_session", False)
+                ),
             )
             trace_log_info(
                 "core.process.trace.load request=%s session=%s conversation=%s "
@@ -199,6 +202,15 @@ async def process(
                 load_result.ok,
                 load_result.scoped_session_id or "unknown",
             )
+            if not load_result.ok:
+                # A failed load must never direct the turn into the previously
+                # active session, including if it vanished after admission.
+                return {
+                    "assistant_response": "",
+                    "action_results": [],
+                    "status": "session_not_found",
+                    "error": {"code": "session_not_found"},
+                }
 
         context_file_count = core_conversations.load_process_context_files(
             conversation_manager,

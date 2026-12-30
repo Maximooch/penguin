@@ -27,7 +27,7 @@ async def apply_agent_control(
     core: Any, agent_id: str, request: AgentControlRequest
 ) -> dict[str, Any]:
     """Check route and body describe the same child before dispatch."""
-    tree = agent_tree_for(core, create=False)
+    tree = agent_tree_for(core, create=False, recover=True)
     if request.root_session_id:
         context = get_current_execution_context()
         if context and (context.session_id or context.conversation_id):
@@ -42,6 +42,13 @@ async def apply_agent_control(
                 ),
                 None,
             )
+            if tree is None:
+                tree = agent_tree_for(
+                    core,
+                    create=False,
+                    recover=True,
+                    root_session_id=request.root_session_id,
+                )
     if tree is None:
         raise ValueError("Unknown agent tree")
     if request.action in {"cancel", "restart"}:

@@ -21,6 +21,7 @@ from penguin.system.context_loader import SimpleContextLoader
 from penguin.system.context_window import ContextWindowManager
 from penguin.system.conversation import ConversationSystem, is_human_visible_message
 from penguin.system.session_manager import SessionManager
+from penguin.system.session_paths import session_path
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.checkpoint_manager import (
     CheckpointManager,
@@ -262,7 +263,9 @@ class ConversationManager:
     # Multi-agent helpers
     # ------------------------------------------------------------------
 
-    def _ensure_agent(self, agent_id: str) -> None:
+    def _ensure_agent(
+        self, agent_id: str, *, existing_session_id: str | None = None
+    ) -> None:
         """Ensure internal structures for `agent_id` exist.
 
         Creates a dedicated SessionManager under `conversations/<agent_id>/` and
@@ -270,11 +273,15 @@ class ConversationManager:
         `<workspace>/agents/<agent_id>/checkpoints` to keep them isolated.
         """
         if agent_id in self.agent_sessions:
+            if existing_session_id is not None:
+                raise ValueError("Cannot restore over an existing agent")
             return
 
         # Create namespaced paths
         conversations_root = Path(self.workspace_path) / "conversations"
         agent_conv_path = conversations_root / agent_id
+        if existing_session_id is not None and not agent_conv_path.is_dir():
+            raise ValueError("Existing child conversation is unavailable")
         agent_conv_path.mkdir(parents=True, exist_ok=True)
 
         # Dedicated SessionManager per agent
@@ -286,6 +293,12 @@ class ConversationManager:
         )
 
         try:
+            if existing_session_id is not None:
+                recovered = agent_sm.load_session(
+                    existing_session_id, require_existing_session=True
+                )
+                if recovered is None or recovered.metadata.get("agent_id") != agent_id:
+                    raise ValueError("Existing child conversation is unavailable")
             # Dedicated ContextWindowManager per agent (isolation by default)
             agent_cw = ContextWindowManager(
                 model_config=self.model_config,
@@ -320,7 +333,7 @@ class ConversationManager:
             agent_conv.session.metadata.setdefault("agent_id", agent_id)
         except BaseException:
             try:
-                if agent_sm.current_session is not None:
+                if existing_session_id is None and agent_sm.current_session is not None:
                     agent_sm.delete_session(agent_sm.current_session.id)
             finally:
                 agent_sm.close()
@@ -580,6 +593,51 @@ class ConversationManager:
         subs = self.parent_sub_agents.setdefault(parent_agent_id, [])
         if agent_id not in subs:
             subs.append(agent_id)
+
+    def restore_sub_agent(
+        self,
+        agent_id: str,
+        *,
+        parent_agent_id: str,
+        session_id: str,
+        parent_session_id: str | None,
+        share_session: bool,
+        share_context_window: bool,
+    ) -> None:
+        """Reattach saved services without copying context or creating a session."""
+        if (
+            agent_id in self.agent_sessions
+            or parent_agent_id not in self.agent_sessions
+            or not session_id
+        ):
+            raise ValueError("Invalid saved child relationship")
+        parent = self.agent_sessions[parent_agent_id]
+        if share_session:
+            if not share_context_window or parent.session.id != session_id:
+                raise ValueError("Open the child's original shared parent session first")
+            self.agent_sessions[agent_id] = parent
+            self.agent_session_managers[agent_id] = self.agent_session_managers[
+                parent_agent_id
+            ]
+            self.agent_checkpoint_managers[agent_id] = (
+                self.agent_checkpoint_managers.get(parent_agent_id)
+            )
+        else:
+            self._ensure_agent(agent_id, existing_session_id=session_id)
+            metadata = self.agent_sessions[agent_id].session.metadata
+            if (
+                metadata.get("parent_agent_id") != parent_agent_id
+                or metadata.get("parentID") != parent_session_id
+            ):
+                self.agent_session_managers[agent_id].close()
+                self.remove_agent(agent_id)
+                raise ValueError("Saved child conversation has a different parent")
+        if share_context_window:
+            self.agent_context_windows[agent_id] = self.agent_context_windows[
+                parent_agent_id
+            ]
+        self.sub_agent_parent[agent_id] = parent_agent_id
+        self.parent_sub_agents.setdefault(parent_agent_id, []).append(agent_id)
 
     def save_all(self) -> int:
         """Save all agent conversations. Returns count of successful saves."""
@@ -1101,7 +1159,9 @@ class ConversationManager:
         """
         return self.conversation.save()
 
-    def load(self, conversation_id: str) -> bool:
+    def load(
+        self, conversation_id: str, *, require_existing_session: bool = False
+    ) -> bool:
         """
         Load a specific conversation.
 
@@ -1111,7 +1171,9 @@ class ConversationManager:
         Returns:
             True if successful, False otherwise
         """
-        return self.conversation.load(conversation_id)
+        return self.conversation.load(
+            conversation_id, require_existing_session=require_existing_session
+        )
 
     def list_conversations(
         self,
@@ -1150,12 +1212,13 @@ class ConversationManager:
                         session = self.session_manager.sessions[session_id][0]
                     else:
                         # Load session file but only scan for title
-                        session_path = (
-                            self.session_manager.base_path
-                            / f"{session_id}.{self.session_manager.format}"
+                        path = session_path(
+                            self.session_manager.base_path,
+                            session_id,
+                            self.session_manager.format,
                         )
-                        if session_path.exists():
-                            with open(session_path, "r", encoding="utf-8") as f:
+                        if path.exists():
+                            with open(path, "r", encoding="utf-8") as f:
                                 data = json.load(f)
                                 # Find first user message
                                 title = None
@@ -1236,9 +1299,18 @@ class ConversationManager:
         """Return conversation messages annotated with agent metadata."""
 
         session = self.session_manager.load_session(session_id)
-        if session is None:
+        if session is None or session.id != session_id:
             return []
 
+        return self.history_for_session(
+            session, include_system=include_system, limit=limit
+        )
+
+    @staticmethod
+    def history_for_session(
+        session: Session, *, include_system: bool = True, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Serialize a history snapshot without changing the active session."""
         messages: List[Dict[str, Any]] = []
         for message in session.messages:
             if not is_human_visible_message(message):
@@ -1319,7 +1391,8 @@ class ConversationManager:
 
         # If we deleted the current session, reset
         if (
-            self.conversation.session
+            success
+            and self.conversation.session
             and self.conversation.session.id == conversation_id
         ):
             self.reset()
@@ -1356,14 +1429,11 @@ class ConversationManager:
             "max_messages_per_session": self.session_manager.max_messages_per_session,
         }
 
-    def __del__(self):
-        """Ensure resources are properly cleaned up."""
-        # Save the current session if needed
-        try:
-            if hasattr(self, "conversation") and self.conversation:
-                self.save()
-        except Exception:
-            pass
+    def close(self) -> None:
+        """Flush all owned sessions explicitly, never from garbage collection."""
+        from penguin.core_runtime.session_lookup import close_session_stores
+
+        close_session_stores(self)
 
     # ------------------------------------------------------------------
     # Snapshot / Branching API (delegates to SnapshotManager)
@@ -1675,6 +1745,9 @@ class ConversationManager:
         self.conversation.session = session
         self.conversation._modified = True
         if session is not None:
+            self.conversation.system_prompt_sent = any(
+                message.category is MessageCategory.SYSTEM for message in session.messages
+            )
             self.session_manager.adopt_current_session(session)
 
     async def branch_from_checkpoint(

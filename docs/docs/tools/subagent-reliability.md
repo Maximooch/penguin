@@ -75,6 +75,24 @@ HTTP callers can use `POST /api/v1/agents/{agent_id}/control` with an
 `task_id` for cancel and restart. To target an existing root from a separate
 administrative connection, pass the `root_session_id` from the spawn receipt.
 
+## Recovering a saved root
+
+After a backend restart, the next child operation for the same root session
+loads the committed tree, selected model, context limits, pause flags and
+attempt history. A retry of the original spawn returns the initial attempt,
+even if later follow-ups finished. Recovery never reruns an assignment.
+
+An isolated child must have an intact conversation with the recorded parent.
+For a shared conversation, open the original parent session first. Recovery
+uses current local credentials, checks the original endpoint, and enforces
+both the saved restrictions and any tighter current policy. Missing settings
+or a mismatched conversation stop recovery without replacing saved files.
+
+When a local task's owning process is confirmed gone, its final state becomes
+`unknown` with `lifecycle: outcome_uncertain`. Check for existing side effects
+before explicitly restarting that task. A live worker, a different host or
+an unconfirmed process identity blocks a second runtime from taking ownership.
+
 ## Messaging and observation
 
 `send_message` queues messages for registered agents in the current runtime.

@@ -15,6 +15,15 @@ An opted-in `POST /api/v1/chat/message` includes:
 - An explicit `session_id` and `client_message_id`
 - A valid Link execution descriptor and the dedicated Link service credential
 
+Named Link requests require an existing session by default. For an intentional
+first turn, set `require_existing_session: false`. Ordinary chat may opt into
+the check with `true`. Session IDs use 1 to 230 ASCII letters, digits, dashes
+or underscores, excluding Windows device names and `session_index`.
+When both the primary and backup are absent, chat and history return HTTP 404
+with `{"code":"session_not_found"}`. Corrupt copies return HTTP 409 with
+`{"code":"session_corrupt"}`. Rejection before admission leaves the request
+unclaimed. Existing receipts and cancellation markers take precedence.
+
 The identity is the pair `(session_id, client_message_id)`.
 Penguin compares a hash of the validated request fields, including execution authority.
 A retry with different fields returns HTTP 409 and `CHAT_REQUEST_IDEMPOTENCY_CONFLICT`.
@@ -32,7 +41,7 @@ It returns one of these receipts:
 
 | State | Meaning | Safe caller action |
 | --- | --- | --- |
-| `absent` | This database has no acceptance record. | Submit the original request with the same identity and fields. |
+| `absent` | This database has no acceptance record. | Only resubmit with the original identity and fields when the original runtime instance is confirmed. |
 | `accepted` | Penguin committed acceptance but has no persisted result. | Observe or reconcile the original execution. Do not start a replacement. |
 | `completed` | Penguin persisted the HTTP result. | Read the `response` object and interpret its runtime status. |
 
@@ -40,6 +49,53 @@ A completed receipt does not independently prove successful agent work.
 Its response can describe an error or another runtime status.
 A duplicate POST returns the persisted response when one exists.
 Otherwise, it returns `status: recovering` and `request_state: accepted`.
+
+### Runtime replacement
+
+Save the opaque `runtime_instance_id` from Link capabilities before each
+initial POST. Include it in the POST body and as a lookup query parameter
+when reconciling that turn. A missing receipt on a different instance yields
+HTTP 409 with `{"code":"runtime_instance_changed","outcome_unknown":true}`.
+The POST guard refuses to create a new claim in this case. An existing receipt
+still replays across process restarts. This guard is excluded from the
+request hash. Its absence keeps the original v1 behavior for older clients.
+
+The identifier changes on each worker process start. Route follow-up calls
+to the same process when possible. If no original instance can be confirmed,
+surface the unknown outcome and reconcile external effects before starting
+new work. Never automatically resubmit an uncertain request after restoring
+conversation history.
+
+### Owner crashes
+
+Penguin records the serving process with each new acceptance and refreshes
+its heartbeat every five seconds. After 30 seconds without a heartbeat, a
+lookup, cancellation or duplicate POST checks whether that process exited.
+Only a confirmed exit on the same host can settle an unfinished claim.
+An unresponsive process, an owner on another host or a legacy row with
+no owner information stays `accepted`. A heartbeat or result arriving during
+the check takes precedence.
+
+A confirmed crash produces a terminal receipt like this one.
+
+```json
+{
+  "state": "completed",
+  "response": {
+    "session_id": "session_1",
+    "status": "interrupted",
+    "recoverable": false,
+    "outcome_unknown": true,
+    "response": "",
+    "action_results": []
+  }
+}
+```
+
+Link should show that the process ended and the outcome is unknown.
+Do not resubmit the work. Tools may have affected external systems before the
+crash. A2A maps this result to `TASK_STATE_FAILED`. The original request ID
+remains claimed indefinitely, including after another restart.
 
 Agent ID/mode and mutually exclusive execution-descriptor checks run before
 acceptance. Rejected admission does not create a receipt.
@@ -91,8 +147,8 @@ HTTP response or a Link restart.
   and requests cancellation. The receipt stays accepted until cleanup and
   result persistence finish.
 - Already completed: the original result is returned unchanged.
-- Accepted but owner lost: the receipt stays accepted. Cancellation does not
-  invent proof of termination or authorize replay.
+- Accepted but owner lost: the receipt stays accepted until the crash is
+  confirmed. Cancellation alone never authorizes replay.
 
 The poll interval is 250 ms, not an execution deadline. Database contention and
 runtime cleanup can delay completion. As with session abort, stopping the owner
@@ -103,14 +159,15 @@ Cancellation tombstones have no expiry and remain in the receipt database.
 
 Receipts live in `chat-requests.sqlite3` under the runtime workspace.
 All processes that serve the same requests must use the same database.
-The database stores request hashes and results, not the original request payloads.
+The database stores request hashes and results. Active claims also record
+the serving host, process ID, opaque runtime ID and heartbeat. Penguin
+removes these ownership records when a result becomes final.
 Receipts have no automatic expiry.
 
 This contract prevents duplicate execution after a Link crash or a lost acknowledgement.
 It does not resume arbitrary tools after a Penguin process crash.
-A crash after acceptance, or a failed result write, leaves the receipt accepted.
+A failed result write leaves the receipt accepted while its owner may be alive.
 No timeout or lease converts that uncertainty into permission to execute again.
-Automatic reconciliation of those cases remains separate work.
 
 CAUTION: Do not remove the receipt database while clients can retry old requests.
 Removal loses the evidence that prevents duplicate execution.
@@ -123,5 +180,5 @@ CI runs the receipt route tests with the minimum supported Pydantic 2 version
 on Python 3.10 and current Pydantic 2 on Python 3.12.
 
 ```sh
-uv run pytest tests/web/test_chat_requests.py tests/web/test_chat_request_contention.py tests/web/test_link_execution_authority.py -q
+uv run pytest tests/web/test_chat_requests.py tests/web/test_chat_request_contention.py tests/web/test_chat_request_owners.py tests/web/test_chat_request_lifecycle.py tests/web/test_link_execution_authority.py -q
 ```

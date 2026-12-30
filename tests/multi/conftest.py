@@ -16,15 +16,12 @@ from penguin.system.execution_context import ExecutionContext, execution_context
 from penguin.tools.tool_manager import ToolManager
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 
-@pytest.fixture
-def core(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[AgentLifecycleCoreFacade]:
-    """Use real session and policy management with a local provider double."""
+def _make_core(tmp_path: Path) -> AgentLifecycleCoreFacade:
+    """Create independent model, session and tool services for a single core."""
     core = AgentLifecycleCoreFacade()
     core.config = SimpleNamespace(agent_personas={}, model_configs={})
     core.model_config = ModelConfig(model="fake", provider="openai")
@@ -45,7 +42,6 @@ def core(
     core.run_agent_prompt_in_session = AsyncMock(
         return_value={"assistant_response": "ok"}
     )
-    monkeypatch.setattr(agent_lifecycle, "APIClient", Mock())
 
     agents = {}
     core.engine = SimpleNamespace(
@@ -54,11 +50,37 @@ def core(
         register_agent=lambda **kw: agents.update({kw["agent_id"]: kw}),
         unregister_agent=lambda agent_id: agents.pop(agent_id, None),
     )
+    return core
+
+
+@pytest.fixture
+def core_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[], AgentLifecycleCoreFacade]]:
+    """Model independent process starts against the same workspace."""
+    monkeypatch.setattr(agent_lifecycle, "APIClient", Mock())
+    instances = []
+
+    def create() -> AgentLifecycleCoreFacade:
+        instance = _make_core(tmp_path)
+        instances.append(instance)
+        return instance
+
     with execution_context_scope(
         ExecutionContext(session_id="parent-chat", agent_id="default")
     ):
         try:
-            yield core
+            yield create
         finally:
-            for store in set(core.conversation_manager.agent_session_managers.values()):
-                store.close()
+            for instance in instances:
+                stores = instance.conversation_manager.agent_session_managers
+                for child_store in set(stores.values()):
+                    child_store.close()
+
+
+@pytest.fixture
+def core(
+    core_factory: Callable[[], AgentLifecycleCoreFacade],
+) -> AgentLifecycleCoreFacade:
+    """Use real session and policy management with a local provider double."""
+    return core_factory()

@@ -93,6 +93,10 @@ class AgentTreeController:
         """Install an admitted runtime and its immutable replay identity."""
         if self.store is not None:
             self.store.add(spec)
+        self.attach_runtime(spec)
+
+    def attach_runtime(self, spec: AgentRuntimeSpec) -> None:
+        """Install a committed runtime and the original parent-scoped replay key."""
         self.runtimes[spec.agent_id] = spec
         if spec.request_id:
             self._requests[(spec.parent_execution_id, spec.request_id)] = spec
@@ -172,7 +176,11 @@ def _registry(core: Any, *, create: bool) -> _AgentTrees | None:
 
 
 def agent_tree_for(
-    core: Any, *, create: bool = True, root_session_id: str | None = None
+    core: Any,
+    *,
+    create: bool = True,
+    root_session_id: str | None = None,
+    recover: bool = False,
 ) -> AgentTreeController | None:
     """Resolve by inherited ownership, then by the explicit request session.
 
@@ -186,6 +194,12 @@ def agent_tree_for(
         context = get_current_execution_context()
         if context is not None:
             root_session_id = context.session_id or context.conversation_id or None
+    if not create and recover and root_session_id:
+        existing = agent_tree_for(core, create=False, root_session_id=root_session_id)
+        if existing is not None:
+            return existing
+        store = store_for(core)
+        create = bool(store and store.runtimes(root_session_id))
     registry = _registry(core, create=create)
     if registry is None:
         return None
@@ -198,6 +212,13 @@ def agent_tree_for(
                 core, root_session_id, scheduler=registry.scheduler
             )
             registry.by_root[root_session_id] = tree
+            try:
+                from penguin.multi.recovery import restore_agent_tree
+
+                restore_agent_tree(tree)
+            except BaseException:
+                registry.by_root.pop(root_session_id, None)
+                raise
         return tree
 
 

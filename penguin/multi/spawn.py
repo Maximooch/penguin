@@ -19,6 +19,7 @@ from penguin.multi.executor import AgentState, current_agent_task
 from penguin.multi.outcomes import ChildExecutionOutcome
 from penguin.multi.records import AgentRuntimeSpec
 from penguin.multi.rollback import AdmissionSnapshot
+from penguin.multi.runtime_config import model_snapshot
 from penguin.security.agent_registry import agent_registry_for
 from penguin.system.execution_context import get_current_execution_context
 
@@ -130,22 +131,16 @@ def _request_options(payload: Mapping[str, Any]) -> dict[str, Any]:
     return options
 
 
-def _runtime_metadata(core: Any, agent_id: str) -> tuple[str | None, dict[str, Any]]:
+def _session_id(core: Any, agent_id: str) -> str | None:
     conversations = getattr(
         getattr(core, "conversation_manager", None), "agent_sessions", None
     )
     if not isinstance(conversations, dict):
-        return None, {}
-    session = getattr(conversations.get(agent_id), "session", None)
-    session_id = getattr(session, "id", None)
-    metadata = getattr(session, "metadata", None)
-    if not isinstance(metadata, dict):
-        return None, {}
-    profiles = metadata.get("agent_profiles", {})
-    profile = (
-        profiles.get(agent_id, metadata) if isinstance(profiles, dict) else metadata
+        return None
+    session_id = getattr(
+        getattr(conversations.get(agent_id), "session", None), "id", None
     )
-    return session_id if isinstance(session_id, str) else None, profile
+    return session_id if isinstance(session_id, str) else None
 
 
 def _effective_tools(core: Any, agent_id: str) -> tuple[str, ...] | None:
@@ -248,7 +243,11 @@ class AgentAdmissionService:
                 return SpawnReceipt(
                     previous,
                     background,
-                    self.tree.executor.latest(agent_id),
+                    (
+                        self.tree.executor.task_by_id(previous.initial_task_id)
+                        if previous.initial_task_id
+                        else None
+                    ),
                     replayed=True,
                 )
             snapshot = AdmissionSnapshot(
@@ -258,7 +257,20 @@ class AgentAdmissionService:
             spec = None
             try:
                 self._create(agent_id, parent_agent_id=parent, **options)
-                session_id, profile = _runtime_metadata(self.core, agent_id)
+                session_id = _session_id(self.core, agent_id)
+                parent_session_id = _session_id(self.core, parent)
+                registry = agent_registry_for(self.core)
+                resolve = getattr(
+                    type(self.core), "resolve_agent_execution_scope", None
+                )
+                scope = (
+                    resolve(self.core, agent_id)
+                    if session_id and callable(resolve)
+                    else {}
+                )
+                windows = getattr(snapshot.manager, "agent_context_windows", None)
+                window = windows.get(agent_id) if isinstance(windows, dict) else None
+                limit = getattr(window, "max_context_window_tokens", None)
                 spec = AgentRuntimeSpec(
                     runtime_id=uuid4().hex,
                     root_session_id=self.tree.root_id,
@@ -272,8 +284,18 @@ class AgentAdmissionService:
                     depth=parent_spec.depth + 1 if parent_spec else 1,
                     created_at=time.time(),
                     options=options,
-                    model=deepcopy(profile.get("model") or {}),
+                    model=model_snapshot(self.core, agent_id),
                     tool_policy=_effective_tools(self.core, agent_id),
+                    permission_policy=(
+                        registry.snapshot_permissions(agent_id)
+                        if registry and registry.get(agent_id)
+                        else None
+                    ),
+                    parent_session_id=parent_session_id,
+                    context_window_limit=limit if type(limit) is int else None,
+                    directory=scope.get("directory"),
+                    agent_mode=scope.get("agent_mode"),
+                    initial_task_id=task.task_id if task else None,
                 )
                 if task is not None:
                     task.execution_timeout = payload.get("execution_timeout")
