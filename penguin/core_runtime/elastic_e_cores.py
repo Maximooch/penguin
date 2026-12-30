@@ -627,13 +627,14 @@ class StallECoreSupervisor:
                     if tool_task.done():
                         break
                     try:
-                        async def _bounded_prefetch(path_arg: str = rel_path) -> str:
+                        # Reentrant reads must execute on the task holding the
+                        # exclusive shell lock. wait_for would create a child
+                        # that waits for its own parent to release the lock.
+                        async with asyncio.timeout(2.0):
                             async with self.arbiter.acquire(
-                                "read_file", {"path": path_arg}, timeout=1.0
+                                "read_file", {"path": rel_path}, timeout=1.0
                             ):
-                                return str(await read_file_fn(path_arg) or "")
-
-                        content = await asyncio.wait_for(_bounded_prefetch(), timeout=2.0)
+                                content = str(await read_file_fn(rel_path) or "")
                         if content:
                             handle = get_default_output_handle_store().register(
                                 f"prefetch-{call_id}-{len(prefetched_paths)}",

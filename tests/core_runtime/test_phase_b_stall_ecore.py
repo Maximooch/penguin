@@ -422,6 +422,9 @@ async def test_stall_ecore_prefetch_in_multi_call_exclusive_wave_never_deadlocks
     clear_session_governor(sid)
 
     shared_arbiter = ResourceArbiter()
+    prefetched = asyncio.Event()
+    owners: list[asyncio.Task[Any] | None] = []
+    reads: list[asyncio.Task[Any] | None] = []
 
     async def _prefetch_llm(_prompt: str) -> tuple[str, float, int, int]:
         return (
@@ -440,6 +443,8 @@ async def test_stall_ecore_prefetch_in_multi_call_exclusive_wave_never_deadlocks
         )
 
     async def _read_file(rel: str) -> str:
+        reads.append(asyncio.current_task())
+        prefetched.set()
         return f"contents of {rel}"
 
     cfg = ElasticRuntimeConfig(llm_cores_enabled=True, stall_threshold_ms=30.0)
@@ -452,11 +457,13 @@ async def test_stall_ecore_prefetch_in_multi_call_exclusive_wave_never_deadlocks
             llm_fn=_prefetch_llm,
         )
 
+        stalled = "test-player-damage" in str(call.arguments)
+        if stalled:
+            owners.append(asyncio.current_task())
+
         async def _run_shell() -> dict[str, Any]:
-            if "test-player-damage" in str(call.arguments):
-                await asyncio.sleep(0.12)
-            else:
-                await asyncio.sleep(0.01)
+            if stalled:
+                await prefetched.wait()
             return {"status": "completed", "returncode": 0, "result": "ok"}
 
         out, _ = await sup.supervise_tool_execution(
@@ -483,16 +490,20 @@ async def test_stall_ecore_prefetch_in_multi_call_exclusive_wave_never_deadlocks
         ),
     ]
 
-    # Before the fix, this deadlocks forever inside shared_arbiter.acquire('read_file')!
-    results = await asyncio.wait_for(
-        execute_tool_calls_concurrent(
-            calls,
-            _exec_call,
-            arbiter=shared_arbiter,
-            max_concurrency=4,
-        ),
-        timeout=1.5,
-    )
+    try:
+        results = await asyncio.wait_for(
+            execute_tool_calls_concurrent(
+                calls,
+                _exec_call,
+                arbiter=shared_arbiter,
+                max_concurrency=4,
+            ),
+            timeout=3.0,
+        )
+    finally:
+        prefetched.set()
+    assert len(owners) == 1
+    assert reads == owners
     assert len(results) == 2
     assert all(r.status == "completed" for r in results)
     delta = await get_session_blackboard(sid).consume_tail_delta_for_prompt("C0")
