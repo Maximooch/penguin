@@ -2,6 +2,7 @@ import fnmatch
 import logging
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -23,8 +24,11 @@ class FileNode:
 
 
 class FileMap:
-    def __init__(self, root_path: str):
+    def __init__(
+        self, root_path: str, *, allowed: Callable[[Path], bool] | None = None
+    ) -> None:
         self.root_path = Path(root_path)
+        self._allowed = allowed
         self.root: FileNode = FileNode(self.root_path.name, True)
         self.ignore_patterns: List[str] = [
             "*/__pycache__/*",
@@ -56,6 +60,8 @@ class FileMap:
             if item.name in _SKIP_DIRECTORIES or self._should_ignore(
                 item.relative_to(self.root_path).as_posix()
             ):
+                continue
+            if self._allowed is not None and not self._allowed(item):
                 continue
             try:
                 item_stat = item.lstat()

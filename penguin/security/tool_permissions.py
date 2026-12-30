@@ -307,7 +307,7 @@ def extract_resource_from_input(
         return str(tool_input.get("search_path") or ".")
     if tool_name == "list_files":
         return str(tool_input.get("path") or ".")
-    if tool_name == "analyze_project":
+    if tool_name in {"analyze_project", "get_file_map"}:
         return str(tool_input.get("directory") or ".")
 
     # File path extraction for common patterns
@@ -369,7 +369,9 @@ def _resolve_resource_path(resource: str, context: dict[str, Any] | None) -> str
         base = ctx.get(key)
         if isinstance(base, str) and base.strip():
             try:
-                return str((Path(base).expanduser().resolve() / candidate).resolve())
+                # Authorize both the requested spelling and the destination.
+                # Resolving here would erase an explicitly denied symlink.
+                return str(Path(base).expanduser().resolve() / candidate)
             except Exception:
                 continue
     return text
@@ -425,6 +427,12 @@ def extract_resources_from_input(
     if tool_name == "grep_search":
         root = (context or {}).get("directory") or (context or {}).get("project_root")
         return [str(root)] if root else []
+    if tool_name == "enhanced_diff":
+        return [
+            _resolve_resource_path(str(tool_input[key]), context)
+            for key in ("file1", "file2")
+            if tool_input.get(key)
+        ]
     if tool_name == "analyze_project":
         directory = str(tool_input.get("directory") or ".")
         return [_resolve_resource_path(directory, context)]

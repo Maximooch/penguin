@@ -229,6 +229,8 @@ def list_files_filtered(
     group_by_type=False,
     show_hidden=False,
     workspace_path=None,
+    *,
+    allowed: Callable[[Path], bool] | None = None,
 ):
     """
     Enhanced file listing with filtering and optional grouping.
@@ -282,7 +284,7 @@ def list_files_filtered(
 
         # Collect files with metadata
         files_data = []
-        allowed = active_read_filter()
+        allowed = allowed or active_read_filter()
         if allowed is not None and not allowed(target_path):
             return "Error: File inspection denied"
         for item in target_path.iterdir():
@@ -454,7 +456,13 @@ def enhanced_diff(file1, file2, context_lines=3, semantic=True):
 
 
 def find_files_enhanced(
-    pattern, search_path=".", include_hidden=False, file_type=None, workspace_path=None
+    pattern,
+    search_path=".",
+    include_hidden=False,
+    file_type=None,
+    workspace_path=None,
+    *,
+    allowed: Callable[[Path], bool] | None = None,
 ):
     """
     Enhanced file finding with pattern matching and filtering.
@@ -483,7 +491,7 @@ def find_files_enhanced(
         # Use glob for pattern matching
         matches = []
 
-        allowed = active_read_filter()
+        allowed = allowed or active_read_filter()
         if allowed is not None and not allowed(target_path):
             return "Error: File inspection denied"
         candidates = (

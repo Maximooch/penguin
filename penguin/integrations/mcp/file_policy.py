@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import fnmatch
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from penguin.security.policies.workspace import SENSITIVE_PATTERNS
+from penguin.security.protected_paths import ProtectedPaths
 from penguin.system.session_paths import is_indirect_path
 from penguin.tools.core.source_files import WORKSPACE_STORES
 
@@ -46,26 +44,15 @@ class FileInspectionPolicy:
         if callable(getattr(policy, "to_dict", None)):
             policy = policy.to_dict()
         denied = (policy or {}).get("denied_paths") or ()
-        patterns = {*_PROTECTED, *SENSITIVE_PATTERNS, *denied}
-        self.relative = re.compile(
-            "|".join(
-                fnmatch.translate(str(pattern).replace("\\", "/").casefold())
-                for pattern in patterns
-                if not Path(pattern).is_absolute()
-            )
-        )
-        self.absolute = tuple(
-            re.compile(fnmatch.translate(Path(pattern).as_posix().casefold()))
-            for pattern in patterns
-            if Path(pattern).is_absolute()
-        )
+        self.protected = ProtectedPaths((*_PROTECTED, *denied))
 
     def __call__(self, path: Path) -> bool:
         """Reject indirect or protected descendants before reading or listing."""
         try:
             if is_indirect_path(path) or path.resolve() != path:
                 return False
-            relative = path.relative_to(self.root)
+            if not path.is_relative_to(self.root):
+                return False
             if path.is_relative_to(self.workspace):
                 if self.root != self.workspace and self.workspace.is_relative_to(
                     self.root
@@ -74,23 +61,6 @@ class FileInspectionPolicy:
                 nested = path.relative_to(self.workspace).parts
                 if nested and nested[0].casefold() in WORKSPACE_STORES:
                     return False
-            for part in relative.parts:
-                if ":" in part or part != part.rstrip(". "):
-                    return False
-            # Check the components as well as complete relative and absolute
-            # paths so that a protected directory also covers its contents.
-            for candidate in (relative, *relative.parents):
-                if candidate == Path("."):
-                    continue
-                if (
-                    self.relative.fullmatch(candidate.name.casefold())
-                    or self.relative.fullmatch(candidate.as_posix().casefold())
-                    or any(
-                        pattern.fullmatch((self.root / candidate).as_posix().casefold())
-                        for pattern in self.absolute
-                    )
-                ):
-                    return False
-            return True
+            return not self.protected.denies(path, (self.root,))
         except (OSError, RuntimeError, ValueError):
             return False

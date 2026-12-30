@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_RESTRICTIONS = {
     "denied_paths": (
         ".env",
-        ".env.*",
+        # Versioned templates such as .env.example remain readable. The
+        # built-in path policy denies all other .env.* names independently.
         "**/*.pem",
         "**/*.key",
         "**/*secret*",

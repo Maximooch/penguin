@@ -57,29 +57,18 @@ The most restrictive mode. The agent can only read files and cannot modify the f
 - Network requests
 
 ### `workspace` Mode (Default)
-A balanced mode that restricts file operations to the workspace and project directories.
 
-**Allowed operations:**
-- All read operations
-- Write/delete within workspace and project roots
-- Process execution (with approval for dangerous commands)
-- Git operations within project
-
-**Blocked operations:**
-- File operations outside workspace/project boundaries
-- System directory access (`/etc`, `/usr`, `~/.ssh`, etc.)
-- Force push and destructive git operations (require approval)
+Local tools can read ordinary files outside the workspace unless a request
+scope or agent policy limits the accessible roots. Writes generally stay
+inside the workspace and project. Outside writes and deletions can require
+approval. The workspace policy blocks writes to protected system paths.
 
 ### `full` Mode
-Minimal restrictions for trusted environments. Use with caution.
 
-**Allowed operations:**
-- Most operations allowed by default
-- System directories still protected
-
-**Operations requiring approval:**
-- `git.force` - Force push
-- `process.execute` - For potentially dangerous commands
+Use this mode only in a trusted environment. It relaxes workspace boundaries,
+including the default system-write boundary. Explicit path denials, built-in
+sensitive file protections, agent rules and request-specific restrictions still
+apply to structured file tools.
 
 ## Configuration
 
@@ -486,14 +475,26 @@ validate_path_security(
 
 ### Sensitive Path Protection
 
-These paths are always protected regardless of mode:
+With permission enforcement enabled, structured file tools check protected
+paths before granting full access, applying allowlists or asking for approval.
+This includes both files in a diff, each patch target, and descendants found
+by file listings, maps, search and project analysis.
 
-- `~/.ssh` - SSH keys
-- `~/.aws` - AWS credentials
-- `~/.gnupg` - GPG keys
-- `/etc` - System configuration
-- `/usr` - System binaries
-- Environment files containing secrets
+Built-in exclusions cover `.ssh`, `.aws`, `.gnupg`, `.env`, `.env.*`,
+`*.key`, `*.pem`, and names containing `secret`, `credential` or `password`.
+The exact template name `.env.example` is available by default to support
+checked-in examples. Keep real values out of templates. An explicit
+`denied_paths` entry such as `.env.*` also blocks that template.
+
+Matching ignores case and checks the requested path and its resolved target,
+including directory aliases. Multiple hard links to a regular file prevent
+the tool from establishing which other names identify the same file. Use a
+separate ordinary copy for files you intend to share.
+
+These checks apply to structured tool paths. Commands, scripts and external
+servers need their own isolation because their file accesses are outside
+Penguin's path inspection. Launching with `PENGUIN_YOLO=true` disables ordinary
+permission checks. Do not use that setting for untrusted inputs.
 
 ## Best Practices
 
