@@ -164,14 +164,10 @@ def test_clean_conversation_flattens_duplicate_assistant_tool_call_ids() -> None
             "role": "assistant",
             "content": "Running two operations.",
         },
-        {
-            "role": "user",
-            "content": "# README",
-        },
     ]
 
 
-def test_clean_conversation_only_flattens_malformed_tool_messages() -> None:
+def test_clean_conversation_drops_unidentified_tool_output() -> None:
     gateway = _gateway()
 
     messages = [
@@ -190,11 +186,6 @@ def test_clean_conversation_only_flattens_malformed_tool_messages() -> None:
     cleaned = gateway._clean_conversation_format(messages)
 
     assert cleaned == [
-        {
-            "role": "user",
-            "content": "tool result without id",
-            "name": "patch_files",
-        },
         {
             "role": "assistant",
             "content": "I should keep going",

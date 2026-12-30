@@ -43,6 +43,7 @@ from ..provider_transform import (
 from ..reasoning_variants import anthropic_reasoning_efforts
 from ..request_state import RequestStateOwner, scoped_request
 from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
+from ..tool_replay import repair_tool_replay
 from .base import BaseAdapter
 
 logger = logging.getLogger(__name__)
@@ -937,52 +938,10 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             "input": self._parse_tool_input(function_payload.get("arguments")),
         }
 
-    def _tool_use_block_from_tool_message(
-        self, tool_msg: Dict[str, Any]
-    ) -> Optional[Dict[str, Any]]:
-        tool_call_id = str(tool_msg.get("tool_call_id") or "").strip()
-        if not tool_call_id:
-            return None
-        name = str(
-            tool_msg.get("name") or tool_msg.get("action_type") or "tool"
-        ).strip()
-        if not name:
-            return None
-        return {
-            "type": "tool_use",
-            "id": tool_call_id,
-            "name": name,
-            "input": self._parse_tool_input(tool_msg.get("tool_arguments")),
-        }
-
-    def _following_tool_result_ids(
-        self, messages: List[Dict[str, Any]], start_index: int
-    ) -> Set[str]:
-        tool_result_ids: Set[str] = set()
-        index = start_index
-        while index < len(messages) and messages[index].get("role") == "tool":
-            tool_call_id = str(messages[index].get("tool_call_id") or "").strip()
-            if tool_call_id:
-                tool_result_ids.add(tool_call_id)
-            index += 1
-        return tool_result_ids
-
-    def _formatted_tool_use_ids(self, message: Dict[str, Any]) -> Set[str]:
-        if message.get("role") != "assistant":
-            return set()
-        content = message.get("content")
-        if not isinstance(content, list):
-            return set()
-        return {
-            str(part.get("id"))
-            for part in content
-            if isinstance(part, dict) and part.get("type") == "tool_use"
-        }
-
-    def format_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Format messages for Anthropic API, including images and async tool results."""
+    def format_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Render Anthropic messages, including images and async tool results."""
         formatted_messages = []
-        open_async_tool_use_ids: Set[str] = set()
+        messages = repair_tool_replay(messages)
 
         # Second pass - handle regular messages
         index = 0
@@ -998,57 +957,23 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
 
             if role == "tool":
                 tool_result_blocks = []
-                preceding_tool_use_ids = (
-                    self._formatted_tool_use_ids(formatted_messages[-1])
-                    if formatted_messages
-                    else set()
-                )
-                synthesized_tool_uses = []
                 while index < len(messages) and messages[index].get("role") == "tool":
-                    tool_msg = messages[index]
-                    tool_call_id = str(tool_msg.get("tool_call_id") or "").strip()
-                    tool_result_content = str(tool_msg.get("content", ""))
-                    if tool_call_id:
-                        is_late_async_result = tool_call_id in open_async_tool_use_ids
-                        if (
-                            tool_call_id not in preceding_tool_use_ids
-                            and not is_late_async_result
-                        ):
-                            tool_use = self._tool_use_block_from_tool_message(tool_msg)
-                            if tool_use:
-                                synthesized_tool_uses.append(tool_use)
-                                preceding_tool_use_ids.add(tool_call_id)
-                        block: Dict[str, Any] = {
-                            "type": "tool_result",
-                            "tool_use_id": tool_call_id,
-                            "content": tool_result_content,
-                        }
-                        meta = tool_msg.get("metadata")
-                        raw_status = tool_msg.get("status")
-                        if not raw_status and isinstance(meta, dict):
-                            raw_status = meta.get("tool_status") or meta.get("status")
-                        status = str(raw_status or "").strip().lower()
-                        if status == "running":
-                            block["status"] = "running"
-                            open_async_tool_use_ids.add(tool_call_id)
-                        elif is_late_async_result:
-                            open_async_tool_use_ids.discard(tool_call_id)
-                            if status in {"completed", "failed"}:
-                                block["status"] = status
-                            if status in {"error", "failed", "cancelled", "interrupted"}:
-                                block["is_error"] = True
-                        elif status in {"error", "failed", "cancelled", "interrupted"}:
-                            block["is_error"] = True
-                        tool_result_blocks.append(block)
-                    else:
-                        tool_result_blocks.append(
-                            {"type": "text", "text": tool_result_content}
-                        )
+                    result = messages[index]
                     index += 1
-                if synthesized_tool_uses:
-                    formatted_messages.append(
-                        {"role": "assistant", "content": synthesized_tool_uses}
-                    )
+                    block: dict[str, Any] = {
+                        "type": "tool_result",
+                        "tool_use_id": result["tool_call_id"],
+                        "content": str(result["content"]),
+                    }
+                    status = result.get("status")
+                    late = result.get("metadata", {}).get("async_tool_late_result")
+                    if status == "running" or (
+                        late and status in {"completed", "failed"}
+                    ):
+                        block["status"] = status
+                    if status in {"error", "failed", "cancelled", "interrupted"}:
+                        block["is_error"] = True
+                    tool_result_blocks.append(block)
                 formatted_messages.append(
                     {"role": "user", "content": tool_result_blocks}
                 )
@@ -1313,20 +1238,11 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             if role == "assistant":
                 tool_calls = msg.get("tool_calls")
                 if isinstance(tool_calls, list) and tool_calls:
-                    following_tool_ids = self._following_tool_result_ids(
-                        messages, index + 1
-                    )
-                    valid_tool_uses = []
-                    for tool_call in tool_calls:
-                        if not isinstance(tool_call, dict):
-                            continue
-                        tool_use = self._tool_use_block_from_tool_call(tool_call)
-                        if not tool_use:
-                            continue
-                        tool_call_id = str(tool_use.get("id") or "").strip()
-                        if tool_call_id not in following_tool_ids:
-                            continue
-                        valid_tool_uses.append(tool_use)
+                    valid_tool_uses = [
+                        block
+                        for call in tool_calls
+                        if (block := self._tool_use_block_from_tool_call(call))
+                    ]
                     if valid_tool_uses:
                         if formatted_content == [{"type": "text", "text": ""}]:
                             formatted_content = []
