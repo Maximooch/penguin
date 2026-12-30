@@ -9,13 +9,13 @@ import os
 from pathlib import Path
 import asyncio
 import time
-from contextlib import suppress
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Dict, Optional
 
 from penguin import __version__
 from penguin.config import config, Config, _ensure_env_loaded
 from penguin.core import PenguinCore
 from penguin.core_runtime import startup as core_startup
+from penguin.core_runtime.stream_cleanup import stop_producer
 from penguin.run_mode import RunMode
 from penguin.project.models import TaskStatus
 from penguin.runtime.task_scope import TaskScopeError
@@ -573,7 +573,8 @@ class PenguinAPI:
         closing = False
 
         async def on_chunk(chunk: str, message_type: str = "assistant") -> None:
-            await queue.put((message_type, chunk))
+            if not closing:
+                await queue.put((message_type, chunk))
 
         async def run() -> None:
             try:
@@ -586,14 +587,16 @@ class PenguinAPI:
                     max_iterations=max_iterations,
                     on_chunk=on_chunk,
                 )
-                await queue.put(result)
+                if not closing:
+                    await queue.put(result)
             except asyncio.CancelledError:
                 if not closing:
                     await queue.put(embedding.failure("Chat cancelled."))
                 raise
             except Exception as exc:
                 logger.error("Chat stream failed (%s)", type(exc).__name__)
-                await queue.put(embedding.failure("Chat stream failed."))
+                if not closing:
+                    await queue.put(embedding.failure("Chat stream failed."))
 
         task = asyncio.create_task(run())
         received_text = False
@@ -613,9 +616,7 @@ class PenguinAPI:
                 yield kind, text
         finally:
             closing = True
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            await stop_producer(task)
 
     async def create_conversation(self, name: str | None = None) -> str:
         """Create a persisted conversation and return its ID for subsequent calls."""
