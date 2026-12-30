@@ -190,12 +190,19 @@ class JobStore:
         """Return definitions and next run times in deterministic order."""
         with self._connection() as db:
             rows = db.execute(
-                "SELECT definition, due FROM gateway_jobs "
-                "WHERE scope=? ORDER BY due,id",
+                """SELECT definition,due,
+                    (SELECT COUNT(*) FROM run_actions a
+                     WHERE a.work_key='schedule:' || j.scope || ':' || j.id
+                       AND a.review_required=1) AS unresolved_actions
+                   FROM gateway_jobs j WHERE scope=? ORDER BY due,id""",
                 (self.scope,),
             )
             return [
-                {**json.loads(row["definition"]), "next_run": row["due"]}
+                {
+                    **json.loads(row["definition"]),
+                    "next_run": row["due"],
+                    "unresolved_actions": row["unresolved_actions"],
+                }
                 for row in rows
             ]
 
@@ -372,7 +379,10 @@ class JobStore:
             rows = db.execute(
                 """SELECT g.run_id,g.job_id,g.due,g.started,g.finished,
                           r.session_id,r.agent_id,r.status,r.status_reason,
-                          g.delivery_status,g.delivery_error
+                          g.delivery_status,g.delivery_error,
+                          (SELECT COUNT(*) FROM run_actions a
+                           WHERE a.run_id=g.run_id AND a.review_required=1)
+                              AS unresolved_actions
                    FROM gateway_runs g JOIN runtime_jobs r ON r.job_id=g.run_id
                      AND r.session_id IS g.session_id AND r.kind='scheduled_job'
                    WHERE g.scope=? AND g.job_id=?

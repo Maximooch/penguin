@@ -85,7 +85,7 @@ class SchedulerService:
         entries = await asyncio.to_thread(self.store.entries)
         return [
             ScheduledJob.model_validate(
-                {k: v for k, v in row.items() if k != "next_run"}
+                {k: v for k, v in row.items() if k in ScheduledJob.model_fields}
             )
             for row in entries
         ]
@@ -137,6 +137,10 @@ class SchedulerService:
                 self.store.claim_deliveries, capacity
             )
             if not claims:
+                # The gateway may have paused or shut down while we were
+                # checking the outbox. No new work has been reserved yet.
+                if self._closing.is_set() or self.paused:
+                    return []
                 claims = await asyncio.to_thread(
                     self.store.claim, self.clock(), capacity
                 )

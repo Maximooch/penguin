@@ -25,9 +25,11 @@ from penguin.gateway.run_journal import utc_time
 from penguin.gateway.scheduler import SchedulerService
 from penguin.project.runtime_jobs import build_runtime_job_record
 from penguin.runtime import Runs
+from penguin.runtime.actions import ActionJournal
 from penguin.runtime.attempts import active_run
 from penguin.runtime.lifecycle import LifecyclePolicy
 from penguin.runtime.recovery import recovery_sweep
+from penguin.tools.runtime import ToolCall
 from penguin.web.run_routes import get_core, run_router
 from penguin.web.services.gateway_rpc import _handle
 
@@ -58,6 +60,35 @@ def api(core: Any) -> TestClient:
 
 def _events(store: JobStore, run_id: str) -> list[str]:
     return [event.type for event in Runs(store.storage).events(run_id)]
+
+
+def test_recovered_schedule_waits_for_resolution_even_if_recreated(
+    store: JobStore, api: TestClient
+) -> None:
+    [claim] = store.claim(30, 1)
+    journal = ActionJournal(store.storage, claim.run_id)
+    journal.acquire()
+    op = journal.prepare(ToolCall("1", "send", {"text": "private"}, "internal"))
+    journal.dispatch(op)
+    reopened = JobStore(store.database, store.project)
+    reopened.recover(35)
+    assert reopened.entries()[0]["unresolved_actions"] == 1
+    assert reopened.history("ping")[0]["unresolved_actions"] == 1
+    path = f"/api/v1/runs/{claim.run_id}/completion"
+    status = api.get(path).json()
+    assert status["unresolved_actions"] == 1 and status["execution"] == "interrupted"
+    assert not reopened.claim(60, 1)
+    reopened.remove("ping")
+    reopened.add(claim.job, 60)
+    assert not reopened.claim(120, 1)
+    Runs(store.storage).resolve_action(
+        claim.run_id, op, "applied", proof="independent receipt"
+    )
+    assert api.get(path).json()["unresolved_actions"] == 0
+    assert reopened.entries()[0]["unresolved_actions"] == 0
+    [next_occurrence] = reopened.claim(120, 1)
+    assert next_occurrence.run_id != claim.run_id
+    assert not Runs(store.storage).actions(next_occurrence.run_id)
 
 
 @pytest.mark.parametrize(

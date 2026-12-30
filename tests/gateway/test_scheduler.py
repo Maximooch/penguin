@@ -274,6 +274,25 @@ async def test_paused_scheduler_does_not_claim_work(
     assert store.history("check")[0]["status"] == "succeeded"
 
 
+async def test_pause_during_outbox_poll_prevents_a_new_turn(
+    dispatcher: Dispatcher,
+    store: JobStore,
+    heartbeat: ScheduledJob,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = SchedulerService(store, dispatcher, clock=lambda: 30)
+    store.add(heartbeat, 0)
+
+    def pause_during_poll(limit: int) -> list:
+        service.paused = True
+        return []
+
+    monkeypatch.setattr(store, "claim_deliveries", pause_during_poll)
+    assert not await service.tick()
+    assert store.history("check") == []
+    assert store.entries()[0]["next_run"] == 30
+
+
 async def test_concurrency_timeout_and_shutdown_release(
     dispatcher: Dispatcher, core: Any, store: JobStore, heartbeat: ScheduledJob
 ) -> None:
