@@ -119,9 +119,24 @@ default to 60 seconds and accept deadlines up to 600 seconds. Output is bounded
 to 64 KiB and `max_chars`. Only explicit validated environment overrides are
 sent, never the host environment. Cancellation attempts kill/release, including
 a bounded wait for a late create response; incomplete cleanup is reported.
-Background process handles, yielding and terminal stdin are not advertised in
-client mode. The standard ACP terminal API has no stdin method. Local mode
-retains Penguin's existing complete managed-process interface.
+For work across prompts, select `client_terminal=managed`. The editor must
+support terminal RPCs and client file mode. This adds `process_start`,
+`process_poll`, `process_status` and kill-only `process_stop`.
+`execute_command` yields after three seconds by default. Set `yield_time_ms`
+to zero to receive a handle as soon as the editor confirms creation. Both launch
+tools retain the same 60-second default and 600-second maximum lifetime.
+A poll reads a bounded tail snapshot. Repeating it may show the same text.
+There is no cursor or terminal stdin RPC.
+
+A handle belongs to the initiating agent in the current root session on that
+connection. Child sessions cannot use these handles. Up to four commands per root
+and 32 per adapter may run. The most recent 64 completed handles are retained.
+Stop live commands before changing the file or terminal backend, reloading or
+deleting. Closing requests termination and release. Reopening restores the mode
+and shell only. A failed connection, timeout or kill request without an observed
+exit leaves the outcome unknown. Verify it in the editor before retrying.
+A client must enforce its own execution and filesystem policy. Local mode keeps
+Penguin's managed-process interface.
 
 Read/write permission prompts for one canonical file may offer an exact-resource
 grant until close or a remembered grant for that saved session. Grants bind the

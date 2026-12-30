@@ -267,7 +267,7 @@ class IsolatedACPAgent:
                     await runtime.agent.cancel(sid)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            runtime.agent.close()
+            await runtime.agent.aclose()
             manager = getattr(runtime.agent.core, "tool_manager", None)
             shutdown_agents = getattr(manager, "shutdown_background_agents", None)
             if callable(shutdown_agents):

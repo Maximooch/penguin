@@ -67,6 +67,7 @@ from penguin.integrations.acp.mcp import session_provider
 from penguin.integrations.acp.processes import ProcessTracker
 from penguin.integrations.acp.questions import QuestionBridge
 from penguin.integrations.acp.replay import SessionReplay, retire_provider
+from penguin.integrations.acp.retained_terminals import ClientTerminalPool
 from penguin.integrations.acp.sessions import SessionRegistry
 from penguin.integrations.mcp.manager import HAS_MCP_SDK
 from penguin.security.approval import (
@@ -101,6 +102,7 @@ class Session:
     api_client: Any = None
     filesystem: str = "local"
     terminal: bool = False
+    managed_terminal: bool = False
     shell: str = DEFAULT_SHELL
     closing: bool = False
     restoring: bool = False
@@ -156,6 +158,7 @@ class PenguinACPAgent:
         self._transport = None
         self._children = ChildTracker(self)
         self._processes = ProcessTracker(self)
+        self._terminals = ClientTerminalPool()
         # Called with a closed root once its last background process ends.
         self.on_root_resolved: Callable[[str], None] | None = None
         self._questions = QuestionBridge(self)
@@ -182,10 +185,19 @@ class PenguinACPAgent:
             await self._connection.session_update(session_id=sid, update=update)
 
     def on_connect(self, conn: Client) -> None:
+        if self._connection is not None and self._connection is not conn:
+            self._terminals.cancel_all()
         self._connection = conn
+
+    async def aclose(self) -> None:
+        """Drain any owned client terminals before releasing local resources."""
+        self._closed = True
+        await self._terminals.close()
+        self.close()
 
     def close(self) -> None:
         self._closed = True
+        self._terminals.cancel_all()
         self._questions.close()
         self._processes.close()
         self._children.close()
@@ -387,12 +399,21 @@ class PenguinACPAgent:
         if self._registry.available:
             saved = self._registry.get(sid)
             session = self.sessions[sid]
-            saved.metadata["acp_mode"] = session.mode
-            saved.metadata["acp_model"] = session.model_id
-            saved.metadata["acp_filesystem"] = session.filesystem
-            saved.metadata["acp_client_terminal"] = session.terminal
-            saved.metadata["acp_client_shell"] = session.shell
-            self._registry.save(saved)
+            previous = saved.metadata
+            saved.metadata = {
+                **previous,
+                "acp_mode": session.mode,
+                "acp_model": session.model_id,
+                "acp_filesystem": session.filesystem,
+                "acp_client_terminal": session.terminal,
+                "acp_client_shell": session.shell,
+                "acp_managed_terminals": session.managed_terminal,
+            }
+            try:
+                self._registry.save(saved)
+            except Exception:
+                saved.metadata = previous
+                raise
 
     def _options(
         self,
@@ -400,6 +421,7 @@ class PenguinACPAgent:
         filesystem: str = "local",
         terminal: bool = False,
         shell: str = DEFAULT_SHELL,
+        managed: bool = False,
     ) -> list[Any]:
         options = self._controls.options(model_id)
         if self._client_file_support:
@@ -426,13 +448,19 @@ class PenguinACPAgent:
                         id="client_terminal",
                         name="Client commands",
                         type="select",
-                        current_value="client" if terminal else "disabled",
+                        current_value="managed"
+                        if managed
+                        else ("client" if terminal else "disabled"),
                         options=[
                             SessionConfigSelectOption(
                                 value="disabled", name="Disabled"
                             ),
                             SessionConfigSelectOption(
                                 value="client", name="Client foreground terminal"
+                            ),
+                            SessionConfigSelectOption(
+                                value="managed",
+                                name="Client terminal with background handles",
                             ),
                         ],
                     ),
@@ -464,8 +492,13 @@ class PenguinACPAgent:
             raise RequestError.invalid_params({"reason": "Unknown session mode"})
         async with self._process_gate:
             session = self._idle_session(session_id)
+            previous_mode = session.mode
             session.mode = mode_id
-            self._save_controls(session_id)
+            try:
+                self._save_controls(session_id)
+            except Exception:
+                session.mode = previous_mode
+                raise
             await self._send_update(
                 session_id,
                 CurrentModeUpdate(
@@ -488,7 +521,7 @@ class PenguinACPAgent:
                 )
             allowed = {
                 "file_access": {"local", "client"},
-                "client_terminal": {"disabled", "client"},
+                "client_terminal": {"disabled", "client", "managed"},
                 "client_shell": {"cmd", "pwsh", "sh"},
             }[config_id]
             if value not in allowed or (
@@ -507,20 +540,42 @@ class PenguinACPAgent:
                 )
             async with self._process_gate:
                 session = self._idle_session(session_id)
+                if self._terminals.active(session_id):
+                    raise RequestError.invalid_request(
+                        {"reason": "Stop client terminals before switching"}
+                    )
+                previous = (
+                    session.filesystem,
+                    session.terminal,
+                    session.managed_terminal,
+                    session.shell,
+                )
                 if config_id == "file_access":
                     session.filesystem = value
                     if value == "local":
                         session.terminal = False
+                        session.managed_terminal = False
                 elif config_id == "client_terminal":
-                    session.terminal = value == "client"
+                    session.terminal = value in {"client", "managed"}
+                    session.managed_terminal = value == "managed"
                 else:
                     session.shell = value
-                self._save_controls(session_id)
+                try:
+                    self._save_controls(session_id)
+                except Exception:
+                    (
+                        session.filesystem,
+                        session.terminal,
+                        session.managed_terminal,
+                        session.shell,
+                    ) = previous
+                    raise
                 options = self._options(
                     session.model_id,
                     session.filesystem,
                     session.terminal,
                     session.shell,
+                    session.managed_terminal,
                 )
                 await self._send_update(
                     session_id,
@@ -537,14 +592,31 @@ class PenguinACPAgent:
         async with self._process_gate:
             session = self._idle_session(session_id)
             config, client = await self._controls.resolve(value)
+            if self._idle_session(session_id) is not session:
+                raise RequestError.invalid_request({"reason": "Session changed"})
+            previous_model = (
+                session.model_id,
+                session.model_config,
+                session.api_client,
+            )
             session.model_id, session.model_config, session.api_client = (
                 value,
                 config,
                 client,
             )
-            self._save_controls(session_id)
+            try:
+                self._save_controls(session_id)
+            except Exception:
+                session.model_id, session.model_config, session.api_client = (
+                    previous_model
+                )
+                raise
             options = self._options(
-                value, session.filesystem, session.terminal, session.shell
+                value,
+                session.filesystem,
+                session.terminal,
+                session.shell,
+                session.managed_terminal,
             )
             await self._send_update(
                 session_id,
@@ -594,7 +666,11 @@ class PenguinACPAgent:
         return LoadSessionResponse(
             modes=self._controls.modes(session.mode),
             config_options=self._options(
-                session.model_id, session.filesystem, session.terminal, session.shell
+                session.model_id,
+                session.filesystem,
+                session.terminal,
+                session.shell,
+                session.managed_terminal,
             ),
         )
 
@@ -614,7 +690,11 @@ class PenguinACPAgent:
         return ResumeSessionResponse(
             modes=self._controls.modes(session.mode),
             config_options=self._options(
-                session.model_id, session.filesystem, session.terminal, session.shell
+                session.model_id,
+                session.filesystem,
+                session.terminal,
+                session.shell,
+                session.managed_terminal,
             ),
         )
 
@@ -637,6 +717,7 @@ class PenguinACPAgent:
             if task is not None:
                 await self.cancel(session_id)
                 await asyncio.shield(task)
+            await self._terminals.close(session_id)
             await self._children.close_root(session_id)
             if session.mcp_provider is not None:
                 await asyncio.to_thread(session.mcp_provider.close)
@@ -695,7 +776,9 @@ class PenguinACPAgent:
                 for child in self._children.children.values()
             ):
                 raise RequestError.invalid_request({"reason": "Session is busy"})
-            if self._processes.unresolved(session_id):
+            if self._processes.unresolved(session_id) or self._terminals.active(
+                session_id
+            ):
                 raise RequestError.invalid_request(
                     {"reason": "Session has an unresolved background process"}
                 )
@@ -758,7 +841,7 @@ class PenguinACPAgent:
         if self._connection is None:
             raise RequestError.internal_error()
         active = self.sessions.get(session_id)
-        if active and active.busy:
+        if (active and active.busy) or self._terminals.active(session_id):
             raise RequestError.invalid_request({"reason": "Session is busy"})
         async with self._process_gate:
             saved = self._registry.get(session_id)
@@ -783,9 +866,12 @@ class PenguinACPAgent:
             model_id = saved.metadata.get("acp_model", "default")
             filesystem = saved.metadata.get("acp_filesystem", "local")
             terminal = saved.metadata.get("acp_client_terminal", False)
+            managed = saved.metadata.get("acp_managed_terminals", False)
             shell = saved.metadata.get("acp_client_shell", DEFAULT_SHELL)
             if (
                 type(terminal) is not bool
+                or type(managed) is not bool
+                or (managed and not terminal)
                 or shell not in {"cmd", "pwsh", "sh"}
                 or (
                     terminal
@@ -819,7 +905,11 @@ class PenguinACPAgent:
             # Re-check now: a prompt or close may have started on the session
             # while this load waited for the gate or the steps above.
             current = self.sessions.get(session_id)
-            if current is not active or (current is not None and current.busy):
+            if (
+                self._terminals.active(session_id)
+                or current is not active
+                or (current is not None and current.busy)
+            ):
                 if provider is not None:
                     await asyncio.to_thread(provider.close)
                 raise RequestError.invalid_request({"reason": "Session is busy"})
@@ -833,6 +923,7 @@ class PenguinACPAgent:
                 api_client=client,
                 filesystem=filesystem,
                 terminal=terminal,
+                managed_terminal=managed,
                 shell=shell,
             )
             if active is not None:
@@ -975,7 +1066,12 @@ class PenguinACPAgent:
                     scopes.enter_context(
                         client_tool_scope(
                             self.core.tool_manager,
-                            ClientTerminals(self, session_id, session.shell)
+                            ClientTerminals(
+                                self,
+                                session_id,
+                                session.shell,
+                                managed=session.managed_terminal,
+                            )
                             if session.terminal
                             else ClientFiles(self, session_id),
                         )

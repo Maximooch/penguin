@@ -72,6 +72,10 @@ class ProcessTracker:
         pid = payload.get("process_id")
         if not isinstance(sid, str) or not isinstance(pid, str):
             return
+        # The terminal RPC already has a separate card and lifecycle. It
+        # cannot be reconciled by the local process supervisor.
+        if payload.get("execution_host") == "client" or pid.startswith("client_"):
+            return
         if (
             not force
             and not completed
