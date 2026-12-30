@@ -152,6 +152,14 @@ Default-on, read-only surfaces for handoff and audit.
 | `penguin_artifacts_list` | List task artifact evidence. | No | No |
 | `penguin_checkpoints_list` | List conversation checkpoints and stats. | No | No |
 
+### Operator-approved restore
+
+`penguin_checkpoint_restore` requires
+[`--allow-checkpoint-restore SESSION_ID`](../system/mcp.md#restoring-a-checkpoint)
+on a trusted stdio host. It accepts `session_id`, `checkpoint_id`, and an
+optional `dry_run` boolean that defaults to `true`. Applying changes requires
+a separate interactive confirmation. Successful writes return
+`backup_checkpoint_id` for undo.
 
 ## MCP Resources And Prompts
 

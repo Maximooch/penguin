@@ -52,6 +52,7 @@ DEFAULT_EXPOSED_TOOLS = (
     "penguin_session_*",
     "penguin_artifacts_*",
     "penguin_checkpoints_*",
+    "penguin_checkpoint_restore",
 )
 
 DEFAULT_DENIED_PATTERNS = (
@@ -96,6 +97,7 @@ class PenguinMCPServerConfig:
     expose_blueprint_tools: bool = True
     expose_runtime_tools: bool = False
     expose_session_tools: bool = True
+    checkpoint_restore_session: str | None = None
     expose_resources: bool = True
     expose_prompts: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -196,7 +198,10 @@ class PenguinMCPServer:
             name = schema.get("name")
             if not isinstance(name, str) or not self._is_allowed(name):
                 continue
-            if name.startswith("penguin_workflow_"):
+            if (
+                name.startswith("penguin_workflow_")
+                or name == "penguin_checkpoint_restore"
+            ):
                 continue
             schemas.append(
                 {
@@ -235,13 +240,23 @@ class PenguinMCPServer:
                 tools.extend(build_workflow_tools(self.core))
         if self.config.expose_session_tools:
             tools.extend(build_session_tools(self.core))
+            selected = self.config.checkpoint_restore_session
+            if selected and HAS_MCP_SERVER_SDK and self.config.transport == "stdio":
+                from penguin.integrations.mcp.server_tools.restore import (
+                    build_restore_tool,
+                )
+                from penguin.system.session_paths import validate_session_id
+
+                tools.append(
+                    build_restore_tool(self.core, validate_session_id(selected))
+                )
         return tools
 
     def _is_allowed(self, tool_name: str) -> bool:
         if (
             tool_name.startswith("penguin_workflow_")
-            and tool_name not in self._runtime_tool_map
-        ):
+            or tool_name == "penguin_checkpoint_restore"
+        ) and tool_name not in self._runtime_tool_map:
             return False
         if any(
             _glob_match(tool_name, pattern) for pattern in self.config.deny_patterns
@@ -307,6 +322,7 @@ def build_penguin_mcp_server(
     expose_blueprint_tools: bool = True,
     expose_runtime_tools: bool = False,
     expose_session_tools: bool = True,
+    checkpoint_restore_session: str | None = None,
     expose_resources: bool = True,
     expose_prompts: bool = True,
 ) -> PenguinMCPServer:
@@ -327,6 +343,7 @@ def build_penguin_mcp_server(
             expose_blueprint_tools=expose_blueprint_tools,
             expose_runtime_tools=expose_runtime_tools,
             expose_session_tools=expose_session_tools,
+            checkpoint_restore_session=checkpoint_restore_session,
             expose_resources=expose_resources,
             expose_prompts=expose_prompts,
         ),
