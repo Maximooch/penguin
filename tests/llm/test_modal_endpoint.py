@@ -226,6 +226,7 @@ async def test_wire_sends_only_the_bound_proxy_pair(
     messages = [{"role": "user", "content": "hi"}]
     try:
         prepared = await adapter.prepare_request(messages)
+        assert "ws-private" not in repr(prepared)
         assert "ws-private" not in str(prepared.to_dict())
         assert await adapter.get_response(messages) == "ok"
         if shared:

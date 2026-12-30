@@ -1,27 +1,25 @@
-"""Modal Auto Endpoint adapter for OpenAI Chat Completions inference."""
+"""Modal Endpoints and Model APIs over Chat Completions."""
 
 from __future__ import annotations
 
-import json
-import logging
 from typing import TYPE_CHECKING, Any
 
-import httpx
-from openai import AsyncOpenAI
-
-from penguin.llm.contracts import LLMPreparedRequest, LLMProviderCapabilities
 from penguin.llm.modal_endpoint import modal_credentials
 
-from .openrouter import OpenRouterGateway
+from .openai_chat_completions import OpenAIChatCompletionsAdapter, _bound_sdk_client
 
 if TYPE_CHECKING:
+    import httpx
+
     from ..model_config import ModelConfig
 
 __all__ = ["ModalAdapter"]
 
 
-class ModalAdapter(OpenRouterGateway):
+class ModalAdapter(OpenAIChatCompletionsAdapter):
     """Chat Completions for a dedicated Endpoint or an authorized shared Model API."""
+
+    _display_name = "Modal"
 
     def __init__(
         self,
@@ -39,74 +37,24 @@ class ModalAdapter(OpenRouterGateway):
             proxy_token_id=proxy_token_id,
             proxy_token_secret=proxy_token_secret,
         )
-        self.model_config = model_config
+        super().__init__(model_config)
         self.base_url = target.url
         self.auth_mode = target.mode
-        self.logger = logging.getLogger(__name__)
-        self._telemetry: dict[str, Any] = {"interrupts": 0, "streamed_bytes": 0}
         self.extra_headers = target.headers
-
-        async def authorize(request: httpx.Request) -> None:
-            # SDK defaults can contain OpenAI organization IDs or extra headers.
-            # Bind the final serialized request after all SDK overrides.
-            if (
-                request.method == "POST"
-                and str(request.url) == f"{target.url}/chat/completions"
-            ):
-                if (
-                    target.model
-                    and json.loads(await request.aread()).get("model") != target.model
-                ):
-                    raise ValueError("Modal request changed the authorized model.")
-            elif request.method != "GET" or str(request.url) != f"{target.url}/models":
-                raise ValueError("Modal request changed the authorized endpoint.")
-            for name in list(request.headers):
-                if name.lower() not in {
-                    "host",
-                    "accept",
-                    "content-type",
-                    "content-length",
-                    "user-agent",
-                }:
-                    del request.headers[name]
-            request.headers["Host"] = request.url.host
-            request.headers.update(target.headers)
-
-        self.client = AsyncOpenAI(
-            base_url=self.base_url,
+        self.client = _bound_sdk_client(
+            self.base_url,
             api_key="modal-header-auth",
-            timeout=None,
-            max_retries=0,
-            http_client=httpx.AsyncClient(
-                follow_redirects=False,
-                trust_env=False,
-                transport=http_transport,
-                event_hooks={"request": [authorize]},
-            ),
+            headers=target.headers,
+            transport=http_transport,
+            bound_model=target.model,
         )
 
     @property
     def provider(self) -> str:
         return "modal"
 
-    def get_capabilities(self) -> LLMProviderCapabilities:
-        reasoning_efforts = self.model_config.supported_reasoning_levels
-        return LLMProviderCapabilities(
-            provider="modal",
-            model=str(self.model_config.model),
-            native_tools=bool(self.model_config.native_tools),
-            streaming=bool(self.model_config.streaming_enabled),
-            reasoning=bool(self.model_config.supports_reasoning),
-            vision=bool(self.model_config.vision_enabled),
-            reasoning_efforts=(tuple(reasoning_efforts) if reasoning_efforts else None),
-            max_context_tokens=self.model_config.max_context_window_tokens,
-            max_output_tokens=self.model_config.max_output_tokens,
-            provider_data={
-                "api": "chat_completions",
-                "base_url": self.base_url,
-                "auth_mode": self.auth_mode,
-            },
-        )
+    def _endpoint_metadata(self) -> dict[str, Any]:
+        return {**super()._endpoint_metadata(), "auth_mode": self.auth_mode}
 
     def _apply_reasoning_request_params(
         self,
@@ -114,9 +62,7 @@ class ModalAdapter(OpenRouterGateway):
         reasoning_config: dict[str, Any],
     ) -> None:
         """Apply Modal Kimi's OpenAI-compatible reasoning parameters."""
-        effort = reasoning_config.get("effort")
-        if effort:
-            request_params["reasoning_effort"] = effort
+        super()._apply_reasoning_request_params(request_params, reasoning_config)
         if reasoning_config.get("exclude"):
             raw_extra_body = request_params.get("extra_body")
             extra_body = (
@@ -124,64 +70,3 @@ class ModalAdapter(OpenRouterGateway):
             )
             extra_body["include_reasoning"] = False
             request_params["extra_body"] = extra_body
-
-    def _uses_direct_reasoning_transport(
-        self,
-        reasoning_config: dict[str, Any] | None,
-    ) -> bool:
-        """Use the SDK, which natively accepts Kimi's reasoning_effort."""
-        del reasoning_config
-        return False
-
-    def prepare_request_sync(
-        self,
-        messages: list[dict[str, Any]],
-        max_output_tokens: int | None = None,
-        temperature: float | None = None,
-        stream: bool | None = None,
-        **kwargs: Any,
-    ) -> LLMPreparedRequest:
-        """Prepare a Modal request without image I/O or network traffic."""
-        use_streaming = (
-            stream if stream is not None else self.model_config.streaming_enabled
-        )
-        request_body: dict[str, Any] = {
-            "model": self.model_config.model,
-            "messages": messages,
-            "max_tokens": max_output_tokens or self.model_config.max_output_tokens,
-            "temperature": (
-                temperature
-                if temperature is not None
-                else self.model_config.temperature
-            ),
-            "stream": use_streaming,
-            **kwargs,
-        }
-        reasoning_config = self.model_config.get_reasoning_config()
-        if reasoning_config:
-            self._apply_reasoning_request_params(request_body, reasoning_config)
-        if use_streaming:
-            request_body["stream_options"] = {"include_usage": True}
-        request_body = {
-            key: value for key, value in request_body.items() if value is not None
-        }
-        return LLMPreparedRequest(
-            provider=self.provider,
-            model=str(self.model_config.model),
-            protocol="openai_chat_completions",
-            route="modal.chat_completions",
-            url=f"{self.base_url}/chat/completions",
-            body=request_body,
-            transport="sdk_stream" if use_streaming else "sdk",
-            headers=dict(self.extra_headers),
-            capabilities=self.get_capabilities(),
-            diagnostics={"message_count": len(messages), "stream": bool(use_streaming)},
-            provider_data={"base_url": self.base_url},
-        )
-
-    async def prepare_request(
-        self,
-        messages: list[dict[str, Any]],
-        **kwargs: Any,
-    ) -> LLMPreparedRequest:
-        return self.prepare_request_sync(messages, **kwargs)
