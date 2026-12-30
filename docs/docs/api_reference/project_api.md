@@ -6,20 +6,29 @@ Penguin's project subsystem manages projects and tasks with a SQLite backend and
 
 ## Quick-start
 ```python
-from penguin.project import ProjectManager, TaskStatus
+from uuid import uuid4
 
-pm = ProjectManager()
+from penguin.project import ProjectManager
+
+pm = ProjectManager(workspace_path="./workspace")
 
 # create project
 proj = pm.create_project(name="My Project", description="Demo")
 print(proj.id)
 
 # create a task
-task = pm.create_task(project_id=proj.id, title="Initial research")
+task = pm.create_task("Initial research", "List open questions", project_id=proj.id)
 
-# update status
-pm.update_task_status(task.id, TaskStatus.ACTIVE)
-pm.update_task_status(task.id, TaskStatus.COMPLETED)
+# Only the scheduler that wins this claim can submit its result.
+owner = uuid4().hex
+claimed = pm.claim_task(task.id, owner=owner)
+if claimed is not None:
+    try:
+        pm.mark_task_execution_ready_for_review(
+            task.id, claim_id=owner, response="Which formats should we support?"
+        )
+    finally:
+        pm.release_task_claim(task.id, owner)
 
 # list tasks
 for t in pm.list_tasks(project_id=proj.id):
@@ -33,7 +42,6 @@ for t in pm.list_tasks(project_id=proj.id):
 | Object | Purpose |
 |--------|---------|
 | `ProjectManager` | Synchronous helper class for projects & tasks |
-| `AsyncProjectManager` | Async counterpart (method names mirror sync version) |
 | `TaskStatus` | Lifecycle enum including `ACTIVE`, `RUNNING`, `PENDING_REVIEW`, `COMPLETED`, `FAILED`, and related task states |
 
 **Note:** The current build now also includes explicit `TaskPhase`, typed dependency policies, artifact evidence semantics, and clarification metadata in task records. The surface is still evolving, but it is no longer just a thin status-only task tracker.
@@ -48,14 +56,20 @@ for t in pm.list_tasks(project_id=proj.id):
 | `list_projects(status: str | None = None) -> list[Project]` | Fetch projects (filter by status optional) |
 | `get_project_async(id)` *(internal)* | Used by CLI; callable via `await` pattern |
 | `delete_project(project_id) -> bool` | Remove project (fails if tasks exist) |
-| `create_task(project_id, title, description="", parent_task_id=None, priority=1) -> Task` | Add task to project |
+| `create_task(title, description, project_id=None, parent_task_id=None, priority=0) -> Task` | Add task to project |
 | `list_tasks(project_id: str | None = None, status: TaskStatus | None = None) -> list[Task]` | Enumerate tasks |
 | `update_task_status(task_id, status: TaskStatus) -> bool` | Change status with lifecycle validation |
-| `update_task_phase(task_id, phase: TaskPhase) -> bool` | Persist ITUV/task phase changes |
+| `claim_task(task_id, *, owner) -> Task \| None` | Recheck dependencies and move an eligible active task to running in one SQLite transaction |
+| `release_task_claim(task_id, owner, *, failed=False) -> bool` | Requeue or fail a running task only while its claim still belongs to this worker |
+| `update_task_phase(task_id, phase, claim_id=owner) -> bool` | Persist ITUV phase changes under the current claim |
+| `mark_task_execution_ready_for_review(task_id, claim_id=owner) -> Task` | Record execution evidence and submit the result for review |
 | `delete_task(task_id) -> bool` | Remove task |
 
-Async equivalents (
-`AsyncProjectManager`) expose identical signatures but return awaitables.
+Each execution needs a unique owner ID. A ready-task listing is a snapshot.
+When a claim returns `None`, select a new task before executing any work.
+Releasing a claim after submission is a no-op. Approval to `COMPLETED` is a
+separate review action. For async callers, `ProjectManager` provides methods
+such as `get_task_async` and `mark_task_execution_ready_for_review_async`.
 
 ---
 

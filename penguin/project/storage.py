@@ -8,7 +8,7 @@ import sqlite3
 import json
 import logging
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
@@ -381,10 +381,70 @@ class ProjectStorage:
 
             return self._row_to_task(row, execution_rows, transition_rows)
 
-    def update_task(self, task: Task) -> None:
-        """Update an existing task."""
+    def claim_task(
+        self,
+        task_id: str,
+        *,
+        ready: Callable[[Task, dict[str, Task]], bool],
+        reason: str | None,
+        owner: str | None,
+    ) -> Task | None:
+        """Recheck eligibility and record one ACTIVE to RUNNING transition.
+
+        Hold the SQLite writer lock across the dependency reads and transition.
+        A losing scheduler must never rewrite execution records or history.
+        """
         with self._get_connection() as conn:
-            conn.execute("""
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND status = 'active'", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            task = self._row_to_task(
+                row,
+                conn.execute(
+                    "SELECT * FROM execution_records WHERE task_id = ? ORDER BY started_at",
+                    (task_id,),
+                ).fetchall(),
+                conn.execute(
+                    "SELECT * FROM state_transitions WHERE task_id = ? "
+                    "ORDER BY timestamp, rowid",
+                    (task_id,),
+                ).fetchall(),
+            )
+            dependencies = {}
+            for dependency_id in task.dependencies:
+                dependency = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (dependency_id,)
+                ).fetchone()
+                if dependency is not None:
+                    dependencies[dependency_id] = self._row_to_task(dependency)
+            if not ready(task, dependencies):
+                return None
+            if not task.transition_to(TaskStatus.RUNNING, reason, owner):
+                return None
+            updated = conn.execute(
+                "UPDATE tasks SET status = 'running', updated_at = ? "
+                "WHERE id = ? AND status = 'active'",
+                (task.updated_at, task_id),
+            )
+            if updated.rowcount != 1:
+                return None
+            self._insert_state_transition(conn, task.id, task.transition_history[-1])
+            conn.commit()
+            return task
+
+    def update_task(
+        self,
+        task: Task,
+        *,
+        expected_status: TaskStatus | None = None,
+        expected_updated_at: str | None = None,
+    ) -> bool:
+        """Write a task and its history only if the supplied snapshot still owns it."""
+        with self._get_connection() as conn:
+            updated = conn.execute("""
                 UPDATE tasks SET
                     title = ?, description = ?, status = ?, phase = ?,
                     phase_started_at = ?, updated_at = ?, priority = ?,
@@ -394,7 +454,8 @@ class ProjectStorage:
                     budget_minutes = ?, allowed_tools = ?, acceptance_criteria = ?,
                     definition_of_done = ?, blueprint_id = ?, blueprint_source = ?,
                     dependency_specs = ?, recipe = ?
-                WHERE id = ?
+                WHERE id = ? AND (? IS NULL OR status = ?)
+                    AND (? IS NULL OR updated_at = ?)
             """, (
                 task.title, task.description, task.status.value, task.phase.value,
                 task.phase_started_at, task.updated_at, task.priority,
@@ -411,8 +472,13 @@ class ProjectStorage:
                 task.definition_of_done, task.blueprint_id, task.blueprint_source,
                 json.dumps([spec.to_dict() for spec in task.dependency_specs]) if task.dependency_specs else None,
                 task.recipe,
-                task.id
+                task.id,
+                expected_status.value if expected_status is not None else None,
+                expected_status.value if expected_status is not None else None,
+                expected_updated_at, expected_updated_at,
             ))
+            if updated.rowcount != 1:
+                return False
 
             conn.execute("DELETE FROM execution_records WHERE task_id = ?", (task.id,))
             for record in task.execution_history:
@@ -423,6 +489,7 @@ class ProjectStorage:
                 self._insert_state_transition(conn, task.id, transition)
 
             conn.commit()
+            return True
 
     def delete_task(self, task_id: str) -> None:
         """Delete a task and all its execution records."""
