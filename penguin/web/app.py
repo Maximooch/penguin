@@ -269,6 +269,12 @@ def create_app() -> "FastAPI":
                 await shutdown_agents()
         except Exception:
             logger.warning("Unable to stop background agents", exc_info=True)
+        manager = getattr(core, "tool_manager", None)
+        stop_memory = getattr(manager, "close_memory_provider", None) or getattr(
+            manager, "stop_memory_indexing", None
+        )
+        if callable(stop_memory):
+            await stop_memory()
         # Last, so events emitted while shutting down are kept for replay.
         from .sse_events import flush_runtime_event_ledger
 

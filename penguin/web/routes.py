@@ -124,6 +124,7 @@ from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
     SessionGoalUpdateRequest,
 )
+from penguin.web.services import memory as memory_service
 from penguin.web.services import session_admission
 from penguin.web.services.file_urls import local_file_url
 from penguin.web.services.provider_chat import chat_failure, process_chat_turn
@@ -7567,115 +7568,34 @@ async def orchestration_health(core: PenguinCore = Depends(get_core)):
 # ============================================================================
 # Memory System API Endpoints
 # ============================================================================
-async def _require_memory_provider(core: PenguinCore) -> Any:
-    """Return the tool manager's memory provider, initialising it on first use."""
-    provider = await core.tool_manager.ensure_memory_provider()
-    if provider is None:
-        raise HTTPException(status_code=503, detail="Memory system is not available")
-    return provider
-
-
 @router.post("/api/v1/memory/store")
 async def store_memory(
     request: MemoryStoreRequest, core: PenguinCore = Depends(get_core)
-):
-    """Store a new memory entry."""
-    try:
-        provider = await _require_memory_provider(core)
-        memory_id = await provider.add_memory(
-            content=request.content,
-            metadata=request.metadata,
-            categories=request.categories,
-        )
-
-        return {
-            "memory_id": memory_id,
-            "status": "success",
-            "message": "Memory stored successfully",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error storing memory: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+) -> dict[str, Any]:
+    """Store a new memory in the caller's scope."""
+    return await memory_service.store_memory(core.tool_manager, request)
 
 
 @router.post("/api/v1/memory/search")
 async def search_memory(
     request: MemorySearchRequest, core: PenguinCore = Depends(get_core)
-):
-    """Search for memories."""
-    try:
-        # Use ToolManager's memory search functionality
-        result = await core.tool_manager.perform_memory_search(
-            query=request.query,
-            k=request.max_results,
-            memory_type=request.memory_type,
-            categories=request.categories,
-        )
-
-        # Parse the JSON result from perform_memory_search
-        import json
-
-        try:
-            parsed_result = json.loads(result)
-            if isinstance(parsed_result, dict) and "error" in parsed_result:
-                raise HTTPException(status_code=500, detail=parsed_result["error"])
-
-            return {
-                "query": request.query,
-                "results": parsed_result
-                if isinstance(parsed_result, list)
-                else [parsed_result],
-                "count": len(parsed_result) if isinstance(parsed_result, list) else 1,
-            }
-        except json.JSONDecodeError:
-            # If it's not JSON, return as text
-            return {
-                "query": request.query,
-                "results": [{"content": result}],
-                "count": 1,
-            }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error searching memory: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+) -> dict[str, Any]:
+    """Search memory visible to this caller."""
+    return await memory_service.search_memory(core.tool_manager, request)
 
 
-# Declared before /memory/{memory_id}, which would otherwise match "stats".
 @router.get("/api/v1/memory/stats")
-async def get_memory_stats(core: PenguinCore = Depends(get_core)):
-    """Get memory system statistics."""
-    try:
-        provider = await core.tool_manager.ensure_memory_provider()
-        if provider is None:
-            return {"total_memories": 0, "status": "not_initialized"}
-        return await provider.get_memory_stats()
-
-    except Exception as e:
-        logger.error(f"Error getting memory stats: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def get_memory_stats(core: PenguinCore = Depends(get_core)) -> dict[str, Any]:
+    """Report provider readiness and permitted statistics."""
+    return await memory_service.memory_stats(core.tool_manager)
 
 
 @router.get("/api/v1/memory/{memory_id}")
-async def get_memory(memory_id: str, core: PenguinCore = Depends(get_core)):
-    """Get a specific memory by ID."""
-    try:
-        provider = await _require_memory_provider(core)
-        memory = await provider.get_memory(memory_id)
-        if not memory:
-            raise HTTPException(status_code=404, detail=f"Memory {memory_id} not found")
-
-        return memory
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error retrieving memory: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def get_memory(
+    memory_id: str, core: PenguinCore = Depends(get_core)
+) -> dict[str, Any]:
+    """Get one visible memory by ID."""
+    return await memory_service.get_memory(core.tool_manager, memory_id)
 
 
 class AgentPatchRequest(BaseModel):

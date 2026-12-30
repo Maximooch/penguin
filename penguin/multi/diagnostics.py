@@ -32,7 +32,13 @@ def private_tool_diagnostics(tool_name: str) -> bool:
 
     return (
         tool_name in SUBAGENT_TOOL_NAMES
-        or tool_name == "ordered_tool_batch"
+        or tool_name in {
+            "ordered_tool_batch",
+            "memory_search",
+            "reindex_workspace",
+            "add_summary_note",
+            "add_declarative_note",
+        }
         or current_agent_task() is not None
     )
 

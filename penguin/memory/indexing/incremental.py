@@ -7,6 +7,7 @@ and adding them to the memory provider.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,9 +32,16 @@ class IncrementalIndexer:
     changed files.
     """
 
-    def __init__(self, provider: MemoryProvider, config: dict[str, Any]):
+    def __init__(
+        self,
+        provider: MemoryProvider,
+        config: dict[str, Any],
+        *,
+        path_filter: Callable[[Path], bool] | None = None,
+    ) -> None:
         self.provider = provider
         self.config = config
+        self._path_filter = path_filter
         self.workspace_path = Path(config.get("workspace_path", ".")).resolve()
 
         # Initialize metadata manager
@@ -130,6 +138,7 @@ class IncrementalIndexer:
             if path.is_file()
             and not path.is_symlink()
             and path.resolve().is_relative_to(root)
+            and (self._path_filter is None or self._path_filter(path))
             and (force_full or self.metadata.needs_indexing(str(path), model))
         ]
 
@@ -137,6 +146,8 @@ class IncrementalIndexer:
         """
         Process a single file: select a processor, extract content, and add to memory.
         """
+        if self._path_filter is not None and not self._path_filter(Path(file_path)):
+            return
         logger.debug(f"Processing file: {file_path}")
 
         # 1. Select the right processor

@@ -31,9 +31,19 @@ api:
 
 tools:
   enabled: true
+  allow_memory_tools: true
   allow_web_access: true
   allow_file_operations: true
   allow_code_execution: true
+
+# The first memory operation opens a local database under workspace/memory_db.
+memory:
+  enabled: true
+  provider: sqlite
+  providers:
+    sqlite:
+      enable_fts: true
+      enable_embeddings: false
 
 # Prompt composition keeps task intent, personality, response shape, and
 # optional quality disciplines independent. Capability profiles are enforced

@@ -189,4 +189,18 @@ def project_settings(
             restrictions["mode"] = "read_only"
         if restrictions:
             settings["security"] = restrictions
+    # Project files can opt out of memory but cannot switch providers, redirect
+    # a private store, start embedding downloads or override a user opt-out.
+    memory = settings.pop("memory", {})
+    if memory is False or (
+        isinstance(memory, dict) and memory.get("enabled") is False
+    ):
+        settings["memory"] = {"enabled": False}
+    tools = settings.get("tools")
+    if isinstance(tools, dict):
+        settings["tools"] = {
+            key: value
+            for key, value in tools.items()
+            if key not in {"allow_memory_tools", "enabled"} or value is False
+        }
     return settings

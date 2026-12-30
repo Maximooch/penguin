@@ -21,7 +21,16 @@ from penguin.config import config, WORKSPACE_PATH
 from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import resolve_tool_roots
+from penguin.config_memory import memory_settings
+from penguin.memory.access import MemoryScope, memory_tool_allowed
+from penguin.memory.providers.base import MemoryProvider
 from penguin.memory.summary_notes import SummaryNotes
+from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
+from penguin.multi.policy import (
+    AGENT_CONTROL_TOOLS,
+    SUBAGENT_TOOL_NAMES,
+    subagents_enabled,
+)
 from penguin.security import (
     AgentModePolicy,
     PermissionEnforcer,
@@ -35,6 +44,7 @@ from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
 from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.tools.workspace_index import LazyFileMap, MemoryIndex
+from penguin.tools import memory_tools
 from penguin.utils import FileMap
 from penguin.utils.profiling import profile_operation, profile_startup_phase, profiler
 
@@ -123,14 +133,6 @@ PyDollBrowserNavigationTool = None
 PyDollBrowserInteractionTool = None
 PyDollBrowserScreenshotTool = None
 PyDollBrowserScrollTool = None
-# from penguin.llm.model_manager import ModelManager
-from penguin.memory.provider import MemoryProvider
-from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
-from penguin.multi.policy import (
-    AGENT_CONTROL_TOOLS,
-    SUBAGENT_TOOL_NAMES,
-    subagents_enabled,
-)
 
 # Repository management tools (optional dependency path)
 try:
@@ -416,27 +418,37 @@ class ToolManager:
         """Release the active background scan at shutdown."""
         await self._memory_index.stop()
 
+    async def close_memory_provider(self) -> None:
+        """Drain the scan before closing an initialized store, without opening one."""
+        await self.stop_memory_indexing()
+        provider, self._memory_provider = self._memory_provider, None
+        self._memory_index = MemoryIndex()
+        self._lazy_initialized["memory_provider"] = False
+        close = getattr(provider, "close", None)
+        if callable(close):
+            await close()
+
     async def _ensure_memory_provider_and_index(self) -> None:
-        """Scan notes and conversations using the already initialized provider."""
+        """Index workspace notes only. The archive owns conversation retrieval."""
         try:
             from penguin.memory.indexing.incremental import IncrementalIndexer
         except ImportError:
             logger.warning("Incremental indexer unavailable", exc_info=True)
-            await self._initial_indexing()
             return
 
-        workspace = Path(self.workspace_root)
-        if isinstance(self.config, dict):
-            configured = self.config.get("workspace") or {}
-            if isinstance(configured, dict) and configured.get("path"):
-                workspace = Path(configured["path"]).expanduser()
+        workspace = Path(self.workspace_root).expanduser().resolve()
+        notes = workspace / "notes"
+        if not notes.is_dir() or notes.resolve() != notes:
+            return
         indexer = await asyncio.to_thread(
-            IncrementalIndexer, self._memory_provider, {"workspace_path": str(workspace)}
+            IncrementalIndexer,
+            self._memory_provider,
+            {"workspace_path": str(workspace)},
+            path_filter=lambda path: memory_tools.note_file(path, notes),
         )
         await indexer.start_workers(num_workers=2)
         try:
-            for folder in ("notes", "conversations"):
-                await indexer.sync_directory(str(workspace / folder), force_full=False)
+            await indexer.sync_directory(str(notes), force_full=False)
         except BaseException:
             await indexer.stop_workers(drain=False)
             raise
@@ -893,13 +905,10 @@ class ToolManager:
     async def _load_memory_provider(self) -> None:
         with profile_operation("ToolManager.lazy_load_memory_provider"):
             if self._memory_provider is None:
-                config = self.config
-                memory = (
-                    config.get("memory")
-                    if isinstance(config, dict)
-                    else getattr(config, "memory", None)
+                memory = memory_settings(
+                    self.config, workspace=Path(self.workspace_root)
                 )
-                self._memory_provider = self._initialize_memory_provider(memory or {})
+                self._memory_provider = self._initialize_memory_provider(memory)
             if self._memory_provider is not None:
                 await self._memory_provider.initialize()
             self._lazy_initialized["memory_provider"] = True
@@ -1237,7 +1246,9 @@ class ToolManager:
 
     def get_tools(self):
         """Get available tool schemas."""
-        tools = list(self.tools)
+        tools = [
+            tool for tool in self.tools if memory_tool_allowed(self, tool.get("name"))
+        ]
         from penguin.core_runtime.isolation import runtime_isolated
 
         if runtime_isolated():
@@ -3029,6 +3040,7 @@ class ToolManager:
                         tool_input.get("k", 5),
                         tool_input.get("memory_type"),
                         tool_input.get("categories"),
+                        context=memory_tools.memory_identity(effective_context),
                     )
                 ),
                 "code_execution": lambda: self.execute_code(
@@ -3190,6 +3202,7 @@ class ToolManager:
                         tool_input.get("directory"),
                         tool_input.get("force_full", False),
                         tool_input.get("file_types"),
+                        context=memory_tools.memory_identity(effective_context),
                     )
                 ),
                 "enhanced_diff": lambda: self._execute_enhanced_diff(tool_input),
@@ -3997,64 +4010,25 @@ class ToolManager:
         k: int = 5,
         memory_type: Optional[str] = None,
         categories: Optional[List[str]] = None,
+        *,
+        context: dict[str, Any] | None = None,
     ) -> str:
-        """Perform a search using the configured MemoryProvider."""
+        """Return authorized records without exposing the provider's raw errors."""
         try:
-            # Check if memory tools are enabled with safe config access
-            try:
-                if hasattr(self.config, "get"):
-                    tools_config = self.config.get("tools", {})
-                    allow_memory_tools = tools_config.get("allow_memory_tools", False)
-                    memory_config = self.config.get("memory")
-                elif hasattr(self.config, "__dict__"):
-                    config_dict = self.config.__dict__
-                    tools_config = config_dict.get("tools", {})
-                    allow_memory_tools = (
-                        tools_config.get("allow_memory_tools", False)
-                        if isinstance(tools_config, dict)
-                        else False
-                    )
-                    memory_config = config_dict.get("memory")
-                else:
-                    allow_memory_tools = True  # Default to allowing memory tools
-                    memory_config = {}
-            except Exception:
-                allow_memory_tools = True
-                memory_config = {}
-
-            if not allow_memory_tools:
-                return json.dumps({"error": "Memory tools are disabled in config.yml."})
-
-            if not memory_config:
-                return json.dumps(
-                    {"error": "Memory system is not configured in config.yml."}
-                )
-
-            # Initialize provider if needed using the lazy loading mechanism
-            memory_provider = await self.ensure_memory_provider()
-            if not memory_provider:
-                return json.dumps({"error": "Failed to initialize memory provider"})
-
-            # Prepare filters
-            filters = {}
-            if memory_type:
-                filters["memory_type"] = memory_type
-            if categories:
-                filters["categories"] = categories
-
-            results = await memory_provider.search_memory(
-                query, max_results=k, filters=filters
+            records = await memory_tools.search(
+                self,
+                query,
+                k=k,
+                memory_type=memory_type,
+                categories=categories,
+                context=context,
             )
-
-            if not results:
-                return json.dumps({"result": "No matches found."})
-
-            return json.dumps(results, indent=2)
-
-        except Exception as e:
-            error_message = f"Error performing memory search: {str(e)}"
-            logger.error(error_message, exc_info=True)
-            return json.dumps({"error": error_message})
+            return json.dumps(records or {"result": "No matches found."}, indent=2)
+        except PermissionError:
+            return json.dumps({"error": "Memory tools are disabled in this scope."})
+        except Exception as exc:
+            logger.error("Memory search failed (%s)", type(exc).__name__)
+            return json.dumps({"error": "Memory search failed."})
 
     def analyze_codebase(
         self,
@@ -4064,26 +4038,7 @@ class ToolManager:
         file_root: Optional[str] = None,
     ) -> str:
         """Analyze codebase structure and dependencies using AST analysis."""
-        # Check if memory tools are enabled with safe config access
-        try:
-            if hasattr(self.config, "get"):
-                allow_memory_tools = self.config.get("tools", {}).get(
-                    "allow_memory_tools", False
-                )
-            elif hasattr(self.config, "__dict__"):
-                config_dict = self.config.__dict__
-                tools_config = config_dict.get("tools", {})
-                allow_memory_tools = (
-                    tools_config.get("allow_memory_tools", False)
-                    if isinstance(tools_config, dict)
-                    else False
-                )
-            else:
-                allow_memory_tools = True  # Default to allowing
-        except Exception:
-            allow_memory_tools = True
-
-        if not allow_memory_tools:
+        if not memory_tool_allowed(self, "analyze_codebase"):
             return json.dumps(
                 {"error": "Code analysis tools are disabled in config.yml."}
             )
@@ -4095,7 +4050,7 @@ class ToolManager:
 
             # Default to active file root if no directory is specified
             effective_root = file_root or self._file_root
-            target_dir = Path(directory or effective_root)
+            target_dir = memory_tools.scan_root(self, directory, effective_root)
 
             if not target_dir.exists():
                 return json.dumps(
@@ -4122,7 +4077,7 @@ class ToolManager:
             }
 
             # Find all Python files
-            python_files = list(target_dir.rglob("*.py"))
+            python_files = memory_tools.index_files(target_dir, [".py"])
 
             for file_path in python_files:
                 try:
@@ -4368,28 +4323,11 @@ class ToolManager:
         directory: Optional[str] = None,
         force_full: bool = False,
         file_types: Optional[List[str]] = None,
+        *,
+        context: dict[str, Any] | None = None,
     ) -> str:
-        """Re-index workspace files into the active MemoryProvider."""
-        # Check if memory tools are enabled with safe config access
-        try:
-            if hasattr(self.config, "get"):
-                allow_memory_tools = self.config.get("tools", {}).get(
-                    "allow_memory_tools", False
-                )
-            elif hasattr(self.config, "__dict__"):
-                config_dict = self.config.__dict__
-                tools_config = config_dict.get("tools", {})
-                allow_memory_tools = (
-                    tools_config.get("allow_memory_tools", False)
-                    if isinstance(tools_config, dict)
-                    else False
-                )
-            else:
-                allow_memory_tools = True  # Default to allowing
-        except Exception:
-            allow_memory_tools = True
-
-        if not allow_memory_tools:
+        """Index authorized regular files into the caller's memory scope."""
+        if not memory_tool_allowed(self, "reindex_workspace", context):
             return json.dumps({"error": "Indexing tools are disabled in config.yml."})
 
         try:
@@ -4399,8 +4337,10 @@ class ToolManager:
                 return json.dumps({"error": "Failed to initialize memory provider"})
 
             start_time = time.time()
-            workspace_path = Path(self.config.get("workspace", {}).get("path", "."))
-            target_dir = Path(directory) if directory else workspace_path
+            target_dir = memory_tools.scan_root(self, directory, self.workspace_root)
+            memory_provider = memory_tools.MemoryWriter(
+                memory_provider, MemoryScope.capture(self, context)
+            )
 
             if not target_dir.exists():
                 return json.dumps(
@@ -4434,26 +4374,9 @@ class ToolManager:
                 "errors": [],
             }
 
-            # Build file list
-            all_files = []
-            for file_type in file_types:
-                pattern = (
-                    f"*{file_type}" if not file_type.startswith("*") else file_type
-                )
-                found_files = list(target_dir.rglob(pattern))
-                all_files.extend(found_files)
-
-            # Remove duplicates and filter
-            unique_files = list(set(all_files))
-            indexable_files = [
-                f
-                for f in unique_files
-                if f.is_file()
-                and not any(
-                    ignore in str(f)
-                    for ignore in [".git", "__pycache__", ".DS_Store", "node_modules"]
-                )
-            ]
+            indexable_files = await asyncio.to_thread(
+                memory_tools.index_files, target_dir, file_types
+            )
 
             logger.info(
                 f"Reindexing {len(indexable_files)} files (force_full={force_full})"
@@ -4523,10 +4446,7 @@ class ToolManager:
             stats["total_size_bytes"] += file_size
 
             # Handle different file types
-            if file_path.suffix == ".json" and "conversations" in str(file_path):
-                await self._index_conversation_file(file_path, memory_provider)
-                stats["conversations_indexed"] += 1
-            elif file_path.suffix in [
+            if file_path.suffix in [
                 ".py",
                 ".js",
                 ".ts",
@@ -4713,135 +4633,6 @@ class ToolManager:
                 "an event loop is running; await execute_tool_async() instead"
             )
         return asyncio.run(coro)
-
-    async def _initial_indexing(self):
-        """Perform initial indexing of workspace files."""
-        # This is a temporary solution for Stage 1 to ensure memories are indexed.
-        # In Stage 2, this will be replaced by the IncrementalIndexer and FileSystemWatcher.
-        logger.info("Starting initial workspace indexing...")
-
-        # Use lazy loading to get the memory provider
-        memory_provider = await self.ensure_memory_provider()
-        if not memory_provider:
-            logger.error("Failed to initialize memory provider for initial indexing")
-            return
-
-        workspace_path = Path(self.config.get("workspace", {}).get("path", "."))
-        notes_dir = workspace_path / "notes"
-        conversations_dir = workspace_path / "conversations"
-
-        files_indexed = 0
-
-        async def index_directory(directory: Path, category: str):
-            nonlocal files_indexed
-            if not directory.exists():
-                return
-
-            for file_path in directory.rglob("*"):
-                if not file_path.is_file():
-                    continue
-
-                try:
-                    if (
-                        category == "conversations"
-                        and file_path.suffix.lower() == ".json"
-                    ):
-                        # Special handling for conversation JSON files
-                        await self._index_conversation_file(file_path, memory_provider)
-                        files_indexed += 1
-                    elif file_path.suffix.lower() in {".md", ".markdown", ".txt"}:
-                        # Regular file indexing for notes and other text files
-                        with open(file_path, "r", encoding="utf-8") as f:
-                            content = f.read()
-
-                        metadata = {
-                            "source": str(file_path),
-                            "file_type": "text",
-                            "path": str(file_path),
-                        }
-                        await memory_provider.add_memory(
-                            content=content, metadata=metadata, categories=[category]
-                        )
-                        files_indexed += 1
-                except Exception as e:
-                    logger.error(f"Failed to index file {file_path}: {e}")
-
-        await index_directory(notes_dir, "notes")
-        await index_directory(conversations_dir, "conversations")
-
-        if files_indexed > 0:
-            logger.info(f"Initial indexing complete. Indexed {files_indexed} files.")
-        else:
-            logger.info("Initial indexing complete. No new files to index.")
-
-    async def _index_conversation_file(
-        self, file_path: Path, memory_provider: MemoryProvider
-    ):
-        """Index individual messages from a conversation JSON file."""
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                conversation_data = json.load(f)
-
-            # Extract conversation metadata
-            session_id = conversation_data.get("id", "unknown")
-            created_at = conversation_data.get("created_at", "")
-
-            # Index each message individually
-            messages = conversation_data.get("messages", [])
-            for i, message in enumerate(messages):
-                # Skip system messages (they're usually very long prompts)
-                if message.get("role") == "system":
-                    continue
-
-                content = message.get("content", "")
-
-                # Handle content that might be a list or dict (some conversation formats)
-                if isinstance(content, list):
-                    content = " ".join(str(item) for item in content)
-                elif isinstance(content, dict):
-                    content = str(content)
-                elif not isinstance(content, str):
-                    content = str(content)
-
-                if not content.strip():
-                    continue
-
-                # Create rich metadata for each message
-                metadata = {
-                    "source": str(file_path),
-                    "file_type": "conversation_message",
-                    "path": str(file_path),
-                    "session_id": session_id,
-                    "message_role": message.get("role", "unknown"),
-                    "message_id": message.get("id", f"msg_{i}"),
-                    "timestamp": message.get("timestamp", created_at),
-                    "message_index": i,
-                }
-
-                # Add individual message to memory
-                await memory_provider.add_memory(
-                    content=content,
-                    metadata=metadata,
-                    categories=[
-                        "conversations",
-                        "text",
-                        message.get("role", "unknown"),
-                    ],
-                )
-
-        except Exception as e:
-            logger.error(f"Failed to index conversation file {file_path}: {e}")
-            # Fallback to indexing the raw JSON if parsing fails
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
-            metadata = {
-                "source": str(file_path),
-                "file_type": "text",
-                "path": str(file_path),
-            }
-            await memory_provider.add_memory(
-                content=content, metadata=metadata, categories=["conversations"]
-            )
 
     # ------------------------------------------------------------------
     # Startup diagnostics helper
