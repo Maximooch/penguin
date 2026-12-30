@@ -1,5 +1,11 @@
 # Penguin LLM Integration with Link
 
+> **Historical proposal, superseded.** The generic proxy, Link header injection
+> and automatic timeout fallback examples below no longer describe supported
+> behavior. See [Run-scoped Link inference](../../docs/docs/api/link-runtime-inference.md)
+> for the managed provider, settlement requirements and separate direct
+> OpenRouter configuration.
+
 > **Purpose:** Guide for configuring Penguin to route LLM requests through Link's inference proxy for unified billing, analytics, and future RL/finetuning data collection.
 >
 > **Last Updated:** 2025-12-18

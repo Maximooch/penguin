@@ -16,6 +16,7 @@ from penguin.llm.contracts import (
     LLMPreparedRequest,
     LLMProviderCapabilities,
 )
+from penguin.llm.link_boundary import reject_link_credentials
 from penguin.llm.openrouter_errors import openrouter_error
 from penguin.llm.openrouter_reasoning import ReasoningDetails
 
@@ -30,16 +31,7 @@ _PLACEHOLDER_OPENROUTER_KEYS = {"sk-test", "sk-or-test", "sk-or-catalog"}
 
 
 class OpenRouterGateway(OpenAIChatCompletionsAdapter):
-    """
-    A gateway to interact with the OpenRouter API using the OpenAI SDK compatibility.
-    Supports configurable base_url for Link proxy integration:
-    - Default: https://openrouter.ai/api/v1 (direct OpenRouter)
-    - Link proxy: http://localhost:3001/api/v1 (local dev)
-    - Production: https://linkplatform.ai/api/v1
-    Extra headers (X-Link-*) can be injected for billing attribution.
-
-    Handles chat completions (streaming and non-streaming) and token counting.
-    """
+    """Chat Completions for a direct or explicitly configured OpenRouter endpoint."""
 
     _display_name = "OpenRouter"
 
@@ -61,9 +53,7 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
             site_url: Optional site URL for OpenRouter leaderboards ('HTTP-Referer').
             site_title: Optional site title for OpenRouter leaderboards ('X-Title').
             base_url: Optional base URL override. Defaults to OpenRouter.
-                      Set to Link proxy URL for billing integration.
-            extra_headers: Optional additional headers to include in requests.
-                           Used for X-Link-* headers for billing attribution.
+            extra_headers: Optional additional non-Link request headers.
             http_client: Optional caller-owned client for both transports.
             **kwargs: Additional keyword arguments.
         """
@@ -86,18 +76,12 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
             or "https://openrouter.ai/api/v1"
         )
 
-        # Check if we're using Link proxy (localhost:3001 or contains 'link')
-        is_link_proxy = (
-            "localhost:3001" in self.base_url
-            or "127.0.0.1:3001" in self.base_url
-            or "link" in self.base_url.lower()
-        )
-
-        if self.base_url != "https://openrouter.ai/api/v1":
-            self.logger.info(f"Using custom base URL: {self.base_url}")
-
-        # --- API Key Handling ---
         api_key = model_config.api_key or os.getenv("OPENROUTER_API_KEY")
+        reject_link_credentials(
+            endpoint=self.base_url, api_key=api_key, headers=extra_headers
+        )
+        if http_client is not None:
+            reject_link_credentials(headers=getattr(http_client, "headers", None))
         if (
             isinstance(api_key, str)
             and api_key.strip().lower() in _PLACEHOLDER_OPENROUTER_KEYS
@@ -106,16 +90,8 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
                 "Ignoring placeholder OpenRouter API key from runtime configuration"
             )
             api_key = None
-        if not api_key and not is_link_proxy:
-            # Only require API key for direct OpenRouter access
-            self.logger.error(
-                "OpenRouter API key missing from config and OPENROUTER_API_KEY"
-            )
+        if not api_key:
             raise ValueError("Missing OpenRouter API Key.")
-
-        # For Link proxy without API key, use a placeholder (Link handles auth)
-        if not api_key and is_link_proxy:
-            api_key = "link-proxy-placeholder"
 
         # --- Initialize OpenAI Client for OpenRouter ---
         try:
@@ -126,21 +102,11 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
                 timeout=SDKTimeout(**ConnectionPoolConfig().to_timeout().as_dict()),
                 max_retries=0,
             )
-            self.logger.info(
-                "OpenRouterGateway initialized for %s at %s",
-                model_config.model,
-                self.base_url,
-            )
-            self.logger.info(
-                f"Site URL: {self.site_url}, Site Title: {self.site_title}"
-            )
-
-        except Exception as e:
+        except Exception as exc:
             self.logger.error(
-                f"Failed to initialize AsyncOpenAI client for OpenRouter: {e}",
-                exc_info=True,
+                "OpenRouter client initialization failed (%s)", type(exc).__name__
             )
-            raise ValueError(f"Could not initialize OpenRouter client: {e}") from e
+            raise ValueError("Could not initialize OpenRouter client.") from None
 
         # --- Prepare Headers ---
 
@@ -150,7 +116,6 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
         if self.site_title:
             self.extra_headers["X-Title"] = self.site_title
 
-        # Merge in any additional headers (e.g., X-Link-* for billing)
         if extra_headers:
             self.extra_headers.update(extra_headers)
             self.logger.info(f"Added {len(extra_headers)} extra headers for requests")
@@ -167,6 +132,14 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
         return "openrouter"
 
     def _request_headers(self, prepared: LLMPreparedRequest) -> dict[str, str]:
+        # The SDK and direct transport share this final dispatch boundary.
+        reject_link_credentials(
+            endpoint=self.base_url,
+            api_key=getattr(self.client, "api_key", None),
+            headers=prepared.headers,
+        )
+        if self._http_client is not None:
+            reject_link_credentials(headers=getattr(self._http_client, "headers", None))
         return prepared.headers
 
     def get_capabilities(self) -> LLMProviderCapabilities:
