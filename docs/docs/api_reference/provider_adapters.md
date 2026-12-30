@@ -63,8 +63,12 @@ handles conversation formatting, vision data, SDK and direct HTTP streams,
 usage, tool assembly, cancellation and terminal-state checks. Each concrete
 adapter chooses its own endpoint, credentials and reasoning fields.
 
-* OpenRouter owns attribution headers, reasoning-detail replay and optional
-  usage recovery after an interrupted direct stream.
+* OpenRouter owns attribution headers and reasoning-detail replay. When a direct
+  stream stops early for an action, `openrouter_generation` can read its usage
+  receipt from the same endpoint. The lookup allows up to two GET requests,
+  each with a 250 ms deadline and a 64 KiB response limit. Redirects are
+  disabled. A missing receipt leaves usage unknown and never triggers a second
+  completion or repeats a tool call.
 * Modal binds its Proxy Token to the selected service. Shared Model APIs
   also bind the selected hostname and region.
 * RunInfra accepts `RUNINFRA_GATEWAY_KEY` at its default endpoint. To send
