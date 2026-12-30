@@ -377,6 +377,7 @@ See [speed-mode configuration](docs/docs/usage/web_interface.md#openai-speed-mod
 ## Documentation
 
 - [Hosted tool environments and security activation gates](docs/docs/security/hosted-tool-environment.md)
+- [GitHub draft contributions and recovery](docs/docs/usage/github_contributions.md)
 
 - [Official Documentation](https://penguin-rho.vercel.app)
 - [Release Notes](https://github.com/Maximooch/penguin/releases)

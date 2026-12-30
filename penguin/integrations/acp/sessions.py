@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
 from acp import RequestError
 from acp.helpers import text_block
 from acp.schema import ContentToolCallContent, SessionNotification, ToolCallProgress
+
+from penguin.system.session_paths import is_session_id
 
 __all__ = ["SessionRegistry"]
 
@@ -28,7 +29,7 @@ class SessionRegistry:
 
     def get(self, sid: str) -> Any:
         """Load only indexed, syntactically safe IDs; never interpolate paths."""
-        if not self.available or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
+        if not self.available or not is_session_id(sid):
             raise RequestError.invalid_params({"reason": "Unknown ACP session"})
         if sid not in self.store.session_index:
             raise RequestError.invalid_params({"reason": "Unknown ACP session"})
@@ -87,6 +88,8 @@ class SessionRegistry:
         """Include only this session's private copies of attached resources."""
         if not self.available:
             return roots
+        if not is_session_id(sid):
+            raise RequestError.invalid_params({"reason": "Unknown ACP session"})
         base = self.store.base_path.resolve()
         assets = base / "acp-assets" / sid
         if assets.resolve() != assets or not assets.is_relative_to(base):
@@ -142,6 +145,8 @@ class SessionRegistry:
             self.save(session)
 
     def _journal_path(self, session: Any) -> Path:
+        if not is_session_id(session.id):
+            raise RequestError.invalid_params({"reason": "Invalid replay storage"})
         base = self.store.base_path.resolve()
         path = base / "acp-history" / (session.id + ".jsonl")
         if self.cwd(session) is None or not path.resolve().is_relative_to(base):

@@ -268,7 +268,9 @@ class WorkflowOrchestrator:
 
                 # 6. Create PR for validated task
                 self._debug("Creating pull-request for validated task")
-                pr_result = await self.git_manager.create_pr_for_task(task, validation_result)
+                pr_result = await self.git_manager.create_pr_for_task(
+                    task, {**validation_result, "changed_files": changed_files}
+                )
                 self._debug(f"PR creation result: {pr_result}")
 
                 # 7. Move the task into the canonical review-owned state. The
