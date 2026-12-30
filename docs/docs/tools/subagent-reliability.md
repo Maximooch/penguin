@@ -287,5 +287,8 @@ routes. Each unselected route skips.
 assistant, user, and system records. `total_messages`, `message_start`, and
 `next_message_start` refer to that same index space. This preserves indices from
 `conversation_search` even when an entire page consists of tool results. Text
-is bounded and may be truncated; the archive itself is never modified. Active
-children are visible up to their latest saved archive snapshot.
+is bounded and may be truncated. Internal records show only their position and
+a redaction marker. Local operators can inspect the latest saved snapshot of
+an active child. Detached children do not inherit this archive access.
+See [previous conversation lookup](../system/memory-system.md#finding-a-previous-conversation)
+for date filters, role filters and centered pages.

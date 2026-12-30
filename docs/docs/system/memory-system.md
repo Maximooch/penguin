@@ -58,6 +58,52 @@ supply an alternate store or override a user opt-out.
   does not insert it into the next prompt. Retrieval and context attachment
   remain explicit operations.
 
+## Finding a previous conversation
+
+Use `conversation_search` to find literal text in visible user and assistant
+messages. For example, a model can narrow a search to a date range and role.
+
+```json
+{
+  "query": "release checklist",
+  "date_from": "2025-04-01",
+  "date_to": "2025-04-30",
+  "roles": ["user"],
+  "limit": 5
+}
+```
+
+Dates include the entire UTC day. Timestamps with a UTC offset are also
+accepted. A missing message timestamp inherits the session creation time.
+Use `case_sensitive`, `session_id` or `agent_id` to narrow the search further.
+The result includes the session reference, original message index, excerpt
+and non-overlapping match count. The score adds the fraction of matched text
+to the count. Ties favor the more recently written file, then its path and
+the original position.
+
+Pass the saved reference and index to `conversation_open` to read nearby
+messages without switching sessions.
+
+```json
+{
+  "session_id": "release_notes",
+  "around_message": 17,
+  "context_messages": 2,
+  "include_metadata": false
+}
+```
+
+The centered window allows 0–14 messages per side and defaults to five.
+To page forward, use `message_start` and an optional exclusive `message_end`
+instead. Forward pages default to 10 records and are capped at 30. Internal
+records keep their index with a redaction marker. No prompt attachment or
+conversation write occurs during either lookup.
+
+The tools require read access to the workspace's `conversations/` directory.
+Detached child sessions and authenticated callers cannot use this local
+archive because older transcripts have no verifiable per-user owner. Shell
+and Python commands have their own execution permissions.
+
 ## Access boundaries
 
 The local HTTP surface supports `POST /api/v1/memory/store`,

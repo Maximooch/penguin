@@ -377,7 +377,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "conversation_search",
-            "description": "Search saved conversation messages in the configured workspace without changing the active session. Returns bounded excerpts and session references.",
+            "description": "Search saved user and assistant messages in the local workspace. Returns ranked literal excerpts, match counts and message indices to open.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -386,6 +386,13 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     "agent_id": {"type": "string", "description": "Optional agent conversation directory"},
                     "session_id": {"type": "string", "description": "Optional session filter"},
                     "case_sensitive": {"type": "boolean"},
+                    "date_from": {"type": "string", "description": "Inclusive ISO date or timestamp, UTC unless offset is supplied"},
+                    "date_to": {"type": "string", "description": "Inclusive ISO date or timestamp, through the end of a UTC date"},
+                    "roles": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["user", "assistant"]},
+                        "description": "Limit results to selected dialog roles",
+                    },
                 },
                 "required": ["query"],
             },
@@ -400,7 +407,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     "session_id": {"type": "string"},
                     "agent_id": {"type": "string", "description": "Specify if the ID occurs in multiple agent archives"},
                     "message_start": {"type": "integer", "description": "First message index (default 0)"},
-                    "limit": {"type": "integer", "description": "Maximum messages (1-30, default 10)"},
+                    "message_end": {"type": "integer", "description": "Exclusive end of the message range"},
+                    "around_message": {"type": "integer", "description": "Center on this search result index instead of supplying a range"},
+                    "context_messages": {"type": "integer", "description": "Number of messages on each side of the center (0-14, default 5)"},
+                    "include_metadata": {"type": "boolean", "description": "Include safe identifiers, title and dates (default true)"},
+                    "limit": {"type": "integer", "description": "Maximum page size (1-30, default 10 for forward pages)"},
                 },
                 "required": ["session_id"],
             },

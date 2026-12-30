@@ -6,6 +6,7 @@ truth. In particular, load_session can change current_session and restore backup
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import stat
@@ -13,6 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penguin.system.session_paths import is_indirect_path, is_session_id
+from penguin.tools.core.archive_query import (
+    ArchiveQuery,
+    MessageWindow,
+    archive_text,
+    bounded_limit,
+    visible,
+)
 from penguin.tools.core.file_reads import open_no_follow as _open_archive_file
 
 if TYPE_CHECKING:
@@ -20,8 +28,6 @@ if TYPE_CHECKING:
 
 __all__ = ["open_session", "search"]
 
-_MAX_RESULTS = 30
-_MAX_MESSAGES = 30
 _MAX_TEXT = 4000
 _MAX_SESSION_BYTES = 16 * 1024 * 1024
 
@@ -120,27 +126,23 @@ def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
     return None, False
 
 
-def _text(content: Any) -> str:
-    """Extract text from a persisted message's content."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            part.get("text", "")
-            for part in content
-            if isinstance(part, dict) and isinstance(part.get("text"), str)
-        )
-    if isinstance(content, dict):
-        return content.get("text", "") if isinstance(content.get("text"), str) else ""
-    return ""
+def _label(value: Any, limit: int = 256) -> str | None:
+    """Select bounded strings, never arbitrary metadata objects."""
+    return value[:limit] if isinstance(value, str) else None
 
 
-def _bounded(value: Any, maximum: int, default: int) -> int:
-    """Clamp an optional numeric argument to a positive upper bound."""
-    try:
-        return min(max(int(value), 1), maximum)
-    except (ValueError, TypeError):
-        return default
+def _session_details(
+    agent: str | None, path: Path, data: dict[str, Any]
+) -> dict[str, Any]:
+    metadata = data.get("metadata")
+    return {
+        "session_id": path.stem,
+        "agent_id": agent,
+        "path": str(path),
+        "title": _label(metadata.get("title")) if isinstance(metadata, dict) else None,
+        "created_at": _label(data.get("created_at")),
+        "updated_at": _label(data.get("updated_at") or data.get("last_active")),
+    }
 
 
 def _matches(
@@ -165,82 +167,71 @@ def search(
     agent_id: str | None = None,
     session_id: str | None = None,
     case_sensitive: bool = False,
+    *,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    roles: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Find bounded dialog excerpts without switching active sessions.
+    """Find literal matches in visible user and assistant messages.
 
-    Args:
-        workspace: Configured workspace path.
-        query: Literal text to find in dialog messages.
-        limit: Maximum number of excerpts to return (clamped to 30).
-        agent_id: Optional direct child-agent directory name.
-        session_id: Optional session identifier to narrow the search.
-        case_sensitive: Whether to match exact case.
-
-    Returns:
-        Excerpts, result truncation status and number of oversized files.
-
-    Raises:
-        ValueError: If query or either identifier is invalid.
+    ISO bounds include both endpoints. A date without a time spans the whole
+    UTC day. An undated message inherits the session creation time. Ties
+    after count and density favor more recently written transcripts, then
+    the stable archive path and original message position.
     """
-    if not isinstance(query, str) or not query.strip() or len(query) > 256:
-        raise ValueError("query must be 1-256 characters")
+    criteria = ArchiveQuery.parse(
+        query,
+        case_sensitive=case_sensitive,
+        roles=roles,
+        date_from=date_from,
+        date_to=date_to,
+    )
     root = Path(workspace).expanduser().absolute() / "conversations"
     files = (
         _matches(root, session_id, agent_id)
         if session_id
         else _session_files(root, agent_id)
     )
-
-    # Most recent first, with deterministic ties for a fixed archive.
-    # The archive can be modified concurrently; disappearing files are skipped.
-    def modified(pair: tuple[str | None, Path]) -> int:
-        try:
-            return -pair[1].lstat().st_mtime_ns
-        except OSError:
-            return 0
-
-    paths = sorted(files, key=lambda pair: (modified(pair), str(pair[1])))
-    needle = query if case_sensitive else query.casefold()
-    results: list[dict[str, Any]] = []
     skipped_large = 0
-    for agent, path in paths:
-        data, too_large = _read(root, path)
-        skipped_large += too_large
-        if data is None:
-            continue
-        for index, message in enumerate(data["messages"]):
-            if (
-                not isinstance(message, dict)
-                or message.get("role") not in ("user", "assistant")
-                or message.get("category", "DIALOG") != "DIALOG"
-            ):
+    count = bounded_limit(limit)
+
+    def candidates() -> Iterator[tuple[tuple[float, int, str, int], dict[str, Any]]]:
+        nonlocal skipped_large
+        for agent, path in files:
+            data, too_large = _read(root, path)
+            skipped_large += too_large
+            if data is None:
                 continue
-            text = _text(message.get("content"))
-            haystack = text if case_sensitive else text.casefold()
-            offset = haystack.find(needle)
-            if offset < 0:
+            try:
+                modified = path.lstat().st_mtime_ns
+            except OSError:
                 continue
-            excerpt = text[max(0, offset - 160) : offset + len(query) + 160]
-            meta = data.get("metadata") or {}
-            results.append(
-                {
-                    "session_id": path.stem,
-                    "agent_id": agent,
-                    "path": str(path),
-                    "message_index": index,
-                    "role": message["role"],
-                    "timestamp": message.get("timestamp"),
-                    "title": meta.get("title") if isinstance(meta, dict) else None,
-                    "excerpt": excerpt,
-                }
-            )
-            if len(results) >= _bounded(limit, _MAX_RESULTS, 10):
-                return {
-                    "results": results,
-                    "truncated": True,
-                    "skipped_large": skipped_large,
-                }
-    return {"results": results, "truncated": False, "skipped_large": skipped_large}
+            details = _session_details(agent, path, data)
+            for index, message in enumerate(data["messages"]):
+                hit = criteria.match(message, details["created_at"])
+                if hit is None:
+                    continue
+                score, matches, excerpt = hit
+                yield (
+                    (-score, -modified, str(path), index),
+                    {
+                        **details,
+                        "message_index": index,
+                        "message_id": _label(message.get("id")),
+                        "role": message["role"],
+                        "timestamp": _label(message.get("timestamp")),
+                        "match_count": matches,
+                        "score": score,
+                        "excerpt": excerpt,
+                    },
+                )
+
+    ranked = heapq.nsmallest(count + 1, candidates(), key=lambda row: row[0])
+    return {
+        "results": [row for _, row in ranked[:count]],
+        "truncated": len(ranked) > count,
+        "skipped_large": skipped_large,
+    }
 
 
 def open_session(
@@ -248,23 +239,21 @@ def open_session(
     session_id: str,
     agent_id: str | None = None,
     message_start: int = 0,
-    limit: int = 10,
+    limit: int | None = None,
+    *,
+    message_end: int | None = None,
+    around_message: int | None = None,
+    context_messages: int = 5,
+    include_metadata: bool = True,
 ) -> dict[str, Any]:
-    """Read a bounded slice of one session without switching active sessions.
+    """Read a bounded page, optionally centered on a raw message index.
 
-    Args:
-        workspace: Configured workspace path.
-        session_id: Session identifier returned by search.
-        agent_id: Optional direct child-agent directory name.
-        message_start: Zero-based first message index.
-        limit: Maximum number of messages to return (clamped to 30).
-
-    Returns:
-        Session metadata and bounded persisted records, or a structured error.
-
-    Raises:
-        ValueError: If either identifier or the starting index is invalid.
+    The end of an explicit range is exclusive. Centered windows include the
+    anchor, with up to 14 messages on each side. Internal messages retain
+    their index but never expose their payload or routing fields.
     """
+    if not isinstance(include_metadata, bool):
+        raise ValueError("include_metadata must be a boolean")
     root = Path(workspace).expanduser().absolute() / "conversations"
     matches = list(_matches(root, session_id, agent_id))
     if not matches:
@@ -285,45 +274,51 @@ def open_session(
         }
     if data is None:
         return {"error": "unreadable_session", "session_id": session_id}
-    try:
-        start = max(0, int(message_start))
-    except (TypeError, ValueError):
-        raise ValueError("Invalid message_start") from None
-    count = _bounded(limit, _MAX_MESSAGES, 10)
+    records = data["messages"]
+    window = MessageWindow.select(
+        len(records),
+        message_start=message_start,
+        message_end=message_end,
+        around_message=around_message,
+        context_messages=context_messages,
+        limit=limit,
+    )
     messages = []
-    for index in range(start, min(start + count, len(data["messages"]))):
-        message = data["messages"][index]
+    for index in range(window.start, window.end):
+        message = records[index]
         if not isinstance(message, dict):
             return {
                 "error": "invalid_message_record",
                 "session_id": session_id,
                 "message_index": index,
             }
-        # Page raw archive indices, just as search's message_index does. Hiding
-        # tool/system records after slicing made valid pages silently empty.
-        text = _text(message.get("content"))
-        messages.append(
-            {
-                "message_index": index,
-                "id": message.get("id"),
-                "role": message.get("role"),
-                "category": message.get("category"),
-                "tool_call_id": message.get("tool_call_id"),
-                "timestamp": message.get("timestamp"),
-                "content": text[:_MAX_TEXT],
-                "content_truncated": len(text) > _MAX_TEXT,
-            }
-        )
-    meta = data.get("metadata") or {}
-    return {
+        if not visible(message):
+            messages.append({"message_index": index, "redacted": True})
+            continue
+        text = archive_text(message.get("content"))
+        row = {
+            "message_index": index,
+            "role": _label(message.get("role"), 32),
+            "content": text[:_MAX_TEXT],
+            "content_truncated": len(text) > _MAX_TEXT,
+        }
+        if include_metadata:
+            row.update(
+                id=_label(message.get("id")),
+                category=_label(message.get("category"), 64),
+                tool_call_id=_label(message.get("tool_call_id")),
+                timestamp=_label(message.get("timestamp")),
+            )
+        messages.append(row)
+    result = {
         "session_id": path.stem,
         "agent_id": agent,
-        "path": str(path),
-        "title": meta.get("title") if isinstance(meta, dict) else None,
-        "created_at": data.get("created_at"),
-        "last_active": data.get("last_active"),
-        "total_messages": len(data["messages"]),
-        "message_start": start,
-        "next_message_start": min(start + count, len(data["messages"])),
+        "total_messages": len(records),
+        "message_start": window.start,
+        "next_message_start": window.end,
         "messages": messages,
     }
+    if include_metadata:
+        result.update(_session_details(agent, path, data))
+        result["last_active"] = _label(data.get("last_active"))
+    return result
