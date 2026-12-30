@@ -10,10 +10,12 @@ from urllib.parse import quote
 
 if TYPE_CHECKING:
     import sqlite3
+    from pathlib import Path
 
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
+    from .action_files import FileObservation
     from .actions import Action, ActionResolution
     from .evidence import TaskEvidence
 
@@ -137,6 +139,14 @@ class Runs:
 
         with self.storage._get_connection() as db:
             return list_actions(db, run_id, limit=limit, offset=offset)
+
+    def reconcile_files(
+        self, run_id: str, operation_id: str, *, root: Path
+    ) -> list[FileObservation]:
+        """Compare a held edit under the operator's currently authorized root."""
+        from .action_files import reconcile_files
+
+        return reconcile_files(self.storage, run_id, operation_id, root)
 
     def resolve_action(
         self,

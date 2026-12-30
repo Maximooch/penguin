@@ -613,6 +613,9 @@ class EditService:
             display_files,
             warnings,
         )
+        from penguin.runtime.action_files import stage_edits
+
+        stage_edits(changes, self.workspace_root)
         written: List[Dict[str, Any]] = []
         try:
             for change, snapshot in zip(changes, snapshots):
