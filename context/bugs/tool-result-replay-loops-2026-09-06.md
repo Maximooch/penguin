@@ -67,6 +67,35 @@ Do not automatically retry mutations because their results were delayed. Do not 
 
 Use lifecycle identifiers and metadata for diagnostics, not secret values or environment dumps. Preserve working trees and pending-operation state.
 
+## Local findings and recovery
+
+Two local failure paths were reproducible with scripted input. Native calls
+could be presented for dispatch again after loss of a reply. An answer made
+entirely of a local message identifier was ordinary nonempty text to the
+Engine. Neither observation establishes which layer produced the historical
+incident. Correlated provider, runtime and display traces are still needed.
+
+For a retained session and stable native call ID, check the execution receipt
+before dispatch and reject conflicting arguments. Completed results keep their
+original association across a new user turn. An interrupted active action can
+have an unknown outcome. Inspect the target or the retained process result
+before deciding whether another attempt is appropriate. Remaining ordered
+children are marked cancelled if they never began. A missing receipt store or
+a newly generated call ID cannot establish whether a remote effect occurred.
+
+An unsolicited bare message identifier matching the current session now ends
+the turn with a safe diagnostic. A real pending native call survives an invalid
+preamble. Text that discusses an ID, or repeats a literal supplied in the last
+user prompt, remains valid. Transport chunks may already have reached a client
+before the entire answer can be classified. The Engine discards the buffered
+message and never persists that identifier as a successful answer.
+
+The regression fixtures are in `tests/llm/test_tool_delivery.py`,
+`tests/llm/test_ordered_delivery.py` and
+`tests/llm/openrouter_wire/test_identifier_replies.py`. The late-steering tests
+in `tests/test_engine_task_finish_contract.py` cover queued user input at the
+next model boundary, subject to the current run's limits.
+
 ## Temporary workaround
 
 Stop tool-heavy work in the affected session and continue through a fresh session/tool connection with an explicit handoff. This is a proposed workaround, not evidence that the root cause is fixed.

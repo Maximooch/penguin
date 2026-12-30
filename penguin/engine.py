@@ -59,6 +59,7 @@ from penguin.llm.openrouter_reasoning import OpenRouterReplay
 from penguin.llm.provider_events import (
     emit_provider_event,
     failure_result,
+    is_identifier_only_reply,
     retry_properties,
 )
 from penguin.llm.provider_transform import native_tool_format
@@ -77,6 +78,10 @@ from penguin.tools import ToolManager  # type: ignore
 from penguin.core_runtime.process_notifications import process_session_scope
 from penguin.core_runtime.process_streaming import stream_callback_scope
 from penguin.core_runtime.stream_scope import StreamScope, resolve_stream_scope
+from penguin.tools.inspection_progress import (
+    InspectionProgress,
+    allow_repeated_verification,
+)
 from penguin.tools.process_wait import ProcessWaitGuard
 from penguin.llm.tool_delivery import (
     DELIVERY_STALL_NOTES,
@@ -88,6 +93,7 @@ from penguin.multi.executor import ensure_child_slot
 from penguin.multi.mailbox import AgentMailbox
 from penguin.tools.runtime import (
     DEFAULT_TOOL_MODEL_OUTPUT_MAX_CHARS,
+    ToolLoopIdentity,
     ToolCall,
     ToolExecutionPolicy,
     ToolResult,
@@ -355,6 +361,8 @@ class LoopState:
 
     # Empty tool-only iteration tracking
     process_wait_guard: ProcessWaitGuard = field(default_factory=ProcessWaitGuard)
+    inspections: InspectionProgress = field(default_factory=InspectionProgress)
+    advise_inspection: bool = False
     empty_tool_only_count: int = 0
     last_tool_only_signature: Optional[str] = None
     last_tool_only_summary: str = ""
@@ -373,17 +381,19 @@ class LoopState:
         self.last_response_hash = None
         self.repeat_count = 0
         self.process_wait_guard.progress.clear()
+        self.inspections.clear()
+        self.advise_inspection = False
         self.empty_tool_only_count = 0
         self.last_tool_only_signature = None
         self.last_tool_only_summary = ""
         self.repeated_tool_only_count = 0
 
-    def check_repeated(self, response: str) -> bool:
+    def check_repeated(self, response: str, tool_fingerprint: str = "") -> bool:
         """Check if response is repeated, return True if should break.
 
         Returns True if this response has been seen >= 2 times consecutively.
         """
-        response_signature = hash((response or "")[:200])
+        response_signature = hash((response or "", tool_fingerprint))
         if response_signature == self.last_response_hash:
             self.repeat_count += 1
             if self.repeat_count >= 2:
@@ -420,6 +430,7 @@ class LoopState:
         *,
         placeholder: str = "[Empty response from model]",
         repeat_threshold: int = 3,
+        identity: ToolLoopIdentity | None = None,
     ) -> Tuple[bool, Optional[str]]:
         """Track empty tool-only iterations and detect pathological loops."""
         stripped_response = (response or "").strip()
@@ -444,7 +455,11 @@ class LoopState:
             return wait_decision
 
         self.empty_tool_only_count += 1
-        identity = tool_results_loop_identity(iteration_results)
+        identity = identity or tool_results_loop_identity(iteration_results)
+        if allow_repeated_verification(identity):
+            self.last_tool_only_signature = None
+            self.repeated_tool_only_count = 0
+            return False, None
         signature = identity.fingerprint
         self.last_tool_only_summary = identity.summary
 
@@ -1525,9 +1540,12 @@ class Engine:
         stripped_response = (last_response or "").strip()
         loop_state = self._get_loop_state()
 
+        identity = tool_results_loop_identity(iteration_results)
+        loop_state.advise_inspection = loop_state.inspections.observe(identity)
         tool_only_break, tool_only_reason = loop_state.check_empty_tool_only(
             last_response,
             iteration_results,
+            identity=identity,
         )
         if tool_only_break:
             logger.warning(
@@ -1554,7 +1572,9 @@ class Engine:
 
         # Tool-only turns are valid for providers like OpenAI/Codex. Treat an
         # empty assistant transcript as in-progress work rather than a loop.
-        if iteration_results and not stripped_response:
+        if iteration_results and (
+            not stripped_response or allow_repeated_verification(identity)
+        ):
             loop_state.empty_response_count = 0
             loop_state.repeat_count = 0
             loop_state.last_response_hash = None
@@ -1568,7 +1588,7 @@ class Engine:
             return True, "tool_result_echo"
 
         # Check for repeated/looping responses
-        if loop_state.check_repeated(last_response):
+        if loop_state.check_repeated(last_response, identity.fingerprint):
             logger.warning(
                 f"[WALLET_GUARD] Breaking {mode}: response repeated {loop_state.repeat_count} times"
             )
@@ -2129,6 +2149,19 @@ class Engine:
                         )
                     completion_status = guard_status or config.default_completion_status
                     break
+                if loop_state.advise_inspection:
+                    cm.conversation.add_message(
+                        role="system",
+                        content=(
+                            "Recent inspections returned unchanged results. Use the "
+                            "retained evidence to take the next authorized step or "
+                            "identify the missing prerequisite. Recheck if the "
+                            "workspace changed or you need a specific new fact."
+                        ),
+                        category=MessageCategory.SYSTEM_OUTPUT,
+                        metadata={"type": "unchanged_inspections"},
+                    )
+                    await self._save_conversation(cm, async_save=config.async_save)
 
             else:
                 # The loop condition expired without an explicit or guarded break.
@@ -3967,6 +4000,22 @@ class Engine:
                     cm=cm,
                     agent_id=agent_id or self.current_agent_id,
                 )
+                if is_identifier_only_reply(
+                    assistant_response, self._conversation_session_id(cm), messages
+                ):
+                    if not tools_enabled or not self._handler_has_pending_tool_call(
+                        api_client
+                    ):
+                        raise LLMEmptyResponseError(
+                            "Identifier-only assistant continuation",
+                            diagnostics={"identifier_only": True},
+                        )
+                    # Preserve a valid native tool turn without committing its
+                    # spurious preamble from either the buffer or return value.
+                    self._abort_streaming_response(
+                        cm, streaming, agent_id=agent_id or self.current_agent_id
+                    )
+                    assistant_response = ""
                 if replay is not None:
                     get_result = getattr(api_client, "get_last_response_result", None)
                     if callable(get_result):

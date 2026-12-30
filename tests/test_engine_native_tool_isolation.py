@@ -1,7 +1,10 @@
 """Exercise tool/prose isolation through the real Engine step and loops."""
 
+from __future__ import annotations
+
+import json
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -9,6 +12,9 @@ import pytest
 from penguin.engine import Engine, EngineSettings
 from penguin.system.conversation import ConversationSystem
 from penguin.system.state import Session
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 REVIEW = (
     "Review example only:\n"
@@ -128,6 +134,63 @@ async def test_fallback_execution_is_unchanged(runtime: SimpleNamespace) -> None
     runtime.tools.execute_tool.assert_not_called()
     assert len(result["action_results"]) == 1
     assert runtime.provider.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_redundant_inspections_still_reach_a_verified_patch(
+    runtime: SimpleNamespace, tmp_path: Path
+) -> None:
+    """Drive a real file change and targeted check behind a scripted provider."""
+    target = tmp_path / "settings.json"
+    target.write_text('{"enabled": false}', encoding="utf-8")
+    calls: list[str] = []
+    observed_notes = []
+    plan = [
+        ("read_file", {"path": target.name}),
+        ("list_files", {"directory": "."}),
+        ("read_file", {"path": target.name}),
+        ("list_files", {"directory": "."}),
+        ("edit_file", {"path": target.name, "old": "false", "new": "true"}),
+        ("check_settings", {}),
+    ]
+
+    def execute(name: str, args: dict[str, str]) -> str:
+        calls.append(name)
+        if name == "read_file":
+            assert args["path"] == target.name
+            return target.read_text(encoding="utf-8")
+        if name == "list_files":
+            return ", ".join(sorted(path.name for path in tmp_path.iterdir()))
+        if name == "edit_file":
+            observed_notes.extend(
+                m
+                for m in runtime.conversation.session.messages
+                if m.metadata.get("type") == "unchanged_inspections"
+            )
+            before = target.read_text(encoding="utf-8")
+            assert args["path"] == target.name and before.count(args["old"]) == 1
+            target.write_text(
+                before.replace(args["old"], args["new"]), encoding="utf-8"
+            )
+            return "Updated settings"
+        assert name == "check_settings"
+        assert json.loads(target.read_text(encoding="utf-8")) == {"enabled": True}
+        return "Verified"
+
+    runtime.tools.execute_tool.side_effect = execute
+    runtime.tools.get_responses_tools.return_value = [
+        {"type": "function", "name": name} for name in sorted({n for n, _ in plan})
+    ]
+    runtime.handler.get_and_clear_last_tool_call.side_effect = [
+        {"call_id": f"inspect-{i}", "name": name, "arguments": json.dumps(args)}
+        for i, (name, args) in enumerate(plan)
+    ] + [None]
+    runtime.provider.side_effect = [""] * len(plan) + ["Enabled and verified."]
+    result = await run(runtime, "response", max_iterations=9)
+    assert calls == [name for name, _ in plan]
+    assert len(observed_notes) == 1
+    assert result["action_results"][-1]["result"] == "Verified"
+    assert result["assistant_response"] == "Enabled and verified."
 
 
 @pytest.mark.asyncio
