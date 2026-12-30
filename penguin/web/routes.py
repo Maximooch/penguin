@@ -179,12 +179,17 @@ from penguin.web.services.projects import (
     run_project_workflow,
     start_project_execution,
 )
+from penguin.web.services.local_discovery import (
+    local_model_candidates,
+    remember_local_selection,
+)
 from penguin.web.services.opencode_provider import (
     apply_auth_to_runtime,
     build_config_payload,
     build_config_providers_payload,
     build_provider_list_payload,
     get_provider_auth_records,
+    local_provider_payload,
     provider_auth_methods,
     provider_oauth_authorize,
     provider_oauth_callback,
@@ -1252,18 +1257,8 @@ async def _resolve_request_runtime_for_model(
         apply_cached_codex_model_metadata(model_config)
         return model_config, None
 
-    candidates: list[str] = [requested]
-    if "/" in requested:
-        _, remainder = requested.split("/", 1)
-        if remainder and remainder not in candidates:
-            candidates.append(remainder)
-
     model_configs = getattr(getattr(core, "config", None), "model_configs", {})
-    if isinstance(model_configs, dict) and len(candidates) == 2:
-        full = candidates[0]
-        short = candidates[1]
-        if short in model_configs and full not in model_configs:
-            candidates = [short, full]
+    candidates = local_model_candidates(requested, model_configs)
 
     loader = getattr(core, "load_model", None)
     if not callable(loader):
@@ -2900,24 +2895,15 @@ async def opencode_config_update(
         model_id = payload.get("model")
         if isinstance(model_id, str) and model_id.strip():
             requested_model = model_id.strip()
-            candidates: list[str] = [requested_model]
-            if "/" in requested_model:
-                _, remainder = requested_model.split("/", 1)
-                if remainder and remainder not in candidates:
-                    candidates.append(remainder)
-
             model_configs = getattr(getattr(core, "config", None), "model_configs", {})
-            if isinstance(model_configs, dict) and len(candidates) == 2:
-                full = candidates[0]
-                short = candidates[1]
-                if short in model_configs and full not in model_configs:
-                    candidates = [short, full]
+            candidates = local_model_candidates(requested_model, model_configs)
 
             ok = False
             last_reason: Optional[str] = None
             for candidate in candidates:
                 ok = await core.load_model(candidate)
                 if ok:
+                    remember_local_selection(candidate)
                     break
                 reason = getattr(core, "_last_model_load_error", None)
                 if isinstance(reason, str) and reason.strip():
@@ -2995,6 +2981,28 @@ async def opencode_provider_auth(core: PenguinCore = Depends(get_core)):
     except Exception as e:
         logger.error(f"provider.auth error: {e}")
         raise HTTPException(status_code=500, detail="Failed to load provider auth")
+
+
+@router.get("/provider/{providerID}/local")
+async def local_provider_models(
+    providerID: str, core: PenguinCore = Depends(get_core)
+) -> dict[str, Any]:
+    """Open a local model picker with a short-lived discovery cache."""
+    try:
+        return await local_provider_payload(core, providerID)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Local provider unavailable") from exc
+
+
+@router.post("/provider/{providerID}/local/refresh")
+async def refresh_local_provider_models(
+    providerID: str, core: PenguinCore = Depends(get_core)
+) -> dict[str, Any]:
+    """Repeat discovery at a user-configured server, without accepting a URL."""
+    try:
+        return await local_provider_payload(core, providerID, refresh=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Local provider unavailable") from exc
 
 
 @router.put("/auth/{providerID}")

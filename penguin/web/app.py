@@ -340,6 +340,9 @@ def create_app() -> "FastAPI":
         )
         if process_tools is not None:
             await asyncio.to_thread(process_tools.cleanup)
+        from penguin.web.services.oauth_listener import close_callback_listener
+
+        await close_callback_listener()
         # Shutdown: close connection pools
         logger.info("Penguin web application shutting down...")
         try:

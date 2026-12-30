@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 
 from penguin.constants import get_default_max_history_tokens
+from penguin.llm.local_endpoint import LOCAL_PROVIDERS, resolve_local_selector
 from penguin.llm.reasoning_variants import (
     is_openai_astra_63,
     model_reasoning_levels,
@@ -29,6 +30,33 @@ CONTEXT_WINDOW_SAFETY_FRACTION = max(
 )
 OPENAI_SERVICE_TIERS = frozenset({"auto", "default", "flex", "priority", "ultrafast"})
 SUSPICIOUS_MAX_OUTPUT_RATIO = 0.8
+
+
+def _token_limit(name: str, alias: str) -> int | None:
+    """Read a canonical integer limit with a deprecated compatibility fallback."""
+    raw = os.getenv(name)
+    if not raw:
+        raw = os.getenv(alias)
+        if raw:
+            warnings.warn(
+                f"{alias} is deprecated. Use {name} instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+
+
+def _output_limit() -> int | None:
+    return _token_limit("PENGUIN_MAX_OUTPUT_TOKENS", "PENGUIN_MAX_TOKENS")
+
+
+def _context_limit() -> int | None:
+    return _token_limit("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS", "PENGUIN_CONTEXT_WINDOW")
 
 
 def safe_context_window(context_length: Optional[int]) -> Optional[int]:
@@ -92,6 +120,7 @@ class ModelConfig:
     supported_reasoning_levels: Optional[list[str]] = None
     _reasoning_enabled_explicit: bool = field(init=False, repr=False, default=False)
     _reasoning_effort_explicit: bool = field(init=False, repr=False, default=False)
+    _reasoning_max_tokens_explicit: bool = field(init=False, repr=False, default=False)
 
     # OpenRouter debug mode - echoes upstream request body (development only)
     debug_upstream: bool = False
@@ -106,6 +135,7 @@ class ModelConfig:
     def __post_init__(self):
         self._reasoning_enabled_explicit = self.reasoning_enabled is not None
         self._reasoning_effort_explicit = self.reasoning_effort is not None
+        self._reasoning_max_tokens_explicit = self.reasoning_max_tokens is not None
         if self.reasoning_enabled is None:
             self.reasoning_enabled = (
                 self.provider == "openai"
@@ -131,7 +161,20 @@ class ModelConfig:
         if self.supported_reasoning_levels is None and is_modal_kimi_k3:
             self.supported_reasoning_levels = ["low", "high", "max"]
 
-        if self.api_key is None and self.provider:
+        if provider_lower in LOCAL_PROVIDERS:
+            # A local selection cannot inherit the global OpenRouter preference,
+            # OpenAI-compatible flags or an ambient cloud API key.
+            self.client_preference = "native"
+            self.api_key = None
+            self.native_tools = False
+            self.use_responses_api = False
+            self.vision_enabled = False
+            self.reasoning_enabled = False
+            self.supports_reasoning = False
+            self.supported_reasoning_levels = None
+            self.reasoning_effort = None
+            self.service_tier = None
+        elif self.api_key is None and self.provider:
             self.api_key = os.getenv(f"{self.provider.upper()}_API_KEY")
 
         if self.client_preference == "litellm" and "/" not in self.model:
@@ -181,12 +224,14 @@ class ModelConfig:
             and not self.reasoning_enabled
             and not self._reasoning_enabled_explicit
         ):
-            # Only auto-enable if user hasn't explicitly configured reasoning
+            # An explicit effort or token budget also requests reasoning. Keep
+            # enabled implicit so selecting another model can infer it afresh.
             if (
-                self.reasoning_effort is None
-                and self.reasoning_max_tokens is None
-                and not self.reasoning_exclude
+                self.reasoning_effort is not None
+                or self.reasoning_max_tokens is not None
             ):
+                self.reasoning_enabled = True
+            elif not self.reasoning_exclude:
                 self.reasoning_enabled = True
                 # Set default reasoning effort based on model type
                 if self._uses_effort_style():
@@ -368,7 +413,12 @@ class ModelConfig:
         provider = os.getenv("PENGUIN_PROVIDER", default_provider)
 
         default_model = "anthropic/claude-3-5-sonnet-20240620"
-        if client_pref == "litellm":
+        local = resolve_local_selector(provider, os.getenv("PENGUIN_MODEL"))
+        if local:
+            provider, default_model = local
+            if not default_model:
+                raise ValueError("Choose an installed local model first.")
+        elif client_pref == "litellm":
             default_model = os.getenv(
                 "PENGUIN_MODEL", f"{provider}/claude-3-5-sonnet-20240620"
             )
@@ -408,12 +458,6 @@ class ModelConfig:
         if provider == "openai" and is_openai_astra_63(default_model):
             allowed_efforts.add("persistent")
 
-        max_output_env = os.getenv("PENGUIN_MAX_OUTPUT_TOKENS") or os.getenv(
-            "PENGUIN_MAX_TOKENS"
-        )  # TODO: renaming Penguin env vars
-        max_context_env = os.getenv("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS") or os.getenv(
-            "PENGUIN_CONTEXT_WINDOW"
-        )
         service_tier = (
             os.getenv("PENGUIN_OPENAI_SERVICE_TIER")
             or os.getenv("OPENAI_SERVICE_TIER")
@@ -423,9 +467,9 @@ class ModelConfig:
             model=default_model,
             provider=provider,
             client_preference=client_pref,
-            api_base=os.getenv("PENGUIN_API_BASE"),
-            max_output_tokens=int(max_output_env) if max_output_env else None,
-            max_context_window_tokens=int(max_context_env) if max_context_env else None,
+            api_base=None if local else os.getenv("PENGUIN_API_BASE"),
+            max_output_tokens=_output_limit(),
+            max_context_window_tokens=_context_limit(),
             temperature=float(os.getenv("PENGUIN_TEMPERATURE"))
             if os.getenv("PENGUIN_TEMPERATURE")
             else 0.7,
@@ -485,6 +529,11 @@ class ModelConfig:
 
         # Look up model-specific config
         model_specific = model_configs.get(model_name, {})
+        local = resolve_local_selector(
+            provider or model_specific.get("provider"), model_name
+        )
+        if local:
+            provider, model_name = local
 
         # Extract provider from model name if not provided
         if provider is None:
@@ -508,7 +557,7 @@ class ModelConfig:
             provider, model_name, model_specific.get("supported_reasoning_levels")
         )
         configured_reasoning_effort = reasoning_effort_from_metadata(
-            reasoning_config.get("effort")
+            reasoning_config.get("effort", model_specific.get("reasoning_effort"))
         )
         default_reasoning_effort = reasoning_effort_from_metadata(
             model_specific.get("default_reasoning_level")
@@ -548,10 +597,10 @@ class ModelConfig:
                 )
                 default_reasoning_effort = None
 
-        if "reasoning_enabled" in model_specific:
-            reasoning_enabled = bool(model_specific.get("reasoning_enabled"))
-        elif "enabled" in reasoning_config:
+        if reasoning_config.get("enabled") is not None:
             reasoning_enabled = bool(reasoning_config.get("enabled"))
+        elif model_specific.get("reasoning_enabled") is not None:
+            reasoning_enabled = bool(model_specific.get("reasoning_enabled"))
         elif supported_reasoning_levels:
             reasoning_enabled = True
         else:
@@ -562,38 +611,21 @@ class ModelConfig:
             model=model_name,
             provider=provider,
             client_preference=client_preference,
-            api_base=model_specific.get("api_base") or os.getenv("PENGUIN_API_BASE"),
+            api_base=(
+                None
+                if local
+                else model_specific.get("api_base") or os.getenv("PENGUIN_API_BASE")
+            ),
             max_output_tokens=model_specific.get("max_output_tokens")
             or model_specific.get("max_tokens")
-            or (
-                int(
-                    os.getenv("PENGUIN_MAX_OUTPUT_TOKENS")
-                    or os.getenv("PENGUIN_MAX_TOKENS")
-                )
-                if (
-                    os.getenv("PENGUIN_MAX_OUTPUT_TOKENS")
-                    or os.getenv("PENGUIN_MAX_TOKENS")
-                )
-                else None
-            ),
+            or _output_limit(),
             max_context_window_tokens=model_specific.get("max_context_window_tokens")
             or model_specific.get("context_window")
-            or (
-                int(
-                    os.getenv("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS")
-                    or os.getenv("PENGUIN_CONTEXT_WINDOW")
-                )
-                if (
-                    os.getenv("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS")
-                    or os.getenv("PENGUIN_CONTEXT_WINDOW")
-                )
-                else None
-            ),
-            temperature=model_specific.get("temperature")
-            or (
-                float(os.getenv("PENGUIN_TEMPERATURE"))
-                if os.getenv("PENGUIN_TEMPERATURE")
-                else 0.7
+            or _context_limit(),
+            temperature=(
+                model_specific["temperature"]
+                if model_specific.get("temperature") is not None
+                else float(os.getenv("PENGUIN_TEMPERATURE") or "0.7")
             ),
             streaming_enabled=model_specific.get("streaming_enabled", True),
             vision_enabled=model_specific.get("vision_enabled"),
@@ -609,11 +641,22 @@ class ModelConfig:
                 or default_reasoning_effort
                 or fallback_reasoning_effort
             ),
-            reasoning_max_tokens=reasoning_config.get("max_tokens"),
-            reasoning_exclude=bool(reasoning_config.get("exclude", False)),
-            supports_reasoning=True if supported_reasoning_levels else None,
+            reasoning_max_tokens=reasoning_config.get(
+                "max_tokens", model_specific.get("reasoning_max_tokens")
+            ),
+            reasoning_exclude=bool(
+                reasoning_config.get("exclude", model_specific.get("reasoning_exclude"))
+            ),
+            supports_reasoning=(
+                True
+                if supported_reasoning_levels
+                else model_specific.get("supports_reasoning")
+            ),
             supported_reasoning_levels=list(supported_reasoning_levels) or None,
             native_tools=model_specific.get("native_tools"),
+            use_responses_api=bool(model_specific.get("use_responses_api", False)),
+            use_assistants_api=bool(model_specific.get("use_assistants_api", False))
+            and not local,
             verbosity=normalize_verbosity(model_specific.get("verbosity")),
             **(responses_capabilities(model_specific) if provider == "openai" else {}),
             service_tier=normalize_openai_service_tier(
