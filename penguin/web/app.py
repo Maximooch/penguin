@@ -9,14 +9,19 @@ import os
 from pathlib import Path
 import asyncio
 import time
-from contextlib import suppress
-from typing import Optional, Dict, Any, List, AsyncGenerator, Callable, Awaitable
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Dict, Optional
 
 from penguin import __version__
 from penguin.config import config, Config, _ensure_env_loaded
 from penguin.core import PenguinCore
 from penguin.core_runtime import startup as core_startup
+from penguin.core_runtime.stream_cleanup import stop_producer
 from penguin.run_mode import RunMode
+from penguin.project.models import TaskStatus
+from penguin.runtime.task_scope import TaskScopeError
+from penguin.utils.callbacks import adapt_stream_callback
+from penguin.utils.errors import PenguinError
+from penguin.web.services import embedding
 from penguin.llm.api_client import APIClient, ConnectionPoolManager
 from penguin.llm.model_config import ModelConfig
 from penguin.system.runtime_event_ledger import get_runtime_event_ledger
@@ -31,7 +36,12 @@ from penguin.web.services.provider_credentials import (
     get_provider_credentials,
 )
 
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
 logger = logging.getLogger(__name__)
+
+__all__ = ["PenguinAPI", "create_app", "get_or_create_core"]
 
 # Global core instance for reuse
 _core_instance: Optional[PenguinCore] = None
@@ -178,6 +188,7 @@ def create_app() -> "FastAPI":
         from fastapi.staticfiles import StaticFiles
         from fastapi.middleware.cors import CORSMiddleware
         from .routes import router, get_capabilities
+        from .run_routes import run_router
         from .integrations.github_webhook import router as github_webhook_router
         from .middleware.auth import AuthenticationMiddleware, AuthConfig
         from .middleware.upload_limit import UploadBodyLimitMiddleware
@@ -213,6 +224,9 @@ def create_app() -> "FastAPI":
             start_vcs_watcher(core)
         except Exception:
             logger.debug("Unable to start VCS watcher", exc_info=True)
+        from penguin.web.services.run_recovery import start_run_recovery
+
+        await start_run_recovery(app, core)
         # Pre-warm TLS keep-alive connection to Link inference broker in background
         # so the first inference request skips TCP + TLS handshake (~100ms).
         prewarm_url = (
@@ -242,7 +256,9 @@ def create_app() -> "FastAPI":
         _setup_question_event_callbacks()
         yield
         from penguin.web.services.chat_requests import stop_chat_requests
+        from penguin.web.services.run_recovery import stop_run_recovery
 
+        await stop_run_recovery(app)
         await stop_chat_requests()
         process_tools = getattr(
             getattr(core, "tool_manager", None), "_process_tools", None
@@ -362,6 +378,7 @@ def create_app() -> "FastAPI":
     app.include_router(environment_router)
     app.include_router(router)
     app.include_router(sse_router)
+    app.include_router(run_router)
     app.include_router(github_webhook_router)
 
     # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
@@ -476,284 +493,289 @@ def create_app() -> "FastAPI":
 
 
 class PenguinAPI:
-    """Programmatic API interface for Penguin.
+    """In-process, asynchronous chat and project API.
 
-    This class provides a convenient way to interact with Penguin programmatically
-    from other Python applications without going through the HTTP API.
-
-    Example:
-        ```python
-        api = PenguinAPI()
-        response = await api.chat("Hello, how can you help me?")
-        print(response["assistant_response"])
-        ```
+    The caller owns an injected core. With no argument the API borrows the
+    process-wide web core. Neither path starts an HTTP server or closes the core.
     """
 
-    def __init__(self, core: Optional[PenguinCore] = None):
-        """Initialize the API interface.
-
-        Args:
-            core: Optional PenguinCore instance. If not provided, a global instance will be used.
-        """
-        self.core = core or get_or_create_core()
-        logger.info("PenguinAPI interface initialized")
+    def __init__(self, core: PenguinCore | None = None) -> None:
+        self.core = get_or_create_core() if core is None else core
 
     async def chat(
         self,
         message: str,
-        conversation_id: Optional[str] = None,
-        image_path: Optional[str] = None,
+        conversation_id: str | None = None,
+        image_path: str | None = None,
         tools_enabled: bool = True,
         streaming: bool = False,
-        max_iterations: Optional[int] = None,
-        on_chunk: Optional[Callable[[str, str], Awaitable[None]]] = None,
+        max_iterations: int | None = None,
+        on_chunk: Callable[..., Any] | None = None,
         include_reasoning: bool = False,
-    ) -> Dict[str, Any]:
-        """Send a chat message and get a response.
+    ) -> dict[str, Any]:
+        """Process a chat turn and return a result with status and assistant text.
 
-        This method now uses the conversational `run_response` engine for a more
-        natural multi-turn chat experience.
-
-        Args:
-            message: The message to send
-            conversation_id: Optional conversation ID to continue an existing conversation
-            image_path: Optional path to an image file for vision models
-            tools_enabled: Whether to enable tool use (currently respected by Engine)
-            streaming: Whether to use streaming for responses
-            max_iterations: Optional explicit conversational turn limit.
-
-        Returns:
-            Dictionary containing the response and any action results
+        Named conversations must already exist. Disabling tools uses a single
+        turn without action execution or provider tool schemas. The optional
+        callback can accept (chunk) or (chunk, message_type).
         """
+        if getattr(self.core, "engine", None) is None:
+            return {
+                **embedding.failure("Engine not available."),
+                "assistant_response": "",
+            }
+        input_data = {"text": message}
+        if image_path:
+            input_data["image_path"] = image_path
+        effective_streaming = streaming or include_reasoning or on_chunk is not None
+        reasoning: list[str] = []
+        callback = adapt_stream_callback(on_chunk, suppress_errors=False)
+
+        async def forward(chunk: str, message_type: str = "assistant") -> None:
+            if include_reasoning and message_type == "reasoning" and chunk:
+                reasoning.append(chunk)
+            if callback:
+                try:
+                    await callback(chunk, message_type)
+                except Exception as exc:
+                    # Never repeat a callback whose implementation raised TypeError.
+                    logger.warning("Chat callback failed (%s)", type(exc).__name__)
+
         try:
-            if not self.core.engine:
-                return {
-                    "error": "Engine not available",
-                    "assistant_response": "The core Engine is not available for processing.",
-                    "action_results": [],
-                }
-
-            input_data: Dict[str, Any] = {"text": message}
-            if image_path:
-                input_data["image_path"] = image_path
-
-            effective_streaming = streaming or include_reasoning or on_chunk is not None
-            reasoning_chunks: List[str] = []
-            stream_callback: Optional[Callable[[str, str], Awaitable[None]]] = None
-
-            if effective_streaming:
-
-                async def _forward_chunk(
-                    chunk: str, message_type: str = "assistant"
-                ) -> None:
-                    if include_reasoning and message_type == "reasoning" and chunk:
-                        reasoning_chunks.append(chunk)
-                    if on_chunk:
-                        try:
-                            if asyncio.iscoroutinefunction(on_chunk):
-                                await on_chunk(chunk, message_type)
-                            else:
-                                await asyncio.to_thread(on_chunk, chunk, message_type)
-                        except TypeError:
-                            if asyncio.iscoroutinefunction(on_chunk):
-                                await on_chunk(chunk)  # type: ignore[misc]
-                            else:
-                                await asyncio.to_thread(on_chunk, chunk)
-                        except (
-                            Exception
-                        ) as cb_err:  # pragma: no cover - defensive logging
-                            logger.warning(
-                                "PenguinAPI chat on_chunk callback failed: %s", cb_err
-                            )
-
-                stream_callback = _forward_chunk
-
-            process_result = await self.core.process(
-                input_data=input_data,
-                conversation_id=conversation_id,
-                streaming=effective_streaming,
-                max_iterations=max_iterations,
-                stream_callback=stream_callback,
-            )
-
-            if include_reasoning:
-                process_result["reasoning"] = "".join(reasoning_chunks)
-
-            return process_result
-
-        except Exception as e:
-            logger.error(f"Error in chat API: {str(e)}")
-            return {"error": str(e), "assistant_response": "", "action_results": []}
+            with embedding.chat_scope(conversation_id) as selected:
+                raw = await self.core.process(
+                    input_data=input_data,
+                    conversation_id=selected,
+                    streaming=effective_streaming,
+                    max_iterations=max_iterations,
+                    stream_callback=forward if effective_streaming else None,
+                    **(
+                        {"multi_step": False, "context": {"tools_enabled": False}}
+                        if not tools_enabled
+                        else {}
+                    ),
+                )
+            result = embedding.chat_result(raw)
+            if include_reasoning and not result.get("error"):
+                result["reasoning"] = "".join(reasoning)
+            return result
+        except TaskScopeError:
+            return {
+                **embedding.failure("Invalid or conflicting conversation ID."),
+                "assistant_response": "",
+            }
+        except Exception as exc:
+            logger.error("PenguinAPI chat failed (%s)", type(exc).__name__)
+            return {**embedding.failure("Chat failed."), "assistant_response": ""}
 
     async def stream_chat(
         self,
         message: str,
-        conversation_id: Optional[str] = None,
-        image_path: Optional[str] = None,
-        max_iterations: Optional[int] = None,
+        conversation_id: str | None = None,
+        image_path: str | None = None,
+        max_iterations: int | None = None,
+        *,
+        tools_enabled: bool = True,
     ) -> AsyncGenerator[tuple[str, str], None]:
-        """Stream chat responses as (message_type, chunk) tuples."""
+        """Yield (message_type, text) and raise PenguinError on terminal failure."""
+        queue: asyncio.Queue[tuple[str, str] | dict[str, Any]] = asyncio.Queue(32)
+        closing = False
 
-        queue: asyncio.Queue[tuple[Optional[str], Optional[str]]] = asyncio.Queue()
+        async def on_chunk(chunk: str, message_type: str = "assistant") -> None:
+            if not closing:
+                await queue.put((message_type, chunk))
 
-        async def _on_chunk(chunk: str, message_type: str = "assistant") -> None:
-            await queue.put((message_type, chunk))
-
-        async def _runner() -> None:
+        async def run() -> None:
             try:
-                await self.chat(
+                result = await self.chat(
                     message,
                     conversation_id=conversation_id,
                     image_path=image_path,
                     streaming=True,
+                    tools_enabled=tools_enabled,
                     max_iterations=max_iterations,
-                    on_chunk=_on_chunk,
+                    on_chunk=on_chunk,
                 )
-            finally:
-                await queue.put((None, None))
+                if not closing:
+                    await queue.put(result)
+            except asyncio.CancelledError:
+                if not closing:
+                    await queue.put(embedding.failure("Chat cancelled."))
+                raise
+            except Exception as exc:
+                logger.error("Chat stream failed (%s)", type(exc).__name__)
+                if not closing:
+                    await queue.put(embedding.failure("Chat stream failed."))
 
-        runner_task = asyncio.create_task(_runner())
+        task = asyncio.create_task(run())
+        received_text = False
         try:
             while True:
-                message_type, chunk = await queue.get()
-                if message_type is None:
+                event = await queue.get()
+                if isinstance(event, dict):
+                    if event.get("error"):
+                        raise PenguinError(
+                            event["message"], code="CHAT_FAILED", recoverable=False
+                        )
+                    if not received_text and event.get("assistant_response"):
+                        yield "assistant", event["assistant_response"]
                     break
-                yield message_type, chunk or ""
+                kind, text = event
+                received_text |= kind == "assistant" and bool(text)
+                yield kind, text
         finally:
-            runner_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await runner_task
+            closing = True
+            await stop_producer(task)
 
-    async def create_conversation(self, name: Optional[str] = None) -> str:
-        """Create a new conversation.
+    async def create_conversation(self, name: str | None = None) -> str:
+        """Create a persisted conversation and return its ID for subsequent calls."""
+        from penguin.web.services.session_view import create_session_info
 
-        Args:
-            name: Optional name for the conversation
+        info = await asyncio.to_thread(create_session_info, self.core, title=name)
+        return info["id"]
 
-        Returns:
-            The conversation ID
-        """
-        try:
-            conversation_id = await self.core.conversation_manager.create_conversation(
-                name
-            )
-            return conversation_id
-        except Exception as e:
-            logger.error(f"Error creating conversation: {str(e)}")
-            raise
-
-    async def list_conversations(self) -> List[Dict[str, Any]]:
-        """List all conversations.
-
-        Returns:
-            List of conversation summaries
-        """
-        try:
-            conversations = await self.core.conversation_manager.list_conversations()
-            return conversations
-        except Exception as e:
-            logger.error(f"Error listing conversations: {str(e)}")
-            raise
+    async def list_conversations(
+        self, *, limit: int = 100, offset: int = 0, search_term: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List conversation summaries using the synchronous core facade."""
+        return await asyncio.to_thread(
+            self.core.list_conversations,
+            limit=limit,
+            offset=offset,
+            search_term=search_term,
+        )
 
     async def get_conversation_history(
-        self, conversation_id: str
-    ) -> List[Dict[str, Any]]:
-        """Get the message history for a conversation.
+        self, conversation_id: str, *, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Read visible messages without activating or silently creating a session."""
+        from penguin.system.conversation_manager import ConversationManager
+        from penguin.web.services.session_admission import (
+            SessionAdmissionError,
+            read_existing_session,
+        )
 
-        Args:
-            conversation_id: The conversation ID
-
-        Returns:
-            List of messages in the conversation
-        """
         try:
-            # Switch to the conversation
-            await self.core.conversation_manager.switch_conversation(conversation_id)
+            session = await asyncio.to_thread(
+                read_existing_session,
+                self.core,
+                conversation_id,
+                agent_id=getattr(
+                    self.core.conversation_manager, "current_agent_id", None
+                ),
+            )
+        except SessionAdmissionError as exc:
+            if exc.status_code == 404:
+                raise KeyError("Conversation not found.") from None
+            if exc.status_code == 422:
+                raise ValueError("Invalid conversation ID.") from None
+            raise PenguinError(
+                "Could not read conversation.", code="CONVERSATION_READ_FAILED"
+            ) from None
+        return ConversationManager.history_for_session(
+            session, include_system=False, limit=limit
+        )
 
-            # History returned to a caller is human-facing; model formatting may
-            # include private runtime prompts and remains internal.
-            conversation = self.core.conversation_manager.conversation
-            get_human_history = getattr(conversation, "get_human_history", None)
-            if callable(get_human_history):
-                return get_human_history()
-            return conversation.get_history()
-        except Exception as e:
-            logger.error(f"Error getting conversation history: {str(e)}")
-            raise
+    async def get_project(
+        self, project_id: str, *, include_tasks: bool = False
+    ) -> dict[str, Any] | None:
+        """Inspect a project by ID, or return None when absent."""
+        return await embedding.get_project(
+            self.core, project_id, include_tasks=include_tasks
+        )
+
+    async def list_projects(
+        self, *, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Inspect project summaries, optionally filtering by project status."""
+        return await embedding.list_projects(self.core, status=status)
+
+    async def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """Return a detached task snapshot, or None when absent."""
+        return await embedding.get_task(self.core, task_id)
+
+    async def list_tasks(
+        self,
+        *,
+        project_id: str | None = None,
+        status: TaskStatus | str | None = None,
+        parent_task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Inspect tasks, preserving project status and phase as distinct fields."""
+        return await embedding.list_tasks(
+            self.core, project_id=project_id, status=status, parent_task_id=parent_task_id
+        )
 
     async def run_task(
         self,
-        task_description: str,
-        max_iterations: Optional[int] = None,
-        project_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Run a task through RunMode so programmatic callers get current lifecycle truth.
+        task_description: str = "",
+        max_iterations: int | None = None,
+        project_id: str | None = None,
+        *,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        directory: str | None = None,
+    ) -> dict[str, Any]:
+        """Run one existing project task by ID or unambiguous title through RunMode.
 
-        This keeps the library surface aligned with the web route and backend runtime:
-        clarification-needed and other non-terminal outcomes should survive instead of being flattened into engine-only semantics.
+        The positional task_description is the historical title selector.
+        Only the review workflow can approve a completed execution.
         """
         try:
-            run_mode = RunMode(
-                core=self.core,
-                max_iterations=max_iterations,
+            return await embedding.run_project_task(
+                self.core,
+                RunMode(core=self.core, max_iterations=max_iterations),
+                title=task_description,
+                task_id=task_id,
+                project_id=project_id,
+                session_id=session_id,
+                directory=directory,
             )
-            return await run_mode.start(
-                name=task_description,
-                description=None,
-                context={"project_id": project_id} if project_id else {},
+        except Exception as exc:
+            logger.error("PenguinAPI task failed (%s)", type(exc).__name__)
+            return embedding.failure(
+                "Task execution failed.", task_id=task_id, project_id=project_id
             )
-        except Exception as e:
-            logger.error(f"Error running task: {str(e)}")
-            return {
-                "error": str(e),
-                "message": str(e),
-                "iterations": 0,
-                "status": "error",
-                "completion_type": "error",
-            }
 
     async def resume_with_clarification(
         self,
         task_id: str,
         answer: str,
-        answered_by: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Answer the latest open clarification and resume the task through RunMode."""
+        answered_by: str | None = None,
+        *,
+        question_id: str | None = None,
+        session_id: str | None = None,
+        directory: str | None = None,
+    ) -> dict[str, Any]:
+        """Answer one open question in the original task's execution scope."""
         try:
-            run_mode = RunMode(core=self.core)
-            return await run_mode.resume_with_clarification(
+            return await embedding.run_project_task(
+                self.core,
+                RunMode(core=self.core),
+                resume=True,
                 task_id=task_id,
                 answer=answer,
                 answered_by=answered_by,
+                question_id=question_id,
+                session_id=session_id,
+                directory=directory,
             )
-        except Exception as e:
-            logger.error(f"Error resuming task clarification: {str(e)}")
-            return {
-                "error": str(e),
-                "message": str(e),
-                "status": "error",
-                "completion_type": "error",
-            }
+        except Exception as exc:
+            logger.error("PenguinAPI resume failed (%s)", type(exc).__name__)
+            return embedding.failure("Task resume failed.", task_id=task_id)
 
-    def get_health(self) -> Dict[str, Any]:
-        """Get health status of the API.
-
-        Returns:
-            Health status information
-        """
-        try:
-            return {
-                "status": "healthy",
-                "core_initialized": self.core is not None,
-                "api_client_ready": (
-                    self.core.api_client is not None if self.core else False
-                ),
-                "tool_manager_ready": (
-                    self.core.tool_manager is not None if self.core else False
-                ),
-                "conversation_manager_ready": (
-                    self.core.conversation_manager is not None if self.core else False
-                ),
-            }
-        except Exception as e:
-            return {"status": "unhealthy", "error": str(e)}
+    def get_health(self) -> dict[str, Any]:
+        """Report component readiness without contacting a model provider."""
+        readiness = {
+            "core_initialized": self.core is not None,
+            **{
+                f"{name}_ready": getattr(self.core, name, None) is not None
+                for name in ("engine", "api_client", "tool_manager", "conversation_manager")
+            },
+        }
+        ready = all(readiness.values())
+        return {
+            "status": "healthy" if ready else "unhealthy",
+            "ready": ready,
+            **readiness,
+        }

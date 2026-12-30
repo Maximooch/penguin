@@ -1,349 +1,401 @@
-"""PenguinAgent – high-level convenience wrapper
-
-This module provides a tiny *ergonomic* façade on top of PenguinCore so that
-end-users can get started with one or two lines of code without having to deal
-with `asyncio`, builders, or the full Core/Engine vocabulary.
-
-Example (sync):
-    from penguin import PenguinAgent
-
-    agent = PenguinAgent()
-    print(agent.chat("Hello Penguin!"))
-
-Example (async):
-    from penguin.agent import PenguinAgentAsync
-
-    agent = await PenguinAgentAsync.create()
-    await agent.chat("Hi async world")
-
-The wrapper is intentionally thin: it defers *all* heavy lifting to the
-existing `PenguinCore` + `Engine` stack.
-"""
-
-from __future__ import annotations
+"""Blocking and asynchronous convenience methods over PenguinCore and Engine."""
 
 import asyncio
-from typing import Any, AsyncGenerator, Dict, Generator, List, Optional
+import contextvars
+from collections.abc import AsyncGenerator, Generator
+from contextlib import aclosing
+from types import TracebackType
+from typing import Any, Self
 
+from penguin.agent._embedding import BlockingRunner
+from penguin.agent.base import BaseAgent
+from penguin.agent.basic_agent import BasicPenguinAgent
+from penguin.agent.container_executor import ContainerExecutor
+from penguin.agent.launcher import AgentLauncher
+from penguin.agent.manager import AgentManager, get_agent_profile, get_agent_roster
+from penguin.agent.schema import AgentConfig
 from penguin.core import PenguinCore
-# Concrete agent implementations
-from .basic_agent import BasicPenguinAgent
-from .container_executor import ContainerExecutor
+from penguin.core_runtime.client_runtime import close_owned_core
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-def _run_sync(coro):
-    """Run *coro* in a fresh event-loop or the current running loop if inside
-    another async context.  This mirrors Trio's *blocking portal* pattern and
-    avoids *RuntimeError: This event loop is already running* when the caller
-    happens to be inside a notebook or FastAPI handler.
-    """
-    try:
-        return asyncio.run(coro)
-    except RuntimeError:  # already inside a running loop
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            return loop.create_task(coro)  # type: ignore[return-value]
-        else:
-            return loop.run_until_complete(coro)
+__all__ = [
+    "AgentConfig",
+    "AgentLauncher",
+    "AgentManager",
+    "BaseAgent",
+    "BasicPenguinAgent",
+    "ContainerExecutor",
+    "PenguinAgent",
+    "PenguinAgentAsync",
+    "get_agent_profile",
+    "get_agent_roster",
+]
 
 
-# ---------------------------------------------------------------------------
-# Sync wrapper
-# ---------------------------------------------------------------------------
+class PenguinAgent:
+    """Blocking client for one thread. Use as a context manager or call close()."""
 
-class PenguinAgent:  # pylint: disable=too-few-public-methods
-    """Blocking convenience API.
-
-    Parameters mirror `PenguinCore.create` but are optional – sensible defaults
-    are read from *config.yml* if omitted.
-    """
-
-    # NOTE: keep signature minimal; advanced users can switch to the async
-    # class or the builder for full control.
     def __init__(
         self,
-        model: Optional[str] = None,
-        provider: Optional[str] = None,
-        workspace: Optional[str] = None,
+        model: str | None = None,
+        provider: str | None = None,
+        workspace: str | None = None,
     ) -> None:
-        self._core: PenguinCore = _run_sync(
-            PenguinCore.create(
-                model=model,
-                provider=provider,
-                workspace_path=workspace,
-                enable_cli=False,
+        self._runner = BlockingRunner()
+        try:
+            self._agent = self._runner.call(
+                PenguinAgentAsync.create, model, provider, workspace
             )
-        )
+        except BaseException:
+            self._runner.close()
+            raise
+        self._core = self._agent._core
+        self._streams: dict[AsyncGenerator[str, None], contextvars.Context] = {}
 
-    # ------------------------------------------------------------------
-    # Public helper methods (blocking)
-    # ------------------------------------------------------------------
+    def __enter__(self) -> Self:
+        self._agent._require_open()
+        return self
 
-    def chat(self, message: str, *, streaming: bool = False) -> str:
-        """Single-turn chat – returns full assistant response."""
-        async def _chat_async() -> str:
-            # NOTE: `streaming` flag passed to run_single_turn for provider hints
-            # but the full response is awaited and returned. For a streaming
-            # response, use the `.stream()` method.
-            response_data = await self._core.engine.run_single_turn(
-                prompt=message,
-                streaming=streaming,
-            )
-            return response_data.get("assistant_response", "")
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
-        return _run_sync(_chat_async())
+    def close(self) -> None:
+        """Release this agent's workers, conversation stores, and event loop."""
+        try:
+            for stream, context in tuple(self._streams.items()):
+                self._runner.in_context(context, stream.aclose)
+        finally:
+            self._streams.clear()
+            self._runner.close(self._agent.close)
 
     def stream(self, message: str) -> Generator[str, None, None]:
-        """Yield chunks **synchronously** for immediate printing."""
-        agen = self._core.engine.stream(prompt=message)
-
-        while True:
-            try:
-                chunk = _run_sync(agen.__anext__())
+        """Yield text in order. Close the generator when ending a stream early."""
+        stream = self._agent.stream(message)
+        context = contextvars.copy_context()
+        self._streams[stream] = context
+        try:
+            while True:
+                try:
+                    chunk = self._runner.in_context(context, anext, stream)
+                except StopAsyncIteration:
+                    return
                 yield chunk
-            except StopAsyncIteration:
-                break
+        finally:
+            if self._streams.pop(stream, None) is not None:
+                self._runner.in_context(context, stream.aclose)
+
+    def chat(
+        self, message: str, *, streaming: bool = False, tools_enabled: bool = True
+    ) -> str:
+        """Return the complete assistant text from one turn."""
+        return self._runner.call(
+            self._agent.chat, message, streaming=streaming, tools_enabled=tools_enabled
+        )
 
     def run_task(
-        self,
-        prompt: str,
-        *,
-        max_iterations: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """Multi-step reasoning using Engine.run_task (blocking)."""
-        return _run_sync(self._core.engine.run_task(prompt, max_iterations=max_iterations))
+        self, prompt: str, *, max_iterations: int | None = None
+    ) -> dict[str, Any]:
+        """Run a free-form prompt through the multistep engine."""
+        return self._runner.call(
+            self._agent.run_task, prompt, max_iterations=max_iterations
+        )
 
-    # ------------------------------------------------------------------
-    # Convenience helpers
-    # ------------------------------------------------------------------
+    def checkpoint(
+        self, name: str | None = None, description: str | None = None
+    ) -> str:
+        """Create a checkpoint for the active conversation."""
+        return (
+            self._runner.call(
+                self._agent.checkpoint, name=name, description=description
+            )
+            or ""
+        )
 
-    def checkpoint(self, name: Optional[str] = None, description: Optional[str] = None) -> str:
-        return _run_sync(self._core.create_checkpoint(name=name, description=description)) or ""
-
-    # Add more thin wrappers as needed...
-
-    # ------------------------------------------------------------------
-    # Conversation helpers
-    # ------------------------------------------------------------------
     def new_conversation(self) -> str:
-        return _run_sync(self._core.create_conversation())
-    
-    def list_conversations(self, *, limit: int = 20, offset: int = 0):
-        return self._core.list_conversations(limit=limit, offset=offset)
+        """Start a new conversation and return its ID."""
+        return self._runner.call(self._agent.new_conversation)
+
+    def list_conversations(
+        self, *, limit: int = 20, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """List saved conversation summaries."""
+        return self._runner.call(
+            self._agent.list_conversations, limit=limit, offset=offset
+        )
 
     def load_conversation(self, conversation_id: str) -> bool:
-        return _run_sync(self._core.conversation_manager.load(conversation_id))  # type: ignore[attr-defined]
+        """Activate an existing conversation. Missing sessions are never created."""
+        return self._runner.call(self._agent.load_conversation, conversation_id)
 
     def delete_conversation(self, conversation_id: str) -> bool:
-        return self._core.delete_conversation(conversation_id)
+        """Delete one saved conversation."""
+        return self._runner.call(self._agent.delete_conversation, conversation_id)
 
-    def conversation_stats(self):
-        return self._core.get_conversation_stats()
+    def conversation_stats(self) -> dict[str, Any]:
+        """Return conversation statistics."""
+        return self._runner.call(self._agent.conversation_stats)
 
-    # ------------------------------------------------------------------
-    # Checkpoint helpers
-    # ------------------------------------------------------------------
-    def list_checkpoints(self, session_id: Optional[str] = None, limit: int = 50):
-        return self._core.list_checkpoints(session_id=session_id, limit=limit)
+    def list_checkpoints(
+        self, session_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List available checkpoints for a session."""
+        return self._runner.call(
+            self._agent.list_checkpoints, session_id=session_id, limit=limit
+        )
 
     def rollback(self, checkpoint_id: str) -> bool:
-        return _run_sync(self._core.rollback_to_checkpoint(checkpoint_id))
+        """Restore an existing checkpoint."""
+        return self._runner.call(self._agent.rollback, checkpoint_id)
 
-    def branch(self, checkpoint_id: str, *, name: Optional[str] = None, description: Optional[str] = None):
-        return _run_sync(self._core.branch_from_checkpoint(checkpoint_id, name=name, description=description))
+    def branch(
+        self,
+        checkpoint_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> str | None:
+        """Create a conversation from a checkpoint."""
+        return self._runner.call(
+            self._agent.branch, checkpoint_id, name=name, description=description
+        )
 
-    # ------------------------------------------------------------------
-    # Model helpers
-    # ------------------------------------------------------------------
-    def list_models(self):
-        return self._core.list_available_models()
+    def list_models(self) -> list[dict[str, Any]]:
+        """List configured models."""
+        return self._runner.call(self._agent.list_models)
 
     def switch_model(self, model_id: str) -> bool:
-        return _run_sync(self._core.load_model(model_id))
+        """Switch the active model."""
+        return self._runner.call(self._agent.switch_model, model_id)
 
-    def current_model(self):
-        mc = self._core.model_config
-        if not mc:
-            return None
-        return {
-            "model": mc.model,
-            "provider": mc.provider,
-            "client_preference": mc.client_preference,
-            "max_tokens": mc.max_tokens,
-        }
+    def current_model(self) -> dict[str, Any] | None:
+        """Return the active model and output limit without endpoint credentials."""
+        return self._runner.call(self._agent.current_model)
 
-    # ------------------------------------------------------------------
-    # Tools & context helpers
-    # ------------------------------------------------------------------
-    def list_tools(self):
-        return [tool.get("name") for tool in getattr(self._core.tool_manager, "tools", [])]
+    def list_tools(self) -> list[str]:
+        """List schema names visible to the calling execution context."""
+        return self._runner.call(self._agent.list_tools)
 
-    def run_tool(self, tool_name: str, tool_input: dict):
-        return self._core.tool_manager.execute_tool(tool_name, tool_input)
+    def run_tool(
+        self, tool_name: str, tool_input: dict[str, Any]
+    ) -> str | dict[str, Any]:
+        """Dispatch through the tool manager with the current permissions."""
+        return self._runner.call(self._agent.run_tool, tool_name, tool_input)
 
-    def list_context_files(self):
-        return self._core.list_context_files()
+    def list_context_files(self) -> list[dict[str, Any]]:
+        """List available context files."""
+        return self._runner.call(self._agent.list_context_files)
 
     def attach_context_file(self, file_path: str) -> bool:
-        return _run_sync(self._core.conversation_manager.load_context_file(file_path))  # type: ignore[attr-defined]
+        """Attach an existing context file."""
+        return self._runner.call(self._agent.attach_context_file, file_path)
 
-    # ------------------------------------------------------------------
-    # Diagnostics
-    # ------------------------------------------------------------------
-    def token_usage(self):
-        return self._core.get_token_usage()
+    def token_usage(self) -> dict[str, Any]:
+        """Return token usage for the current conversation."""
+        return self._runner.call(self._agent.token_usage)
 
-
-# ---------------------------------------------------------------------------
-# Async class – thin pass-through
-# ---------------------------------------------------------------------------
 
 class PenguinAgentAsync:
-    """Full-async wrapper for advanced users / servers."""
+    """Use create() to own a core, or pass an existing core to borrow it."""
 
-    def __init__(self, core: PenguinCore):
+    def __init__(self, core: PenguinCore) -> None:
         self._core = core
+        self._owned = False
+        self._closed = False
+        self._streams: set[AsyncGenerator[str, None]] = set()
 
-    # ------------------------------------------------------------------
-    # Factory helpers
-    # ------------------------------------------------------------------
     @classmethod
     async def create(
         cls,
-        model: Optional[str] = None,
-        provider: Optional[str] = None,
-        workspace: Optional[str] = None,
-    ) -> "PenguinAgentAsync":
+        model: str | None = None,
+        provider: str | None = None,
+        workspace: str | None = None,
+    ) -> Self:
+        """Create an independent agent with CLI side effects disabled."""
         core = await PenguinCore.create(
             model=model,
             provider=provider,
             workspace_path=workspace,
             enable_cli=False,
         )
-        return cls(core)
+        agent = cls(core)
+        agent._owned = True
+        return agent
 
-    # ------------------------------------------------------------------
-    # Public async methods mirror the sync API (chat / stream / run_task)
-    # ------------------------------------------------------------------
+    def _require_open(self) -> PenguinCore:
+        if self._closed:
+            raise RuntimeError("PenguinAgentAsync is closed")
+        return self._core
 
-    async def chat(self, message: str, *, streaming: bool = False) -> str:
-        """Single-turn chat – returns full assistant response."""
-        # NOTE: `streaming` flag passed for provider hints, but the full
-        # response is awaited and returned. For a streaming response,
-        # use the `.stream()` method.
-        response_data = await self._core.engine.run_single_turn(
+    async def __aenter__(self) -> Self:
+        self._require_open()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close open streams and release resources only for an owned core."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            for stream in tuple(self._streams):
+                await stream.aclose()
+        finally:
+            if self._owned:
+                await close_owned_core(self._core)
+
+    async def stream(self, message: str) -> AsyncGenerator[str, None]:
+        """Yield text chunks and close the producer on cancellation or aclose()."""
+        stream = self._require_open().engine.stream(prompt=message)
+        self._streams.add(stream)
+        try:
+            async with aclosing(stream):
+                async for chunk in stream:
+                    yield chunk
+        finally:
+            self._streams.discard(stream)
+
+    async def chat(
+        self, message: str, *, streaming: bool = False, tools_enabled: bool = True
+    ) -> str:
+        """Return the complete assistant text from one turn."""
+        response = await self._require_open().engine.run_single_turn(
             prompt=message,
             streaming=streaming,
+            tools_enabled=tools_enabled,
         )
-        return response_data.get("assistant_response", "")
-
-    async def stream(self, message: str):  # -> AsyncGenerator[str, None]
-        async for chunk in self._core.engine.stream(prompt=message):
-            yield chunk
+        return response.get("assistant_response") or ""
 
     async def run_task(
-        self,
-        prompt: str,
-        *,
-        max_iterations: Optional[int] = None,
-    ):
-        return await self._core.engine.run_task(prompt, max_iterations=max_iterations)
+        self, prompt: str, *, max_iterations: int | None = None
+    ) -> dict[str, Any]:
+        """Run a free-form prompt through the multistep engine."""
+        return await self._require_open().engine.run_task(
+            prompt, max_iterations=max_iterations
+        )
 
-    async def checkpoint(self, name: Optional[str] = None, description: Optional[str] = None):
-        return await self._core.create_checkpoint(name=name, description=description)
+    async def checkpoint(
+        self, name: str | None = None, description: str | None = None
+    ) -> str | None:
+        """Create a checkpoint for the active conversation."""
+        return await self._require_open().create_checkpoint(
+            name=name, description=description
+        )
 
-    # ------------------------------------------------------------------
-    # Conversation helpers (async)
-    # ------------------------------------------------------------------
     async def new_conversation(self) -> str:
-        return await self._core.create_conversation()
+        """Start a new conversation and return its ID."""
+        return await asyncio.to_thread(self._require_open().create_conversation)
 
-    async def list_conversations(self, *, limit: int = 20, offset: int = 0):
-        return self._core.list_conversations(limit=limit, offset=offset)
+    async def list_conversations(
+        self, *, limit: int = 20, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """List saved conversation summaries."""
+        return await asyncio.to_thread(
+            self._require_open().list_conversations, limit=limit, offset=offset
+        )
 
     async def load_conversation(self, conversation_id: str) -> bool:
-        return await self._core.conversation_manager.load(conversation_id)  # type: ignore[attr-defined]
+        """Activate an existing conversation. Missing sessions are never created."""
+        return await asyncio.to_thread(
+            self._require_open().conversation_manager.load,
+            conversation_id,
+            require_existing_session=True,
+        )
 
     async def delete_conversation(self, conversation_id: str) -> bool:
-        return self._core.delete_conversation(conversation_id)
+        """Delete one saved conversation."""
+        return await asyncio.to_thread(
+            self._require_open().delete_conversation, conversation_id
+        )
 
-    async def conversation_stats(self):
-        return self._core.get_conversation_stats()
+    async def conversation_stats(self) -> dict[str, Any]:
+        """Return conversation statistics."""
+        return await asyncio.to_thread(self._require_open().get_conversation_stats)
 
-    # ------------------------------------------------------------------
-    # Checkpoint helpers (async)
-    # ------------------------------------------------------------------
-    async def list_checkpoints(self, session_id: Optional[str] = None, limit: int = 50):
-        return self._core.list_checkpoints(session_id=session_id, limit=limit)
+    async def list_checkpoints(
+        self, session_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List available checkpoints for a session."""
+        return await asyncio.to_thread(
+            self._require_open().list_checkpoints, session_id=session_id, limit=limit
+        )
 
     async def rollback(self, checkpoint_id: str) -> bool:
-        return await self._core.rollback_to_checkpoint(checkpoint_id)
+        """Restore an existing checkpoint."""
+        return await self._require_open().rollback_to_checkpoint(checkpoint_id)
 
-    async def branch(self, checkpoint_id: str, *, name: Optional[str] = None, description: Optional[str] = None):
-        return await self._core.branch_from_checkpoint(checkpoint_id, name=name, description=description)
+    async def branch(
+        self,
+        checkpoint_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> str | None:
+        """Create a conversation from a checkpoint."""
+        return await self._require_open().branch_from_checkpoint(
+            checkpoint_id, name=name, description=description
+        )
 
-    # ------------------------------------------------------------------
-    # Model helpers (async)
-    # ------------------------------------------------------------------
-    async def list_models(self):
-        return self._core.list_available_models()
+    async def list_models(self) -> list[dict[str, Any]]:
+        """List configured models."""
+        return await asyncio.to_thread(self._require_open().list_available_models)
 
     async def switch_model(self, model_id: str) -> bool:
-        return await self._core.load_model(model_id)
+        """Switch the active model."""
+        return await self._require_open().load_model(model_id)
 
-    async def current_model(self):
-        mc = self._core.model_config
-        if not mc:
+    async def current_model(self) -> dict[str, Any] | None:
+        """Return the active model and output limit without endpoint credentials."""
+        model = self._require_open().get_current_model()
+        if not model:
             return None
         return {
-            "model": mc.model,
-            "provider": mc.provider,
-            "client_preference": mc.client_preference,
-            "max_tokens": mc.max_tokens,
+            "model": model.get("model"),
+            "provider": model.get("provider"),
+            "client_preference": model.get("client_preference"),
+            "max_output_tokens": model.get("max_output_tokens"),
+            "max_tokens": model.get("max_output_tokens"),
         }
 
-    # ------------------------------------------------------------------
-    # Tools & context helpers (async)
-    # ------------------------------------------------------------------
-    async def list_tools(self):
-        return [tool.get("name") for tool in getattr(self._core.tool_manager, "tools", [])]
+    async def list_tools(self) -> list[str]:
+        """List schema names visible to the calling execution context."""
+        schemas = await asyncio.to_thread(self._require_open().tool_manager.get_tools)
+        return [
+            tool["name"]
+            for tool in schemas
+            if isinstance(tool, dict)
+            and isinstance(tool.get("name"), str)
+            and tool["name"]
+        ]
 
-    async def run_tool(self, tool_name: str, tool_input: dict):
-        # ToolManager.execute_tool is sync – run in default loop executor
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._core.tool_manager.execute_tool, tool_name, tool_input)
+    async def run_tool(
+        self, tool_name: str, tool_input: dict[str, Any]
+    ) -> str | dict[str, Any]:
+        """Dispatch through the tool manager with the current permissions."""
+        return await self._require_open().tool_manager.execute_tool_async(
+            tool_name, tool_input
+        )
 
-    async def list_context_files(self):
-        return self._core.list_context_files()
+    async def list_context_files(self) -> list[dict[str, Any]]:
+        """List available context files."""
+        return await asyncio.to_thread(self._require_open().list_context_files)
 
     async def attach_context_file(self, file_path: str) -> bool:
-        return await self._core.conversation_manager.load_context_file(file_path)  # type: ignore[attr-defined]
+        """Attach an existing context file."""
+        return await asyncio.to_thread(
+            self._require_open().conversation_manager.load_context_file, file_path
+        )
 
-    # ------------------------------------------------------------------
-    # Diagnostics (async)
-    # ------------------------------------------------------------------
-    async def token_usage(self):
-        return self._core.get_token_usage() 
-
-__all__ = [
-     "BasicPenguinAgent",
-     "ContainerExecutor",
-     "PenguinAgent",
-     "PenguinAgentAsync",
-     "AgentConfig",
-     "BaseAgent",
-     "AgentLauncher",
-     "AgentManager",
-     "get_agent_roster",
-     "get_agent_profile",
-     # Core re-exports added at top-level package, not here.
- ]
-
-# Re-export advanced agent runtime symbols for convenience
-from penguin.agent.schema import AgentConfig  # noqa: E402  (after sys.path tweaks)
-from penguin.agent.base import BaseAgent  # noqa: E402
-from penguin.agent.launcher import AgentLauncher  # noqa: E402
-from penguin.agent.manager import AgentManager, get_agent_roster, get_agent_profile  # noqa: E402
+    async def token_usage(self) -> dict[str, Any]:
+        """Return token usage for the current conversation."""
+        return self._require_open().get_token_usage()

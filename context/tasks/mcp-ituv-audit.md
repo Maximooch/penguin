@@ -134,13 +134,11 @@ Rules:
 
 1. All mutation tools default to `dry_run=true`.
 2. Applying mutations requires explicit `dry_run=false`.
-3. `penguin_ituv_signal` validates status transitions with `TaskStatus.valid_transitions()`.
-4. `penguin_ituv_signal` validates phase transitions with a conservative MCP-local transition map until ProjectManager exposes a first-class phase-transition policy.
-5. Direct `status=pending_review|completed` and direct `phase=done` are rejected unless lifecycle state is already legal; normal successful execution should use `penguin_ituv_mark_ready_for_review`.
-6. `penguin_ituv_record_artifact` persists `ArtifactEvidence` directly through task storage because ProjectManager does not yet expose a public artifact-evidence method.
+3. `ProjectManager.validate_status_transition` and `validate_phase_transition` check the current snapshot. Writes also check the current generation and claim.
+4. The server derives a private claim from its own execution context. A supplied `user_id` cannot grant ownership.
+5. Use `penguin_ituv_mark_ready_for_review` to submit evidence. Its preview evaluates the same gate and rolls back any provisional Run, event or evidence. Approval stays with the local operator.
+6. `ProjectManager.record_artifact` checks the producer, key, metadata, timestamp and relative path before accepting evidence. Replacing an artifact invalidates the previous declaration for that key.
 
 ## Remaining Debt Before Wider Mutation Use
 
-- Extract ProjectManager public helpers for task readiness, phase transition validation, and artifact evidence writes.
 - Decide whether ITUV mutation tools need a stricter flag than `--allow-runtime-tools` before public release.
-- Add durable runtime job records in Slice 5 so external orchestrators can reconstruct run history after process restart.

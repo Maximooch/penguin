@@ -1,41 +1,10 @@
+"""An asynchronous Python client for Penguin.
+
+Use an async context manager to own a core and release its resources.
+
+    async with PenguinClient() as client:
+        reply = await client.chat("Summarize this project.")
 """
-Penguin API Client - Programmatic interface to Penguin AI functionality.
-
-This module provides a high-level, easy-to-use Python client for accessing
-all Penguin AI functionality programmatically, including:
-
-- Chat and conversation management
-- Checkpoint creation, rollback, and branching  
-- Model management and switching
-- Task execution and run mode
-- System diagnostics and monitoring
-- Multi-modal capabilities (images, vision)
-
-Example Usage:
-    ```python
-    from penguin.api_client import PenguinClient
-    
-    # Initialize client
-    client = PenguinClient()
-    await client.initialize()
-    
-    # Basic chat
-    response = await client.chat("How can I optimize this Python code?")
-    
-    # Checkpoint workflow
-    checkpoint = await client.create_checkpoint("Before optimization")
-    # ... make changes ...
-    await client.rollback_to_checkpoint(checkpoint)
-    
-    # Model management
-    models = await client.list_models()
-    await client.switch_model("anthropic/claude-3-sonnet-20240229")
-    
-    # Task execution
-    result = await client.execute_task("Create a web scraper", continuous=False)
-    ```
-"""
-# Where's the workspace path?
 
 import asyncio
 import logging
@@ -43,6 +12,16 @@ from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
 from .core import PenguinCore
+from .core_runtime.client_runtime import ClientStream, close_owned_core, response_text
+
+__all__ = [
+    "ChatOptions",
+    "CheckpointInfo",
+    "ModelInfo",
+    "PenguinClient",
+    "TaskOptions",
+    "create_client",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +36,13 @@ class ChatOptions:
     max_iterations: Optional[int] = None
     image_path: Optional[str] = None
     agent_id: Optional[str] = None
+
+
+def _input_data(message: str, options: ChatOptions) -> dict[str, str]:
+    data = {"text": message}
+    if options.image_path:
+        data["image_path"] = options.image_path
+    return data
 
 
 @dataclass
@@ -121,53 +107,70 @@ class PenguinClient:
         self.workspace_path = workspace_path
         self._core: Optional[PenguinCore] = None
         self._initialized = False
+        self._lifecycle = asyncio.Lock()
+        self._streams: set[ClientStream] = set()
 
     async def initialize(self) -> None:
-        """Initialize the Penguin core and all subsystems."""
-        if self._initialized:
-            return
-
-        try:
-            # Use the factory method to create core with proper initialization
-            self._core = await PenguinCore.create(
-                model=self.model,
-                provider=self.provider,
-                workspace_path=self.workspace_path,
-                fast_startup=True,  # Use fast startup for API clients
-                show_progress=False  # Don't show progress bars in API mode
-            )
+        """Initialize one core, even when multiple tasks enter concurrently."""
+        async with self._lifecycle:
+            if self._initialized:
+                return
+            try:
+                self._core = await PenguinCore.create(
+                    model=self.model,
+                    provider=self.provider,
+                    workspace_path=self.workspace_path,
+                    fast_startup=True,
+                    show_progress=False,
+                )
+            except Exception as exc:
+                logger.error(
+                    "Penguin client initialization failed (%s)", type(exc).__name__
+                )
+                raise RuntimeError("Penguin client initialization failed") from exc
             self._initialized = True
-            logger.info("Penguin client initialized successfully")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize Penguin client: {e}")
-            raise RuntimeError(f"Penguin client initialization failed: {e}") from e
 
     @property
     def core(self) -> PenguinCore:
         """Get the core instance, ensuring it's initialized."""
         if not self._initialized or not self._core:
-            raise RuntimeError("Client not initialized. Call await client.initialize() first.")
+            raise RuntimeError(
+                "Client not initialized. Call await client.initialize() first."
+            )
         return self._core
 
     # Chat and Conversation Methods
     # ------------------------------------------------------------------
 
-    async def chat(
-        self,
-        message: str,
-        options: Optional[ChatOptions] = None
-    ) -> str:
+    async def chat(self, message: str, options: Optional[ChatOptions] = None) -> str:
         """Send a chat message and get response.
-        
+
         Args:
             message: The message to send
             options: Chat options (conversation_id, context, etc.)
-            
+
         Returns:
             The assistant's response
         """
         opts = options or ChatOptions()
+
+        if opts.image_path or opts.max_iterations is not None:
+            # Image-only chat keeps the message facade's single-turn behavior.
+            # An explicit iteration budget opts into the multi-step engine.
+            context = dict(opts.context or {})
+            if opts.max_iterations is None:
+                context["tools_enabled"] = False
+            result = await self.core.process(
+                input_data=_input_data(message, opts),
+                context=context,
+                conversation_id=opts.conversation_id,
+                agent_id=opts.agent_id,
+                context_files=opts.context_files,
+                streaming=opts.streaming,
+                max_iterations=opts.max_iterations,
+                multi_step=opts.max_iterations is not None,
+            )
+            return response_text(result)
 
         response = await self.core.process_message(
             message=message,
@@ -175,63 +178,32 @@ class PenguinClient:
             conversation_id=opts.conversation_id,
             agent_id=opts.agent_id,
             context_files=opts.context_files,
-            streaming=opts.streaming
+            streaming=opts.streaming,
         )
 
         return response
 
     async def stream_chat(
-        self,
-        message: str,
-        options: Optional[ChatOptions] = None
+        self, message: str, options: Optional[ChatOptions] = None
     ) -> AsyncGenerator[str, None]:
-        """Stream a chat response token by token.
-        
-        Args:
-            message: The message to send
-            options: Chat options
-            
-        Yields:
-            Individual response tokens
-        """
+        """Yield assistant text, raising PenguinError on a failed terminal result."""
         opts = options or ChatOptions()
-
-        # Create a queue to collect streaming tokens
-        token_queue = asyncio.Queue()
-
-        async def stream_callback(token: str):
-            await token_queue.put(token)
-
-        # Start the process task
-        process_task = asyncio.create_task(
-            self.core.process(
-                input_data={"text": message, **({"image_path": opts.image_path} if opts.image_path else {})},
-                context=opts.context,
-                conversation_id=opts.conversation_id,
-                agent_id=opts.agent_id,
-                max_iterations=opts.max_iterations,
-                context_files=opts.context_files,
-                streaming=True,
-                stream_callback=stream_callback
-            )
+        stream = ClientStream(
+            self.core,
+            input_data=_input_data(message, opts),
+            context=opts.context,
+            conversation_id=opts.conversation_id,
+            agent_id=opts.agent_id,
+            max_iterations=opts.max_iterations,
+            context_files=opts.context_files,
         )
-
-        # Yield tokens as they arrive
+        self._streams.add(stream)
         try:
-            while not process_task.done():
-                try:
-                    token = await asyncio.wait_for(token_queue.get(), timeout=0.1)
-                    yield token
-                except asyncio.TimeoutError:
-                    continue
-
-            # Get any remaining tokens
-            while not token_queue.empty():
-                yield token_queue.get_nowait()
-
+            async for token in stream:
+                yield token
         finally:
-            if not process_task.done():
-                process_task.cancel()
+            self._streams.discard(stream)
+            await stream.close()
 
     async def list_conversations(self) -> List[Dict[str, Any]]:
         """List all conversations."""
@@ -474,15 +446,16 @@ class PenguinClient:
             True if successful
         """
         try:
+            load = self.core.conversation_manager.load_context_file
             for file_path in file_paths:
-                if hasattr(self.core, "conversation_manager"):
-                    self.core.conversation_manager.load_context_file(file_path)
+                if not await asyncio.to_thread(load, file_path):
+                    return False
             return True
-        except Exception as e:
-            logger.error(f"Failed to load context files: {e}")
+        except Exception as exc:
+            logger.error("Context file load failed (%s)", type(exc).__name__)
             return False
 
-    async def list_context_files(self) -> List[str]:
+    async def list_context_files(self) -> List[Dict[str, Any]]:
         """List available context files."""
         return self.core.list_context_files()
 
@@ -649,11 +622,21 @@ class PenguinClient:
     # ------------------------------------------------------------------
 
     async def close(self) -> None:
-        """Clean up resources and close the client."""
-        if self._core and hasattr(self._core, 'cleanup'):
-            await self._core.cleanup()
-        self._initialized = False
-        self._core = None
+        """End active streams and release the core owned by this client once."""
+        async with self._lifecycle:
+            core, self._core = self._core, None
+            self._initialized = False
+            if core is None:
+                return
+            streams, self._streams = self._streams, set()
+            try:
+                await asyncio.gather(*(stream.close() for stream in streams))
+            finally:
+                cleanup = getattr(core, "cleanup", None)
+                if callable(cleanup):
+                    await cleanup()
+                else:
+                    await close_owned_core(core)
 
     async def __aenter__(self):
         """Async context manager entry."""

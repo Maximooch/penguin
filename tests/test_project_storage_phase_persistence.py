@@ -12,7 +12,7 @@ def test_task_phase_persists_through_storage_round_trip(tmp_path: Path):
         id="task-phase-1",
         title="Phase Persistence",
         description="Ensure task phase survives storage round trip.",
-        status=TaskStatus.ACTIVE,
+        status=TaskStatus.RUNNING,
         phase=TaskPhase.TEST,
         phase_started_at=datetime.utcnow().isoformat(),
         created_at=datetime.utcnow().isoformat(),

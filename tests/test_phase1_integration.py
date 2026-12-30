@@ -270,6 +270,14 @@ def integrated_core(mock_checkpoint_manager, mock_model_manager):
         }
     
     # Wire up all the functionality
+    async def process(*, input_data, **options):
+        return {
+            "assistant_response": await process_message(
+                input_data["text"], **options
+            )
+        }
+
+    core.process = process
     core.process_message = process_message
     
     # Checkpoint management

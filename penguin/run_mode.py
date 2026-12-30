@@ -17,6 +17,10 @@ from penguin.config import (
     TASK_COMPLETION_PHRASE,
     NEED_USER_CLARIFICATION_PHRASE,
 )
+from penguin.project.claims import scheduled_task
+from penguin.runtime.clarifications import record_question
+from penguin.runtime.evidence import observed_changes
+from penguin.runtime.execution import execute_attempt, execute_claim, ready_for_review
 from penguin.system.state import MessageCategory
 
 logger = logging.getLogger(__name__)
@@ -61,7 +65,11 @@ class RunMode:
     MAX_CONSECUTIVE_TASK_ERRORS = 5
     # Engine statuses that the next task cannot improve on: the user stopped
     # the run, the budget is spent, or the provider refused for good.
-    TERMINAL_TASK_STATUSES = frozenset({"stopped", "budget_limited", "provider_error"})
+    TERMINAL_TASK_STATUSES = frozenset({
+        "stopped", "budget_limited", "provider_error", "interrupted",
+        "cancelled", "timed_out", "failed",
+    })
+    WAITING_STATUSES = frozenset({"waiting_input", "needs_input", "clarification_needed"})
     # Engine statuses that may be transient; retried, up to the limit above.
     RETRYABLE_TASK_ERROR_STATUSES = frozenset({"error", "provider_recoverable_error"})
 
@@ -355,6 +363,12 @@ class RunMode:
 
             if task_id:
                 task = await project_manager.get_task_async(task_id)
+                if task and project_id and getattr(task, "project_id", None) != project_id:
+                    return {
+                        "status": "error",
+                        "message": "Task does not belong to the selected project",
+                        "completion_type": "error",
+                    }
                 if not task:
                     error_msg = (
                         f"Task ID '{task_id}' could not be resolved. "
@@ -445,34 +459,28 @@ class RunMode:
             )
 
             # Execute the task
-            task_context = context or {}
-            task_result = await self._execute_task(name, description, task_context)
+            task_context = dict(context or {})
+            if task:
+                task_context["task_id"] = task.id
+                task_context["project_id"] = getattr(task, "project_id", project_id)
+            task_result = await execute_attempt(
+                project_manager,
+                task,
+                lambda: self._execute_task(name, description, task_context),
+            )
 
-            # If task execution completed successfully, emit completion events.
-            # Project-managed terminal state transitions belong to the orchestrator,
-            # not RunMode. RunMode reports execution outcome only.
-            if task_result.get("status") == "completed":
-                if task:
-                    logger.info(
-                        "RunMode completed execution for project task '%s' without "
-                        "changing terminal project status",
-                        name,
-                    )
-
-                # Emit completion event
-                await self._emit_event(
-                    {
-                        "type": "message",
-                        "role": "system",
-                        "content": f"RunMode: Task '{name}' completed.",
-                        "category": MessageCategory.SYSTEM,
-                    }
-                )
+            # A one-shot attempt reports its result. Only the project workflow
+            # can submit evidence and move a task into review.
+            if self._ready_for_review(task_result):
                 await self._emit_event(
                     {
                         "type": "status",
-                        "status_type": "task_completed",
-                        "data": {"task_name": name},
+                        "status_type": "execution_pending_review",
+                        "data": {
+                            "task_name": name,
+                            "task_id": task.id if task else None,
+                            "run_id": task_result.get("run_id"),
+                        },
                     }
                 )
 
@@ -538,45 +546,34 @@ class RunMode:
         if not task_id or task_id == "user_specified":
             return None
 
-        task = await project_manager.get_task_async(task_id)
-        if not task:
-            return None
-
-        clarification = {
-            "task_id": task.id,
-            "task_status": task.status.value
-            if hasattr(task.status, "value")
-            else str(task.status),
-            "task_phase": task.phase.value
-            if hasattr(task.phase, "value")
-            else str(task.phase),
-            "prompt": prompt,
-            "status": "open",
-            "requested_at": datetime.utcnow().isoformat(),
-        }
-
-        metadata = dict(task.metadata or {})
-        clarification_requests = list(metadata.get("clarification_requests", []))
-        clarification_requests.append(clarification)
-        metadata["clarification_requests"] = clarification_requests
-
-        task.metadata = metadata
-        task.updated_at = datetime.utcnow().isoformat()
-
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            project_manager.storage.update_task,
-            task,
+        remaining_seconds = None
+        if self.continuous_mode and self.time_limit is not None:
+            remaining_seconds = (
+                self.time_limit - (datetime.now() - self.start_time)
+            ).total_seconds()
+        return await asyncio.to_thread(
+            record_question,
+            project_manager.storage,
+            task_id,
+            prompt,
+            remaining_seconds=remaining_seconds,
         )
-        return clarification
 
     async def resume_with_clarification(
         self,
         task_id: str,
         answer: str,
         answered_by: Optional[str] = None,
+        *,
+        question_id: str | None = None,
     ) -> Dict[str, Any]:
         """Resume a task by answering its latest open clarification request."""
+        if not isinstance(answer, str) or not answer.strip() or len(answer) > 16_384:
+            return {
+                "status": "error",
+                "message": "Expected a nonempty answer up to 16,384 characters",
+                "completion_type": "error",
+            }
         project_manager = getattr(self.core, "project_manager", None)
         if not project_manager:
             return {
@@ -594,7 +591,18 @@ class RunMode:
             }
 
         metadata = dict(task.metadata or {})
-        clarification_requests = list(metadata.get("clarification_requests", []))
+        history = metadata.get("clarification_requests", [])
+        if (
+            not isinstance(history, list)
+            or any(not isinstance(item, dict) for item in history)
+            or sum(item.get("status") == "open" for item in history) > 1
+        ):
+            return {
+                "status": "error",
+                "message": "Invalid clarification history",
+                "completion_type": "error",
+            }
+        clarification_requests = list(history)
         open_index = None
         for idx in range(len(clarification_requests) - 1, -1, -1):
             if clarification_requests[idx].get("status") == "open":
@@ -609,6 +617,12 @@ class RunMode:
             }
 
         clarification = dict(clarification_requests[open_index])
+        if question_id is not None and question_id != clarification.get("question_id"):
+            return {
+                "status": "error",
+                "message": "The selected clarification is no longer open",
+                "completion_type": "error",
+            }
         clarification["answer"] = answer
         clarification["answered_by"] = answered_by
         clarification["answered_at"] = datetime.utcnow().isoformat()
@@ -616,28 +630,9 @@ class RunMode:
         clarification_requests[open_index] = clarification
         metadata["clarification_requests"] = clarification_requests
 
+        version = task.updated_at
         task.metadata = metadata
         task.updated_at = datetime.utcnow().isoformat()
-
-        await asyncio.get_event_loop().run_in_executor(
-            None,
-            project_manager.storage.update_task,
-            task,
-        )
-
-        await self._emit_event(
-            {
-                "type": "status",
-                "status_type": "clarification_answered",
-                "data": {
-                    "task_id": task.id,
-                    "prompt": clarification.get("prompt"),
-                    "answer": answer,
-                    "answered_by": answered_by,
-                },
-            }
-        )
-
         resumed_context = {
             "task_id": task.id,
             "project_id": getattr(task, "project_id", None),
@@ -647,11 +642,32 @@ class RunMode:
             "clarification_answered_by": answered_by,
         }
 
+        async def resume_task() -> Dict[str, Any]:
+            resumed_context.update(
+                phase=task.phase, phase_value=task.phase.value,
+                status=task.status.value, metadata=task.metadata,
+            )
+            await self._emit_event(
+                {
+                    "type": "status",
+                    "status_type": "clarification_answered",
+                    "data": {
+                        "task_id": task.id,
+                        "prompt": clarification.get("prompt"),
+                        "answer": answer,
+                        "answered_by": answered_by,
+                    },
+                }
+            )
+            return await self._execute_task(task.title, task.description, resumed_context)
+
         try:
-            result = await self._execute_task(
-                task.title,
-                task.description,
-                resumed_context,
+            result = await execute_attempt(
+                project_manager,
+                task,
+                resume_task,
+                resume=clarification.get("run_id"),
+                answer_version=version,
             )
         finally:
             logger.debug("Cleaning up run mode state")
@@ -717,8 +733,9 @@ class RunMode:
             # If user specified a task name but no specific description, try to find its description
             if specified_task_name and not task_description:
                 try:
-                    task = await self.core.project_manager.get_task_by_title(
-                        specified_task_name
+                    task = await asyncio.to_thread(
+                        self.core.project_manager.get_task_by_title,
+                        specified_task_name, project_id,
                     )
                     if task:
                         task_description = task.description
@@ -836,31 +853,65 @@ class RunMode:
                         "context": {},
                     }
 
-                # Execute the task
-                task_result = await self._execute_task(
-                    task_data["name"], task_data["description"], task_data["context"]
-                )
-
                 task_id = (task_data.get("context") or {}).get("id")
-                project_task = bool(
-                    project_id and task_id and task_id != "user_specified"
-                )
-
-                if (
-                    project_task
-                    and task_result.get("completion_type") == "pending_review"
-                ):
-                    project_manager = getattr(self.core, "project_manager", None)
-                    if project_manager:
-                        await (
-                            project_manager.mark_task_execution_ready_for_review_async(
-                                task_id=task_id,
-                                executor_id="runmode",
-                                response=task_result.get("message", ""),
-                                task_prompt=f"RunMode execution: {task_data['name']}",
-                                context={"source": "runmode_continuous"},
-                            )
+                project_manager = getattr(self.core, "project_manager", None)
+                async with scheduled_task(project_manager, task_id) as claim:
+                    if not claim.acquired:
+                        # A stale selection must never enter the Engine. Re-select
+                        # the frontier without racing the successful claimant.
+                        if specified_task_name:
+                            self._shutdown_requested = True
+                            break
+                        await asyncio.sleep(0.1)
+                        continue
+                    task_result = await execute_claim(
+                        project_manager,
+                        task_id,
+                        claim.owner,
+                        lambda: self._execute_task(
+                            task_data["name"], task_data["description"], task_data["context"]
+                        ),
+                    )
+                    project_task = bool(
+                        (project_id or claim.owner)
+                        and task_id
+                        and task_id != "user_specified"
+                    )
+                    waiting = (
+                        task_result.get("status") in self.WAITING_STATUSES
+                        or task_result.get("completion_type") == "clarification_needed"
+                    )
+                    review_ready = project_task and not waiting and self._ready_for_review(task_result)
+                    if review_ready and project_manager:
+                        await project_manager.mark_task_execution_ready_for_review_async(
+                            task_id=task_id,
+                            executor_id="runmode",
+                            response=task_result.get("message", ""),
+                            task_prompt=f"RunMode execution: {task_data['name']}",
+                            context={
+                                "source": "runmode_continuous",
+                                **observed_changes(task_result),
+                            },
+                            **({"claim_id": claim.owner} if claim.owner else {}),
                         )
+                if waiting or (
+                    not self._ready_for_review(task_result)
+                    and (
+                        task_result.get("status") == "pending_review"
+                        or task_result.get("completion_type") == "pending_review"
+                    )
+                ):
+                    reason = "waiting_input" if waiting else "unfinished_execution"
+                    await self._emit_event(
+                        {
+                            "type": "status",
+                            "status_type": "continuous_mode_ending",
+                            "data": {"reason": reason, "task_id": task_id},
+                        }
+                    )
+                    self._shutdown_requested = True
+                    break
+                if review_ready:
                     await self._emit_event(
                         {
                             "type": "status",
@@ -978,10 +1029,7 @@ class RunMode:
                 else:
                     consecutive_task_errors = 0
 
-                if (
-                    project_task
-                    and task_result.get("completion_type") == "pending_review"
-                ):
+                if review_ready:
                     await self._emit_event(
                         {
                             "type": "status",
@@ -1080,7 +1128,9 @@ class RunMode:
         if specified_task_name:
             # Check if it's an existing task
             try:
-                task = self.core.project_manager.get_task_by_title(specified_task_name)
+                task = await asyncio.to_thread(
+                    self.core.project_manager.get_task_by_title, specified_task_name, project_id
+                )
                 if task:
                     # Return data from existing task
                     return self._task_to_data(task, task_description)
@@ -1505,7 +1555,10 @@ class RunMode:
             completion_type = self._determine_completion_type(name, context, result)
 
             if completion_type == "clarification_needed":
-                prompt = result.get("assistant_response", "")
+                prompt = (
+                    result.get("question") or result.get("assistant_response")
+                    or result.get("message") or ""
+                )
                 clarification = await self._persist_clarification_request(
                     context, prompt
                 )
@@ -1602,6 +1655,8 @@ class RunMode:
 
             return {"status": "error", "message": error_msg, "completion_type": "error"}
 
+    _ready_for_review = staticmethod(ready_for_review)
+
     def _determine_completion_type(
         self, name: str, context: Optional[Dict[str, Any]], result: Dict[str, Any]
     ) -> str:
@@ -1616,6 +1671,15 @@ class RunMode:
         Returns:
             Completion type string
         """
+        status = result.get("status", "")
+        if status in self.TERMINAL_TASK_STATUSES | self.RETRYABLE_TASK_ERROR_STATUSES:
+            return "task"
+        response = result.get("assistant_response") or ""
+        if self.EMERGENCY_STOP_PHRASE in response:
+            return "emergency_stop"
+        if status in self.WAITING_STATUSES or self.NEED_USER_CLARIFICATION_PHRASE in response:
+            return "clarification_needed"
+
         # Check for user-specified tasks
         if name == "user_specified_task" or name == "determine_next_step":
             return "user_specified"
@@ -1624,18 +1688,8 @@ class RunMode:
             return "user_specified"
 
         # Check Engine result status (from finish_task tool)
-        status = result.get("status", "")
         if status == "pending_review":
             return "pending_review"
-
-        # Check special completion phrases in response (only for emergency/clarification)
-        response = result.get("assistant_response", "")
-
-        if self.EMERGENCY_STOP_PHRASE in response:
-            return "emergency_stop"
-
-        if self.NEED_USER_CLARIFICATION_PHRASE in response:
-            return "clarification_needed"
 
         # Standard task completion (via finish_task tool)
         return "task"
