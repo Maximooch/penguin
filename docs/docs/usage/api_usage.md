@@ -393,24 +393,91 @@ project_data = response.json()
 print(f"Created project: {project_data}")
 ```
 
-### Execute Task
+### Execute a task
+
+Use one API key from the server's `PENGUIN_API_KEYS` list as the client's
+`PENGUIN_API_KEY`. Set `SESSION_ID` to an existing transcript you can use.
 
 ```python
+import os
+
 import requests
 
-# Run a task
-response = requests.post(
-    "http://127.0.0.1:9000/api/v1/tasks/execute",
-    json={
-        "name": "Generate API documentation",
-        "description": "Create OpenAPI documentation for all endpoints",
-        "continuous": False,
-        "time_limit": 30  # minutes
-    }
-)
-
-print(f"Task execution started: {response.json()}")
+tasks = "http://127.0.0.1:9000/api/v1/tasks"
+headers = {"X-API-Key": os.environ["PENGUIN_API_KEY"]}
+session_id = os.environ["SESSION_ID"]
+launch = {
+    "name": "Generate API documentation",
+    "description": "Draft documentation for the public API",
+    "session_id": session_id,
+    "continuous": False,
+    "time_limit": 30,
+}
+response = requests.post(f"{tasks}/execute", headers=headers, json=launch, timeout=15)
+response.raise_for_status()
+print(response.json()["status"])  # accepted
 ```
+
+`POST /api/v1/tasks/execute` accepts a background request. The worker
+checks the session and task again before it starts. An `accepted` reply
+doesn't establish whether execution started or finished. Use
+`POST /api/v1/tasks/execute-sync` for the result of a direct prompt, or
+`POST /api/v1/tasks/{task_id}/execute` to run a specific stored task.
+The latter accepts `session_id` and `directory` in the JSON body.
+
+On the two prompt endpoints, `time_limit` is a positive whole number of
+minutes. Use either `session_id` or its alias `conversation_id`. Both must
+match if supplied. A named transcript must exist. Its agent, mode, and
+workspace remain in effect. An optional `directory` must be authorized and
+match the transcript. A missing transcript returns `404`.
+
+With `continuous: true`, an exact, unambiguous stored task title starts
+that task first, then schedules ready tasks in the same project. Differences
+between the supplied and stored descriptions cause a conflict. A free-form
+prompt without a matching task runs once and cannot claim other work.
+
+### Stream a task or answer a question
+
+Authenticate the WebSocket handshake for `/api/v1/tasks/stream` and send one
+JSON launch using the fields above. To select a stored task by ID, use its
+title and add `"context": {"task_id": "...", "project_id": "..."}`.
+The project ID is optional. This selector requires `continuous: false`.
+The endpoint rejects other context fields. It never takes permissions,
+agent identity or approval settings from the client.
+
+The socket sends progress frames with `event` and `data` fields. Read the
+last frame's `data.status`. A `result` frame can report `waiting_input`,
+`pending_review`, or a stopped run. Only `completed` produces a `complete`
+frame. Rejected requests close with code `1008`. Disconnecting during a
+turn cancels the invocation. A second launch on the same open socket also
+cancels the invocation and closes the socket.
+
+For a stored task waiting for clarification, fetch the task with the same
+credential, then answer its open question in the original session.
+
+```python
+task_url = f"{tasks}/{os.environ['TASK_ID']}"
+current = requests.get(task_url, headers=headers, timeout=15)
+current.raise_for_status()
+question = next(
+    q for q in current.json()["clarification_requests"] if q["status"] == "open"
+)
+answer = input(question["question"] + " ")
+reply = requests.post(
+    f"{task_url}/clarification/resume",
+    headers=headers,
+    json={"answer": answer, "question_id": question["question_id"], "session_id": session_id},
+    timeout=300,
+)
+reply.raise_for_status()
+print(reply.json()["result"]["status"])
+```
+
+Subscribe to `GET /api/v1/events/sse?session_id=SESSION_ID` for
+`session.status` events. The `clarification_needed` and
+`clarification_answered` statuses include identifying fields so clients can
+refresh a task. Shared status events omit the question and answer text.
+A different credential cannot answer an authenticated caller's question.
 
 ## Utility Endpoints
 

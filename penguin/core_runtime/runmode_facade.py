@@ -13,6 +13,8 @@ from . import runmode_lifecycle as core_runmode_lifecycle
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from penguin.project.claims import FirstTask
+
 __all__ = ["RunModeCoreFacade"]
 
 logger = logging.getLogger("penguin.core")
@@ -33,6 +35,8 @@ class RunModeCoreFacade:
         ui_update_callback_for_cli: Callable[[], Awaitable[None]] | None = None,
         websocket_event_callback: Callable[[dict[str, Any]], Awaitable[None]]
         | None = None,
+        *,
+        first_task: FirstTask | None = None,
     ) -> dict[str, Any]:
         """Start autonomous execution and return the actual terminal outcome."""
         return await core_runmode_lifecycle.start_run_mode(
@@ -46,6 +50,7 @@ class RunModeCoreFacade:
             stream_callback_for_cli=stream_callback_for_cli,
             ui_update_callback_for_cli=ui_update_callback_for_cli,
             websocket_event_callback=websocket_event_callback,
+            first_task=first_task,
             run_mode_factory=RunMode,
             log_error=log_error,
             logger=logger,

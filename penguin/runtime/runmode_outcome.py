@@ -55,7 +55,7 @@ _ENDINGS = {
     "task_unavailable": (
         "blocked",
         "task_unavailable",
-        "Another worker claimed the selected task.",
+        "The selected task changed or is no longer available.",
     ),
     "review_rejected": (
         "blocked",
