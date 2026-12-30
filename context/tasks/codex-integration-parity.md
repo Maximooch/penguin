@@ -344,6 +344,25 @@ Phase 5.5 implementation note:
   and tool-result-only records with enough metadata can synthesize a valid
   replay pair.
 
+#### Optional live acceptance checks
+
+`tests/llm/test_openai_responses_live.py` has four offline checks plus one
+opt-in request per route. To verify a route, select an available model with
+`PENGUIN_LIVE_OPENAI_MODEL` and enable only the intended account.
+
+* For native API billing, set `PENGUIN_LIVE_OPENAI_NATIVE=1` and provide
+  `OPENAI_API_KEY` in the test process environment.
+* For a ChatGPT subscription, set `PENGUIN_LIVE_OPENAI_SUBSCRIPTION=1` and
+  provide a current `OPENAI_OAUTH_ACCESS_TOKEN` and, if required,
+  `OPENAI_ACCOUNT_ID`. The test does not refresh credentials.
+
+Run `uv run pytest -q -m live tests/llm/test_openai_responses_live.py`.
+Each selected route consumes tokens or credits. Both routes use a short
+fixed prompt, no tools, a 90-second timeout and the default HTTP endpoint.
+The native request caps output at 256 tokens. The subscription transport
+uses its own output limits. Each check verifies the selected transport, a
+completed lifecycle, a stop finish reason, and nonempty text.
+
 ### Phase 6: OpenAI/Codex Tool Replay Stability
 
 1. Persist native tool calls as canonical runtime records before executing the
