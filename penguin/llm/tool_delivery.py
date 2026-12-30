@@ -17,7 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from penguin.tools.runtime import ToolCall, ToolResult, hash_tool_arguments
+from penguin.tools.runtime import (
+    ORDERED_TOOL_BATCH_NAME,
+    ToolCall,
+    ToolResult,
+    hash_tool_arguments,
+    parse_ordered_tool_batch_plan,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -146,6 +152,8 @@ class ToolDeliveries:
             previous = call
         for call_id, result in complete.items():
             call = by_id[call_id]
+            if result.get("status") in {"unknown", "interrupted", "running", "queued"}:
+                return _blocked(call, "unknown")
             if result.get("name") != call.name or result.get(
                 "arguments_hash"
             ) != hash_tool_arguments(call.arguments):
@@ -241,6 +249,11 @@ async def plan_deliveries(
     selected = list(unique.values())
     if max_calls is not None:
         selected = selected[: max(0, max_calls)]
+    for call in selected:
+        if call.name == ORDERED_TOOL_BATCH_NAME:
+            children = parse_ordered_tool_batch_plan(call).tool_calls
+            if any(child.id in unique for child in children):
+                return _blocked(call, "conflict")
     if not selected or deliveries is None:
         return DeliveryPlan(selected, [])
     return await deliveries.admit(selected)

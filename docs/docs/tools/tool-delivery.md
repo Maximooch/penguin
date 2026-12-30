@@ -20,6 +20,11 @@ A finished call can prompt one corrective model turn. An unknown outcome,
 conflict or storage failure stops the turn. A repeated result does not create
 a new tool message or attach the old reply to a later user turn.
 
+Ordered batches publish and record a completed child before starting the
+next child. If interrupted, a running child has an unknown outcome. Children
+that never started are cancelled. The provider transcript contains only the
+parent reply, with the counts of executed and cancelled children.
+
 ## Storage and limits
 
 Managed conversations use a SQLite admission record in
