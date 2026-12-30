@@ -105,7 +105,12 @@ def _render_schema_facts(tool_name: str) -> str:
     elif tool_name == "write_file":
         canonical_fields = ["path", "content", "backup"]
     elif tool_name == "edit_file":
-        canonical_fields = ["path", "old_string", "new_string", "replace_all"]
+        replacement = properties["edits"]["items"]["required"]
+        lines.append(
+            f"- For one replacement supply {_format_code_items(replacement)}. "
+            "For an atomic batch supply `edits` with those fields in each item."
+        )
+        canonical_fields = ["path", *replacement, "replace_all", "edits"]
     elif tool_name == "apply_patch":
         canonical_fields = ["patch"]
     lines.append(f"- Canonical fields: {_format_code_items(canonical_fields)}")
