@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from threading import local
 from typing import TYPE_CHECKING, Any
 
 from penguin.multi.records import AgentRuntimeSpec, AgentTaskRecord
+from penguin.system.process_owner import owner_has_exited
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -100,16 +104,25 @@ class AgentStore:
         """List durable records without starting agents or opening sessions."""
         if not self.path.exists():
             return []
-        query = "SELECT spec FROM agent_runtimes"
+        query = "SELECT * FROM agent_runtimes"
         args = ()
         if root is not None:
             query += " WHERE root = ?"
             args = (root,)
+        records = []
         with self.transaction() as db:
-            return [
-                AgentRuntimeSpec.from_dict(json.loads(row["spec"]))
-                for row in db.execute(query + " ORDER BY rowid", args)
-            ]
+            for row in db.execute(query + " ORDER BY rowid", args):
+                spec = AgentRuntimeSpec.from_dict(json.loads(row["spec"]))
+                if (
+                    spec.root_session_id != row["root"]
+                    or spec.runtime_id != row["runtime"]
+                    or spec.agent_id != row["agent"]
+                    or spec.parent_execution_id != row["parent_execution"]
+                    or spec.request_id != row["request"]
+                ):
+                    raise ValueError("Invalid saved agent runtime identity")
+                records.append(spec)
+        return records
 
     def remove(self, runtime_id: str) -> None:
         """Remove exactly one runtime, even after its display name is reused."""
@@ -210,6 +223,69 @@ class AgentStore:
             )
             return changed.rowcount == 1
 
+    @staticmethod
+    def _read_task(row: sqlite3.Row) -> AgentTaskRecord:
+        record = AgentTaskRecord.from_dict(json.loads(row["record"]))
+        if (
+            record.task_id != row["task"]
+            or record.root_session_id != row["root"]
+            or record.agent_id != row["agent"]
+            or record.runtime_id != row["runtime"]
+            or record.state != row["state"]
+            or record.outcome.task_id != record.task_id
+            or record.outcome.agent_id != record.agent_id
+            or record.outcome.state != record.state
+        ):
+            raise ValueError("Invalid saved agent task identity")
+        return record
+
+    def settle_interrupted(self, root: str | None = None) -> int:
+        """Mark dead local owners uncertain. Never replay or evict a live worker."""
+        if not self.path.exists():
+            return 0
+        query = "SELECT * FROM agent_tasks WHERE state IN ('pending', 'running')"
+        args = ()
+        if root is not None:
+            query += " AND root = ?"
+            args = (root,)
+        count = 0
+        with self.transaction() as db:
+            for row in db.execute(query, args).fetchall():
+                task = self._read_task(row)
+                owner = task.process_owner
+                if (
+                    not isinstance(owner, dict)
+                    or owner.get("pid") != row["owner_pid"]
+                    or not owner_has_exited(owner)
+                ):
+                    continue
+                outcome = replace(
+                    task.outcome,
+                    state="unknown",
+                    terminal_outcome="unknown",
+                    lifecycle="outcome_uncertain",
+                    error={"code": "owner_exited", "retryable": False},
+                )
+                settled = replace(
+                    task, state="unknown", outcome=outcome, ended_at=time.time()
+                )
+                changed = db.execute(
+                    """UPDATE agent_tasks SET state = 'unknown', record = ?
+                       WHERE task = ? AND root = ? AND runtime = ? AND owner_pid = ?
+                       AND state = ? AND record = ?""",
+                    (
+                        json.dumps(settled.to_dict()),
+                        row["task"],
+                        row["root"],
+                        row["runtime"],
+                        row["owner_pid"],
+                        row["state"],
+                        row["record"],
+                    ),
+                )
+                count += changed.rowcount
+        return count
+
     def tasks(
         self,
         root: str | None = None,
@@ -220,7 +296,9 @@ class AgentStore:
         """List safe snapshots, retaining prior turns after agent reuse."""
         if not self.path.exists():
             return []
-        query = "SELECT record FROM agent_tasks WHERE 1"
+        query = (
+            "SELECT task, root, agent, runtime, state, record FROM agent_tasks WHERE 1"
+        )
         params = []
         for key, value in (("root", root), ("agent", agent_id), ("task", task_id)):
             if value is not None:
@@ -228,7 +306,7 @@ class AgentStore:
                 params.append(value)
         with self.transaction() as db:
             return [
-                AgentTaskRecord.from_dict(json.loads(row["record"]))
+                self._read_task(row)
                 for row in db.execute(query + " ORDER BY rowid", params)
             ]
 
@@ -247,11 +325,15 @@ class AgentStore:
         """Read the original assignment for an explicit same-runtime restart."""
         with self.transaction() as db:
             row = db.execute(
-                "SELECT prompt FROM agent_tasks WHERE runtime = ? AND task = ?",
+                """SELECT task, root, agent, runtime, state, record, prompt
+                   FROM agent_tasks WHERE runtime = ? AND task = ?""",
                 (runtime_id, task_id),
             ).fetchone()
         if row is None:
             raise ValueError("Unknown task for this agent runtime")
+        record = self._read_task(row)
+        if hashlib.sha256(row["prompt"].encode()).hexdigest() != record.prompt_digest:
+            raise ValueError("Saved assignment no longer matches the original prompt")
         return row["prompt"]
 
 

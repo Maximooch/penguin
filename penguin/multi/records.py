@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from penguin.multi.outcomes import ChildExecutionOutcome
+from penguin.system.process_owner import local_process_owner
 
 if TYPE_CHECKING:
     from penguin.multi.executor import AgentTask
@@ -32,6 +33,13 @@ class AgentRuntimeSpec:
     options: dict[str, Any]
     model: dict[str, Any]
     tool_policy: tuple[str, ...] | None
+    permission_policy: dict[str, Any] | None = None
+    parent_session_id: str | None = None
+    environment_id: str | None = None
+    context_window_limit: int | None = None
+    directory: str | None = None
+    agent_mode: str | None = None
+    initial_task_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Copy the record without exposing mutable runtime state."""
@@ -64,6 +72,7 @@ class AgentTaskRecord:
     outcome: ChildExecutionOutcome
     restarts_task_id: str | None = None
     execution_timeout: float | None = None
+    process_owner: dict[str, Any] | None = None
 
     @classmethod
     def snapshot(cls, task: AgentTask, runtime: AgentRuntimeSpec) -> AgentTaskRecord:
@@ -83,6 +92,7 @@ class AgentTaskRecord:
             outcome=ChildExecutionOutcome.observe(task),
             restarts_task_id=task.restarts_task_id,
             execution_timeout=task.execution_timeout,
+            process_owner=local_process_owner(),
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -21,7 +21,7 @@ __all__ = ["control_agent", "managed_tree", "owned_child"]
 
 def managed_tree(core: Any, agent_id: str) -> AgentTreeController | None:
     """Resolve a managed child before falling back to legacy primary agents."""
-    tree = agent_tree_for(core, create=False)
+    tree = agent_tree_for(core, create=False, recover=True)
     if tree and agent_id in tree.runtimes:
         return tree
     if any(agent_id in other.runtimes for other in agent_trees_for(core)):
@@ -66,7 +66,7 @@ async def control_agent(
         raise ValueError(f"{operation} requires '{selector}'")
     if set(request) - {selector, "runtime_id", "_tool_call_id", "tool_call_id"}:
         raise ValueError("Unknown agent control option")
-    tree = agent_tree_for(core, create=False)
+    tree = agent_tree_for(core, create=False, recover=True)
     if tree is None:
         raise ValueError("Unknown child in this agent tree")
     executor = tree.executor

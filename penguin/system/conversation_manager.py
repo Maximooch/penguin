@@ -263,7 +263,9 @@ class ConversationManager:
     # Multi-agent helpers
     # ------------------------------------------------------------------
 
-    def _ensure_agent(self, agent_id: str) -> None:
+    def _ensure_agent(
+        self, agent_id: str, *, existing_session_id: str | None = None
+    ) -> None:
         """Ensure internal structures for `agent_id` exist.
 
         Creates a dedicated SessionManager under `conversations/<agent_id>/` and
@@ -271,11 +273,15 @@ class ConversationManager:
         `<workspace>/agents/<agent_id>/checkpoints` to keep them isolated.
         """
         if agent_id in self.agent_sessions:
+            if existing_session_id is not None:
+                raise ValueError("Cannot restore over an existing agent")
             return
 
         # Create namespaced paths
         conversations_root = Path(self.workspace_path) / "conversations"
         agent_conv_path = conversations_root / agent_id
+        if existing_session_id is not None and not agent_conv_path.is_dir():
+            raise ValueError("Existing child conversation is unavailable")
         agent_conv_path.mkdir(parents=True, exist_ok=True)
 
         # Dedicated SessionManager per agent
@@ -287,6 +293,12 @@ class ConversationManager:
         )
 
         try:
+            if existing_session_id is not None:
+                recovered = agent_sm.load_session(
+                    existing_session_id, require_existing_session=True
+                )
+                if recovered is None or recovered.metadata.get("agent_id") != agent_id:
+                    raise ValueError("Existing child conversation is unavailable")
             # Dedicated ContextWindowManager per agent (isolation by default)
             agent_cw = ContextWindowManager(
                 model_config=self.model_config,
@@ -321,7 +333,7 @@ class ConversationManager:
             agent_conv.session.metadata.setdefault("agent_id", agent_id)
         except BaseException:
             try:
-                if agent_sm.current_session is not None:
+                if existing_session_id is None and agent_sm.current_session is not None:
                     agent_sm.delete_session(agent_sm.current_session.id)
             finally:
                 agent_sm.close()
@@ -581,6 +593,51 @@ class ConversationManager:
         subs = self.parent_sub_agents.setdefault(parent_agent_id, [])
         if agent_id not in subs:
             subs.append(agent_id)
+
+    def restore_sub_agent(
+        self,
+        agent_id: str,
+        *,
+        parent_agent_id: str,
+        session_id: str,
+        parent_session_id: str | None,
+        share_session: bool,
+        share_context_window: bool,
+    ) -> None:
+        """Reattach saved services without copying context or creating a session."""
+        if (
+            agent_id in self.agent_sessions
+            or parent_agent_id not in self.agent_sessions
+            or not session_id
+        ):
+            raise ValueError("Invalid saved child relationship")
+        parent = self.agent_sessions[parent_agent_id]
+        if share_session:
+            if not share_context_window or parent.session.id != session_id:
+                raise ValueError("Open the child's original shared parent session first")
+            self.agent_sessions[agent_id] = parent
+            self.agent_session_managers[agent_id] = self.agent_session_managers[
+                parent_agent_id
+            ]
+            self.agent_checkpoint_managers[agent_id] = (
+                self.agent_checkpoint_managers.get(parent_agent_id)
+            )
+        else:
+            self._ensure_agent(agent_id, existing_session_id=session_id)
+            metadata = self.agent_sessions[agent_id].session.metadata
+            if (
+                metadata.get("parent_agent_id") != parent_agent_id
+                or metadata.get("parentID") != parent_session_id
+            ):
+                self.agent_session_managers[agent_id].close()
+                self.remove_agent(agent_id)
+                raise ValueError("Saved child conversation has a different parent")
+        if share_context_window:
+            self.agent_context_windows[agent_id] = self.agent_context_windows[
+                parent_agent_id
+            ]
+        self.sub_agent_parent[agent_id] = parent_agent_id
+        self.parent_sub_agents.setdefault(parent_agent_id, []).append(agent_id)
 
     def save_all(self) -> int:
         """Save all agent conversations. Returns count of successful saves."""

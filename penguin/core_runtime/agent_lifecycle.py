@@ -8,7 +8,7 @@ import inspect
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from penguin.llm.api_client import APIClient
 from penguin.security.agent_registry import agent_registry_for
@@ -19,6 +19,9 @@ from penguin.system.execution_context import (
     normalize_directory,
 )
 from penguin.utils.parser import ActionExecutor
+
+if TYPE_CHECKING:
+    from penguin.multi.records import AgentRuntimeSpec
 
 __all__ = [
     "create_agent_conversation",
@@ -436,6 +439,7 @@ def create_sub_agent(
     model_output_max_tokens: int | None = None,
     default_tools: list[str] | None = None,
     context_policy: str | None = None,
+    _restore_runtime: AgentRuntimeSpec | None = None,
 ) -> None:
     """Create and register a child agent with its effective runtime model.
 
@@ -484,6 +488,8 @@ def create_sub_agent(
     config = getattr(core, "config", None)
     base_model_config = getattr(core, "model_config", None)
     if config is None or base_model_config is None:
+        if _restore_runtime is not None:
+            raise ValueError("Child recovery requires a configured runtime")
         if any(
             value is not None
             for value in (
@@ -567,6 +573,15 @@ def create_sub_agent(
         current_model_config=parent_model_config,
     )
 
+    if _restore_runtime is not None:
+        from penguin.multi.runtime_config import restored_model
+
+        agent_model_config = restored_model(
+            agent_model_config, _restore_runtime.model, model_configs
+        )
+        if _restore_runtime.tool_policy is not None:
+            default_tools = list(_restore_runtime.tool_policy)
+
     resolved_system_prompt = system_prompt
     if resolved_system_prompt is None and persona_config is not None:
         resolved_system_prompt = getattr(persona_config, "system_prompt", None)
@@ -585,25 +600,35 @@ def create_sub_agent(
     metadata: dict[str, Any] | None = None
     metadata_snapshot: dict[str, Any] | None = None
     try:
-        core.conversation_manager.create_sub_agent(
-            agent_id,
-            parent_agent_id=parent_agent_id,
-            share_session=share_session,
-            share_context_window=share_context_window,
-            shared_context_window_max_tokens=shared_context_window_max_tokens,
-            **context_options,
-        )
+        if _restore_runtime is not None:
+            core.conversation_manager.restore_sub_agent(
+                agent_id,
+                parent_agent_id=parent_agent_id,
+                session_id=_restore_runtime.session_id,
+                parent_session_id=_restore_runtime.parent_session_id,
+                share_session=share_session,
+                share_context_window=share_context_window,
+            )
+        else:
+            core.conversation_manager.create_sub_agent(
+                agent_id,
+                parent_agent_id=parent_agent_id,
+                share_session=share_session,
+                share_context_window=share_context_window,
+                shared_context_window_max_tokens=shared_context_window_max_tokens,
+                **context_options,
+            )
         created = True
 
         conv = core.conversation_manager.get_agent_conversation(
-            agent_id, create_if_missing=True
+            agent_id, create_if_missing=_restore_runtime is None
         )
         if resolved_system_prompt and conv and not share_session:
             conv.set_system_prompt(resolved_system_prompt)
 
         session = getattr(conv, "session", None)
         metadata = getattr(session, "metadata", None)
-        if isinstance(metadata, dict):
+        if _restore_runtime is None and isinstance(metadata, dict):
             metadata_snapshot = copy.deepcopy(metadata)
             effective_metadata: dict[str, Any]
             if share_session:
@@ -639,7 +664,11 @@ def create_sub_agent(
             max_context_tokens = getattr(
                 agent_model_config, "max_context_window_tokens", None
             )
-            if max_context_tokens is not None:
+            if _restore_runtime and _restore_runtime.context_window_limit is not None:
+                context_window.max_context_window_tokens = (
+                    _restore_runtime.context_window_limit
+                )
+            elif max_context_tokens is not None:
                 if shared_context_window_max_tokens is not None:
                     max_context_tokens = min(
                         max_context_tokens,
@@ -679,8 +708,13 @@ def create_sub_agent(
                 parent_agent_id=parent_agent_id,
                 default_tools=default_tools,
                 persona_tools=getattr(persona_config, "default_tools", None),
+                saved_permissions=(
+                    _restore_runtime.permission_policy if _restore_runtime else None
+                ),
             )
     except Exception:
+        if created and policies is not None:
+            policies.unregister(agent_id)
         if created and getattr(core, "engine", None):
             try:
                 core.engine.unregister_agent(agent_id)
@@ -701,7 +735,9 @@ def create_sub_agent(
                 registry.pop(agent_id, None)
         if created:
             try:
-                if not share_session:
+                if _restore_runtime is not None and not share_session:
+                    core.conversation_manager.agent_session_managers[agent_id].close()
+                elif not share_session:
                     from penguin.multi.rollback import discard_fresh_session
 
                     discard_fresh_session(core.conversation_manager, agent_id)

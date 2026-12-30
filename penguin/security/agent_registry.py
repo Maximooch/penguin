@@ -47,6 +47,17 @@ class AgentPolicyRegistry:
             record = self._agents.get(agent_id)
             return record.policy if record else None
 
+    def snapshot_permissions(self, agent_id: str) -> dict[str, Any]:
+        """Preserve all independent path intersections across a restart."""
+        with self._lock:
+            policy = self._agents[agent_id].policy.agent_config
+            return {
+                **policy.to_dict(),
+                "parent_path_groups": [
+                    list(group) for group in policy._inherited_paths
+                ],
+            }
+
     def revision(self, agent_id: str) -> str | None:
         """Distinguish a reused agent ID from a previous live registration."""
         with self._lock:
@@ -71,6 +82,7 @@ class AgentPolicyRegistry:
         parent_agent_id: str | None = None,
         default_tools: Sequence[str] | None = None,
         persona_tools: Sequence[str] | None = None,
+        saved_permissions: dict[str, Any] | None = None,
     ) -> None:
         """Publish one policy atomically after validating every restriction.
 
@@ -100,6 +112,13 @@ class AgentPolicyRegistry:
                     raise ValueError(f"Agent '{parent_id}' has no registered policy")
                 config = parent.policy.agent_config.refine(config)
                 tools = tools.restrict(parent.tools.allowed_names)
+            if saved_permissions is not None:
+                saved = AgentPermissionConfig.from_dict(saved_permissions)
+                saved._inherited_paths = tuple(
+                    tuple(paths)
+                    for paths in saved_permissions.get("parent_path_groups", ())
+                )
+                config = saved.refine(config)
             self._agents[agent_id] = _Registration(
                 AgentPermissionPolicy(agent_id, config), tools, uuid4().hex
             )

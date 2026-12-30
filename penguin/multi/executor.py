@@ -257,8 +257,12 @@ class AgentExecutor:
             if runtime:
                 record.runtime_id = runtime.runtime_id
                 record.metadata["runtime_id"] = runtime.runtime_id
-                if runtime.session_id:
-                    record.metadata["session_id"] = runtime.session_id
+                # Delegation metadata cannot change a child's execution scope.
+                record.metadata.update(
+                    session_id=runtime.session_id,
+                    directory=runtime.directory,
+                    agent_mode=runtime.agent_mode,
+                )
                 if self.owner.store:
                     prior = self._tasks.get(record.agent_id)
                     if prior and prior.persistence_error:
@@ -300,6 +304,14 @@ class AgentExecutor:
                 record.task_id,
                 type(error).__name__,
             )
+
+    def restore_latest(self, record: AgentTaskRecord) -> None:
+        """Make a historical attempt observable without starting a coroutine."""
+        if record.agent_id in self._tasks:
+            raise ValueError("Cannot replace an active task during recovery")
+        restored = AgentTask.restored(record)
+        self._tasks[record.agent_id] = restored
+        self._history[record.task_id] = restored
 
     def task_by_id(self, task_id: str) -> AgentTask | None:
         """Look up one immutable task ID, never an agent-name fallback."""
@@ -754,7 +766,7 @@ def get_executor(core: Any = None, *, create: bool = True) -> AgentExecutor | No
 
     from penguin.multi.controller import agent_tree_for
 
-    tree = agent_tree_for(core, create=create)
+    tree = agent_tree_for(core, create=create, recover=True)
     return tree.executor if tree is not None else None
 
 
