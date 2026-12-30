@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
-from penguin.integrations.mcp.config import load_mcp_server_configs
+from penguin.integrations.mcp.operator import delegated_mcp_scope, operator_access
 from penguin.security.approval_owner import approval_owner
 from penguin.tools.providers.mcp import MCPToolProvider, active_mcp_provider
 
@@ -36,7 +36,8 @@ def mcp_web_scope(method: str | None) -> Iterator[None]:
         key = (approval_owner() or "") if method in _LOCAL_METHODS else ""
     token = _WEB_OWNER.set(key)
     try:
-        yield
+        with delegated_mcp_scope():
+            yield
     finally:
         _WEB_OWNER.reset(token)
 
@@ -71,7 +72,8 @@ class MCPService:
                     self._owner.config
                 )
             if _WEB_OWNER.get() is None and approval_owner() is None:
-                return default
+                operator = operator_access()
+                return operator.provider(default) if operator is not None else default
             key = web_mcp_owner()
             if key is None or not default.enabled:
                 return self._disabled
@@ -113,7 +115,7 @@ class MCPService:
             if key and self._web.get(key) is provider and provider.closed:
                 if server_name is not None and not any(
                     server.name == server_name
-                    for server in load_mcp_server_configs(provider.config)
+                    for server in provider.servers()
                 ):
                     raise ValueError("Unknown MCP server")
                 new = MCPToolProvider(provider)
