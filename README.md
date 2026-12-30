@@ -100,6 +100,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   task continuity.
 - Project and task orchestration backed by SQLite, including todo tracking, Run Mode,
   and [workflow checks before review](docs/docs/system/orchestration.md).
+- Optional [read-only audit workflows](docs/docs/system/dynamic-workflows.md)
+  with plan approval, isolated child agents and a report of reviewed findings.
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 
 ## Interfaces

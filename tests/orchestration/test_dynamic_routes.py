@@ -217,3 +217,41 @@ async def test_pause_feedback_resume_and_legacy_compatibility(
     assert (await web.get(path)).json()["status"] == "completed"
     assert "Check details" in repr(h.wire.requests)
     assert len(h.wire.requests) == 4
+
+
+@pytest.mark.asyncio
+async def test_same_configured_credential_reopens_history_after_process_key_change(
+    web: httpx.AsyncClient, runtime: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    from penguin.orchestration.dynamic.service import DynamicWorkflowService
+    from penguin.project.manager import ProjectManager
+
+    h = runtime
+    wid, _ = await _plan(h, web)
+    await h.service.close()
+    module = importlib.import_module("penguin.security.approval_owner")
+    if hasattr(module, "_key"):
+        monkeypatch.setattr(module, "_key", b"different-startup-key")
+    h.core.project_manager = ProjectManager(h.manager.workspace_path)
+    service = DynamicWorkflowService(h.core, limits=lambda: h.limits)
+    h.core._dynamic_workflow_service = service
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=_app(h)),
+            base_url="http://127.0.0.1",
+            headers={"X-API-Key": "local-key"},
+        ) as fresh:
+            assert (await fresh.get(f"{_PREFIX}/{wid}")).json()[
+                "status"
+            ] == "awaiting_approval"
+            assert (
+                await fresh.get(f"{_PREFIX}/{wid}", headers=_OTHER)
+            ).status_code == 404
+        with service.store.storage._get_connection() as db:
+            stored = db.execute("SELECT * FROM dynamic_workflows").fetchone()
+            assert "local-key" not in repr(tuple(stored))
+            assert "fixture-secret" not in repr(tuple(stored))
+    finally:
+        await service.close()
