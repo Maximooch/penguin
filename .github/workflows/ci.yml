@@ -61,12 +61,13 @@ jobs:
       - run: uv sync --locked --python '${{ matrix.python-version }}'
       - name: Verify native Windows pipe capture and process cleanup
         run: uv run --locked pytest -q tests/tools/test_windows_process_runtime.py
-      - name: Verify scheduled Run recovery and detached worker replacement
+      - name: Verify Run recovery, action receipts and independent checks
         env:
           PENGUIN_NO_SETUP: "1"
         run: >-
           uv run --locked --extra test --extra mcp python -m pytest -q -o addopts=
           tests/gateway/test_scheduled_runs.py tests/gateway/test_daemon_e2e.py
+          tests/gateway/test_delivery_outbox.py tests/runtime
 
   process-subagent-contract:
     runs-on: ${{ matrix.os }}
@@ -129,7 +130,8 @@ jobs:
         run: >-
           uv run --locked --extra test --extra mcp python -m pytest -q -o addopts=
           tests/gateway tests/daemon tests/runtime tests/web/test_goal_time.py
-          tests/core_runtime/test_timed_goals.py tests/system/test_message_bus_delivery.py
+          tests/core_runtime/test_timed_goals.py tests/core_runtime/test_session_goal_runtime.py
+          tests/core_runtime/test_elastic_cores.py tests/system/test_message_bus_delivery.py
 
   link-provider-contract:
     runs-on: ubuntu-latest
