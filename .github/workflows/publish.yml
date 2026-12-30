@@ -26,7 +26,9 @@ jobs:
       run: uv build --python 3.12
       
     - name: Verify distribution packages
-      run: uv tool run twine check dist/*
+      run: |
+        uv run --no-project --python 3.12 scripts/check_distribution.py
+        uv tool run twine check dist/*
       
     - name: Store distribution packages
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -65,7 +67,8 @@ jobs:
       run: |
         uv venv --python '${{ matrix.python-version }}'
         uv pip install --python .venv/bin/python dist/*.whl
-        uv run --no-project --python .venv/bin/python penguin --version || true
+        uv run --no-project --python .venv/bin/python penguin --version
+        uv run --no-project --python .venv/bin/python python -m penguin.tools.test_selector --help
         uv run --no-project --python .venv/bin/python python - <<'PY'
         import penguin
         print(f"Penguin {getattr(penguin, '__version__', 'unknown')} imported successfully")

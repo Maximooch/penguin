@@ -14,16 +14,13 @@ authors = [
 maintainers = [
   { name="Maximus Putnam", email="MaximusPutnam@gmail.com" },
 ]
-# PEP 621-style license declaration ensures setuptools emits the proper
-# 'License-File' metadata header accepted by Twine/PyPI.
-license = { text = "AGPL-3.0-or-later" }
+license = "AGPL-3.0-or-later"
 keywords = ["ai", "agent", "ai-agent", "llm", "llm-agent", "assistant", "cognitive-architecture", "code-generation", "developer-tool"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Operating System :: OS Independent",
     "Intended Audience :: Developers",
     "Topic :: Software Development :: Libraries :: Application Frameworks",

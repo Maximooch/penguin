@@ -1,4 +1,4 @@
-include README.md LICENSE
+include README.md
 include penguin/config.example.yml
 include penguin/cli/commands.yml
 include penguin/tools/plugins/core_tools/plugin.yml
