@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from penguin.system.atomic_storage import atomic_write_text
 from penguin.system.session_manager import SessionManager
 from penguin.system.session_paths import is_indirect_path, is_session_id, session_path
+from penguin.system.session_preferences import preference_path, read_preferences
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -145,6 +146,10 @@ class SessionCopies:
             for item in reversed(changes):
                 if not item.manager.save_session(item.session):
                     raise OSError("Could not persist a session snapshot")
+                # A transferred conversation never inherits local prompt selections.
+                preference_path(item.manager.base_path, item.session.id).unlink(
+                    missing_ok=True
+                )
             # Existing ConversationSystem instances can retain references even
             # after LRU eviction. Update these only once every write succeeded.
             for item in changes:
@@ -170,9 +175,12 @@ def _rollback_on_failure(
 ) -> Iterator[dict[str, Session]]:
     """Retain the files and small cache entries touched by a multi-session write."""
     paths = [store.index_path]
+    preferences = {}
     cached = {}
     owners = {}
     for session in sessions:
+        prompt_file = preference_path(store.base_path, session.id)
+        preferences[prompt_file] = read_preferences(prompt_file)
         for backup in (False, True):
             paths.append(
                 session_path(store.base_path, session.id, store.format, backup=backup)
@@ -185,6 +193,7 @@ def _rollback_on_failure(
         path: path.read_text(encoding="utf-8") if path.exists() else None
         for path in paths
     }
+    before.update(preferences)
     index = store.session_index.copy()
     baseline = store._saved_index.copy() if store._saved_index is not None else None
     pending = store._pending_async_saves.copy()

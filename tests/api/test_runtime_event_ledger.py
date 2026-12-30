@@ -126,7 +126,9 @@ def test_ledger_keeps_repeated_part_deltas_as_distinct_events(tmp_path: Path) ->
     assert ledger.extend([first, second]) == 2
 
     newest = ledger.newest(limit=10)
-    assert [event["payload"]["delta"] for event in newest] == ["Hel", "lo"]
+    assert [event["sequence"] for event in newest] == [1, 2]
+    assert all("delta" not in event["payload"] for event in newest)
+    assert all(event["privacy"]["requires_resync"] for event in newest)
     assert newest[0]["id"] != newest[1]["id"]
 
 
