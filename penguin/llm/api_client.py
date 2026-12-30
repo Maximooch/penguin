@@ -756,7 +756,9 @@ class APIClient:
         use_streaming = (
             stream if stream is not None else self.model_config.streaming_enabled
         )
-        prepared_messages = self._prepare_messages_with_system_prompt(messages)
+        prepared_messages = add_workspace_context(
+            self, self._prepare_messages_with_system_prompt(messages)
+        )
         estimated_input_tokens: Optional[int] = None
 
         try:
