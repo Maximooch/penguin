@@ -63,6 +63,8 @@ let selectedSession;
 let selectedJob;
 let historyRequest = 0;
 let timelineRequest = 0;
+let historyTask = "";
+let attentionOnly = false;
 let online = false;
 let paused = false;
 let viewing = 0;
@@ -203,6 +205,43 @@ function feed() {
     : `<button data-action="pause">${paused ? "Resume" : "Pause"}</button>`;
   return `<div class="box stream">${heading("Live activity", buttons)}<div id="feed">${eventRows()}</div></div>`;
 }
+function activity() {
+  const title = data.tasks.find(task => task.id === historyTask)?.title || "Workspace";
+  const reset = historyTask ? '<button class="link" data-action="all-runs">All tasks</button>' : "";
+  const toggle = `<button type="button" data-action="attention" aria-pressed="${attentionOnly}">${attentionOnly ? "Recent runs" : "Needs attention"}</button>`;
+  return `<div class="stack"><section class="box">
+    <div class="box-title run-title"><h2 class="ellipsis">${escapeHtml(title)} · Runs</h2>
+    <div class="actions">${reset}${toggle}</div></div>
+    <div class="run-log" id="workspace-runs" aria-live="polite">Loading Runs…</div>
+  </section>${feed()}</div>`;
+}
+
+async function runData(path) {
+  const response = await fetch(`/api/v1/runs${path}`, { cache: "no-store", credentials: "same-origin" });
+  if (!response.ok) throw new Error("Run history is unavailable.");
+  return response.json();
+}
+
+async function workspaceRuns() {
+  const view = $("#workspace-runs");
+  const params = new URLSearchParams({ needs_attention: String(attentionOnly) });
+  if (historyTask) params.set("task_id", historyTask);
+  try {
+    const { runs } = await runData(`?${params}`);
+    if (view !== $("#workspace-runs")) return;
+    view.innerHTML = runs.map(run => {
+      const title = data.tasks.find(t => t.id === run.task_id)?.title || run.kind.replaceAll("_", " ");
+      return `<article class="row">${tile("activity", "teal")}
+        <div class="flex run-summary"><strong>${escapeHtml(title)}</strong>
+          <div class="outcomes">${runStatus(run.status)}${clock(run.started_at)}</div>
+          <code>${escapeHtml(run.run_id)}</code>
+        </div><button data-attempt="${escapeHtml(run.run_id)}">Inspect</button></article>`;
+    }).join("") || empty("activity", attentionOnly ? "No outstanding actions or checks" : "No runs yet");
+  } catch (error) {
+    view.textContent = error.message;
+  }
+}
+
 function overview() {
   const warnings = [];
   if (!data.model_ready) {
@@ -216,7 +255,8 @@ function overview() {
     ["agents", "Agents", data.agents.length, `${running} running`, "teal", "roster"],
     ["sessions", "Sessions", data.sessions.length, `${data.sessions.filter(s => s.active).length} active`, "blue", "sessions"],
     ["tasks", "Tasks", data.tasks.length, `${data.tasks.filter(t => t.status === "completed").length} complete`, "amber", "tasks"],
-    ["schedules", "Schedules", data.jobs.length, data.jobs.length ? `Next ${clock(data.jobs[0].next_run)}` : "None scheduled", "purple", "schedules"],
+    ["schedules", "Schedules", data.jobs.length, data.jobs.some(j => j.unresolved_actions)
+      ? "Action review needed" : data.jobs.length ? `Next ${clock(data.jobs[0].next_run)}` : "None scheduled", "purple", "schedules"],
   ];
   const agents = data.agents.map(agent => `<div class="row">
     ${tile("agents")}<div class="flex"><h3 class="ellipsis">${escapeHtml(agent.id)}</h3>
@@ -293,6 +333,7 @@ function board() {
       ${tasks.map(t => `<article class="box task">${escapeHtml(t.title)}
         <p>${escapeHtml(t.project_name || t.project_id || "Independent task")}</p>
         <small>${escapeHtml(t.status.replaceAll("_", " "))} · Priority ${escapeHtml(t.priority)}</small>
+        <button class="link" data-task-runs="${escapeHtml(t.id)}">Run history</button>
         </article>`).join("") || "<small>No tasks</small>"}</section>`;
   }).join("")}</div>`;
 }
@@ -310,7 +351,7 @@ function schedules() {
     return `<div class="row job">${tile("schedules", "purple")}
       <div class="flex"><h3>${id}</h3><p>${escapeHtml(job.prompt)}</p>
       <span class="sub">${cadence} · ${escapeHtml(job.agent_id)} · ${escapeHtml(destination)}</span>
-      <span class="sub">Next run ${clock(job.next_run)}</span></div>
+      <span class="sub">${job.unresolved_actions ? '<span class="pill amber">On hold</span> Check the previous action in Run history.' : `Next run ${clock(job.next_run)}`}</span></div>
       <div class="actions"><button data-runs="${id}">Run history</button>
       <button class="icon-btn" data-delete="${id}" aria-label="Remove ${id}">${icon("remove")}</button></div></div>`;
   }).join("");
@@ -319,19 +360,22 @@ function schedules() {
 
 function runStatus(value, delivery = false) {
   const labels = {
-    not_attempted: "Not sent", pending: "Sending", delivered: "Delivered",
-    unknown: "Delivery unknown", failed: delivery ? "Delivery failed" : "Failed",
+    not_attempted: "Not sent", pending: delivery ? "Queued" : "Pending", delivered: "Delivered",
+    dispatching: "Sending", unknown: delivery ? "Delivery unknown" : "Unknown",
+    failed: delivery ? "Delivery failed" : "Failed", awaiting_verification: "Needs verification",
+    not_applicable: "Not applicable",
   };
   const text = Object.hasOwn(labels, value) ? labels[value] : value.replaceAll("_", " ");
-  const color = ["succeeded", "delivered"].includes(value) ? "green"
+  const color = ["succeeded", "delivered", "verified", "approved", "passed", "applied"].includes(value) ? "green"
     : ["failed", "timed_out", "interrupted"].includes(value) ? "red"
-    : ["unknown", "pending_review"].includes(value) ? "amber" : "";
+    : ["unknown", "stale", "unavailable", "pending_review", "awaiting_verification"].includes(value) ? "amber" : "";
   return `<span class="pill ${color}">${escapeHtml(text[0].toUpperCase() + text.slice(1))}</span>`;
 }
 
 function runRow(run) {
   const runId = escapeHtml(run.run_id);
-  const note = run.delivery_status === "unknown" ? "Check with the recipient before sending again."
+  const note = run.unresolved_actions ? "This schedule is on hold. Inspect the action before continuing."
+    : run.delivery_status === "unknown" ? "Check with the recipient before sending again."
     : run.delivery_status === "failed" ? "Check the destination or listener."
     : run.status === "interrupted" ? "Review any changes before starting new work."
     : run.error;
@@ -345,7 +389,7 @@ function runRow(run) {
     <div class="actions">
       ${run.status === "running" ? `<button data-stop="${runId}">Stop run</button>` : ""}
       ${transcript ? `<button class="link" data-transcript="${escapeHtml(run.session_id)}">Transcript</button>` : ""}
-      <button data-attempt="${runId}">Events</button>
+      <button data-attempt="${runId}">Inspect</button>
     </div></article>`;
 }
 
@@ -366,9 +410,68 @@ const eventNames = {
   "run.cancelled": "Execution cancelled", "run.timed_out": "Time limit reached",
   "run.interrupted": "Execution interrupted", "run.failed": "Execution failed",
   "run.succeeded": "Execution succeeded", "run.pending_review": "Awaiting review",
-  "delivery.pending": "Delivery started", "delivery.delivered": "Delivery confirmed",
+  "delivery.pending": "Delivery queued", "delivery.dispatching": "Delivery started",
+  "delivery.delivered": "Delivery confirmed",
   "delivery.unknown": "Delivery unconfirmed", "delivery.failed": "Delivery failed",
 };
+
+function runFacts(outcome) {
+  const states = ["execution", "acceptance", "review", "delivery"].map(field =>
+    `<div><dt>${field[0].toUpperCase() + field.slice(1)}</dt><dd>${runStatus(outcome[field], field === "delivery")}</dd></div>`);
+  const notes = [];
+  if (outcome.unresolved_actions) notes.push("Work is on hold. Check with the recipient or compare the affected files. Use penguin runs resolve only after confirming the outcome.");
+  if (outcome.review === "awaiting_verification") notes.push("The worker finished. Verify this Run locally, then submit it for review.");
+  if (outcome.delivery === "unknown") notes.push("Delivery is uncertain. Check with the recipient before sending again.");
+  if (outcome.acceptance === "stale") notes.push("Inputs changed after verification. Review the affected checks before approving.");
+  const checks = outcome.checks.map(check => {
+    const counts = Object.entries(check.counts).map(([k, v]) => `${k.replaceAll("_", " ")} ${v}`);
+    return `<details class="run-record">
+      <summary>Criterion ${check.ordinal} · ${escapeHtml(check.checker)} ${runStatus(check.status)}</summary>
+      <p>${escapeHtml(check.reason.replaceAll("_", " "))} · ${clock(check.observed_at)}</p>
+      ${counts.length ? `<small>${escapeHtml(counts.join(" · "))}</small>` : ""}
+      ${check.revision ? `<code>Revision ${escapeHtml(check.revision)}</code>` : ""}
+      ${check.input_digest ? `<code>Input ${escapeHtml(check.input_digest)}</code>` : ""}
+      <code>Validator ${escapeHtml(check.validator_digest)}</code>
+      <code>Evidence ${escapeHtml(check.evidence_id)}</code>
+    </details>`;
+  });
+  const emptyText = outcome.criteria ? "No current report is available." : "No acceptance criteria were defined.";
+  return `<dl class="run-facts">${states.join("")}</dl>
+    ${notes.map(note => `<p class="advisory">${note}</p>`).join("")}
+    <section><h3>Acceptance checks</h3>${checks.join("") || `<p class="hint">${emptyText}</p>`}</section>`;
+}
+
+function actionDetails(action) {
+  const result = action.resolution || action.state;
+  const status = action.review_required ? '<span class="pill amber">Needs a decision</span>' : runStatus(result);
+  return `<details class="run-record" ${action.review_required ? "open" : ""}>
+    <summary>${escapeHtml(action.tool)} ${status}</summary>
+    <p>${escapeHtml(action.effect.replaceAll("_", " "))} · ${escapeHtml(action.state.replaceAll("_", " "))} · ${clock(action.created_at)}</p>
+    <code>${escapeHtml(action.operation_id)}</code>
+    <code>Input ${escapeHtml(action.input_digest)}</code>
+    <code>Scope ${escapeHtml(action.scope_digest)}</code>
+    ${action.result_digest ? `<code>Result ${escapeHtml(action.result_digest)}</code>` : ""}
+    ${action.review_required ? "<small>Shell exit or tool return alone cannot confirm the recipient’s state. Leave the action on hold if the outcome is uncertain.</small>" : ""}
+  </details>`;
+}
+
+function transition(event) {
+  const name = event.type === "run.imported" ? `Imported · ${event.status}`
+    : Object.hasOwn(eventNames, event.type) ? eventNames[event.type] : event.type;
+  const label = name.replaceAll(".", " ").replaceAll("_", " ");
+  return `<div class="transition">
+    <div><b>${escapeHtml(label.charAt(0).toUpperCase() + label.slice(1))}</b>
+    ${event.reason ? `<small>${escapeHtml(event.reason)}</small>` : ""}</div>
+    ${clock(event.timestamp, true)}</div>`;
+}
+
+function runPage(part, response) {
+  const rows = response[part];
+  const cursor = part === "actions" ? response.next_offset : response.next_after;
+  const html = rows.map(part === "actions" ? actionDetails : transition).join("");
+  const more = rows.length === 100 ? `<button type="button" class="link" data-more="${part}" data-cursor="${cursor}">More ${part}</button>` : "";
+  return html + more;
+}
 
 async function showRun(id) {
   const dialog = $("#attempt");
@@ -377,24 +480,21 @@ async function showRun(id) {
   const timeline = $("#timeline");
   $("#attempt-id").textContent = id;
   $("#attempt-link").href = base;
-  timeline.textContent = "Loading events…";
+  timeline.textContent = "Loading Run details…";
   if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
   try {
-    const response = await fetch(`${base}/events`, { cache: "no-store", credentials: "same-origin" });
-    if (!response.ok) throw new Error("Run history is unavailable.");
-    const { events } = await response.json();
+    const path = `/${encodeURIComponent(id)}`;
+    const [outcome, actions, events] = await Promise.all(
+      ["completion", "actions", "events"].map(part => runData(`${path}/${part}`))
+    );
     if (!dialog.open || request !== timelineRequest) return;
-    timeline.innerHTML = events.map(event => {
-      const name = event.type === "run.imported" ? `Imported · ${event.status}`
-        : Object.hasOwn(eventNames, event.type) ? eventNames[event.type] : event.type;
-      const label = name.replaceAll(".", " ").replaceAll("_", " ");
-      return `<div class="transition">
-        <div><b>${escapeHtml(label)}</b>
-        ${event.reason ? `<small>${escapeHtml(event.reason)}</small>` : ""}</div>
-        ${clock(event.timestamp, true)}</div>`;
-    }).join("") || "No recorded events.";
+    timeline.innerHTML = runFacts(outcome)
+      + `<section><h3>Tool actions${outcome.unresolved_actions ? ` · ${outcome.unresolved_actions} unresolved` : ""}</h3>
+        ${runPage("actions", actions) || '<p class="hint">No recorded tool calls.</p>'}</section>
+        <section><h3>Events</h3>${runPage("events", events) || "No recorded events."}</section>`;
   } catch {
-    if (request === timelineRequest) timeline.textContent = "Could not load events. Check your connection and refresh.";
+    if (request === timelineRequest) timeline.textContent = "Could not load Run details. Check your connection and refresh.";
   }
 }
 
@@ -433,9 +533,10 @@ function render() {
     if (link.hash === `#${page}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
-  const pages = { overview, sessions: sessionPage, tasks: board, schedules, activity: feed };
+  const pages = { overview, sessions: sessionPage, tasks: board, schedules, activity };
   $("#view").innerHTML = page === "config" ? "Reading configuration…" : pages[page]();
   if (page === "sessions" && selectedSession) loadTranscript(selectedSession);
+  if (page === "activity") workspaceRuns();
   if (page === "schedules" && selectedJob) loadRuns(selectedJob).catch(e => announce(e.message));
   if (page === "config") editConfig(viewing);
 }
@@ -529,8 +630,28 @@ document.addEventListener("click", async event => {
       announce("Configuration saved. The gateway will reconnect automatically.");
     } else if (button.dataset.session) {
       await loadTranscript(button.dataset.session);
+    } else if (button.dataset.taskRuns) {
+      historyTask = button.dataset.taskRuns;
+      attentionOnly = false;
+      location.hash = "activity";
+    } else if (action === "attention" || action === "all-runs") {
+      if (action === "attention") attentionOnly = !attentionOnly;
+      else historyTask = "";
+      render();
     } else if (button.dataset.runs) {
       await loadRuns(button.dataset.runs);
+    } else if (button.dataset.more) {
+      const part = button.dataset.more;
+      const id = encodeURIComponent($("#attempt-id").textContent);
+      const param = part === "actions" ? "offset" : "after";
+      button.disabled = true;
+      try {
+        const response = await runData(`/${id}/${part}?${param}=${button.dataset.cursor}`);
+        if (button.isConnected) button.outerHTML = runPage(part, response);
+      } catch {
+        button.textContent = "Try again";
+        button.disabled = false;
+      }
     } else if (button.dataset.attempt || action === "refresh-run") {
       await showRun(button.dataset.attempt || $("#attempt-id").textContent);
     } else if (button.dataset.stop) {
@@ -583,6 +704,10 @@ $("[data-action=close]").innerHTML = icon("close");
 $("#new-job").insertAdjacentHTML("afterbegin", icon("plus"));
 $("#open-chat").insertAdjacentHTML("beforeend", icon("external"));
 window.addEventListener("hashchange", () => {
+  if (location.hash !== "#activity") {
+    historyTask = "";
+    attentionOnly = false;
+  }
   announce("");
   paused = false;
   render();

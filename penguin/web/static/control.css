@@ -123,6 +123,28 @@ header { height: 68px; padding: 0 clamp(20px, 3.3vw, 56px); background: white; b
 .transition { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-block: 11px; border-top: 1px solid var(--rule) }
 .transition small { display: block; margin-top: 2px }
 #attempt-link { margin-right: auto }
+#attempt { width: min(680px, 94vw) }
+#attempt .fields, #timeline, .run-record { min-width: 0; overflow-wrap: anywhere }
+#attempt .form-actions { position: sticky; bottom: 0 }
+#timeline { display: grid; gap: 16px }
+#timeline h3 { margin-bottom: 8px }
+#timeline .advisory { margin: 0 }
+#timeline .advisory code, .run-record code { display: block; margin-top: 6px; font-size: 12px }
+.run-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 16px; margin: 0 }
+.run-facts div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px }
+.run-facts dt { font-size: 13px; color: var(--muted) }
+.run-facts dd { margin: 0 }
+.run-record { padding-block: 12px; border-top: 1px solid var(--rule) }
+.run-record summary { cursor: pointer; font-weight: 550 }
+.run-record .pill { margin-left: 6px }
+.run-record small, .run-record p { display: block; margin-top: 7px; color: var(--muted) }
+.run-record .outcomes { margin-top: 6px }
+.run-log { max-height: 380px; overflow-y: auto }
+.run-log .row { flex-wrap: wrap }
+.run-log .run-summary { min-width: min(100%, 210px) }
+.task .link { padding: 0; margin-top: 8px }
+#timeline .transition > div { min-width: 0 }
+#timeline .transition time { flex: none }
 #history h2, .job h3 { overflow-wrap: anywhere }
 #notice, #form-error, .advisory { border-radius: 8px; padding: 11px 14px; font-size: 13px }
 #notice, .advisory { margin-bottom: 18px; color: #805110; background: #fff3d9 }
@@ -183,6 +205,10 @@ dialog::backdrop { background: #14294461 }
   .lane { min-height: 80px }
 }
 @media (max-width: 460px) {
+  .run-title { flex-wrap: wrap }
+  .run-title h2 { width: 100% }
+  .run-title .actions { width: 100%; justify-content: flex-end }
+  .run-facts div { align-items: flex-start; flex-direction: column }
   header .crumb span { display: none }
 }
 @media (max-width: 380px) {
