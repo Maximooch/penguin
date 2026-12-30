@@ -10,38 +10,37 @@ from penguin.web.routes import complete_task, execute_task_from_project
 
 @pytest.mark.asyncio
 async def test_api_complete_task_approves_pending_review_task():
-    task = MagicMock()
-    task.id = "task-1"
-    task.title = "Review Me"
-    task.status = TaskStatus.PENDING_REVIEW
-
     approved_task = SimpleNamespace(id="task-1", title="Review Me", status=TaskStatus.COMPLETED)
 
     project_manager = MagicMock()
-    project_manager.get_task_async = AsyncMock(side_effect=[task, approved_task])
-    project_manager.storage.update_task = MagicMock()
+    project_manager.approve_task_async = AsyncMock(return_value=approved_task)
 
     core = SimpleNamespace(project_manager=project_manager)
 
     result = await complete_task("task-1", core)
 
-    task.approve.assert_called_once_with("api", notes="Approved via API")
-    project_manager.storage.update_task.assert_called_once_with(task)
+    project_manager.approve_task_async.assert_awaited_once_with(
+        "task-1", reviewer="api", notes="Approved via API"
+    )
+    project_manager.storage.update_task.assert_not_called()
     assert result["status"] == TaskStatus.COMPLETED.value
     assert result["message"] == "Task approved successfully"
 
 
 @pytest.mark.asyncio
-async def test_api_complete_task_rejects_non_review_ready_task():
-    task = SimpleNamespace(id="task-1", title="Not Ready", status=TaskStatus.RUNNING)
+async def test_api_complete_task_rejects_non_review_ready_task(tmp_path):
+    from penguin.project import ProjectManager
 
-    project_manager = MagicMock()
-    project_manager.get_task_async = AsyncMock(return_value=task)
-
+    project_manager = ProjectManager(tmp_path)
+    task = project_manager.create_task("Not Ready", "Await review")
     core = SimpleNamespace(project_manager=project_manager)
 
-    with pytest.raises(HTTPException, match="pending_review"):
-        await complete_task("task-1", core)
+    with pytest.raises(HTTPException, match="pending_review") as error:
+        await complete_task(task.id, core)
+    assert error.value.status_code == 409
+    with pytest.raises(HTTPException) as missing:
+        await complete_task("unknown", core)
+    assert missing.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -75,32 +74,28 @@ async def test_execute_task_from_project_reports_runmode_result_without_terminal
 
 
 @pytest.mark.asyncio
-async def test_native_verify_moves_success_to_pending_review():
-    from penguin.orchestration.native import NativeBackend, WorkflowPhase
+async def test_native_verify_moves_success_to_pending_review(tmp_path):
+    from penguin.orchestration.backend import WorkflowPhase
+    from penguin.orchestration.phases import ITUVRunner
+    from penguin.project.manager import ProjectManager
+    from penguin.project.models import TaskPhase
 
-    backend = NativeBackend.__new__(NativeBackend)
-    task = MagicMock()
-    task.id = "task-1"
-
-    backend._project_manager = MagicMock()
-    backend._project_manager.get_task = MagicMock(return_value=task)
-    backend._project_manager.storage.update_task = MagicMock()
-
-    state = SimpleNamespace(
-        task_id="task-1",
-        phase_results=[
-            SimpleNamespace(phase=WorkflowPhase.IMPLEMENT, success=True),
-            SimpleNamespace(phase=WorkflowPhase.TEST, success=True),
-            SimpleNamespace(phase=WorkflowPhase.USE, success=True),
-        ],
-    )
-
-    passed, artifacts = await backend._execute_verify(state, timeout=30)
-
-    assert passed is True
-    assert artifacts["verification"] == "All gates passed"
-    task.mark_pending_review.assert_called_once_with(
-        "ITUV workflow completed successfully",
-        reviewer="native",
-    )
-    backend._project_manager.storage.update_task.assert_called_once_with(task)
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Review me", "Verify the workflow boundary")
+    assert manager.claim_task(task.id, owner="workflow")
+    runner = ITUVRunner(manager, None, None, task.id, "workflow")
+    for phase in (TaskPhase.IMPLEMENT, TaskPhase.TEST, TaskPhase.USE):
+        assert manager.update_task_phase(task.id, phase, claim_id="workflow")
+    evidence = {
+        "implement": {"finished": True, "criteria_count": 0},
+        "test": {"executed": 1, "passed": True, "criteria_count": 0},
+        "use": {"applicable": False, "steps": 0},
+    }
+    evidence["verify"] = await runner.execute(WorkflowPhase.VERIFY, evidence)
+    assert evidence["verify"]["review_required"]
+    assert manager.get_task(task.id).status == TaskStatus.RUNNING
+    await runner.submit(evidence)
+    stored = manager.get_task(task.id)
+    assert stored.status == TaskStatus.PENDING_REVIEW
+    assert stored.phase == TaskPhase.DONE
+    assert stored.execution_history[-1].executor_id == "ituv"

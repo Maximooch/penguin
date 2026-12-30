@@ -101,8 +101,8 @@ async def test_project_continuous_does_not_reselect_finished_blueprint_task():
         return None
 
     async def finalize_task(**kwargs):
-        task.status = TaskStatus.PENDING_REVIEW
-        task.phase = TaskPhase.DONE
+        task.start_execution()
+        task.mark_pending_review("Ready")
         return task
 
     project_manager = MagicMock()
@@ -118,6 +118,7 @@ async def test_project_continuous_does_not_reselect_finished_blueprint_task():
         return_value={
             "status": "pending_review",
             "message": "done",
+            "finish_status": "done",
             "completion_type": "pending_review",
         }
     )
@@ -368,8 +369,8 @@ async def test_project_continuous_idle_reports_blocked_dependency_frontier():
         return None
 
     async def finalize_task(**kwargs):
-        task.status = TaskStatus.PENDING_REVIEW
-        task.phase = TaskPhase.DONE
+        task.start_execution()
+        task.mark_pending_review("Ready")
         return task
 
     project_manager = MagicMock()
@@ -388,6 +389,7 @@ async def test_project_continuous_idle_reports_blocked_dependency_frontier():
         return_value={
             "status": "pending_review",
             "message": "done",
+            "finish_status": "done",
             "completion_type": "pending_review",
         }
     )
