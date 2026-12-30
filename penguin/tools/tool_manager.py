@@ -26,6 +26,7 @@ from penguin.config_memory import memory_settings
 from penguin.memory.access import MemoryScope, memory_tool_allowed
 from penguin.memory.providers.base import MemoryProvider
 from penguin.memory.summary_notes import SummaryNotes
+from penguin.tools.core.archive_access import archive_tool_allowed, execute_archive_tool
 from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
 from penguin.multi.policy import (
     AGENT_CONTROL_TOOLS,
@@ -1274,7 +1275,10 @@ class ToolManager:
     def get_tools(self, *, include_mcp: bool = True) -> list[dict[str, Any]]:
         """Get available tool schemas."""
         tools = [
-            tool for tool in self.tools if memory_tool_allowed(self, tool.get("name"))
+            tool
+            for tool in self.tools
+            if memory_tool_allowed(self, tool.get("name"))
+            and archive_tool_allowed(self, tool.get("name"))
         ]
         from penguin.core_runtime.isolation import runtime_isolated
 
@@ -3085,8 +3089,12 @@ class ToolManager:
                     scope=tool_input.get("scope"),
                     context=effective_context,
                 ),
-                "conversation_search": lambda: self._search_conversations(tool_input),
-                "conversation_open": lambda: self._open_conversation(tool_input),
+                "conversation_search": lambda: execute_archive_tool(
+                    self, tool_name, tool_input, effective_context
+                ),
+                "conversation_open": lambda: execute_archive_tool(
+                    self, tool_name, tool_input, effective_context
+                ),
                 "memory_search": lambda: self._execute_async_tool(
                     self.perform_memory_search(
                         tool_input["query"],
@@ -3479,53 +3487,6 @@ class ToolManager:
             {**params, "_archive_root": archive_root},
         )
 
-    def _search_conversations(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Search configured archive with validated parameters.
-
-        Args:
-            params: Tool arguments including required query.
-
-        Returns:
-            Bounded archive search results.
-
-        Raises:
-            KeyError: If query is missing.
-            ValueError: If query or identifiers are invalid.
-        """
-        from penguin.tools.core.conversation_archive import search
-
-        return search(
-            self.workspace_root,
-            params["query"],
-            limit=params.get("limit", 10),
-            agent_id=params.get("agent_id"),
-            session_id=params.get("session_id"),
-            case_sensitive=params.get("case_sensitive", False),
-        )
-
-    def _open_conversation(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Open one session from the configured archive.
-
-        Args:
-            params: Tool arguments including required session_id.
-
-        Returns:
-            Bounded dialog slice or structured error.
-
-        Raises:
-            KeyError: If session_id is missing.
-            ValueError: If identifiers or message_start are invalid.
-        """
-        from penguin.tools.core.conversation_archive import open_session
-
-        return open_session(
-            self.workspace_root,
-            params["session_id"],
-            agent_id=params.get("agent_id"),
-            message_start=params.get("message_start", 0),
-            limit=params.get("limit", 10),
-        )
-
     def _grep_tool(self, pattern: str, **options: Any) -> Any:
         """Route registry calls through normal dispatch and permission checks."""
         return self.execute_tool("grep_search", {"pattern": pattern, **options})
@@ -3603,82 +3564,10 @@ class ToolManager:
         }
 
     def execute_code(self, code: str, cwd: Optional[str] = None) -> str:
-        from penguin.system.tool_environment import hosted_tools_enabled
+        """Execute a local cell under the current request's notebook policy."""
+        from penguin.tools.notebook_execution import execute_cell
 
-        if hosted_tools_enabled():
-            return "Error: In-process Python is disabled in hosted mode. Use execute_command with a Python subprocess."
-        import threading, json
-
-        effective_cwd = cwd or self._file_root
-
-        # Allow a separate timeout for code execution; fall back to general tool timeout
-        try:
-            default_timeout = int(
-                os.environ.get(
-                    "PENGUIN_TOOL_TIMEOUT_CODE",
-                    os.environ.get("PENGUIN_TOOL_TIMEOUT", "300"),
-                )
-            )
-        except Exception:
-            default_timeout = 300
-
-        abandoned = self._abandoned_code_thread
-        if abandoned is not None:
-            if abandoned.is_alive():
-                # Waiting would only time out again behind the same lock.
-                return json.dumps(
-                    {
-                        "error": "code_execution_busy",
-                        "tool": "code_execution",
-                        "reason": (
-                            "An earlier execution timed out and is still "
-                            "running; in-process Python cannot be stopped."
-                        ),
-                    }
-                )
-            self._abandoned_code_thread = None
-
-        result_container = {"done": False, "result": None, "error": None}
-
-        def _runner():
-            try:
-                executor = self.notebook_executor
-                with self._code_execution_lock:
-                    previous = getattr(executor, "active_directory", None)
-                    executor.active_directory = effective_cwd
-                    try:
-                        result_container["result"] = executor.execute_code(code)
-                    finally:
-                        if previous:
-                            executor.active_directory = previous
-            except Exception as e:
-                result_container["error"] = str(e)
-            finally:
-                result_container["done"] = True
-
-        from contextvars import copy_context
-        worker_context = copy_context()
-        t = threading.Thread(target=lambda: worker_context.run(_runner), daemon=True)
-        t.start()
-        t.join(timeout=default_timeout)
-
-        if not result_container["done"]:
-            self._abandoned_code_thread = t
-            return json.dumps(
-                {
-                    "error": "timeout",
-                    "tool": "code_execution",
-                    "timeout_seconds": default_timeout,
-                }
-            )
-        if result_container["error"] is not None:
-            return json.dumps(
-                {
-                    "error": f"Error executing code: {result_container['error']}",
-                    "tool": "code_execution",
-                }
-            )
-        return result_container["result"] or ""
+        return execute_cell(self, code, cwd)
 
     def execute_command(self, command: str, cwd: Optional[str] = None) -> str:
         """Compatibility wrapper returning text for short successful commands."""

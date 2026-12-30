@@ -18,6 +18,7 @@ from penguin.security.tool_approval import (
     filesystem_targets,
     normalize_process_launch,
 )
+from penguin.tools.core.archive_access import archive_tool_allowed
 from penguin.tools.providers.client import active_client_tools
 from penguin.tools.providers.mcp import MCPToolProvider
 
@@ -63,6 +64,14 @@ def prepare_tool_call(
     policy = manager.effective_tool_policy(ctx)
     if not policy.allows(requested_name, name):
         return policy.denial_json(requested_name)
+    if not archive_tool_allowed(manager, name, ctx):
+        return json.dumps(
+            {
+                "error": "permission_denied",
+                "tool": name,
+                "reason": "Saved conversations are unavailable in this scope.",
+            }
+        )
     if not memory_tool_allowed(manager, name, ctx):
         return json.dumps(
             {
