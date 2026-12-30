@@ -22,6 +22,20 @@ from penguin.tools.tool_manager import ToolManager
 from penguin.utils.parser import ActionExecutor, ActionType, CodeActAction, parse_action
 
 
+@pytest.fixture(autouse=True)
+def _fake_backend_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The in-memory harness doubles are usable even on Python 3.10."""
+    monkeypatch.setattr("penguin.tools.browser_backend.supports_harness", lambda: True)
+    monkeypatch.setattr(
+        "penguin.tools.browser_backend._package_path",
+        lambda name: (
+            "<test harness>"
+            if name == "browser_harness" and "browser_harness.helpers" in sys.modules
+            else None
+        ),
+    )
+
+
 def _dummy_log_error(exc: Exception, context: str = "") -> None:
     del exc, context
 
@@ -209,6 +223,18 @@ class _FakeBrowserHarnessModules:
         self.admin.restart_daemon = self._restart_daemon
         monkeypatch.setitem(sys.modules, "browser_harness.admin", self.admin)
         monkeypatch.setitem(sys.modules, "browser_harness.helpers", self.helpers)
+
+        # Exercise the same worker protocol with these in-memory modules. The
+        # production worker is isolated and cannot import parent test fixtures.
+        from penguin.tools.browser_open_worker import perform
+
+        def local_phase(attempt, request):
+            with monkeypatch.context() as env:
+                for key, value in request["environment"].items():
+                    env.setenv(key, value)
+                return perform(request, attempt.update)
+
+        monkeypatch.setattr("penguin.tools.browser_open._run_phase", local_phase)
 
     def _page_info(self):
         bu_name = __import__("os").environ.get("BU_NAME", "unknown")
@@ -754,6 +780,60 @@ def test_native_browser_tool_result_includes_page_metadata_for_model() -> None:
     assert "url: https://example.test/page" in tool_result.output
     assert "title: Example Page" in tool_result.output
     assert "next: inspect page_info" in tool_result.output
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Example",
+        "https://example.test/",
+        {"images": ["one.jpg", "two.jpg"]},
+        '["title", "🖼"]',
+        0,
+        False,
+        "",
+        None,
+    ],
+)
+async def test_browser_js_replays_the_evaluated_value(value: object) -> None:
+    from penguin.tools.runtime import ToolCall, execute_tool_calls_serially
+
+    results = await execute_tool_calls_serially(
+        [
+            ToolCall(
+                id="js",
+                name="browser_js",
+                arguments={"expression": "document.title"},
+                source="responses",
+            )
+        ],
+        lambda _: {"result": "JavaScript evaluated", "value": value},
+    )
+
+    assert json.loads(results[0].output.split("value: ", 1)[1]) == value
+
+
+@pytest.mark.parametrize(
+    ("state", "ok"), [("loading", False), ("interactive", False), ("complete", True)]
+)
+def test_browser_wait_reports_spa_document_after_missed_load_event(
+    monkeypatch: pytest.MonkeyPatch, state: str, ok: bool
+) -> None:
+    from penguin.tools.runtime import tool_result_from_action_result
+
+    fake = _FakeBrowserHarnessModules(monkeypatch)
+    fake.helpers.wait_for_load = lambda timeout: False
+    fake.helpers.js = lambda expression: (
+        state if expression == "document.readyState" else None
+    )
+    result = BrowserHarnessAdapter().wait(mode="load")
+    assert result["ok"] is ok
+    output = tool_result_from_action_result(
+        {"action": "browser_wait", **result}, call_id="wait"
+    ).output
+    assert f"document.readyState: {state}" in output
+    if not ok:
+        assert "wait for a specific element" in output
 
 
 def test_native_screenshot_tool_result_includes_read_image_hint() -> None:

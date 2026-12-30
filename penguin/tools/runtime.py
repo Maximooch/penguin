@@ -22,6 +22,11 @@ from typing import Any, Awaitable, Callable, Literal, Optional, Union, cast
 
 from penguin.security.tool_capabilities import is_capability_denial
 from penguin.system.execution_context import get_current_execution_context
+from penguin.tools.editing.metadata import (
+    EDIT_RESULT_TOOLS,
+    EditMetadata,
+    read_edit_metadata,
+)
 from penguin.utils.parser import CodeActAction, parse_action
 
 logger = logging.getLogger(__name__)
@@ -68,7 +73,7 @@ def _raw_tool_status(name: str, output: Any) -> ToolResultStatus:
     """Only canonical edits return status envelopes here, not arbitrary file text."""
     if is_capability_denial(output):
         return "error"
-    if name in {"edit_file", "write_file", "apply_patch", "patch_file", "patch_files"}:
+    if name in EDIT_RESULT_TOOLS:
         return tool_status_from_output(output)
     return "completed"
 
@@ -148,9 +153,20 @@ class ToolResult:
     truncated: bool = False
     truncation_direction: str = "none"
     artifact_path: Optional[str] = None
+    edit: EditMetadata | None = None
 
     def __post_init__(self) -> None:
         output_text = str(self.output if self.output is not None else "")
+        # Capture canonical metadata before any output budget can split JSON.
+        edit = self.edit or read_edit_metadata(self.name, output_text)
+        if edit is not None:
+            object.__setattr__(self, "edit", edit)
+            if edit.failure_reason and self.status == "completed":
+                object.__setattr__(self, "status", "error")
+            structured = dict(self.structured_output or {})
+            structured.pop("diff", None)
+            structured.update(edit.to_dict())
+            object.__setattr__(self, "structured_output", structured)
         if not self.output_hash:
             object.__setattr__(self, "output_hash", hash_tool_output(output_text))
         if self.byte_count <= 0 and output_text:
@@ -223,6 +239,7 @@ class ToolResultRecord:
     artifact_path: Optional[str] = None
     arguments_hash: Optional[str] = None
     output_preview: str = ""
+    edit: EditMetadata | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable tool-result record."""
@@ -244,6 +261,7 @@ class ToolResultRecord:
             "artifact_path": self.artifact_path,
             "arguments_hash": self.arguments_hash,
             "output_preview": self.output_preview,
+            **(self.edit.to_dict() if self.edit is not None else {}),
         }
 
 
@@ -412,8 +430,9 @@ def tool_result_record_from_tool_result(
         truncation_direction=tool_result.truncation_direction,
         artifact_path=tool_result.artifact_path,
         arguments_hash=arguments_hash,
+        edit=tool_result.edit,
         output_preview=_preview_text(
-            tool_result.output,
+            tool_result.edit.preview() if tool_result.edit else tool_result.output,
             max_chars=TOOL_RECORD_OUTPUT_PREVIEW_CHARS,
         ),
     )
@@ -459,6 +478,7 @@ def tool_result_with_model_output_policy(
         status=tool_result.status,
         output=view.model_output,
         structured_output=structured_output,
+        edit=tool_result.edit,
         started_at=tool_result.started_at,
         ended_at=tool_result.ended_at,
         output_hash=view.output_hash,
@@ -1012,6 +1032,7 @@ def ordered_tool_batch_result_from_results(
                 "tool": result.name,
                 "status": result.status,
                 "duration_ms": duration_ms,
+                **(result.edit.to_dict() if result.edit is not None else {}),
                 "output_preview": _preview_text(
                     result.output,
                     max_chars=TOOL_RECORD_OUTPUT_PREVIEW_CHARS,
@@ -1328,6 +1349,20 @@ def tool_loop_signature(action_result: Any) -> dict[str, Any]:
             common_fields[key] = value
 
     output = action_result.get("result", action_result.get("output", ""))
+    # Loop exemptions must come from the result, never caller-provided arguments.
+    name = str(
+        action_result.get("action")
+        or action_result.get("name")
+        or action_result.get("action_type")
+        or ""
+    ).strip()
+    if name in EDIT_RESULT_TOOLS:
+        reason = action_result.get("failure_reason") or metadata.get("failure_reason")
+        if reason is None:
+            edit = read_edit_metadata(name, output)
+            reason = edit.failure_reason if edit else None
+        if isinstance(reason, str):
+            common_fields["failure_reason"] = reason
     output_hash = (
         action_result.get("output_hash")
         or metadata.get("output_hash")
@@ -1355,12 +1390,7 @@ def tool_loop_signature(action_result: Any) -> dict[str, Any]:
             or metadata.get("call_id")
             or ""
         ).strip(),
-        "name": str(
-            action_result.get("action")
-            or action_result.get("name")
-            or action_result.get("action_type")
-            or ""
-        ).strip(),
+        "name": name,
         "status": str(action_result.get("status") or "completed").strip(),
         "arguments": normalized_arguments,
         "fields": common_fields,
@@ -1787,6 +1817,20 @@ def _format_browser_tool_output(action_result: dict[str, Any]) -> str:
     if action_result.get("error"):
         lines.append(f"Error: {action_result['error']}")
 
+    if action == "browser_js" and "value" in action_result:
+        value = json.dumps(action_result["value"], ensure_ascii=False, default=str)
+        lines.append(f"value: {value}")
+
+    if action == "browser_wait" and not action_result.get("ok", True):
+        lines.append(f"mode: {action_result.get('mode')}")
+        if action_result.get("mode") == "load":
+            lines.append(
+                "next: inspect browser_page_info or wait for a specific element"
+            )
+
+    if action_result.get("ready_state"):
+        lines.append(f"document.readyState: {action_result['ready_state']}")
+
     page_info = action_result.get("page_info")
     if isinstance(page_info, dict):
         url = page_info.get("url")
@@ -1806,9 +1850,17 @@ def _format_browser_tool_output(action_result: dict[str, Any]) -> str:
         loaded = action_result.get("loaded")
         if loaded is not None:
             lines.append(f"loaded: {loaded}")
-        lines.append(
-            "next: inspect page_info or take a screenshot before retrying open_tab"
-        )
+        if action_result.get("timed_out"):
+            lines.append(f"timeout phase: {action_result.get('phase')}")
+            lines.append(f"requested load timeout: {action_result.get('timeout')}s")
+            lines.append(
+                f"operation timeout: {action_result.get('operation_timeout')}s"
+            )
+            lines.append(f"next: {action_result.get('next_step')}")
+        else:
+            lines.append(
+                "next: inspect page_info or take a screenshot before retrying open_tab"
+            )
 
     if action == "browser_harness_screenshot":
         filepath = action_result.get("filepath")
@@ -1907,7 +1959,7 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
         return _format_browser_tool_output(action_result)
     if (
         action
-        in {
+        in EDIT_RESULT_TOOLS | {
             "analyze_project",
             "conversation_search",
             "conversation_open",
@@ -1969,6 +2021,16 @@ def tool_result_from_action_result(
         if raw_status in {"completed", "error", "cancelled", "requires_approval"}
         else "error",
     )
+    edit = None
+    if name in EDIT_RESULT_TOOLS:
+        # A replayed preview may no longer contain complete JSON.
+        for source in (metadata, structured_output, action_result):
+            if isinstance(source, dict) and "changed_files" in source:
+                edit = read_edit_metadata(
+                    name, {"success": status == "completed", **source}
+                )
+                if edit is not None:
+                    break
     if "process_status" in action_result:
         structured_output = {
             **(structured_output or {}),
@@ -1987,6 +2049,7 @@ def tool_result_from_action_result(
         status=status,
         output=output,
         structured_output=structured_output,
+        edit=edit,
         started_at=started_at if started_at is not None else time.time(),
         ended_at=ended_at if ended_at is not None else time.time(),
         byte_count=_coerce_int(
@@ -2080,13 +2143,14 @@ def image_artifacts_from_action_result(
     return artifacts
 
 
-def legacy_action_result_from_tool_result(tool_result: ToolResult) -> dict[str, str]:
+def legacy_action_result_from_tool_result(tool_result: ToolResult) -> dict[str, Any]:
     """Convert a normalized tool result back to Penguin's current result shape."""
 
     return {
         "action": tool_result.name,
         "result": tool_result.output,
         "status": tool_result.status,
+        **(tool_result.edit.to_dict() if tool_result.edit is not None else {}),
     }
 
 

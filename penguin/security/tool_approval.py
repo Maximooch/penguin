@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,15 +13,18 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from penguin.security.approval import ApprovalStatus, get_approval_manager
+from penguin.security.approval_owner import approval_owner
 from penguin.security.tool_permissions import (
     extract_resources_from_input,
     get_highest_risk_operation,
     get_tool_operations,
 )
+from penguin.system.execution_context import get_current_execution_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from penguin.system.execution_context import ExecutionContext
     from penguin.tools.tool_manager import ToolManager
 
 APPROVAL_WAIT_SECONDS = 300.0
@@ -38,6 +42,14 @@ class PreparedToolCall:
     paths: frozenset[Path]
     client: Any = None
     mcp: Any = None
+    principal: str | None = field(
+        default_factory=approval_owner, init=False, repr=False
+    )
+    execution: ExecutionContext | None = field(
+        default_factory=lambda: copy.deepcopy(get_current_execution_context()),
+        init=False,
+        repr=False,
+    )
 
     def denied(self, reason: str) -> str:
         """Return a consistent denial without echoing tool arguments."""
@@ -92,6 +104,12 @@ class ToolGrant:
             self._used = True
 
         call = self.call
+        if (
+            call.principal != approval_owner()
+            or call.execution != get_current_execution_context()
+        ):
+            yield call.denied("Tool caller changed before dispatch.")
+            return
         agent_id = call.context.get("agent_id") or "default"
         if owner.agent_policies.revision(agent_id) != call.context.get(
             "agent_policy_revision"

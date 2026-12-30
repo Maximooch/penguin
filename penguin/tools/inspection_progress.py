@@ -9,11 +9,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .arbiter import is_read_only_shell_command
+from .editing.metadata import retryable_edit_failure
 
 if TYPE_CHECKING:
     from .runtime import ToolLoopIdentity
 
-__all__ = ["InspectionProgress", "allow_repeated_verification"]
+__all__ = [
+    "InspectionProgress",
+    "allow_repeated_tool_use",
+    "allow_repeated_verification",
+]
 
 _READS = frozenset(
     {
@@ -64,6 +69,22 @@ def allow_repeated_verification(identity: ToolLoopIdentity) -> bool:
         ):
             return False
     return bool(identity.entries)
+
+
+def allow_repeated_tool_use(identity: ToolLoopIdentity) -> bool:
+    """Allow verification or a turn consisting solely of correctable edits.
+
+    The ordinary run limits still apply. Mixed batches, permission denials,
+    partial rollbacks and uncertain write outcomes never receive this exemption.
+    """
+    if allow_repeated_verification(identity):
+        return True
+    return bool(identity.entries) and all(
+        retryable_edit_failure(
+            entry["name"], entry["status"], entry["fields"].get("failure_reason")
+        )
+        for entry in identity.entries
+    )
 
 
 def _read_key(entry: dict[str, Any]) -> bytes | None:

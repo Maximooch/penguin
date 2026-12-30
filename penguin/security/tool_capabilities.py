@@ -21,13 +21,22 @@ class ToolCapabilityPolicy:
 
     allowed_names: frozenset[str] | None
     denial_reason: str = _DENIAL_REASON
+    excluded_names: frozenset[str] = frozenset()
+
+    def exclude(self, names: frozenset[str]) -> ToolCapabilityPolicy:
+        """Disable installed tools without implicitly restricting dynamic tools."""
+        return ToolCapabilityPolicy(
+            self.allowed_names, self.denial_reason, self.excluded_names | names
+        )
 
     def restrict(self, names: frozenset[str] | None) -> ToolCapabilityPolicy:
         """Intersect an agent's exact tool names with this runtime boundary."""
         if names is None:
             return self
         allowed = names if self.allowed_names is None else self.allowed_names & names
-        return ToolCapabilityPolicy(allowed, "Tool is not enabled for this agent.")
+        return ToolCapabilityPolicy(
+            allowed, "Tool is not enabled for this agent.", self.excluded_names
+        )
 
     @classmethod
     def from_environment(
@@ -53,10 +62,12 @@ class ToolCapabilityPolicy:
     @property
     def restricted(self) -> bool:
         """Return whether an explicit startup boundary is active."""
-        return self.allowed_names is not None
+        return self.allowed_names is not None or bool(self.excluded_names)
 
     def allows(self, requested_name: str, canonical_name: str) -> bool:
         """Allow exact canonical capabilities; aliases cannot grant themselves."""
+        if canonical_name in self.excluded_names:
+            return False
         if self.allowed_names is None:
             return True
         return canonical_name in self.allowed_names

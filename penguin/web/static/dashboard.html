@@ -435,6 +435,57 @@
                 </div>
             </div>
 
+            <section class="panel lg:col-span-2" aria-labelledby="browser-title">
+                <div class="panel-header">
+                    <span id="browser-title">Browser</span>
+                    <button type="button" class="button text-xs"
+                            :disabled="browserBusy || authRequired"
+                            @click="refreshBrowserStatus">
+                        {{ browserBusy ? 'Checking…' : 'Refresh status' }}
+                    </button>
+                </div>
+                <div aria-live="polite" :aria-busy="browserBusy">
+                    <template v-if="browserStatus">
+                        <dl class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 text-sm">
+                            <div>
+                                <dt class="text-xs text-muted-foreground">Selected backend</dt>
+                                <dd>{{ browserStatus.selected_backend }}</dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-muted-foreground">Last observation</dt>
+                                <dd>{{ browserStateLabel }}</dd>
+                            </div>
+                            <div v-if="browserStatus.observed_at">
+                                <dt class="text-xs text-muted-foreground">Observed backend</dt>
+                                <dd>{{ browserStatus.observed_backend }}</dd>
+                            </div>
+                            <div v-if="browserStatus.observed_at">
+                                <dt class="text-xs text-muted-foreground">Observed at</dt>
+                                <dd>{{ new Date(browserStatus.observed_at).toLocaleString() }}</dd>
+                            </div>
+                            <div v-if="browserStatus.bu_name" class="sm:col-span-2">
+                                <dt class="text-xs text-muted-foreground">Daemon (BU_NAME)</dt>
+                                <dd class="font-mono break-all">{{ browserStatus.bu_name }}</dd>
+                            </div>
+                            <div v-if="browserStatus.session_id">
+                                <dt class="text-xs text-muted-foreground">Session</dt>
+                                <dd class="font-mono break-all">{{ browserStatus.session_id }}</dd>
+                            </div>
+                            <div v-if="browserStatus.agent_id">
+                                <dt class="text-xs text-muted-foreground">Agent</dt>
+                                <dd class="font-mono break-all">{{ browserStatus.agent_id }}</dd>
+                            </div>
+                        </dl>
+                        <p class="mt-4 text-sm">{{ browserStatus.hint }}</p>
+                    </template>
+                    <p v-else class="text-sm">{{ browserMessage }}</p>
+                </div>
+                <p class="mt-2 text-xs text-muted-foreground">
+                    Refresh reads your latest browser activity from the past hour.
+                    It never opens Chrome or inspects a page.
+                </p>
+            </section>
+
             <!-- Engine Loop Panel -->
             <div class="panel lg:col-span-2">
                 <div class="panel-header">
@@ -533,6 +584,21 @@
                 const authBusy = ref(false)
                 const authToken = ref('')
                 const authStatus = ref('')
+                const browserStatus = ref(null)
+                const browserBusy = ref(false)
+                const browserMessage = ref('Select Refresh status to check browser setup.')
+                const browserStateLabel = computed(() => ({
+                    connected: 'Connected',
+                    stopped: 'Stopped',
+                    timeout: 'Timed out',
+                    debugging_denied: 'Debugging denied',
+                    daemon_unavailable: 'Daemon unavailable',
+                    identity_mismatch: 'Identity mismatch',
+                    harness_missing: 'Harness missing',
+                    action_completed: 'Action completed',
+                    action_failed: 'Action failed',
+                }[browserStatus.value?.connection_state] || 'No recent activity'))
+                let browserRequest = null
 
                 const defaultAuthMessage = 'This local Penguin dashboard is protected. Paste the startup token printed by penguin-web to authorize this browser.'
 
@@ -546,6 +612,8 @@
                 }
 
                 const setAuthRequired = (message) => {
+                    browserRequest?.abort()
+                    browserStatus.value = null
                     authRequired.value = true
                     authBusy.value = false
                     authStatus.value = message || defaultAuthMessage
@@ -594,6 +662,32 @@
                         throw new Error(`Request failed: ${response.status}`)
                     }
                     return response.json()
+                }
+
+                const refreshBrowserStatus = async () => {
+                    if (authRequired.value || browserBusy.value) return
+                    browserBusy.value = true
+                    browserMessage.value = 'Checking browser setup…'
+                    const controller = new AbortController()
+                    browserRequest = controller
+                    const deadline = setTimeout(() => controller.abort(), 8000)
+                    try {
+                        const status = await fetchAuthorizedJson('/api/v1/browser/status', {
+                            cache: 'no-store',
+                            credentials: 'same-origin',
+                            signal: controller.signal,
+                        })
+                        if (!authRequired.value && !controller.signal.aborted) {
+                            browserStatus.value = status
+                        }
+                    } catch {
+                        browserStatus.value = null
+                        browserMessage.value = 'Browser status unavailable. Check your local session and retry.'
+                    } finally {
+                        clearTimeout(deadline)
+                        browserRequest = null
+                        browserBusy.value = false
+                    }
                 }
 
                 const submitAuthToken = async (providedToken = authToken.value) => {
@@ -1035,11 +1129,17 @@
                 })
 
                 onUnmounted(() => {
+                    browserRequest?.abort()
                     closeSockets()
                 })
 
                 return {
                     connected,
+                    browserStatus,
+                    browserBusy,
+                    browserMessage,
+                    browserStateLabel,
+                    refreshBrowserStatus,
                     currentModel,
                     tokenUsage,
                     trimmingEvents,

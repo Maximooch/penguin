@@ -909,13 +909,28 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "browser_open_tab",
-            "description": "Open a URL in a new browser-harness controlled Chrome tab. Requires optional browser-harness setup.",
+            "description": (
+                "Open one browser-harness tab. After a timeout, inspect "
+                "browser_page_info or browser_harness_screenshot before "
+                "opening another tab. Do not retry by varying the timeout."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Full URL to open"},
                     "wait": {"type": "boolean", "default": True},
-                    "timeout": {"type": "number", "default": 15.0},
+                    "timeout": {
+                        "type": "number",
+                        "default": 15.0,
+                        "description": "Positive load timeout in seconds.",
+                    },
+                    "operation_timeout": {
+                        "type": "number",
+                        "description": (
+                            "Positive total seconds including setup and inspection. "
+                            "Defaults to the load timeout."
+                        ),
+                    },
                 },
                 "required": ["url"],
             },

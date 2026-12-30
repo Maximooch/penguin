@@ -84,7 +84,7 @@ from penguin.core_runtime.stream_cleanup import stop_producer
 from penguin.core_runtime.stream_scope import StreamScope, resolve_stream_scope
 from penguin.tools.inspection_progress import (
     InspectionProgress,
-    allow_repeated_verification,
+    allow_repeated_tool_use,
 )
 from penguin.tools.process_wait import ProcessWaitGuard
 from penguin.llm.tool_delivery import (
@@ -460,7 +460,7 @@ class LoopState:
 
         self.empty_tool_only_count += 1
         identity = identity or tool_results_loop_identity(iteration_results)
-        if allow_repeated_verification(identity):
+        if allow_repeated_tool_use(identity):
             self.last_tool_only_signature = None
             self.repeated_tool_only_count = 0
             return False, None
@@ -1579,7 +1579,7 @@ class Engine:
         # Tool-only turns are valid for providers like OpenAI/Codex. Treat an
         # empty assistant transcript as in-progress work rather than a loop.
         if iteration_results and (
-            not stripped_response or allow_repeated_verification(identity)
+            not stripped_response or allow_repeated_tool_use(identity)
         ):
             loop_state.empty_response_count = 0
             loop_state.repeat_count = 0

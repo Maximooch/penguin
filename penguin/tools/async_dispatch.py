@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from penguin.multi.diagnostics import private_tool_diagnostics
 from penguin.multi.policy import AGENT_CONTROL_TOOLS
 from penguin.security.tool_approval import ToolGrant, wait_for_tool_approval
+from penguin.tools.browser_observations import is_browser_action
 from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.tools.memory_tools import memory_identity
 from penguin.tools.process_tools import PROCESS_TOOL_NAMES
@@ -199,6 +200,13 @@ class AsyncToolDispatcher:
         """Send the single-use grant directly to the owning worker or event loop."""
         manager = self._tool_manager
         canonical_name = grant.call.name
+        if canonical_name == "browser_open_tab":
+            from penguin.tools.browser_open import dispatch_open_tab
+
+            return await dispatch_open_tab(
+                grant.call.arguments,
+                lambda: _run_in_tool_pool(manager._dispatch_granted, grant),
+            )
         if canonical_name in PROCESS_TOOL_NAMES:
             cancellation = threading.Event()
             task = asyncio.create_task(
@@ -236,13 +244,14 @@ class AsyncToolDispatcher:
             requested_name = call.requested_name
             normalized_input = call.arguments
             private = private_tool_diagnostics(canonical_name)
-            diagnostic_input = (
-                {"child": "<private>"}
-                if private
-                else manager._redact_tool_input_for_diagnostics(
+            if is_browser_action(canonical_name):
+                diagnostic_input = {"browser": "<private>"}
+            elif private:
+                diagnostic_input = {"child": "<private>"}
+            else:
+                diagnostic_input = manager._redact_tool_input_for_diagnostics(
                     canonical_name, normalized_input
                 )
-            )
             logger.info(
                 "Executing async tool: %s (canonical=%s) with input: %s",
                 requested_name,
@@ -253,6 +262,12 @@ class AsyncToolDispatcher:
                 result = await self._build_call(
                     canonical_name, normalized_input, call.context
                 )
+                if is_browser_action(canonical_name):
+                    manager.browser_observations.record(
+                        canonical_name, call.context, result
+                    )
+                    logger.info("Tool %s completed (content omitted)", canonical_name)
+                    return result
                 if result is None or (isinstance(result, list) and not result):
                     result = {"result": "No results found or empty directory."}
                 if private:

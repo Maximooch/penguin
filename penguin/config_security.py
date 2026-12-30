@@ -64,7 +64,15 @@ _PROCESS_ONLY = frozenset(
         "XDG_CONFIG_HOME",
     }
 )
-_AUTH_PREFIXES = ("PENGUIN_AUTH_", "PENGUIN_JWT_", "PENGUIN_SESSION_")
+_AUTH_PREFIXES = (
+    "PENGUIN_AUTH_",
+    "PENGUIN_JWT_",
+    "PENGUIN_SESSION_",
+    "PENGUIN_BROWSER_",
+    "BU_",
+    "BH_",
+    "BROWSER_USE_",
+)
 
 
 def security_enabled() -> bool:
@@ -185,6 +193,14 @@ def project_settings(
             if key in settings:
                 del settings[key]
                 logger.warning("Ignoring project %s without user MCP trust", key)
+
+    # Browser endpoints, identities and ownership files are operator settings.
+    # A project may opt out but cannot redirect an authenticated Chrome session.
+    browser = settings.pop("browser", None)
+    if browser is False or (
+        isinstance(browser, dict) and browser.get("backend") == "disabled"
+    ):
+        settings["browser"] = {"backend": "disabled"}
 
     # A repository must not label its own files as user or bundled skills.
     skills = settings.pop("skills", None)
