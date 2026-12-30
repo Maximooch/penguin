@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from penguin.project.turns import in_project_scope
 from penguin.system.state import MessageCategory
 
 if TYPE_CHECKING:
@@ -116,6 +117,11 @@ async def handle_run_mode_event(
         event_type = event.get("type")
 
         if event_type == "message":
+            # A scoped Engine turn owns its transcript. RunMode notices must
+            # never append to the process-wide currently selected transcript.
+            if in_project_scope():
+                await _notify_callbacks(owner, event, logger=logger)
+                return
             message_data = {
                 "role": event.get("role", "system"),
                 "content": event.get("content", ""),

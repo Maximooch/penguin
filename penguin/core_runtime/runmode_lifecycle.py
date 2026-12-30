@@ -10,6 +10,8 @@ from penguin.utils.errors import RunModeBusyError
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from penguin.project.claims import FirstTask
+
 __all__ = ["in_runmode_run", "start_run_mode"]
 
 # Marks the RunMode run's own execution (inherited by tasks it starts), so its
@@ -35,6 +37,7 @@ async def start_run_mode(
     stream_callback_for_cli: Callable[[str], Awaitable[None]] | None = None,
     ui_update_callback_for_cli: Callable[[], Awaitable[None]] | None = None,
     websocket_event_callback: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    first_task: FirstTask | None = None,
     run_mode_factory: Callable[..., Any],
     log_error: Callable[..., None],
     logger: Any,
@@ -70,21 +73,35 @@ async def start_run_mode(
             event_callback=owner._handle_run_mode_event,
         )
         owner.run_mode = run_mode
-        owner._continuous_mode = continuous
+        # A free-form web prompt has no authorized project queue to continue
+        # through. Keep one scoped attempt even if a matching title is created.
+        ad_hoc = first_task is not None and first_task.task_id is None
+        owner._continuous_mode = continuous and not ad_hoc
 
         project_id = (
             (context or {}).get("project_id") if mode_type == "project" else None
         )
         if mode_type == "project" and not project_id:
             raise ValueError("Project execution requires an existing project ID")
+        selection = {"first_task": first_task} if first_task else {}
+        if ad_hoc and continuous:
+            return await run_mode.start(
+                name=name,
+                description=description or f"Complete the task: {name}",
+                context={"id": "user_specified"},
+                **selection,
+            )
         if continuous or project_id:
             return await run_mode.start_continuous(
                 specified_task_name=None if project_id else name,
                 task_description=None if project_id else description,
                 project_id=project_id,
+                **selection,
                 **({"single_selection": True} if not continuous else {}),
             )
-        return await run_mode.start(name=name, description=description, context=context)
+        return await run_mode.start(
+            name=name, description=description, context=context, **selection
+        )
 
     except Exception as exc:
         owner._continuous_mode = False

@@ -127,16 +127,22 @@ async def _command(
     session_id: str | None,
     directory: str | None,
 ) -> AsyncIterator[ProjectCommand]:
+    caller = get_current_execution_context() or ExecutionContext()
     binding = await asyncio.to_thread(_binding, core, session_id, directory)
 
     def verify(scope: ExecutionContext) -> None:
-        current = _binding(core, scope.session_id, scope.directory)
-        if current != scope:
+        # Re-read the transcript with the original caller's restrictions.
+        # Projected permissions must not replace revoked stored grants.
+        with execution_context_scope(caller):
+            checked = _binding(core, scope.session_id, scope.directory)
+        with execution_context_scope(checked):
+            current = command.execution_scope(None)
+        if replace(current, request_id=scope.request_id) != scope:
             raise SessionAdmissionError(409, "project_session_changed")
 
     try:
         with execution_context_scope(binding):
-            yield ProjectCommand(
+            command = ProjectCommand(
                 core,
                 continuous=continuous,
                 time_limit=time_limit,
@@ -144,6 +150,7 @@ async def _command(
                 check_directory=lambda path: resolve_directory(core, path),
                 verify_turn=verify,
             )
+            yield command
     except ValidationError as exc:
         detail = (
             {"message": str(exc), "source": exc.value}

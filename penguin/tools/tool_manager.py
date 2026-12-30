@@ -242,8 +242,10 @@ class ToolManager:
 
             # Dynamic external tool providers
             from penguin.tools.providers.mcp import MCPToolProvider
+            from penguin.tools.providers.mcp_service import MCPService
 
             self._mcp_provider = MCPToolProvider(self.config)
+            self.mcp_service = MCPService(self)
 
             # Browser-harness tools placeholders
             self._browser_harness_status_tool = None
@@ -1250,11 +1252,7 @@ class ToolManager:
 
     def _get_mcp_provider(self):
         """Resolve MCP tools from the current request, preserving global defaults."""
-        from penguin.tools.providers.mcp import MCPToolProvider, active_mcp_provider
-
-        if self._mcp_provider is None:
-            self._mcp_provider = MCPToolProvider(self.config)
-        return active_mcp_provider(self, self._mcp_provider)
+        return self.mcp_service.provider()
 
     def effective_tool_policy(
         self, context: dict[str, Any] | None = None
@@ -1279,7 +1277,7 @@ class ToolManager:
         policy = self.effective_tool_policy()
         if policy.allowed_names == frozenset():
             return []
-        tools.extend(self._get_mcp_provider().get_tool_schemas())
+        tools.extend(self.mcp_service.get_tool_schemas(policy))
         if policy.restricted:
             tools = [
                 tool
@@ -1309,19 +1307,19 @@ class ToolManager:
 
     def get_mcp_status(self) -> Dict[str, Any]:
         """Return MCP provider diagnostics."""
-        return self._get_mcp_provider().status()
+        return self.mcp_service.status()
 
     def refresh_mcp_tools(self) -> List[Dict[str, Any]]:
         """Force MCP tool rediscovery and return fresh schemas."""
-        return self._get_mcp_provider().refresh()
+        return self.mcp_service.refresh()
 
     def reconnect_mcp(self, server_name: Optional[str] = None) -> Dict[str, Any]:
         """Reconnect one or all MCP servers."""
-        return self._get_mcp_provider().reconnect(server_name)
+        return self.mcp_service.reconnect(server_name)
 
     def close_mcp(self) -> Dict[str, Any]:
         """Close MCP sessions."""
-        return self._get_mcp_provider().close()
+        return self.mcp_service.close()
 
     def get_tool_aliases(self) -> Dict[str, str]:
         """Return centralized legacy-to-canonical tool aliases."""
@@ -1565,14 +1563,6 @@ class ToolManager:
                     else allowed_names
                 )
             }
-            if allowed_names is None:
-                # Negotiated session MCP tools are discovered at request time, so
-                # they cannot appear in the static built-in default allowlist.
-                allowed.update(
-                    tool["name"]
-                    for tool in self._get_mcp_provider().get_tool_schemas()
-                    if isinstance(tool.get("name"), str)
-                )
         if not subagents_enabled():
             allowed.difference_update(SUBAGENT_TOOL_NAMES)
         responses_tools: List[Dict[str, Any]] = []
@@ -1580,7 +1570,7 @@ class ToolManager:
             name = t.get("name")
             # Discovered MCP tools join the default native surface, but an
             # explicit allowlist remains authoritative (including an empty one).
-            include_mcp = allowed_names is None and self._mcp_provider.is_mcp_tool(name)
+            include_mcp = allowed_names is None and str(name).startswith("mcp__")
             if not name or (name not in allowed and not include_mcp):
                 continue
             desc = t.get("description", "")

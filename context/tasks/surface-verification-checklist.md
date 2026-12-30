@@ -174,16 +174,36 @@ Currently verified by script:
 - review-approval truth for task complete route
 - honest missing-task `404` on clarification resume route
 
-Still requiring separate follow-up beyond the current script:
-- execute-route verification with a task that actually reaches `waiting_input`
-- SSE clarification event verification against a live clarification-producing session
+### Authenticated transport verification on 2026-12-30
+
+Run the repeatable transport, replay, SDK and CLI checks with
+
+```sh
+uv run --no-sync pytest -q tests/api/test_task_stream_execution.py tests/api/test_embedding_tasks.py tests/api/test_sse_and_status_scoping.py tests/api/test_clarification_projection.py tests/cli/test_project_execution.py
+```
+
+The two `test_live_authenticated_clarification_exchange` cases ran Uvicorn on
+temporary loopback ports with real HTTP, WebSocket and SSE clients. They used
+two test API keys, a temporary transcript, SQLite task and event stores, real
+RunMode and an offline Engine. They did not use an external model or a shared
+server. Either HTTP task execution or a WebSocket launch produced
+`waiting_input` with `completion_type=clarification_needed`. An HTTP answer
+with the original key advanced the same Run to `pending_review` and marked
+the question answered. The task remained active during the one-shot attempt.
+
+The other key received `409` on resume. Its SSE connection received both
+`session.status` frames with `sessionID=selected`, `status.type` equal to
+`clarification_needed` and then `clarification_answered`, and matching
+task, question and Run IDs. Both frames omitted the question and reply.
+Separate tests exercise scoped replay, restart, a delayed launch, cancellation
+and the SDK-to-HTTP handoff. A real-provider smoke test is still opt-in.
 
 
 ### 1. Task List Status Filter Semantics
-- [ ] `GET /api/v1/tasks?status=running` works
+- [x] `GET /api/v1/tasks?status=running` works
 - [x] `GET /api/v1/tasks?status=RUNNING` works
 - [x] invalid status input returns 400 with real current options
-- [ ] no false rejection of valid lowercase/uppercase values remains
+- [x] lowercase and uppercase `active` and `running` filters agree
 
 Evidence to capture:
 - HTTP status
@@ -201,7 +221,7 @@ Evidence to capture:
 - [x] task payloads include `clarification_requests`
 
 Applicable routes:
-- [ ] `GET /api/v1/tasks`
+- [x] `GET /api/v1/tasks`
 - [x] `GET /api/v1/tasks/{task_id}`
 - [x] project task embedding where relevant
 
@@ -209,30 +229,30 @@ Evidence to capture:
 - representative JSON payloads
 
 ### 3. Execute Route Lifecycle Truth
-- [ ] `POST /api/v1/tasks/{task_id}/execute` routes through current runtime semantics
-- [ ] `waiting_input` survives to the response when clarification is needed
-- [ ] response does not flatten non-terminal outcomes into fake completion/failure
-- [ ] returned task payload reflects current status/phase truth
+- [x] `POST /api/v1/tasks/{task_id}/execute` routes through current runtime semantics
+- [x] `waiting_input` survives to the response when clarification is needed
+- [x] response preserves non-terminal outcomes
+- [x] task details show the current status and phase
 
 Evidence to capture:
 - JSON response for normal execution
 - JSON response for clarification-needed execution
 
 ### 4. Clarification Resume Route
-- [ ] `POST /api/v1/tasks/{task_id}/clarification/resume` accepts an answer
+- [x] `POST /api/v1/tasks/{task_id}/clarification/resume` accepts an answer
 - [x] resume route fails cleanly for missing task
-- [ ] resume route returns updated task payload
-- [ ] clarification answer is reflected in task metadata/state as expected
+- [x] resume route returns updated task payload
+- [x] question status changes to answered and the public payload excludes the answer
 
 Evidence to capture:
 - success response JSON
 - missing-task response JSON
 
 ### 5. SSE Clarification Visibility
-- [ ] SSE stream shows clarification-needed session status
-- [ ] SSE stream shows clarification-answered session status
-- [ ] session scoping/filtering still works
-- [ ] clarification events are visible to web clients without custom backend digging
+- [x] SSE stream shows clarification-needed session status
+- [x] SSE stream shows clarification-answered session status
+- [x] session scoping/filtering still works
+- [x] authenticated web clients can observe clarification status through SSE
 
 Evidence to capture:
 - SSE event payload excerpts
@@ -243,14 +263,14 @@ Evidence to capture:
 ## PenguinAPI Verification
 
 ### 1. Run Task Semantics
-- [ ] `PenguinAPI.run_task(...)` routes through `RunMode`
-- [ ] programmatic callers can receive `waiting_input`
-- [ ] result shape does not silently flatten clarification-needed outcomes
+- [x] `PenguinAPI.run_task(...)` routes through `RunMode`
+- [x] programmatic callers can receive `waiting_input`
+- [x] result shape preserves clarification-needed outcomes
 
 ### 2. Clarification Resume Semantics
-- [ ] `PenguinAPI.resume_with_clarification(...)` works for valid tasks
-- [ ] answer is passed through to runtime cleanly
-- [ ] returned result shape is consistent with web/runtime semantics
+- [x] `PenguinAPI.resume_with_clarification(...)` works for valid tasks
+- [x] answer is passed through to runtime cleanly
+- [x] returned result preserves the Run ID, completion type and status
 
 Evidence to capture:
 - short Python snippet

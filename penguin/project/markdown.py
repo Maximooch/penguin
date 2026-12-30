@@ -20,7 +20,13 @@ if TYPE_CHECKING:
     from .models import Project
     from .storage import ProjectStorage
 
-__all__ = ["MAX_MARKDOWN_BYTES", "initial_tasks", "parse_markdown", "save_import"]
+__all__ = [
+    "MAX_MARKDOWN_BYTES",
+    "initial_tasks",
+    "parse_markdown",
+    "save_import",
+    "validate_outline",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +53,13 @@ def _validate_tasks(titles: list[str]) -> None:
         raise ValidationError("Invalid task title")
     if len(set(titles)) != len(titles):
         raise ValidationError("Task titles must be unique")
+
+
+def validate_outline(title: str, titles: list[str]) -> None:
+    """Enforce the same project and task bounds for previews and imports."""
+    if not _valid_title(title):
+        raise ValidationError("Expected a project title starting with '# '")
+    _validate_tasks(titles)
 
 
 def parse_markdown(content: str) -> dict[str, Any]:
@@ -102,9 +115,7 @@ def parse_markdown(content: str) -> dict[str, Any]:
                 "Use one flat list of '- task' entries, or import a Blueprint"
             )
         titles.append(task.group(1).strip())
-    if not title or not _valid_title(title):
-        raise ValidationError("Expected a project title starting with '# '")
-    _validate_tasks(titles)
+    validate_outline(title or "", titles)
     return {
         "project": {
             "name": title,

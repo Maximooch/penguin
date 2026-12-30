@@ -50,7 +50,7 @@ async def owned_session(
             elif not release.is_set() and not ready.cancelled():
                 disconnected(ready.result(), exc)
             else:
-                logger.warning("MCP transport cleanup failed", exc_info=True)
+                logger.warning("MCP transport cleanup failed (%s)", type(exc).__name__)
 
     owner = asyncio.create_task(own_connection(), name="penguin-mcp-connection")
     try:

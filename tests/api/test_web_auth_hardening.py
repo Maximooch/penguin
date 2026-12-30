@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import warnings
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,8 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 
+from penguin.web import sse_events
+from penguin.web.middleware import auth as auth_middleware
 from penguin.web.middleware.auth import (
     AuthConfig,
     AuthenticationError,
@@ -30,17 +33,30 @@ from penguin.web.services import provider_credentials as provider_credentials_se
 
 
 @pytest.fixture(autouse=True)
-def clear_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def clear_auth_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Restore the previous route binding and caches even on a failed test.
+    monkeypatch.setattr(router, "core", None, raising=False)
+    monkeypatch.setattr(sse_events, "_core_instance", None)
+    monkeypatch.setattr(auth_middleware, "_SEEN_AUTH_FAILURES", OrderedDict())
+    monkeypatch.setattr(provider_credentials_service, "_WARNED_LEGACY_PATHS", set())
+    variables = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME")
+    for variable in variables:
+        monkeypatch.setenv(variable, str(tmp_path / "profile"))
+    monkeypatch.setenv("PENGUIN_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("PENGUIN_PROVIDER_CREDENTIALS_STORE", str(tmp_path / "keys.json"))
+    monkeypatch.setenv("PENGUIN_PROVIDER_AUTH_STORE", str(tmp_path / "legacy.json"))
+    monkeypatch.delenv("LINK_API_KEY", raising=False)
+    monkeypatch.delenv("PENGUIN_LINK_AUTH_REQUIRED", raising=False)
     monkeypatch.delenv("PENGUIN_JWT_SECRET", raising=False)
     monkeypatch.delenv("PENGUIN_PUBLIC_ENDPOINTS", raising=False)
     monkeypatch.delenv("PENGUIN_API_KEYS", raising=False)
     monkeypatch.delenv("PENGUIN_AUTH_ENABLED", raising=False)
     monkeypatch.delenv("PENGUIN_CORS_ORIGINS", raising=False)
     monkeypatch.delenv("PENGUIN_MAX_UPLOAD_BYTES", raising=False)
-    monkeypatch.delenv("PENGUIN_AUTH_STARTUP_TOKEN", raising=False)
-    monkeypatch.delenv("PENGUIN_SESSION_SECRET", raising=False)
-    monkeypatch.delenv("PENGUIN_PROVIDER_CREDENTIALS_STORE", raising=False)
-    monkeypatch.delenv("PENGUIN_PROVIDER_AUTH_STORE", raising=False)
+    # Auth generates replacements in os.environ. An empty sentinel ensures
+    # monkeypatch removes them even if the variables were originally absent.
+    monkeypatch.setenv("PENGUIN_AUTH_STARTUP_TOKEN", "")
+    monkeypatch.setenv("PENGUIN_SESSION_SECRET", "")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -51,7 +67,6 @@ def clear_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_OAUTH_REFRESH_TOKEN", raising=False)
     monkeypatch.delenv("OPENAI_OAUTH_EXPIRES_AT_MS", raising=False)
     monkeypatch.delenv("OPENAI_ACCOUNT_ID", raising=False)
-    provider_credentials_service._WARNED_LEGACY_PATHS.clear()
 
 
 def _loopback_client(
@@ -358,6 +373,7 @@ def test_provider_credentials_warn_on_legacy_store_usage(
         ),
         encoding="utf-8",
     )
+    monkeypatch.delenv("PENGUIN_PROVIDER_CREDENTIALS_STORE")
     monkeypatch.setenv("PENGUIN_PROVIDER_AUTH_STORE", str(store_path))
 
     with pytest.warns(UserWarning, match="plaintext JSON store"):
@@ -392,9 +408,7 @@ def test_http_auth_logs_warning_once_per_path(
     monkeypatch.setenv("PENGUIN_API_KEYS", "http-test-key")
 
     from penguin.web.app import create_app
-    from penguin.web.middleware.auth import _SEEN_AUTH_FAILURES
 
-    _SEEN_AUTH_FAILURES.clear()
     client = TestClient(create_app())
 
     with caplog.at_level(logging.DEBUG, logger="penguin.web.middleware.auth"):
@@ -420,7 +434,6 @@ def test_auth_failure_cache_is_bounded_and_normalized() -> None:
         log_auth_failure_once,
     )
 
-    _SEEN_AUTH_FAILURES.clear()
     for idx in range(_AUTH_FAILURE_CACHE_LIMIT * 2):
         log_auth_failure_once("http", f"/session/session_{idx}")
 
@@ -503,7 +516,7 @@ def test_chat_ui_includes_fragment_bootstrap_and_local_auth_gate() -> None:
         / "static"
         / "index.html"
     )
-    content = index_path.read_text()
+    content = index_path.read_text(encoding="utf-8")
 
     assert "local_token" in content
     assert "/api/v1/auth/session" in content
@@ -533,7 +546,7 @@ def test_authorize_ui_includes_fragment_bootstrap_and_navigation_links() -> None
         / "static"
         / "authorize.html"
     )
-    content = authorize_path.read_text()
+    content = authorize_path.read_text(encoding="utf-8")
 
     assert "local_token" in content
     assert "/api/v1/auth/session" in content
@@ -549,7 +562,7 @@ def test_authorize_ui_clears_fragment_before_auth_request() -> None:
         / "static"
         / "authorize.html"
     )
-    content = authorize_path.read_text()
+    content = authorize_path.read_text(encoding="utf-8")
 
     clear_idx = content.index("clearBootstrapFragment()")
     fetch_idx = content.index("await fetch('/api/v1/auth/session'")

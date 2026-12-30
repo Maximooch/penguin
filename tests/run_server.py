@@ -1,13 +1,10 @@
 #!/usr/bin/env -S uv run
-import uvicorn
+"""Compatibility entrypoint using the same startup and auth checks as penguin-web."""
 
-from penguin.api.server import create_app
+from penguin.web.server import main
 
-
-def main():
-    app = create_app()
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+__all__ = ["main"]
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

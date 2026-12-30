@@ -373,6 +373,9 @@ def create_app() -> "FastAPI":
         except Exception:
             logger.warning("Unable to stop background agents", exc_info=True)
         manager = getattr(core, "tool_manager", None)
+        mcp_service = getattr(manager, "mcp_service", None)
+        if mcp_service is not None:
+            await mcp_service.shutdown()
         stop_memory = getattr(manager, "close_memory_provider", None) or getattr(
             manager, "stop_memory_indexing", None
         )
@@ -472,11 +475,13 @@ def create_app() -> "FastAPI":
     from penguin.web.browser_routes import browser_router
     from penguin.web.dynamic_routes import dynamic_router
     from penguin.web.environment_routes import environment_router
+    from penguin.web.mcp_routes import mcp_router
     from penguin.web.prompt_routes import prompt_router
 
     app.include_router(dynamic_router)
     app.include_router(browser_router)
     app.include_router(environment_router)
+    app.include_router(mcp_router)
     app.include_router(prompt_router)
     app.include_router(router)
     app.include_router(sse_router)
