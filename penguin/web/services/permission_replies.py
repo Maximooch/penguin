@@ -1,26 +1,18 @@
-"""Session ownership for permission replies.
-
-A pending permission request belongs to the session that raised it. Every
-reply surface calls :func:`authorize_permission_reply` before it resolves a
-request, so a reply that names another session cannot approve or deny it.
-
-The session is a claim made by the client (body ``sessionID`` /
-``session_id`` or the ``X-Penguin-Session-Id`` header), not an identity the
-server authenticates: every client of one server shares its credential. The
-check stops a client from answering a request it was never shown; it does not
-defend against a client that holds the credential and lies.
-"""
+"""Authorize and settle the OpenCode and native HTTP approval surfaces."""
 
 from __future__ import annotations
 
 import os
 from typing import Any
 
+from penguin.security.approval import ApprovalManager, ApprovalRequest, ApprovalScope
+
 __all__ = [
     "REQUIRE_SESSION_ENV",
     "PermissionReplyRefused",
     "authorize_permission_reply",
     "reply_session_required",
+    "resolve_permission_reply",
 ]
 
 # When true, a reply that names no session is refused. Off by default so
@@ -47,32 +39,17 @@ def reply_session_required() -> bool:
     }
 
 
-def _claimed_session(*candidates: Any) -> str | None:
-    """Return the first non-empty session id among the reply's sources."""
-    for candidate in candidates:
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
-    return None
-
-
 def authorize_permission_reply(request: Any, *claimed_sessions: Any) -> None:
-    """Refuse a reply that does not come from the request's own session.
-
-    Args:
-        request: The approval request about to be resolved, or ``None`` when
-            the id is unknown (the caller reports that itself).
-        claimed_sessions: The reply's session id from each place a client may
-            put it; non-string and empty values are ignored.
-
-    Raises:
-        PermissionReplyRefused: 403 when the reply names a different session;
-            400 when it names none and the server requires one.
-    """
+    """Require every supplied body and header session to agree."""
     if request is None:
         return
     owner = getattr(request, "session_id", None)
-    claimed = _claimed_session(*claimed_sessions)
-    if claimed is None:
+    claims = {
+        value.strip()
+        for value in claimed_sessions
+        if isinstance(value, str) and value.strip()
+    }
+    if not claims:
         if owner and reply_session_required():
             raise PermissionReplyRefused(
                 "This permission request belongs to a session; the reply must "
@@ -80,8 +57,65 @@ def authorize_permission_reply(request: Any, *claimed_sessions: Any) -> None:
                 status_code=400,
             )
         return
-    if owner and claimed != owner:
+    if len(claims) != 1 or (owner and owner not in claims):
         raise PermissionReplyRefused(
             "This permission request belongs to another session.",
             status_code=403,
         )
+
+
+def resolve_permission_reply(
+    manager: ApprovalManager,
+    request_id: str,
+    *claimed_sessions: Any,
+    reply: str | None = None,
+    scope: str | None = None,
+    pattern: str | None = None,
+    message: str | None = None,
+) -> ApprovalRequest:
+    """Apply one owner-checked reply, preserving the first terminal decision.
+
+    OpenCode's ``always`` and native ``session`` remember the literal target.
+    Only native ``pattern`` explicitly opts into glob matching.
+    """
+    request = manager.get_request(request_id)
+    if request is None:
+        raise PermissionReplyRefused("Permission request not found.", status_code=404)
+    authorize_permission_reply(request, *claimed_sessions)
+    if (reply is None) == (scope is None):
+        raise PermissionReplyRefused("Provide a reply or scope.", status_code=400)
+    if reply is not None:
+        choices = {
+            "once": ApprovalScope.ONCE,
+            "always": ApprovalScope.SESSION,
+            "reject": None,
+        }
+        decision = reply.strip().lower()
+        if decision not in choices:
+            raise PermissionReplyRefused(
+                "Expected once, always or reject.", status_code=400
+            )
+        approval = choices[decision]
+    else:
+        try:
+            approval = ApprovalScope((scope or "").strip().lower())
+        except ValueError as exc:
+            raise PermissionReplyRefused(
+                "Expected once, session or pattern.", status_code=400
+            ) from exc
+    if approval == ApprovalScope.PATTERN:
+        if not pattern or not pattern.strip():
+            raise PermissionReplyRefused("A pattern is required.", status_code=400)
+    elif pattern is not None:
+        raise PermissionReplyRefused("Patterns require pattern scope.", status_code=400)
+
+    result = (
+        manager.deny(request_id, message=message)
+        if approval is None
+        else manager.approve(request_id, scope=approval, pattern=pattern)
+    )
+    if result is None:
+        raise PermissionReplyRefused(
+            "Permission request already resolved or expired.", status_code=409
+        )
+    return result

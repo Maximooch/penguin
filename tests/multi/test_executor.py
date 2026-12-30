@@ -239,6 +239,21 @@ class TestAgentState:
         assert status["state"] == AgentState.COMPLETED.value
 
     @pytest.mark.asyncio
+    async def test_abrupt_exit_settles_before_propagating(self, mock_core: Any) -> None:
+        class WorkerExit(BaseException):
+            pass
+
+        mock_core.process = AsyncMock(side_effect=WorkerExit("interrupted"))
+        executor = AgentExecutor(mock_core, max_concurrent=1)
+        await executor.spawn_agent("interrupted", "Run")
+        record = executor._tasks["interrupted"]
+        with pytest.raises(WorkerExit):
+            await record.task
+        assert record.state == AgentState.FAILED
+        assert record.finished_at is not None
+        assert executor.scheduler.stats()["running"] == 0
+
+    @pytest.mark.asyncio
     async def test_failed_state_on_error(self, mock_core):
         """Test FAILED state when agent encounters error."""
 

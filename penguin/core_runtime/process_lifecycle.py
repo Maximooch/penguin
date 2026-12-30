@@ -8,6 +8,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any
 
+from penguin.core_runtime.conversation_gate import SessionRequestGate
 from penguin.llm.provider_events import public_provider_error
 
 __all__ = [
@@ -120,7 +121,7 @@ def get_session_request_gate(owner: Any, session_id: Any) -> asyncio.Lock:
         owner._opencode_request_gates = gates
     gate = gates.get(sid)
     if not isinstance(gate, asyncio.Lock):
-        gate = asyncio.Lock()
+        gate = SessionRequestGate()
         gates[sid] = gate
     return gate
 

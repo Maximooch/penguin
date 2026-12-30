@@ -127,6 +127,9 @@ Penguin exposes the same runtime through several surfaces:
   Goal control and run operations use explicit `404`, `409`, and `422` responses
   for missing state, lifecycle conflicts, and invalid input.
 - `GET /api/v1/events/sse` streams OpenCode-compatible events and now includes session-scoped clarification status visibility for web clients.
+- [Approval replies](docs/docs/api_reference/api_server.md#session-ownership-of-replies)
+  use the credential that raised the prompt. Sign in once after upgrading to
+  replace older browser cookies. Include the session ID with each reply.
 - Permission checks start enabled unless the launching process sets
   `PENGUIN_YOLO=true`. The [security API](docs/docs/advanced/security.md)
   can restore checks. Automatically discovered [project MCP servers](docs/docs/system/mcp.md)
