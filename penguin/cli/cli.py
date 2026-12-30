@@ -263,7 +263,8 @@ from penguin.cli.typer_bridge import TyperBridge, integrate_with_existing_app
 from penguin.cli.renderer import UnifiedRenderer, RenderStyle
 from penguin.cli.streaming_display import StreamingDisplay
 from penguin.cli.event_manager import EventManager
-from penguin.cli.events import EventBus, EventType
+from penguin.cli.events import EventBus
+from penguin.cli.display_events import display_subscriptions
 from penguin.cli.session_manager import SessionManager
 from penguin.cli.display_manager import DisplayManager
 from penguin.cli.streaming_manager import StreamingManager
@@ -3214,26 +3215,10 @@ class PenguinCLI:
         self.streaming_manager = StreamingManager(self.streaming_display)
 
         self.conversation_menu = ConversationMenu(self.console)
-        self.core.register_progress_callback(self.on_progress_update)
 
-        # Subscribe to all event types via unified event bus
+        # The active chat loop owns its subscriptions.
         self.event_manager = EventManager(self)
         self._event_bus = EventBus.get_sync()
-        self._event_bus.subscribe(
-            EventType.STREAM_CHUNK.value, self.event_manager.handle_stream_chunk_event
-        )
-        self._event_bus.subscribe(
-            EventType.MESSAGE.value, self.event_manager.handle_message_event
-        )
-        self._event_bus.subscribe(
-            EventType.STATUS.value, self.event_manager.handle_status_event
-        )
-        self._event_bus.subscribe(
-            EventType.TOOL.value, self.event_manager.handle_tool_event
-        )
-        self._event_bus.subscribe(
-            EventType.ERROR.value, self.event_manager.handle_error_event
-        )
 
         # Single Live display for better rendering
         self.live_display = None
@@ -3554,8 +3539,13 @@ class PenguinCLI:
         # Force redraw the prompt area
         print("\033[2K", end="\r")  # Clear the current line
 
-    async def chat_loop(self):
-        """Main chat loop with execution isolation"""
+    async def chat_loop(self) -> None:
+        """Own display callbacks only for the lifetime of this chat."""
+        with display_subscriptions(self):
+            await self._run_chat_loop()
+
+    async def _run_chat_loop(self) -> None:
+        """Run the interactive chat with its display handlers attached."""
         # Initialize logging for this session
         timestamp = datetime.datetime.now()
         session_id = timestamp.strftime("%Y%m%d_%H%M")
