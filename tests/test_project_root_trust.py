@@ -16,11 +16,16 @@ from penguin.utils.path_utils import get_allowed_roots, resolve_tool_roots
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.setenv(key, str(tmp_path / "profile"))
+    monkeypatch.delenv("PENGUIN_CONFIG_PATH", raising=False)
     project = tmp_path / "repo"
     (project / ".penguin").mkdir(parents=True)
     (project / ".git").mkdir()
     (project / "nested").mkdir()
-    get_user_config_path().parent.mkdir(parents=True, exist_ok=True)
+    user_config = get_user_config_path()
+    assert user_config.resolve().is_relative_to(tmp_path.resolve())
+    user_config.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("PENGUIN_CWD", str(project / "nested"))
     for name in ("PENGUIN_PROJECT_ROOT", "PENGUIN_WORKSPACE", "PENGUIN_WRITE_ROOT"):
         monkeypatch.delenv(name, raising=False)
