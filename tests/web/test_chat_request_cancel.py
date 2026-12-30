@@ -10,6 +10,8 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from penguin.system.session_manager import SessionManager
+from penguin.system.state import Session
 from penguin.web.services.chat_requests import ChatRequestStore, execute_chat_request
 
 
@@ -43,9 +45,11 @@ def _serve_http(workspace: str, port: int) -> None:
     routes._process_chat_message = execute
     app = FastAPI()
     app.include_router(routes.router)
+    store = SessionManager(str(Path(workspace) / "conversations"), auto_save_interval=0)
     app.add_api_route("/test-state", state)
     app.dependency_overrides[routes.get_core] = lambda: SimpleNamespace(
-        config=SimpleNamespace(workspace_path=workspace)
+        config=SimpleNamespace(workspace_path=workspace),
+        conversation_manager=SimpleNamespace(session_manager=store),
     )
     app.add_middleware(AuthenticationMiddleware, config=AuthConfig())
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="error")
@@ -56,6 +60,10 @@ async def test_stop_over_http_from_another_process(tmp_path: Path) -> None:
     """HTTP Stop on worker B stops worker A through their shared SQLite store."""
     import httpx
 
+    # A named Link turn resumes an existing session on both workers.
+    store = SessionManager(str(tmp_path / "conversations"), auto_save_interval=0)
+    assert store.save_session(Session(id="cross-process"))
+    store.close()
     ports = []
     for _ in range(2):
         with socket.socket() as listener:
@@ -124,9 +132,19 @@ async def test_stop_over_http_from_another_process(tmp_path: Path) -> None:
 
             async def accepted() -> None:
                 """Observe acceptance through worker B's real receipt endpoint."""
-                while (
-                    await client.get(base_b + "/api/v1/link/chat-request", params=query)
-                ).json()["state"] != "accepted":
+                while True:
+                    if run.done():
+                        response = run.result()
+                        pytest.fail(
+                            f"Chat ended before acceptance ({response.status_code}): "
+                            f"{response.text}"
+                        )
+                    receipt = await client.get(
+                        base_b + "/api/v1/link/chat-request", params=query
+                    )
+                    receipt.raise_for_status()
+                    if receipt.json()["state"] == "accepted":
+                        return
                     await asyncio.sleep(0.05)
 
             await asyncio.wait_for(accepted(), 5)
