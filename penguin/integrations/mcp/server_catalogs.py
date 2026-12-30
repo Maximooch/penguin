@@ -84,7 +84,7 @@ class CatalogServer(FastMCP):
         sdk.create_initialization_options = partial(
             sdk.create_initialization_options,
             notification_options=NotificationOptions(
-                tools_changed=True,
+                tools_changed=not settings.get("stateless_http", False),
                 resources_changed=owner.config.expose_resources,
                 prompts_changed=owner.config.expose_prompts,
             ),

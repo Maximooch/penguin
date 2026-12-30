@@ -240,7 +240,37 @@ npx -y @modelcontextprotocol/inspector \
   --method tools/list
 ```
 
-### Default-On Tools
+### Local Streamable HTTP server
+
+The installed launcher defaults to stdio. For single-operator file inspection,
+set `PENGUIN_MCP_HTTP_TOKEN` in the launching process to a dedicated random
+bearer secret of at least 32 characters. Use your secret manager to pass the
+same value to the client. The server ignores values in automatically loaded
+`.env` files. Keep the secret out of command lines, URLs and project settings.
+
+```bash
+uv run --extra mcp python -m penguin.integrations.mcp.serve --transport streamable-http --port 9014
+```
+
+Choose an unused port from 1024 through 65535. For this example, connect to
+`http://127.0.0.1:9014/mcp` with an `Authorization: Bearer` header on every
+request. Use the numeric address. The server checks the peer, host, port and
+origin, rejects query parameters, and ignores forwarded headers. Stop and
+restart with a new token to rotate it. Keep this endpoint local.
+
+The HTTP catalog consists of `read_file`, `list_files`, `find_file`,
+`grep_search` and `analyze_project`. Repeat `--allow-tool` with exact names
+to select a smaller set. File inspection stays under the selected tool root
+and excludes sensitive paths, workspace stores and linked files. Individual
+file reads accept UTF-8 text up to 2 MiB. Search only covers files.
+Permission checks must be enabled at startup.
+
+HTTP uses the SDK's stateless JSON response mode. Clients should request the
+catalog again when needed. There is no persistent session for catalog-change
+notifications. Resources, prompts, remote tools, project management, runtime
+actions and checkpoint restore are unavailable over this transport.
+
+### Default-On stdio tools
 
 Default-on tools are exposed when a user intentionally starts Penguin's MCP server.
 

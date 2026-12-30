@@ -141,6 +141,13 @@ per server. The default is `auto`.
 - Remote MCP transport/OAuth docs are future work.
 
 
+## Streamable HTTP catalog
+
+The [local HTTP transport](../system/mcp.md#local-streamable-http-server)
+exposes only `read_file`, `list_files`, `find_file`, `grep_search` and
+`analyze_project` within the selected tool root. Search is file-only.
+The remaining Penguin server tools in this reference require stdio.
+
 ## Session / Context / Evidence Tools
 
 Default-on, read-only surfaces for handoff and audit.

@@ -5,18 +5,38 @@ from __future__ import annotations
 import os
 import stat
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
 
     FileOpener = Callable[[Path], AbstractContextManager[int]]
 
 
-__all__ = ["open_no_follow", "pin_source_directory", "read_source_text"]
+__all__ = [
+    "find_visible_paths",
+    "open_no_follow",
+    "pin_source_directory",
+    "read_source_text",
+]
 
 _MAX_SOURCE_BYTES = 2 * 1024 * 1024
+
+
+def find_visible_paths(
+    root: Path, pattern: str, allowed: Callable[[Path], bool]
+) -> Iterator[Path]:
+    """Prune denied subtrees before evaluating an untrusted file glob."""
+    if not pattern or Path(pattern).anchor or ".." in Path(pattern).parts:
+        raise ValueError("Expected a relative file pattern without traversal")
+    for directory, folders, names in os.walk(root):
+        base = Path(directory)
+        folders[:] = [name for name in folders if allowed(base / name)]
+        for name in (*folders, *names):
+            item = base / name
+            if item.relative_to(root).match(pattern) and allowed(item):
+                yield item
 
 
 @contextmanager
