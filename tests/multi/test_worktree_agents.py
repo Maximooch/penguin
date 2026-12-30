@@ -18,6 +18,7 @@ from penguin.environments import (
     EnvironmentStatus,
     active_environment,
 )
+from penguin.multi.administration import AgentAdministration
 from penguin.multi.admission import validate_spawn_request
 from penguin.multi.control import control_agent
 from penguin.multi.controller import shutdown_agent_trees
@@ -319,6 +320,25 @@ async def test_policy_failures_cannot_allocate_a_worktree(
             await service.spawn(_request())
     assert not manager.store.list()
     assert not service.tree.runtimes
+
+
+@pytest.mark.asyncio
+async def test_cli_reports_checkout_and_preserves_history_after_retirement(
+    service: AgentAdmissionService,
+    manager: EnvironmentManager,
+) -> None:
+    spec = (await service.spawn(_request())).spec
+    admin = AgentAdministration(manager.store.workspace, spec.root_session_id)
+    child = next(record for record in admin.roster() if record["id"] == "worker")
+    assert child["environment_id"] == spec.environment_id
+    assert "directory" not in child
+    assert admin.update("delete", "worker")["status"] == "deleted"
+    assert not admin.roster()
+    [record] = admin.tasks()["tasks"]
+    assert record["environment_id"] == spec.environment_id
+    assert "directory" not in record
+    assert manager.store.get(spec.environment_id).status is EnvironmentStatus.STOPPED
+    assert Path(spec.directory).is_dir()
 
 
 @pytest.mark.asyncio

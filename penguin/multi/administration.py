@@ -77,6 +77,11 @@ class AgentAdministration:
                     "agent_id": record.agent_id,
                     "root_session_id": record.root_session_id,
                     "runtime_id": record.runtime_id,
+                    **(
+                        {"environment_id": record.environment_id}
+                        if record.environment_id
+                        else {}
+                    ),
                     "parent_task_id": record.parent_task_id,
                     "restarts_task_id": record.restarts_task_id,
                     "state": record.state,
@@ -138,6 +143,8 @@ class AgentAdministration:
                     state=task.state if task else "idle",
                     paused=self.store.paused(spec.runtime_id),
                 )
+                if spec.environment_id:
+                    row["environment_id"] = spec.environment_id
         return list(rows.values())
 
     def tree(self) -> dict[str, Any]:
