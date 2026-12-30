@@ -84,7 +84,9 @@ class RouterWire:
         def factory(model_config: ModelConfig, **kwargs: Any) -> OpenRouterGateway:
             return OpenRouterGateway(model_config, http_client=self.http, **kwargs)
 
-        monkeypatch.setattr("penguin.llm.openrouter_gateway.OpenRouterGateway", factory)
+        monkeypatch.setattr(
+            "penguin.llm.adapters.openrouter.OpenRouterGateway", factory
+        )
         self.client = APIClient(config, base_url="https://openrouter.invalid/api/v1")
         self.gateway = self.client.client_handler
         monkeypatch.setattr(self.client, "count_tokens", lambda _: 17)

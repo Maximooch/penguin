@@ -55,7 +55,7 @@ def test_provider_registry_routes_openai_compatible_native_adapter(
 def test_provider_registry_routes_openrouter_gateway_with_context(
     monkeypatch,
 ) -> None:
-    from penguin.llm import openrouter_gateway as gateway_module
+    from penguin.llm.adapters import openrouter as gateway_module
 
     captured: dict[str, Any] = {}
 

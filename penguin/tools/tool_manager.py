@@ -5023,7 +5023,7 @@ To use a tool, respond with JSON:
 When done exploring, provide your final summary WITHOUT any tool calls."""
 
         try:
-            from penguin.llm.openrouter_gateway import OpenRouterGateway
+            from penguin.llm.adapters.openrouter import OpenRouterGateway
             from penguin.llm.model_config import ModelConfig
 
             model_config = ModelConfig(
