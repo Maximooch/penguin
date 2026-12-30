@@ -119,6 +119,12 @@ and automatically loaded `.env` files cannot disable checks. Project files
 may request read-only mode, add denied paths and require extra approvals.
 Configure additional allowed paths or broader modes in your user settings.
 
+Use your user configuration to enable diagnostics and select a log path.
+Project settings can turn diagnostics off. Automatically loaded `.env`
+files cannot redirect the credential stores, authentication cache, runtime
+event ledger, web logs, or executable and cache paths used by the TUI.
+Set those overrides in the launching environment.
+
 ```bash
 # Starts a local runtime with permission checks disabled. Use with caution.
 PENGUIN_YOLO=true uv run penguin-web

@@ -351,6 +351,7 @@ output:
   show_tool_results: true
 
 # --- Diagnostics ---
+# Set these in user configuration. Project YAML can only disable diagnostics.
 diagnostics:
   enabled: false
   # A diagnostic value only. Request limits come from the selected model.
