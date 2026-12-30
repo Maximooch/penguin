@@ -1,0 +1,167 @@
+# Penguin backlog review guide
+
+This index maps the 54 workstreams to draft pull requests. A link indicates
+work submitted for review. Some workstreams span several releases. The notes
+describe remaining work, evidence limits and operator decisions. Items marked
+as held are excluded from active implementation.
+
+## Review order
+
+Start with [#179](https://github.com/Maximooch/penguin/pull/179). Each draft targets its immediate parent. Review from the
+base of a stack upward, then recheck the combined changes before landing them.
+[#222](https://github.com/Maximooch/penguin/pull/222) brings together [#221](https://github.com/Maximooch/penguin/pull/221) and the strict session loader from [#191](https://github.com/Maximooch/penguin/pull/191).
+Review both dependencies before child recovery. Where a stack contains a
+portable test helper from another stack, both use the same implementation.
+
+Live model spend, live service installation, deployments and external Link
+actions are separate from the offline verification in these drafts.
+
+## Scope and verification
+
+- Preserve per-call provider results and task-local compatibility getters.
+  Each client owns its model configuration.
+- Require explicit user trust for project MCP. Unknown tools and unregistered
+  agents fail closed. Permission bypass requires an explicit process setting.
+- Retry failed discovery on demand with bounded backoff. End failed assistant
+  streams and settle accepted receipts only after confirming owner exit.
+- Keep the existing runtime diagnostics default. Verify disputed modules,
+  dynamic imports, entry points and packaging before removing anything.
+- Use deterministic providers and fault injection for correctness. A static
+  audit, a wire fixture and a live integration run provide different evidence.
+  Check individual draft descriptions for test counts, skips and platform limits.
+- Keep the earlier state-machine audit and draft Bend rules open for human
+  review. Earlier commits do not imply sign-off.
+
+## P0 Critical fixes
+
+| ID | Workstream | Drafts | Review notes |
+| --- | --- | --- | --- |
+| P0.1 | Session identity and native transfer | [#185](https://github.com/Maximooch/penguin/pull/185), [#188](https://github.com/Maximooch/penguin/pull/188), [#191](https://github.com/Maximooch/penguin/pull/191), [#197](https://github.com/Maximooch/penguin/pull/197), [#200](https://github.com/Maximooch/penguin/pull/200) | Link must authorize, persist and restore exports on runtime changes. |
+| P0.2 | Permissions, trust and agent policy | [#181](https://github.com/Maximooch/penguin/pull/181), [#183](https://github.com/Maximooch/penguin/pull/183), [#187](https://github.com/Maximooch/penguin/pull/187), [#190](https://github.com/Maximooch/penguin/pull/190), [#194](https://github.com/Maximooch/penguin/pull/194) | Keep explicit process opt-in for bypass. Verify clients always supply session scope before requiring it. |
+| P0.3 | Critical privacy and update safety | [#184](https://github.com/Maximooch/penguin/pull/184), [#189](https://github.com/Maximooch/penguin/pull/189), [#193](https://github.com/Maximooch/penguin/pull/193), [#219](https://github.com/Maximooch/penguin/pull/219) | Review historic credential exposure independently of file removal. Existing clones and Git history are unchanged. |
+| P0.4 | OpenRouter wire contracts and prefix reuse | [#192](https://github.com/Maximooch/penguin/pull/192), [#195](https://github.com/Maximooch/penguin/pull/195), [#211](https://github.com/Maximooch/penguin/pull/211), [#216](https://github.com/Maximooch/penguin/pull/216) | SDK and direct SSE covered with deterministic fixtures. Live provider billing remains unmeasured. |
+| P0.5 | Per-call model and adapter state | [#180](https://github.com/Maximooch/penguin/pull/180), [#186](https://github.com/Maximooch/penguin/pull/186) | Use private configurations and task-local compatibility getters. Preserve independent OpenAI work. |
+| P0.6 | Retry and error transport | [#195](https://github.com/Maximooch/penguin/pull/195), [#201](https://github.com/Maximooch/penguin/pull/201), [#204](https://github.com/Maximooch/penguin/pull/204), [#207](https://github.com/Maximooch/penguin/pull/207) | Keep retry decisions in one layer. Errors end the matching assistant stream. |
+| P0.7 | Functional regressions and Windows baseline | [#179](https://github.com/Maximooch/penguin/pull/179), [#182](https://github.com/Maximooch/penguin/pull/182), [#194](https://github.com/Maximooch/penguin/pull/194), [#202](https://github.com/Maximooch/penguin/pull/202), [#204](https://github.com/Maximooch/penguin/pull/204), [#212](https://github.com/Maximooch/penguin/pull/212), [#214](https://github.com/Maximooch/penguin/pull/214), [#225](https://github.com/Maximooch/penguin/pull/225) | Recheck all changes together. Investigate execution replay and unproductive read loops. |
+| P0.8 | Startup and interactive latency | [#185](https://github.com/Maximooch/penguin/pull/185), [#196](https://github.com/Maximooch/penguin/pull/196), [#199](https://github.com/Maximooch/penguin/pull/199) | Verify cold and incremental behavior separately on supported systems. |
+| P0.9 | Task claims and workflow gates | [#206](https://github.com/Maximooch/penguin/pull/206), [#210](https://github.com/Maximooch/penguin/pull/210), [#213](https://github.com/Maximooch/penguin/pull/213) | Review native and Temporal evidence, cancellation and restart behavior. |
+| P0.10 | Context budgets and aggregate tool output | [#209](https://github.com/Maximooch/penguin/pull/209), [#211](https://github.com/Maximooch/penguin/pull/211), [#216](https://github.com/Maximooch/penguin/pull/216), [#217](https://github.com/Maximooch/penguin/pull/217), [#220](https://github.com/Maximooch/penguin/pull/220) | Preserve the latest request and complete tool exchanges. Verify actual provider spend separately. |
+
+## P1 High priority
+
+| ID | Workstream | Drafts | Review notes |
+| --- | --- | --- | --- |
+| P1.1 | Local daemon and OS supervision | [#205](https://github.com/Maximooch/penguin/pull/205) | Manual installation and platform service-manager acceptance remain separate. |
+| P1.2 | Timed goals and restart-safe continuation | [#215](https://github.com/Maximooch/penguin/pull/215) | Release requires operator review of unattended scheduling and limits. |
+| P1.3 | Execution environments | [#221](https://github.com/Maximooch/penguin/pull/221) | In progress. Wire environment ownership into child admission and recovery. |
+| P1.4 | Run API, task evidence and recovery sweeps | — | Follow the guarded project transitions. |
+| P1.5 | Child agent lifecycle and reliability | [#203](https://github.com/Maximooch/penguin/pull/203), [#208](https://github.com/Maximooch/penguin/pull/208), [#212](https://github.com/Maximooch/penguin/pull/212), [#218](https://github.com/Maximooch/penguin/pull/218), [#222](https://github.com/Maximooch/penguin/pull/222), [#223](https://github.com/Maximooch/penguin/pull/223) | In progress. Durable control, aggregation, inbox and provider limits remain. |
+| P1.6 | OpenCode V2 rollout | — | Held by request. |
+| P1.7 | Bundled V1 reliability and metrics | [#184](https://github.com/Maximooch/penguin/pull/184) | Held after critical fixes by request. |
+| P1.8 | State machine closeout | [#185](https://github.com/Maximooch/penguin/pull/185), [#188](https://github.com/Maximooch/penguin/pull/188), [#198](https://github.com/Maximooch/penguin/pull/198), [#202](https://github.com/Maximooch/penguin/pull/202), [#204](https://github.com/Maximooch/penguin/pull/204), [#210](https://github.com/Maximooch/penguin/pull/210), [#219](https://github.com/Maximooch/penguin/pull/219), [#224](https://github.com/Maximooch/penguin/pull/224) | In progress. Review remaining lifecycle contracts and draft Bend rules independently. |
+| P1.9 | Provider parity and Responses follow-ups | [#192](https://github.com/Maximooch/penguin/pull/192), [#195](https://github.com/Maximooch/penguin/pull/195), [#201](https://github.com/Maximooch/penguin/pull/201) | In progress. Coordinate overlapping adapter changes. |
+| P1.10 | ACP and editor acceptance | — | Recheck protocol fixtures before any live editor acceptance. |
+| P1.11 | Hosted contributions and webhook commands | — | Verify delivery deduplication and tenant scope. |
+| P1.12 | Tool roots, search, analysis and edit metadata | — | Check native and ActionXML paths against one contract. |
+| P1.13 | Immutable prompts, context and memory | — | Build on the context packet. |
+| P1.14 | Runtime configuration and documentation | — | Preserve the runtime diagnostics default and verify configuration consumers. |
+| P1.15 | Package hygiene and decomposition | [#185](https://github.com/Maximooch/penguin/pull/185) | Verify code, packaging and documented consumers before deleting disputed modules. |
+
+## P2 Product and quality
+
+| ID | Workstream | Drafts | Review notes |
+| --- | --- | --- | --- |
+| P2.1 | Local model discovery | — | Cover credentialless Ollama discovery. |
+| P2.2 | MCP follow-ups and server parity | [#198](https://github.com/Maximooch/penguin/pull/198) | Check server coverage against client lifecycle changes. |
+| P2.3 | Testing pyramid and provider fixtures | [#192](https://github.com/Maximooch/penguin/pull/192), [#207](https://github.com/Maximooch/penguin/pull/207), [#214](https://github.com/Maximooch/penguin/pull/214) | Continue deterministic state and failure testing. |
+| P2.4 | Prompt phases and modularization | — | Follow prompt immutability. |
+| P2.5 | Skills packaging, trust and catalog | [#181](https://github.com/Maximooch/penguin/pull/181) | Check workspace and user trust separately. |
+| P2.6 | Browser status and packaging | [#182](https://github.com/Maximooch/penguin/pull/182) | Keep harness absence explicit. |
+| P2.7 | Channel adapters and Telegram | — | Use offline transport fixtures. |
+| P2.8 | Scheduler and workspace convention | — | Coordinate with daemon and time grants. |
+| P2.9 | Dynamic workflows | — | Preserve workflow gate semantics. |
+| P2.10 | Observability console and dashboard | — | Use the redacted event projection. |
+| P2.11 | Elastic trace labels and offline evaluation | — | Verify dataset scope and privacy. |
+| P2.12 | Python API surface and recommended models | — | Check public imports and smoke examples. |
+| P2.13 | Validation and artifact evidence | [#210](https://github.com/Maximooch/penguin/pull/210) | Follow the public evidence contract. |
+| P2.14 | File search and startup measurements | [#196](https://github.com/Maximooch/penguin/pull/196) | Keep experimental indexing separate from startup. |
+| P2.15 | Archive search and curated notes | [#200](https://github.com/Maximooch/penguin/pull/200) | Verify FTS and non-FTS behavior. |
+| P2.16 | Journal completion | — | Check existing implementation before extension. |
+| P2.17 | Tool expansion and terminal support | [#202](https://github.com/Maximooch/penguin/pull/202) | Preserve sandbox and ownership rules. |
+| P2.18 | TUI checkpoints, packaging and polish | — | Held by request. |
+| P2.19 | Web security, readiness and Link integration | [#191](https://github.com/Maximooch/penguin/pull/191), [#197](https://github.com/Maximooch/penguin/pull/197), [#199](https://github.com/Maximooch/penguin/pull/199) | Include the Penguin specification-parser API. Coordinate consumer changes externally. |
+| P2.20 | CLI, projects, RunMode and synthetic testing | [#179](https://github.com/Maximooch/penguin/pull/179) | Separate CLI behavior from held frontend changes. |
+
+## P3 Longer term
+
+| ID | Workstream | Drafts | Review notes |
+| --- | --- | --- | --- |
+| P3.1 | Link graph and workspace coherence | — | Separate Penguin hooks from Link-owned storage and UI. |
+| P3.2 | Optical context, ablation and memory backends | — | Keep experimental behavior opt-in. |
+| P3.3 | Formal models, mutation tests and fuzzing | — | Distinguish executable results from draft specifications. |
+| P3.4 | OAK, oracle and episode model | — | Check product and persistence contracts. |
+| P3.5 | Debugger, Git wrappers and media tools | — | Review each tool's permissions before enabling it. |
+| P3.6 | Skills evaluation and later prompt phases | — | Use reproducible fixtures. |
+| P3.7 | Disposable cross-platform test systems | — | Requires approved infrastructure for live provisioning. |
+| P3.8 | Longer-term performance and scaling | — | Measure before introducing new runtime services. |
+| P3.9 | Housekeeping | — | Preserve user files and unrelated local work. |
+
+## External Link prerequisites
+
+Link owns storage and authorization of exported session trees, detection of a
+changed runtime instance, handling of interrupted receipts, and supplying the
+session ID on permission replies. Coordinate that rollout before requiring the
+session ID from every legacy caller. Link product and project-management
+backlogs remain in their own repository.
+
+## Stack directory
+
+| Draft | Branch under `backlog/` | Base |
+| --- | --- | --- |
+| [#179](https://github.com/Maximooch/penguin/pull/179) | `critical-reliability` | `main` |
+| [#180](https://github.com/Maximooch/penguin/pull/180) | `provider-config` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#181](https://github.com/Maximooch/penguin/pull/181) | `skill-containment` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#182](https://github.com/Maximooch/penguin/pull/182) | `browser-results` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#183](https://github.com/Maximooch/penguin/pull/183) | `project-trust` | [#181](https://github.com/Maximooch/penguin/pull/181) |
+| [#184](https://github.com/Maximooch/penguin/pull/184) | `tui-safety` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#185](https://github.com/Maximooch/penguin/pull/185) | `session-storage` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#186](https://github.com/Maximooch/penguin/pull/186) | `provider-state` | [#180](https://github.com/Maximooch/penguin/pull/180) |
+| [#187](https://github.com/Maximooch/penguin/pull/187) | `approval-scope` | [#183](https://github.com/Maximooch/penguin/pull/183) |
+| [#188](https://github.com/Maximooch/penguin/pull/188) | `durable-receipts` | [#185](https://github.com/Maximooch/penguin/pull/185) |
+| [#189](https://github.com/Maximooch/penguin/pull/189) | `incident-privacy` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#190](https://github.com/Maximooch/penguin/pull/190) | `tool-grants` | [#187](https://github.com/Maximooch/penguin/pull/187) |
+| [#191](https://github.com/Maximooch/penguin/pull/191) | `session-admission` | [#188](https://github.com/Maximooch/penguin/pull/188) |
+| [#192](https://github.com/Maximooch/penguin/pull/192) | `openrouter-wire` | [#186](https://github.com/Maximooch/penguin/pull/186) |
+| [#193](https://github.com/Maximooch/penguin/pull/193) | `ledger-privacy` | [#189](https://github.com/Maximooch/penguin/pull/189) |
+| [#194](https://github.com/Maximooch/penguin/pull/194) | `agent-denials` | [#190](https://github.com/Maximooch/penguin/pull/190) |
+| [#195](https://github.com/Maximooch/penguin/pull/195) | `provider-attempts` | [#192](https://github.com/Maximooch/penguin/pull/192) |
+| [#196](https://github.com/Maximooch/penguin/pull/196) | `lazy-indexing` | [#194](https://github.com/Maximooch/penguin/pull/194) |
+| [#197](https://github.com/Maximooch/penguin/pull/197) | `session-transfer` | [#191](https://github.com/Maximooch/penguin/pull/191) |
+| [#198](https://github.com/Maximooch/penguin/pull/198) | `mcp-recovery` | [#194](https://github.com/Maximooch/penguin/pull/194) |
+| [#199](https://github.com/Maximooch/penguin/pull/199) | `web-startup` | [#185](https://github.com/Maximooch/penguin/pull/185) |
+| [#200](https://github.com/Maximooch/penguin/pull/200) | `windows-archive` | [#197](https://github.com/Maximooch/penguin/pull/197) |
+| [#201](https://github.com/Maximooch/penguin/pull/201) | `provider-retries` | [#195](https://github.com/Maximooch/penguin/pull/195) |
+| [#202](https://github.com/Maximooch/penguin/pull/202) | `windows-processes` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#203](https://github.com/Maximooch/penguin/pull/203) | `request-trees` | [#194](https://github.com/Maximooch/penguin/pull/194) |
+| [#204](https://github.com/Maximooch/penguin/pull/204) | `provider-events` | [#201](https://github.com/Maximooch/penguin/pull/201) |
+| [#205](https://github.com/Maximooch/penguin/pull/205) | `local-daemon` | [#199](https://github.com/Maximooch/penguin/pull/199) |
+| [#206](https://github.com/Maximooch/penguin/pull/206) | `task-claims` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#207](https://github.com/Maximooch/penguin/pull/207) | `provider-faults` | [#204](https://github.com/Maximooch/penguin/pull/204) |
+| [#208](https://github.com/Maximooch/penguin/pull/208) | `subagent-admission` | [#203](https://github.com/Maximooch/penguin/pull/203) |
+| [#209](https://github.com/Maximooch/penguin/pull/209) | `context-policy` | [#207](https://github.com/Maximooch/penguin/pull/207) |
+| [#210](https://github.com/Maximooch/penguin/pull/210) | `workflow-gates` | [#206](https://github.com/Maximooch/penguin/pull/206) |
+| [#211](https://github.com/Maximooch/penguin/pull/211) | `context-prefix` | [#209](https://github.com/Maximooch/penguin/pull/209) |
+| [#212](https://github.com/Maximooch/penguin/pull/212) | `child-history` | [#208](https://github.com/Maximooch/penguin/pull/208) |
+| [#213](https://github.com/Maximooch/penguin/pull/213) | `temporal-gates` | [#210](https://github.com/Maximooch/penguin/pull/210) |
+| [#214](https://github.com/Maximooch/penguin/pull/214) | `profile-isolation` | [#179](https://github.com/Maximooch/penguin/pull/179) |
+| [#215](https://github.com/Maximooch/penguin/pull/215) | `timed-goals` | [#205](https://github.com/Maximooch/penguin/pull/205) |
+| [#216](https://github.com/Maximooch/penguin/pull/216) | `context-packets` | [#211](https://github.com/Maximooch/penguin/pull/211) |
+| [#217](https://github.com/Maximooch/penguin/pull/217) | `owned-references` | [#216](https://github.com/Maximooch/penguin/pull/216) |
+| [#218](https://github.com/Maximooch/penguin/pull/218) | `child-controls` | [#212](https://github.com/Maximooch/penguin/pull/212) |
+| [#219](https://github.com/Maximooch/penguin/pull/219) | `ledger-order` | [#193](https://github.com/Maximooch/penguin/pull/193) |
+| [#220](https://github.com/Maximooch/penguin/pull/220) | `tool-output-budget` | [#217](https://github.com/Maximooch/penguin/pull/217) |
+| [#221](https://github.com/Maximooch/penguin/pull/221) | `isolated-environments` | [#218](https://github.com/Maximooch/penguin/pull/218) |
+| [#222](https://github.com/Maximooch/penguin/pull/222) | `child-recovery` | [#221](https://github.com/Maximooch/penguin/pull/221) |
+| [#223](https://github.com/Maximooch/penguin/pull/223) | `agent-cli` | [#222](https://github.com/Maximooch/penguin/pull/222) |
+| [#224](https://github.com/Maximooch/penguin/pull/224) | `stream-scope` | [#220](https://github.com/Maximooch/penguin/pull/220) |
+| [#225](https://github.com/Maximooch/penguin/pull/225) | `windows-contracts` | [#214](https://github.com/Maximooch/penguin/pull/214) |
