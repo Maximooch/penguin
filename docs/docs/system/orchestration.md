@@ -75,3 +75,53 @@ and releases incomplete claims. A remote host, a live or reused PID, or an
 older record with no owner is inconclusive. Native workflows cannot resume
 mid-phase after a process exit. The snapshot storage API is separate from
 the phase evidence and does not restore a running engine.
+
+## Temporal workers
+
+Install the optional Python dependencies with
+`uv sync --locked --extra orchestration`. Use a dedicated task queue and
+worker for each trusted project environment. The client and worker must
+agree on the Temporal namespace and queue, project database, workspace
+contents, dependencies and permissions. The worker's own core supplies those
+resources. Never accept a worker runtime, credential or shell override from
+a workflow request.
+
+Start a worker against an existing Temporal service in the intended workspace.
+
+```shell
+uv run --extra orchestration python -m penguin.orchestration.temporal.worker --address localhost:7233 --namespace penguin --task-queue penguin-ituv
+```
+
+Configure a Python client with the corresponding `OrchestrationConfig`.
+
+```python
+from penguin.orchestration import OrchestrationConfig, get_backend
+
+config = OrchestrationConfig(backend="temporal")
+config.temporal.auto_start = False
+backend = get_backend(config, workspace_path=core.project_manager.workspace_path)
+workflow_id = await backend.start_workflow(task_id)
+result = await backend.get_workflow_result(workflow_id)
+```
+
+Confirm which backend the client returned. The factory falls back to native
+when the optional SDK is unavailable. Bind a core explicitly before using a
+native backend. The Temporal result call waits for the workflow to finish.
+Use `get_workflow_status` for progress.
+
+The Temporal workflow records phase evidence, waits at pause boundaries
+and runs submission as a separate activity. Each implementation, test,
+usage check and submission has one attempt. An interrupted command might
+have changed the workspace even if the worker failed to acknowledge it.
+Only claim release can retry automatically. A cancel signal takes effect at
+a phase boundary. Wait for a terminal result before assuming the claim was
+released. A hard server termination, unavailable worker or exhausted overall
+deadline can prevent cleanup. Inspect the task and its owner before retrying.
+
+### Local integration check
+
+Set `PENGUIN_TEST_TEMPORAL_LOCAL=1` for the optional
+`tests/test_temporal_workflow_gates.py` integration test. The SDK starts a
+temporary loopback development server and may download the server binary.
+Set `PENGUIN_TEST_TEMPORAL_PORT` to select a free port. The check uses a fake
+engine and real workspace validation, without any provider credentials.

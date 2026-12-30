@@ -3,10 +3,17 @@
 The worker registers activities and handles their execution.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import signal
-from typing import Optional
+from typing import Any
+
+from .activities import WorkflowActivities
+from .workflows import ITUVWorkflow
+
+__all__ = ["ITUVWorker", "main", "run_worker"]
 
 logger = logging.getLogger(__name__)
 
@@ -14,70 +21,73 @@ logger = logging.getLogger(__name__)
 try:
     from temporalio.client import Client
     from temporalio.worker import Worker
+
     TEMPORAL_AVAILABLE = True
 except ImportError:
     TEMPORAL_AVAILABLE = False
     Client = None
     Worker = None
 
-from .activities import ACTIVITIES
-from .workflows import ITUVWorkflow
-
 
 class ITUVWorker:
     """Worker for executing ITUV workflow activities."""
-    
+
     def __init__(
         self,
-        client: "Client",
+        client: Client,
         task_queue: str = "penguin-ituv",
+        *,
+        core: Any = None,
     ):
         """Initialize worker.
-        
+
         Args:
             client: Temporal client instance.
             task_queue: Task queue name.
+            core: Penguin runtime dedicated to this worker's trusted workspace.
         """
         if not TEMPORAL_AVAILABLE:
             raise ImportError(
-                "temporalio package not installed. "
-                "Install with: pip install temporalio"
+                "temporalio package not installed. Use uv sync --extra orchestration"
             )
-        
+
         self.client = client
         self.task_queue = task_queue
-        self._worker: Optional[Worker] = None
+        self._core = core
+        self._worker: Worker | None = None
         self._running = False
-    
+
     async def start(self) -> None:
         """Start the worker."""
         if self._running:
             return
-        
+
+        if self._core is None:
+            from penguin.web.app import get_or_create_core
+
+            self._core = await asyncio.to_thread(get_or_create_core)
+        if not all(
+            getattr(self._core, name, None) is not None
+            for name in ("engine", "project_manager", "tool_manager")
+        ):
+            raise RuntimeError("ITUV worker requires a fully initialized core")
         self._worker = Worker(
             self.client,
             task_queue=self.task_queue,
             workflows=[ITUVWorkflow],
-            activities=ACTIVITIES,
+            activities=WorkflowActivities(self._core).registered(),
         )
-        
         self._running = True
-        logger.info(f"Starting ITUV worker on task queue: {self.task_queue}")
-        
-        # Run worker
-        await self._worker.run()
-    
+        try:
+            await self._worker.run()
+        finally:
+            self._running = False
+
     async def stop(self) -> None:
-        """Stop the worker gracefully."""
-        if not self._running:
-            return
-        
-        self._running = False
-        
-        if self._worker:
-            # Worker will stop after completing current activities
-            logger.info("Stopping ITUV worker...")
-    
+        """Drain activities before disposing of the worker."""
+        if self._running and self._worker is not None:
+            await self._worker.shutdown()
+
     @property
     def running(self) -> bool:
         """Check if worker is running."""
@@ -90,9 +100,9 @@ async def run_worker(
     task_queue: str = "penguin-ituv",
 ) -> None:
     """Run the ITUV worker.
-    
+
     This is a standalone function for running the worker as a separate process.
-    
+
     Args:
         address: Temporal server address.
         namespace: Temporal namespace.
@@ -100,51 +110,48 @@ async def run_worker(
     """
     if not TEMPORAL_AVAILABLE:
         raise ImportError(
-            "temporalio package not installed. "
-            "Install with: pip install temporalio"
+            "temporalio package not installed. Use uv sync --extra orchestration"
         )
-    
+
     # Connect to Temporal
     client = await Client.connect(address, namespace=namespace)
-    
+
     # Create worker
     worker = ITUVWorker(client, task_queue)
-    
-    # Handle shutdown signals
+
     shutdown_event = asyncio.Event()
-    
-    def handle_shutdown(sig):
-        logger.info(f"Received signal {sig}, shutting down...")
-        shutdown_event.set()
-    
-    # Register signal handlers
     loop = asyncio.get_running_loop()
+    installed = []
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, lambda s=sig: handle_shutdown(s))
-    
-    # Start worker in background
+        try:
+            loop.add_signal_handler(sig, shutdown_event.set)
+            installed.append(sig)
+        except NotImplementedError:
+            # Windows asyncio.run handles Ctrl+C by cancelling the main task.
+            break
     worker_task = asyncio.create_task(worker.start())
-    
-    # Wait for shutdown
-    await shutdown_event.wait()
-    
-    # Stop worker
-    await worker.stop()
-    worker_task.cancel()
-    
+    stopped = asyncio.create_task(shutdown_event.wait())
     try:
+        await asyncio.wait((worker_task, stopped), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+        stopped.cancel()
+        await asyncio.gather(stopped, return_exceptions=True)
+        if worker.running:
+            await worker.stop()
+        elif not worker_task.done():
+            worker_task.cancel()
         await worker_task
-    except asyncio.CancelledError:
-        pass
-    
+
     logger.info("Worker stopped")
 
 
 # CLI entry point
-def main():
+def main() -> None:
     """CLI entry point for running the worker."""
     import argparse
-    
+
     parser = argparse.ArgumentParser(description="Run ITUV Temporal worker")
     parser.add_argument(
         "--address",
@@ -161,18 +168,19 @@ def main():
         default="penguin-ituv",
         help="Task queue name",
     )
-    
+
     args = parser.parse_args()
-    
+
     logging.basicConfig(level=logging.INFO)
-    
-    asyncio.run(run_worker(
-        address=args.address,
-        namespace=args.namespace,
-        task_queue=args.task_queue,
-    ))
+
+    asyncio.run(
+        run_worker(
+            address=args.address,
+            namespace=args.namespace,
+            task_queue=args.task_queue,
+        )
+    )
 
 
 if __name__ == "__main__":
     main()
-
