@@ -89,9 +89,9 @@ export PENGUIN_WEB_LOG_ENABLED=false
   background tasks, and [replay-safe child creation](docs/docs/tools/subagent-reliability.md).
   Inspect saved children with `penguin agent tree` and control individual
   attempts with the [agent CLI](docs/docs/usage/cli_commands.md#child-agent-administration).
-- [Execution environments](docs/docs/usage/execution_environments.md) let you run
-  a task in a detached Git worktree and inspect the changes before deciding
-  what to keep. Penguin leaves your original checkout untouched.
+- [Execution environments](docs/docs/usage/execution_environments.md) let you
+  run a task in a detached Git worktree and inspect its changes. Each
+  subagent gets a separate checkout when the parent runs in a worktree.
 - Browser and research support: web search plus browser automation for documentation,
   web workflows, and UI testing.
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running

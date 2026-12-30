@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from penguin.multi.admission import validate_spawn_request
 from penguin.multi.disposal import release_runtime
+from penguin.multi.environments import validate_checkout, validate_session
 from penguin.multi.rollback import AdmissionSnapshot
 
 if TYPE_CHECKING:
@@ -20,8 +21,7 @@ def _validate(tree: AgentTreeController, spec: AgentRuntimeSpec) -> None:
     validate_spawn_request({"id": spec.agent_id, "parent": spec.parent_agent_id})
     if not spec.session_id or not spec.model or spec.permission_policy is None:
         raise ValueError("Saved child runtime is incomplete")
-    if spec.environment_id is not None:
-        raise ValueError("The child's execution environment must be reattached")
+    validate_checkout(tree.core, spec)
     parent = tree.runtimes.get(spec.parent_agent_id)
     if (
         spec.root_session_id != tree.root_id
@@ -70,6 +70,7 @@ def restore_agent_tree(tree: AgentTreeController) -> None:
                 if record is not None and (
                     record.agent_id != spec.agent_id
                     or record.session_id != spec.session_id
+                    or record.environment_id != spec.environment_id
                 ):
                     raise ValueError("Saved attempt does not belong to this child")
                 build(
@@ -81,6 +82,7 @@ def restore_agent_tree(tree: AgentTreeController) -> None:
                 )
                 tree.attach_runtime(spec)
                 attached.append(spec)
+                validate_session(tree.core, spec)
                 if record:
                     tree.executor.restore_latest(record)
     except BaseException:

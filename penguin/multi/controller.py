@@ -47,6 +47,7 @@ class AgentTreeController:
         self.root_session_id = root_session_id
         self.root_id = root_session_id or f"runtime-{uuid4().hex}"
         self.store = store_for(core)
+        self.worktree_lock = asyncio.Lock()
         self.runtimes: dict[str, AgentRuntimeSpec] = {}
         self.retiring: set[str] = set()
         self._requests: dict[tuple[str, str], AgentRuntimeSpec] = {}

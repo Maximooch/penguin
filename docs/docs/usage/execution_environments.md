@@ -89,6 +89,44 @@ attached branch, pending changes, untracked files, ignored files or hidden
 index entries. It never uses forced removal. Leave the worktree idle while
 reviewing or removing it.
 
+## Isolated subagents
+
+Use `"isolation": "worktree"` with `spawn_sub_agent` or the child creation
+API. The parent must have a working directory at a Git checkout root.
+The request identifies the parent and child. Penguin selects the source
+and assigns the environment ID.
+
+```json
+{
+  "id": "benchmark-worker",
+  "parent": "default",
+  "request_id": "benchmark-v1",
+  "isolation": "worktree",
+  "initial_prompt": "Add a deterministic startup benchmark"
+}
+```
+
+The default `inherit` policy keeps existing local workflows. A managed
+worktree parent always gives each child a fresh detached checkout at its
+committed HEAD. This includes nested workers. Uncommitted parent edits
+stay in the parent. A worktree requires a separate child session and
+context window. With the Python facade set both `share_session=False` and
+`share_context_window=False`. Read-only or one-turn grants cannot authorize
+provisioning a new checkout.
+
+The admission receipt and task status include `environment_id` and the
+current review counts. Use `penguin environment handoff ENV_ID` for local
+inspection. Follow-up assignments and explicit retries use the same
+checkout. A restarted backend verifies the runtime identity, saved
+session, directory and Git registration before reattaching. Changing a
+task's directory in its metadata cannot redirect its tools.
+
+Pausing and cancelling a task keep its files. Deleting an idle agent
+retires its environment and preserves the checkout for review. If a worker
+crashed, inspect and reconnect the environment before reattaching the
+agent. An environment assigned to an agent cannot be claimed by an
+unrelated `penguin environment run` command.
+
 ## Web status
 
 The existing web authentication applies to read-only

@@ -140,6 +140,7 @@ class AgentLifecycleCoreFacade:
         model_output_max_tokens: int | None = None,
         default_tools: list[str] | None = None,
         context_policy: str | None = None,
+        isolation: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Create a sub-agent linked to a parent agent."""
@@ -160,6 +161,7 @@ class AgentLifecycleCoreFacade:
         }
         optional_values = {
             "context_policy": context_policy,
+            "isolation": isolation,
             "persona": persona,
             "model_config_id": model_config_id,
             "model_overrides": model_overrides,
