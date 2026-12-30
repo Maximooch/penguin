@@ -15,6 +15,15 @@ An opted-in `POST /api/v1/chat/message` includes:
 - An explicit `session_id` and `client_message_id`
 - A valid Link execution descriptor and the dedicated Link service credential
 
+Named Link requests require an existing session by default. For an intentional
+first turn, set `require_existing_session: false`. Ordinary chat may opt into
+the check with `true`. Session IDs use 1 to 230 ASCII letters, digits, dashes
+or underscores, excluding Windows device names and `session_index`.
+When both the primary and backup are absent, chat and history return HTTP 404
+with `{"code":"session_not_found"}`. Corrupt copies return HTTP 409 with
+`{"code":"session_corrupt"}`. Rejection before admission leaves the request
+unclaimed. Existing receipts and cancellation markers take precedence.
+
 The identity is the pair `(session_id, client_message_id)`.
 Penguin compares a hash of the validated request fields, including execution authority.
 A retry with different fields returns HTTP 409 and `CHAT_REQUEST_IDEMPOTENCY_CONFLICT`.
@@ -32,7 +41,7 @@ It returns one of these receipts:
 
 | State | Meaning | Safe caller action |
 | --- | --- | --- |
-| `absent` | This database has no acceptance record. | Submit the original request with the same identity and fields. |
+| `absent` | This database has no acceptance record. | Only resubmit with the original identity and fields when the original runtime instance is confirmed. |
 | `accepted` | Penguin committed acceptance but has no persisted result. | Observe or reconcile the original execution. Do not start a replacement. |
 | `completed` | Penguin persisted the HTTP result. | Read the `response` object and interpret its runtime status. |
 
@@ -40,6 +49,22 @@ A completed receipt does not independently prove successful agent work.
 Its response can describe an error or another runtime status.
 A duplicate POST returns the persisted response when one exists.
 Otherwise, it returns `status: recovering` and `request_state: accepted`.
+
+### Runtime replacement
+
+Save the opaque `runtime_instance_id` from Link capabilities before each
+initial POST. Include it in the POST body and as a lookup query parameter
+when reconciling that turn. A missing receipt on a different instance yields
+HTTP 409 with `{"code":"runtime_instance_changed","outcome_unknown":true}`.
+The POST guard refuses to create a new claim in this case. An existing receipt
+still replays across process restarts. This guard is excluded from the
+request hash. Its absence keeps the original v1 behavior for older clients.
+
+The identifier changes on each worker process start. Route follow-up calls
+to the same process when possible. If no original instance can be confirmed,
+surface the unknown outcome and reconcile external effects before starting
+new work. Never automatically resubmit an uncertain request after restoring
+conversation history.
 
 ### Owner crashes
 

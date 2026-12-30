@@ -1901,6 +1901,14 @@ def get_session_messages(
     if session is None:
         return None
 
+    return messages_for_session(core, session, limit=limit)
+
+
+def messages_for_session(
+    core: Any, session: Any, *, limit: Optional[int] = None
+) -> list[dict[str, Any]]:
+    """Project an already validated snapshot without activating another session."""
+    session_id = session.id
     metadata = getattr(session, "metadata", {})
     transcript = metadata.get(TRANSCRIPT_KEY) if isinstance(metadata, dict) else None
     rows: list[dict[str, Any]] = []

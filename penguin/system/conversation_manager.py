@@ -1102,7 +1102,9 @@ class ConversationManager:
         """
         return self.conversation.save()
 
-    def load(self, conversation_id: str) -> bool:
+    def load(
+        self, conversation_id: str, *, require_existing_session: bool = False
+    ) -> bool:
         """
         Load a specific conversation.
 
@@ -1112,7 +1114,9 @@ class ConversationManager:
         Returns:
             True if successful, False otherwise
         """
-        return self.conversation.load(conversation_id)
+        return self.conversation.load(
+            conversation_id, require_existing_session=require_existing_session
+        )
 
     def list_conversations(
         self,
@@ -1241,6 +1245,15 @@ class ConversationManager:
         if session is None or session.id != session_id:
             return []
 
+        return self.history_for_session(
+            session, include_system=include_system, limit=limit
+        )
+
+    @staticmethod
+    def history_for_session(
+        session: Session, *, include_system: bool = True, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Serialize a history snapshot without changing the active session."""
         messages: List[Dict[str, Any]] = []
         for message in session.messages:
             if not is_human_visible_message(message):

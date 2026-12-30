@@ -97,16 +97,27 @@ def load_process_conversation(
     conversation_id: str,
     *,
     log: Any,
+    require_existing_session: bool = False,
 ) -> ConversationLoadResult:
     """Load a process conversation through scoped conversation or manager."""
 
     scoped_conversation = getattr(conversation_manager, "conversation", None)
     via = "conversation"
     if scoped_conversation is not None and hasattr(scoped_conversation, "load"):
-        ok = bool(scoped_conversation.load(conversation_id))
+        target = scoped_conversation
     else:
         via = "manager"
-        ok = bool(conversation_manager.load(conversation_id))
+        target = conversation_manager
+
+    if require_existing_session:
+        ok = bool(target.load(conversation_id, require_existing_session=True))
+        ok = (
+            ok
+            and _current_conversation_session_id(conversation_manager)
+            == conversation_id
+        )
+    else:
+        ok = bool(target.load(conversation_id))
 
     if not ok:
         log.warning("Failed to load conversation %s", conversation_id)
