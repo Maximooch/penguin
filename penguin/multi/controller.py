@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AgentTreeController",
+    "active_agent_tree",
     "agent_tree_for",
     "agent_trees_for",
     "pending_agents",
@@ -181,6 +182,11 @@ def _registry(core: Any, *, create: bool) -> _AgentTrees | None:
     if registry is None and create:
         registry = attributes.setdefault("_agent_trees", _AgentTrees())
     return registry
+
+
+def active_agent_tree() -> AgentTreeController | None:
+    """Read the current child execution's owner without recovering another tree."""
+    return _ACTIVE_TREE.get()
 
 
 def agent_tree_for(

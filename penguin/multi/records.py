@@ -73,6 +73,7 @@ class AgentTaskRecord:
     restarts_task_id: str | None = None
     execution_timeout: float | None = None
     process_owner: dict[str, Any] | None = None
+    parent_turn_id: str | None = None
     environment_id: str | None = None
 
     @classmethod
@@ -94,6 +95,7 @@ class AgentTaskRecord:
             restarts_task_id=task.restarts_task_id,
             execution_timeout=task.execution_timeout,
             process_owner=local_process_owner(),
+            parent_turn_id=task.parent_turn_id,
             environment_id=runtime.environment_id,
         )
 

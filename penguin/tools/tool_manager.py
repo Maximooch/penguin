@@ -4984,74 +4984,10 @@ class ToolManager:
     _log_subagent_event = staticmethod(log_subagent_event)
 
     async def _execute_send_message(self, tool_input: Dict[str, Any]) -> str:
-        """Execute send_message tool via MessageBus.
+        """Return durable managed receipts and per-target acceptance."""
+        from penguin.multi.messaging import send_messages
 
-        Args:
-            tool_input: Dict with content, target/targets, channel, message_type, metadata
-
-        Returns:
-            JSON string with result
-        """
-        content = tool_input.get("content", "")
-        target = tool_input.get("target")
-        targets = tool_input.get("targets", [])
-        channel = tool_input.get("channel")
-        message_type = tool_input.get("message_type", "message")
-        metadata = tool_input.get("metadata", {})
-
-        # Normalize targets
-        if target and not targets:
-            targets = [target]
-        if not targets:
-            targets = ["human"]  # Default to human operator
-
-        # Get MessageBus instance
-        try:
-            from penguin.system.message_bus import MessageBus, ProtocolMessage
-
-            bus = MessageBus.get_instance()
-        except Exception as e:
-            return json.dumps({"error": f"MessageBus unavailable: {e}"})
-
-        delivered_targets: list[str] = []
-        failed_targets: list[str] = []
-        deliveries: dict[str, str] = {}
-        for tgt in targets:
-            msg = ProtocolMessage(
-                sender=get_current_execution_context_dict().get("agent_id") or "default",
-                recipient=tgt,
-                content=content,
-                message_type=message_type,
-                metadata=metadata,
-                channel=channel,
-                message_id=str(uuid.uuid4()),
-            )
-            try:
-                engine = getattr(self._core, "engine", None)
-                queue_message = getattr(engine, "queue_agent_message", None)
-                if tgt != "human" and asyncio.iscoroutinefunction(queue_message):
-                    delivered = await queue_message(msg)
-                else:
-                    delivered = await bus.send(msg)
-                if delivered:
-                    delivered_targets.append(tgt)
-                    deliveries[tgt] = msg.message_id
-                else:
-                    failed_targets.append(tgt)
-            except Exception as e:
-                failed_targets.append(f"{tgt}: {e}")
-
-        if failed_targets:
-            return json.dumps(
-                {
-                    "error": "message_delivery_failed",
-                    "sent_to": delivered_targets,
-                    "failed": failed_targets,
-                    "recovery": "Verify the target is registered in this runtime; inspect get_agent_status or stop_sub_agent before retrying.",
-                }
-            )
-        return json.dumps({"sent_to": delivered_targets, "status": "ok",
-                           "message_ids": deliveries})
+        return json.dumps(await send_messages(self._core, tool_input))
 
     async def _execute_spawn_sub_agent(self, tool_input: Dict[str, Any]) -> str:
         """Admit a child in this session tree and return its structured receipt."""

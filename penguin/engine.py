@@ -1103,6 +1103,13 @@ class Engine:
         """Queue steering within this Engine, without cross-runtime routing."""
         if message.recipient not in self.agents:
             return False
+        from penguin.multi.messaging import queue_managed_message
+
+        managed = queue_managed_message(
+            getattr(getattr(self, "tool_manager", None), "_core", None), message
+        )
+        if managed is not None:
+            return managed
         manager = self.get_conversation_manager(message.recipient)
         session_id = self._conversation_session_id(manager)
         if not session_id:

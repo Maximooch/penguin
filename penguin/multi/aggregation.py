@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from penguin.multi.outcomes import ChildExecutionOutcome, ParentAggregation
 from penguin.system.execution_context import get_current_execution_context
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from penguin.multi.executor import AgentExecutor, AgentTask
 
 __all__ = [
+    "active_root_turn",
     "aggregate_result",
     "child_turn",
     "forget_child",
@@ -37,6 +39,7 @@ class _ParentTurn:
     core: Any
     current_task: AgentTask | None
     root: str | None
+    turn_id: str = field(default_factory=lambda: uuid4().hex)
     records: dict[str, AgentTask | ChildExecutionOutcome] = field(default_factory=dict)
     owned: dict[str, AgentExecutor] = field(default_factory=dict)
     frozen: ParentAggregation | None = None
@@ -67,6 +70,14 @@ class _ParentTurn:
             if self.metrics:
                 self.metrics.parent(self.frozen)
         return self.frozen
+
+
+def active_root_turn() -> tuple[Any, str | None, str | None]:
+    """Bind parent notices to one live model turn, even in a reused session."""
+    turn = _CURRENT_TURN.get()
+    if turn is not None and turn.current_task is None and turn.accepts(None):
+        return turn.core, turn.root, turn.turn_id
+    return None, None, None
 
 
 @asynccontextmanager
