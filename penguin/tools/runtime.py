@@ -27,7 +27,9 @@ from penguin.utils.parser import CodeActAction, parse_action
 logger = logging.getLogger(__name__)
 
 ToolCallSource = Literal["action_xml", "responses", "mcp", "internal"]
-ToolResultStatus = Literal["completed", "error", "cancelled", "requires_approval"]
+ToolResultStatus = Literal[
+    "completed", "error", "cancelled", "requires_approval", "unknown"
+]
 
 _CHILD_STATUS_ALIASES: dict[str, ToolResultStatus] = {
     "error": "error",
@@ -1023,12 +1025,13 @@ def ordered_tool_batch_result_from_results(
             }
         )
     failed = [summary for summary in child_summaries if summary["status"] != "completed"]
-    status: ToolResultStatus = "error" if failed else "completed"
+    not_started = len(plan.tool_calls) - len(child_results)
+    status: ToolResultStatus = "error" if failed or not_started else "completed"
     completed_count = len(child_summaries) - len(failed)
     output_lines = [
         (
             "Ordered tool batch "
-            f"{'failed' if failed else 'completed'}: "
+            f"{'failed' if failed or not_started else 'completed'}: "
             f"{completed_count}/{len(plan.tool_calls)} child calls completed."
         )
     ]
@@ -1039,6 +1042,8 @@ def ordered_tool_batch_result_from_results(
         )
     if plan.stop_on_error and failed and len(child_summaries) < len(plan.tool_calls):
         output_lines.append("Stopped after first failed child call.")
+    if not_started:
+        output_lines.append(f"{not_started} child calls cancelled before execution.")
 
     started_at = child_results[0].started_at if child_results else time.time()
     ended_at = child_results[-1].ended_at if child_results else started_at
@@ -1054,6 +1059,7 @@ def ordered_tool_batch_result_from_results(
                 "stop_on_error": plan.stop_on_error,
                 "child_count": len(plan.tool_calls),
                 "executed_count": len(child_results),
+                "cancelled_before_start": not_started,
                 "completed_count": completed_count,
                 "failed_count": len(failed),
                 "stopped_on_error": bool(

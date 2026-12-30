@@ -45,6 +45,7 @@ from .contracts import (
     LLMProviderError,
     ProviderRequestStatus,
 )
+from .ordered_delivery import deliver_ordered_children
 from .tool_delivery import ToolDeliveries, plan_deliveries
 from .provider_attempt import (
     _get_response_result as _get_response_result,
@@ -853,8 +854,8 @@ async def _execute_ordered_batch_parent(
         for child_call in child_calls:
             persist_tool_call_record(child_call)
 
-    if emit_action_start is not None:
-        for child_call in child_calls:
+    async def _started(child_call: ToolCall) -> None:
+        if emit_action_start is not None:
             await emit_action_start(
                 {
                     "id": child_call.id,
@@ -884,26 +885,7 @@ async def _execute_ordered_batch_parent(
             tool_call_id=child_call.id,
         )
 
-    child_results = await execute_tool_calls_ordered(
-        child_calls,
-        _execute_child,
-        policy=ToolExecutionPolicy(
-            max_calls=(
-                base_policy.max_calls
-                if base_policy.max_calls is not None
-                else len(child_calls)
-            ),
-            catch_exceptions=True,
-            stop_on_error=plan.stop_on_error,
-            max_output_chars=base_policy.max_output_chars,
-            artifact_dir=base_policy.artifact_dir,
-            truncation_direction=base_policy.truncation_direction,
-        ),
-    )
-
-    for child_call, child_result in zip(child_calls, child_results):
-        if persist_tool_result_record is not None:
-            persist_tool_result_record(child_call, child_result)
+    async def _publish(child_call: ToolCall, child_result: ToolResult) -> None:
         legacy_child_result = legacy_action_result_from_tool_result(child_result)
         image_action_results.append(
             {**(child_result.structured_output or {}), **legacy_child_result}
@@ -931,6 +913,26 @@ async def _execute_ordered_batch_parent(
                     "metadata": child_metadata,
                 }
             )
+
+    child_results = await deliver_ordered_children(
+        child_calls,
+        _execute_child,
+        started=_started,
+        persist=persist_tool_result_record,
+        publish=_publish,
+        policy=ToolExecutionPolicy(
+            max_calls=(
+                base_policy.max_calls
+                if base_policy.max_calls is not None
+                else len(child_calls)
+            ),
+            catch_exceptions=True,
+            stop_on_error=plan.stop_on_error,
+            max_output_chars=base_policy.max_output_chars,
+            artifact_dir=base_policy.artifact_dir,
+            truncation_direction=base_policy.truncation_direction,
+        ),
+    )
 
     return ordered_tool_batch_result_from_results(parent_call, plan, child_results)
 
