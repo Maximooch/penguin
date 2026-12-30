@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
+from penguin.prompt.examples import work_example
 from penguin.prompt.profiles import (
     PromptPreset,
     get_quality_overlay,
@@ -19,6 +20,7 @@ from penguin.prompt.profiles import (
     normalize_work_mode,
     resolve_prompt_preset,
 )
+from penguin.prompt.protocol import get_runtime_tool_protocol
 from penguin.prompt.schema import PromptComposition, RenderedPrompt
 from penguin.prompt.soul import (
     MINIMAL_PENGUIN_SOUL,
@@ -26,7 +28,6 @@ from penguin.prompt.soul import (
     get_personality_section,
     normalize_personality_profile,
 )
-from penguin.prompt_actions import get_runtime_tool_protocol
 
 __all__ = [
     "CORE_ENGINEERING_DISCIPLINE",
@@ -125,14 +126,15 @@ is a single-agent parallel read primitive, not a subagent, so it remains safe
 even when subagents are avoided) instead of
 dripping 1-2 calls per turn. When making multiple edits to the same file, batch
 all hunks into one `edit_file(path=..., edits=[...])` call; when editing
-multiple independent files, emit parallel `edit_file` calls in one wave. Before running a broad test suite, use
-`select_tests` when available to run only impacted tests. For intentionally
-long-running shell commands (full test suites, builds, servers, or full-tree
-scans), set `expected_long_running=true` on `execute_command` / `process_start`.
+multiple independent files, emit parallel `edit_file` calls in one wave.
+Before running a broad test suite, use `select_tests` when available to
+identify impacted tests. For intentionally long-running commands such as
+full test suites, builds, servers or full-tree scans, set
+`expected_long_running=true` on `execute_command` / `process_start`.
 When a tool output is truncated with a `read_ref` handle, inspect slices with
-`read_ref` rather than re-running the command. Distinguish a completion claim from verification
-evidence: report what actually ran, its result, and what remains unverified. A
-started check is not a passed check.
+`read_ref` instead of re-running the command. To support a completion claim,
+report what actually ran, its result, and what remains unverified.
+A started check is not a passed check.
 
 Do not invent a deadline, token budget, iteration cap, or wall-clock stop. An
 explicitly configured limit is a real contract; otherwise continue until the
@@ -233,7 +235,13 @@ def render_prompt(
     if composition.git_attribution_prompt:
         parts.append(("git_attribution", "builder", GIT_ATTRIBUTION_GUIDANCE))
     parts.append(
-        ("work_mode", "profiles", get_work_mode_profile(composition.work_mode).guidance)
+        (
+            "work_mode",
+            "profiles",
+            get_work_mode_profile(composition.work_mode).guidance
+            + "\n\n"
+            + work_example(composition.work_mode),
+        )
     )
     parts.extend(
         (f"quality.{name}", "profiles", get_quality_overlay(name).guidance)

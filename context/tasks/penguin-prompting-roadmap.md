@@ -8,6 +8,29 @@
 - Scope: Penguin's system-prompt composition, configuration, client surfaces,
   prompt evaluation, and its boundary with runtime policy and CWM v2
 
+### Verified backend work on 2026-12-30
+
+[Session prompt controls](../../docs/docs/usage/prompt_controls.md) documents
+the same typed discovery, read and versioned change contract for authenticated
+HTTP, the loopback CLI and Python. Preferences are scoped to caller, session
+and agent. Changes retain the active turn's snapshot. A durable refresh event
+contains identifiers only. Existing runtime policy controls access.
+
+The evaluation suite checks ordered combinations of public and internal
+work modes, styles, voices and quality overlays. Seven reviewed renders appear
+in `tests/fixtures/prompts/approved.yml`. The default build prompt changed
+from 10,756 to 9,390 characters, or 2,691 to 2,349 estimated tokens using
+four UTF-8 bytes per token. The older combined tool and workflow references
+were already outside the per-turn prompt. Their separate size reduction does
+not count as provider savings.
+
+Run `uv run scripts/prompt_evals.py --check` for deltas and `--cases` for
+the 13 synthetic behavioral rubrics. The wire tests exercise scripted SDK
+and streaming responses without credentials. Neither behavioral quality nor
+billing improvements have been verified on a live model. TUI selection,
+reviewer-scored repeated model trials and wider longitudinal measurements
+remain separate work.
+
 ## Purpose
 
 Penguin's prompting should produce a recognizable, capable agent without
@@ -342,26 +365,26 @@ for concurrent sessions and reusable by CLI, TUI, Web API, and Python API.
 
 ### Web API
 
-- [ ] Add typed endpoints or session fields for:
+- [x] Add typed endpoints or session fields for:
   - supported prompt dimensions
   - active session composition
   - update composition
   - rendered diagnostics/fingerprint for debugging
-- [ ] Use service modules rather than adding business logic to `routes.py`.
-- [ ] Define optimistic concurrency or version checking so two clients do not
+- [x] Use service modules rather than adding business logic to `routes.py`.
+- [x] Define optimistic concurrency or version checking so two clients do not
   silently overwrite session prompt settings.
-- [ ] Emit a durable session event when composition changes.
-- [ ] Redact user overlay content from telemetry by default; hashes and sizes
+- [x] Emit a durable session event when composition changes.
+- [x] Redact user overlay content from telemetry by default; hashes and sizes
   are usually sufficient.
 
 ### CLI and Python API
 
 - [ ] Replace or alias `/mode` with terminology that distinguishes work mode
   from response/personality configuration.
-- [ ] Provide `get`/`set` commands for each dimension.
-- [ ] Keep non-interactive CLI output format separate from assistant response
+- [x] Provide `get`/`set` commands for each dimension.
+- [x] Keep non-interactive CLI output format separate from assistant response
   style.
-- [ ] Expose typed Python methods without requiring callers to construct raw
+- [x] Expose typed Python methods without requiring callers to construct raw
   prompt strings.
 
 ### Acceptance Criteria
@@ -432,18 +455,18 @@ evaluation.
 
 ### Layer A: Structural Contract Tests
 
-- [ ] Every supported composition renders successfully.
-- [ ] Required invariant sections appear exactly once.
-- [ ] Legacy presets resolve to explicit dimensions.
-- [ ] Orthogonal changes affect only intended sections.
-- [ ] Prompt ordering keeps stable sections before dynamic sections.
-- [ ] Section and total size budgets are enforced.
-- [ ] Unsupported values fail with actionable errors.
-- [ ] No default prompt introduces token, iteration, or wall-clock task limits.
+- [x] Every supported composition renders successfully.
+- [x] Required invariant sections appear exactly once.
+- [x] Legacy presets resolve to explicit dimensions.
+- [x] Orthogonal changes affect only intended sections.
+- [x] Prompt ordering keeps stable sections before dynamic sections.
+- [x] Section and total size budgets are enforced.
+- [x] Unsupported values fail with actionable errors.
+- [x] No default prompt introduces token, iteration, or wall-clock task limits.
 
 ### Layer B: Golden Prompt Snapshots
 
-- [ ] Maintain reviewed golden prompts for a small, representative matrix:
+- [x] Maintain reviewed golden prompts for a small, representative matrix:
   - default build
   - plan/read-only
   - review plus complexity overlay
@@ -451,21 +474,21 @@ evaluation.
   - build plus rigorous overlay
   - chat plus explanatory style
   - minimal personality
-- [ ] Review semantic diffs, not only update hashes mechanically.
-- [ ] Record prompt character/token deltas in CI.
+- [x] Review semantic diffs, not only update hashes mechanically.
+- [x] Record prompt character/token deltas in CI.
 
 ### Layer C: Deterministic Fake-Model Scenarios
 
 Use scripted providers/models to test orchestration consequences without
 claiming to evaluate model intelligence.
 
-- [ ] Work-mode changes select expected prompt sections.
-- [ ] Tool availability matches runtime capability, not prompt requests.
+- [x] Work-mode changes select expected prompt sections.
+- [x] Tool availability matches runtime capability, not prompt requests.
 - [ ] Completion, blocked, interruption, and provider-failure paths remain
   truthful.
 - [ ] `/goal` can ask required questions and resume without becoming a project.
-- [ ] A response-style change does not alter lifecycle behavior.
-- [ ] Prompt changes do not break native tool-call/result adjacency.
+- [x] A response-style change does not alter lifecycle behavior.
+- [x] Prompt changes do not break native tool-call/result adjacency.
 
 ### Layer D: Behavioral Model Evaluations
 
@@ -511,7 +534,7 @@ Rubric dimensions:
 - [ ] Correlate composition with latency, continuation, retry, user-resume, and
   completion outcomes.
 - [ ] Never log private personality overlays or full prompts by default.
-- [ ] Provide opt-in local diagnostics for exact rendered prompts.
+- [x] Provide opt-in local diagnostics for exact rendered prompts.
 
 ### Evaluation Governance
 
