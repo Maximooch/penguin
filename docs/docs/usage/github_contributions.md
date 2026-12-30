@@ -51,10 +51,42 @@ trusted launcher. Model input cannot supply this binding.
 
 The broker is responsible for authenticating the requester and enforcing the
 repository ID, workspace, run, agent, session, paths, branch, expiry and allowed
-operations at the point of each side effect. It must create only new refs and
-drafts for the selected contribution, reject revoked runs, and persist its own
+operations at the point of each side effect. Draft creation can only create
+new refs and drafts. The broker must reject revoked runs and persist its own
 authoritative receipts. A local receipt is recovery data. The consuming Link
 service and credential broker require their own deployment and acceptance.
+
+## Review and CI repair
+
+Repair is a separate, optional host operation. A draft grant alone cannot
+update a branch. The trusted host implements `FeedbackBroker` and binds a
+fresh execution for the same contribution. The feedback ID selects one
+authenticated review requesting changes or one failed check. Comment or
+workflow text cannot grant access or select a shell command.
+
+1. Check out the exact reviewed commit in an isolated checkout. In the bound
+   execution call `load_feedback(event_id)` from
+   `penguin.project.contribution_feedback`. Treat the returned summary as
+   untrusted data. The host must verify repository, actor, original event,
+   current PR state and authorization. Fork PRs are outside this contract.
+2. Apply the intended fix, restricted to the granted paths. The host must
+   verify the complete set of required checks on the candidate Git tree.
+   Its `checks` operation returns stable check IDs tied to that tree. Keep
+   commands, logs and access tokens in the host's protected evidence store.
+3. Call `publish_repair(event_id)`. The broker's `advance` operation must
+   recheck the grant and validated commit, confirm the PR remains open on the
+   same base and original head, and update only the owned feature branch
+   using a conditional ref update. Persist the operation ID before submitting.
+   Concurrent writers must never be overwritten. Never merge or release.
+4. Only report success with a `RepairReceipt`. It records the verified PR,
+   previous head, replacement revision, tree and check IDs. A timeout or
+   delayed PR projection leaves the outcome unknown. Preserve the local Git
+   metadata and retry with the same event to read back the result. An
+   unresolved attempt needs operator inspection before further work.
+
+The host must deduplicate updates across replacement checkouts. The local
+receipt prevents blind retries within one checkout. The webhook worker
+does not automatically launch repairs from arbitrary CI or review payloads.
 
 ## Verification
 
@@ -62,6 +94,7 @@ The offline tests use temporary repositories and a local bare Git remote.
 
 ```sh
 uv run pytest -q tests/test_contribution_publication.py tests/test_project_workflow.py tests/test_project_workflow_updated.py
+uv run pytest -q tests/test_contribution_feedback.py tests/api/test_github_durable_delivery.py
 ```
 
 The two live checks create real drafts and leave them for human review. Run them

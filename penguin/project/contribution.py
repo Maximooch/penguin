@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     from .contribution_remote import DraftReceipt, GitHubRemote
 
-__all__ = ["UnknownOutcome", "publish_task", "task_branch"]
+__all__ = ["UnknownOutcome", "hosted_branch", "publish_task", "task_branch"]
 
 
 class UnknownOutcome(ContributionError):
@@ -33,17 +33,22 @@ def _digest(*parts: Any) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def hosted_branch(contribution_id: str) -> str:
+    """Use one server-selected feature branch for the life of a contribution."""
+    if not contribution_id:
+        raise ContributionError("Missing contribution ID")
+    return "penguin/task-" + _digest("hosted", contribution_id)[:24]
+
+
 def task_branch(task: Any, contribution_id: str = "") -> str:
     """Keep retry identity stable across restarts, title edits and clock changes."""
     if not task.id:
         raise ContributionError("Task ID is required for publication")
     # A hosted ID owns a single destination, even if a caller changes the task
     # or tool kind. The persisted identity rejects changed intent on retry.
-    identifier = (
-        _digest("hosted", contribution_id)
-        if contribution_id
-        else _digest("task", getattr(task, "project_id", ""), task.id)
-    )
+    if contribution_id:
+        return hosted_branch(contribution_id)
+    identifier = _digest("task", getattr(task, "project_id", ""), task.id)
     return f"penguin/task-{identifier[:24]}"
 
 
@@ -255,13 +260,19 @@ def publish_task(
         return {"status": "validation_failed", "message": "Validation did not pass"}
     grant = remote.binding.grant if remote.binding else None
     branch = task_branch(task, grant.contribution_id if grant else "")
+    path, lock = _receipt_paths(remote, _digest(branch))
+    with store_lock(path), interprocess_lock(lock):
+        return _publish(remote, task, validation, path, branch)
+
+
+def _receipt_paths(remote: GitHubRemote, key: str) -> tuple[Path, Path]:
+    """Keep publication and update intents outside the worktree."""
     directory = remote.checkout.git_dir / "penguin-contributions"
     if directory.is_symlink() or directory.resolve().parent != remote.checkout.git_dir:
         raise ContributionError("Unsafe contribution store")
     directory.mkdir(exist_ok=True, mode=0o700)
-    path = directory / f"{_digest(branch)}.json"
+    path = directory / f"{key}.json"
     lock = path.with_suffix(".lock")
-    if lock.is_symlink():
-        raise ContributionError("Unsafe contribution lock")
-    with store_lock(path), interprocess_lock(lock):
-        return _publish(remote, task, validation, path, branch)
+    if lock.is_symlink() or path.is_symlink():
+        raise ContributionError("Unsafe contribution lock or receipt")
+    return path, lock
