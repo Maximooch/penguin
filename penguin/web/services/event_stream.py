@@ -62,8 +62,13 @@ async def stream_events(
     def enqueue(name: str, payload: dict[str, Any]) -> None:
         nonlocal closed
         publisher = approval_owner()
-        if closed or (publisher is not None and publisher != owner):
+        if closed or publisher != owner:
             return
+        # Operator prompts have their own owner-checked route and SSE projection.
+        for key in ("event", "type", "message_type"):
+            kind = payload.get(key)
+            if isinstance(kind, str) and kind.startswith(("permission.", "question.")):
+                return
         filters = {
             "agent_id": payload.get("agent_id") or payload.get("sender"),
             "message_type": payload.get("message_type") or payload.get("type"),

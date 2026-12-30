@@ -211,6 +211,14 @@ After reconnecting, query saved state before repeating a launch. For
 approval prompts, use the same credential and session that received the
 original request. See [session ownership of replies](../api_reference/api_server.md#session-ownership-of-replies).
 
+For interactive tool questions, use the original credential to query
+`GET /api/v1/question?sessionID=...` before sending a reply. Other credentials
+cannot view, answer or reject the question, even in the same session. A
+cancelled turn closes its pending question. Questions live in the running
+backend's memory. After a restart, the event log cannot restore their contents
+or accept an answer. With authentication disabled, local clients share one
+anonymous identity.
+
 ### Browser status
 
 Open the authenticated dashboard at `/dashboard` and select **Refresh status**

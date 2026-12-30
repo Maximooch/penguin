@@ -3138,7 +3138,11 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
                 questions=questions,
                 context=request_context,
             )
-            resolved = await manager.wait_for_resolution(request.id)
+            try:
+                resolved = await manager.wait_for_resolution(request.id)
+            except asyncio.CancelledError:
+                manager.reject(request.id)
+                raise
             if resolved is None:
                 return "Error: Question request was not resolved"
             if resolved.status == QuestionStatus.REJECTED:

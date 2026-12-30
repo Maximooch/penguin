@@ -13,7 +13,20 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any
+
+from penguin.security.approval_owner import approval_owner
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+__all__ = [
+    "MAX_RESOLVED_QUESTIONS",
+    "QuestionManager",
+    "QuestionRequest",
+    "QuestionStatus",
+    "get_question_manager",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +52,7 @@ class QuestionRequest:
     answers: list[list[str]] | None = None
     created_at: datetime = field(default_factory=datetime.utcnow)
     resolved_at: datetime | None = None
+    owner: str | None = field(default_factory=approval_owner, init=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to OpenCode-compatible API payload."""
@@ -64,20 +78,22 @@ class QuestionManager:
 
     def __new__(cls) -> QuestionManager:
         from penguin.core_runtime.isolation import scoped_service
+
         scoped = scoped_service("question_manager", lambda: object.__new__(cls))
         if scoped is not None:
             return scoped
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False
-        return cls._instance
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = super().__new__(cls)
+            return cls._instance
 
-    def __init__(self):
-        if getattr(self, "_initialized", False):
-            return
+    def __init__(self) -> None:
+        # A second request can arrive between __new__ and __init__.
+        with self._lock:
+            if not getattr(self, "_initialized", False):
+                self._initialize()
 
+    def _initialize(self) -> None:
         self._pending: dict[str, QuestionRequest] = {}
         self._resolved: dict[str, QuestionRequest] = {}
         self._waiters: dict[str, list[asyncio.Future[QuestionRequest]]] = {}
@@ -168,6 +184,13 @@ class QuestionManager:
 
         return request
 
+    def _take_pending(self, request_id: str) -> QuestionRequest | None:
+        """Remove only the caller's question while holding the transition lock."""
+        request = self._pending.get(request_id)
+        if request is None or request.owner != approval_owner():
+            return None
+        return self._pending.pop(request_id)
+
     def reply(
         self,
         request_id: str,
@@ -175,7 +198,7 @@ class QuestionManager:
     ) -> QuestionRequest | None:
         """Resolve a question request with answers."""
         with self._data_lock:
-            request = self._pending.pop(request_id, None)
+            request = self._take_pending(request_id)
             if request is None:
                 return None
             request.status = QuestionStatus.ANSWERED
@@ -196,7 +219,7 @@ class QuestionManager:
     def reject(self, request_id: str) -> QuestionRequest | None:
         """Reject a pending question request."""
         with self._data_lock:
-            request = self._pending.pop(request_id, None)
+            request = self._take_pending(request_id)
             if request is None:
                 return None
             request.status = QuestionStatus.REJECTED
@@ -222,20 +245,19 @@ class QuestionManager:
     def list_pending(self, session_id: str | None = None) -> list[QuestionRequest]:
         """List pending question requests, optionally filtered by session."""
         with self._data_lock:
-            if isinstance(session_id, str) and session_id:
-                return [
-                    request
-                    for request in self._pending.values()
-                    if request.session_id == session_id
-                ]
-            return list(self._pending.values())
+            owner = approval_owner()
+            return [
+                request
+                for request in self._pending.values()
+                if request.owner == owner
+                and (not session_id or request.session_id == session_id)
+            ]
 
     def get_request(self, request_id: str) -> QuestionRequest | None:
         """Get a request by ID from pending or resolved state."""
         with self._data_lock:
-            if request_id in self._pending:
-                return self._pending[request_id]
-            return self._resolved.get(request_id)
+            request = self._pending.get(request_id) or self._resolved.get(request_id)
+            return request if request and request.owner == approval_owner() else None
 
     async def wait_for_resolution(
         self,
@@ -244,21 +266,11 @@ class QuestionManager:
     ) -> QuestionRequest | None:
         """Wait for a pending question to be answered or rejected."""
         with self._data_lock:
-            resolved = self._resolved.get(request_id)
-            if resolved is not None:
-                return resolved
-            if request_id not in self._pending:
-                return None
-
-        loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[QuestionRequest] = loop.create_future()
-
-        with self._data_lock:
-            resolved = self._resolved.get(request_id)
-            if resolved is not None:
-                return resolved
-            if request_id not in self._pending:
-                return self._resolved.get(request_id)
+            request = self.get_request(request_id)
+            if request is None or request.status is not QuestionStatus.PENDING:
+                return request
+            loop = asyncio.get_running_loop()
+            waiter: asyncio.Future[QuestionRequest] = loop.create_future()
             self._waiters.setdefault(request_id, []).append(waiter)
 
         try:
@@ -272,15 +284,21 @@ class QuestionManager:
 
     def on_request_created(self, callback: Callable[[QuestionRequest], None]) -> None:
         """Register callback for request creation."""
-        self._on_request_created.append(callback)
+        with self._data_lock:
+            if callback not in self._on_request_created:
+                self._on_request_created.append(callback)
 
     def on_request_answered(self, callback: Callable[[QuestionRequest], None]) -> None:
         """Register callback for answered requests."""
-        self._on_request_answered.append(callback)
+        with self._data_lock:
+            if callback not in self._on_request_answered:
+                self._on_request_answered.append(callback)
 
     def on_request_rejected(self, callback: Callable[[QuestionRequest], None]) -> None:
         """Register callback for rejected requests."""
-        self._on_request_rejected.append(callback)
+        with self._data_lock:
+            if callback not in self._on_request_rejected:
+                self._on_request_rejected.append(callback)
 
 
 def get_question_manager() -> QuestionManager:

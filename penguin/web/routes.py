@@ -189,6 +189,10 @@ from penguin.security.approval_owner import (
     approval_owner_scope,
     isolated_approval_owner,
 )
+from penguin.security.question import (
+    QuestionRequest,
+    get_question_manager as _get_question_manager,
+)
 from penguin.web.auth_routes import router as browser_auth_router
 from penguin.web.middleware.web_limits import allow_chat_turn
 from penguin.web.middleware.auth import (
@@ -1752,8 +1756,6 @@ def _schedule_opencode_event(event_type: str, properties: dict[str, Any]) -> Non
         logger=logger,
     )
 
-_question_callbacks_registered = False
-
 
 def _permission_asked(request: ApprovalRequest) -> None:
     _schedule_opencode_event(
@@ -1775,56 +1777,34 @@ def _setup_approval_websocket_callbacks() -> None:
     manager.on_request_resolved(_permission_replied)
 
 
-def _setup_question_event_callbacks():
-    """Register QuestionManager callbacks for OpenCode event emission."""
-    global _question_callbacks_registered
-    if _question_callbacks_registered:
-        return
+def _question_asked(request: QuestionRequest) -> None:
+    _schedule_opencode_event("question.asked", request.to_dict())
 
-    try:
-        from penguin.security.question import get_question_manager
 
-        manager = get_question_manager()
+def _question_replied(request: QuestionRequest) -> None:
+    _schedule_opencode_event(
+        "question.replied",
+        {
+            "sessionID": request.session_id,
+            "requestID": request.id,
+            "answers": request.answers or [],
+        },
+    )
 
-        def on_request_created(request):
-            try:
-                _schedule_opencode_event("question.asked", request.to_dict())
-            except Exception:
-                logger.debug("Failed to emit question.asked", exc_info=True)
 
-        def on_request_answered(request):
-            try:
-                _schedule_opencode_event(
-                    "question.replied",
-                    {
-                        "sessionID": request.session_id,
-                        "requestID": request.id,
-                        "answers": request.answers or [],
-                    },
-                )
-            except Exception:
-                logger.debug("Failed to emit question.replied", exc_info=True)
+def _question_rejected(request: QuestionRequest) -> None:
+    _schedule_opencode_event(
+        "question.rejected",
+        {"sessionID": request.session_id, "requestID": request.id},
+    )
 
-        def on_request_rejected(request):
-            try:
-                _schedule_opencode_event(
-                    "question.rejected",
-                    {
-                        "sessionID": request.session_id,
-                        "requestID": request.id,
-                    },
-                )
-            except Exception:
-                logger.debug("Failed to emit question.rejected", exc_info=True)
 
-        manager.on_request_created(on_request_created)
-        manager.on_request_answered(on_request_answered)
-        manager.on_request_rejected(on_request_rejected)
-        _question_callbacks_registered = True
-    except ImportError:
-        logger.debug("Question module not available, callbacks not registered")
-    except Exception as e:
-        logger.error("Failed to setup question callbacks: %s", e)
+def _setup_question_event_callbacks() -> None:
+    """Attach listeners once per runtime, including newly isolated managers."""
+    manager = _get_question_manager()
+    manager.on_request_created(_question_asked)
+    manager.on_request_answered(_question_replied)
+    manager.on_request_rejected(_question_rejected)
 
 
 router.include_router(browser_auth_router)
@@ -5955,18 +5935,6 @@ async def get_memory(
 # Security/Permission Configuration Endpoints
 # ============================================================================
 
-# Lazy import to avoid circular imports
-_question_manager = None
-
-
-def _get_question_manager():
-    """Get the singleton QuestionManager instance."""
-    global _question_manager
-    if _question_manager is None:
-        from penguin.security.question import get_question_manager
-
-        _question_manager = get_question_manager()
-    return _question_manager
 
 
 def _get_default_capabilities(mode: str, enabled: bool) -> Dict[str, Any]:
