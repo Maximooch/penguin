@@ -404,7 +404,10 @@ def test_http_auth_logs_warning_once_per_path(
     assert first.status_code == 401
     assert second.status_code == 401
     warning_records = [
-        record for record in caplog.records if record.levelno == logging.WARNING
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == "penguin.web.middleware.auth"
     ]
     assert len(warning_records) == 1
     assert "POST /api/v1/auth/session" in warning_records[0].message

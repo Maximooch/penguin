@@ -57,10 +57,14 @@ Other entrypoints:
 - `ptui` - direct TUI alias
 - `penguin-cli` - headless CLI for automation and scripts
 - `penguin-web` - FastAPI server for web/API usage
+- [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
+  optional per-user supervision on Linux and macOS
 
 ### Web Server Logs
 
 `penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Check `GET /api/v1/health` for `ready: true` before submitting work. The
+[web interface guide](docs/docs/usage/web_interface.md) describes startup responses.
 Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
@@ -122,6 +126,12 @@ Penguin exposes the same runtime through several surfaces:
   Goal control and run operations use explicit `404`, `409`, and `422` responses
   for missing state, lifecycle conflicts, and invalid input.
 - `GET /api/v1/events/sse` streams OpenCode-compatible events and now includes session-scoped clarification status visibility for web clients.
+- Permission checks start enabled unless the launching process sets
+  `PENGUIN_YOLO=true`. The [security API](docs/docs/advanced/security.md)
+  can restore checks. Automatically discovered [project MCP servers](docs/docs/system/mcp.md)
+  require an opt-in in the user configuration. Unregistered agents and
+  unclassified tools are denied. A subagent's `default_tools` list limits its
+  visible and executable tools, and an empty list disables all tools.
 - `PenguinAPI.run_task(...)` and `PenguinAPI.resume_with_clarification(...)` are aligned with the web route behavior so programmatic callers see the same lifecycle truth.
 
 These surfaces are still under active audit, but the current direction is explicit: web/API consumers should receive the same task/clarification truth that the backend runtime uses internally.
@@ -263,13 +273,14 @@ You can also override the release endpoint for staging/testing with `PENGUIN_TUI
 
 Session goals require a persisted session. `/goal <objective>` stores durable
 lifecycle state, then starts RunMode execution. With no user-configured
-`max_iterations`, `timeout_seconds`, or goal `token_budget`, Penguin adds no
+`max_iterations`, `timeout_seconds`, `time_budget_seconds` or goal `token_budget`, Penguin adds no
 local iteration, wall-clock, or token stop. Replacing an unfinished goal requires
 `--replace`. `/247` is only a slash-command alias for `/goal`; the headless
 `--247` / `--continuous` flag still means continuous RunMode and is a different
-interface. Session-goal run ownership is process-local in this release, so a
-shared conversation store must be served by one Penguin web process rather than
-multiple workers.
+interface. To continue work across daemon restarts, attach an explicit
+[wall-clock budget](docs/docs/usage/daemon.md#timed-session-goals) through
+the goal API or send `/time 5h` through HTTP chat. A single daemon owns the
+workspace. Pauses and downtime count against the deadline.
 
 Penguin prompts for
 `Co-authored-by: penguin-agent[bot] <penguin-agent[bot]@users.noreply.github.com>`

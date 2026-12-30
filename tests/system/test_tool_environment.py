@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -80,35 +81,21 @@ def test_local_mode_preserves_inheritance(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.parametrize("mode", ["local", "hosted"])
-def test_windows_cleanup_helper_uses_environment_policy(
+def test_windows_job_cleanup_never_launches_a_helper(
     mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Exercise the Windows launch site without needing Windows or taskkill."""
-    from penguin.tools import process_runtime
-
+    """Cleanup must not expose ambient or scoped credentials to a subprocess."""
     monkeypatch.setenv("PENGUIN_TOOL_ENVIRONMENT", mode)
     monkeypatch.setenv("SYNTHETIC_CLEANUP_SECRET", "synthetic-secret")
-    monkeypatch.setattr(
-        process_runtime, "os", SimpleNamespace(name="nt", environ=os.environ)
-    )
-    calls = []
-
-    def run_helper(command, **kwargs):
-        calls.append((command, kwargs))
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(process_runtime.subprocess, "run", run_helper)
-    record = SimpleNamespace(process=SimpleNamespace(pid=12345, poll=lambda: None))
+    launch = Mock(side_effect=AssertionError("cleanup must use the owned Windows job"))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    job = Mock()
+    record = SimpleNamespace(process=SimpleNamespace(pid=12345), windows_job=job)
     with tool_environment_scope({"CLEANUP_SCOPE": "scoped-value"}):
         ProcessRuntime(log_dir=tmp_path)._signal(record, "kill")
-        assert calls[0][1]["env"] == build_tool_environment()
-
-    environment = calls[0][1]["env"]
-    assert calls[0][0][-4:] == ["/PID", "12345", "/T", "/F"]
-    assert ("SYNTHETIC_CLEANUP_SECRET" in environment) is (mode == "local")
-    if mode == "hosted":
-        assert environment["CLEANUP_SCOPE"] == "scoped-value"
-        assert "synthetic-secret" not in environment.values()
+    job.observe_children.assert_called_once_with(record.process)
+    job.terminate.assert_called_once_with()
+    launch.assert_not_called()
 
 
 def test_unknown_mode_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:

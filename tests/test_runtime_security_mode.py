@@ -8,10 +8,13 @@ or YOLO state while enforcement kept the one it was built with.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi import HTTPException
 
+from penguin.config import RuntimeConfig, SecurityConfig
 from penguin.security.permission_engine import PermissionResult
 from penguin.tools.tool_manager import ToolManager
 
@@ -59,11 +62,61 @@ def test_the_workspace_boundary_follows_a_root_change(
     )
 
 
-def test_turning_checks_off_and_on_takes_effect(manager: ToolManager) -> None:
+def test_only_startup_environment_can_disable_checks(manager: ToolManager) -> None:
     manager.on_runtime_config_change("security_mode", "read_only")
+    runtime = RuntimeConfig({"security": {"enabled": False}})
+    assert runtime.security_enabled
+    assert SecurityConfig.from_dict({"enabled": False}).enabled
+    with pytest.raises(ValueError, match="PENGUIN_YOLO"):
+        runtime.set_security_enabled(False)
+    with pytest.raises(ValueError, match="PENGUIN_YOLO"):
+        manager.on_runtime_config_change("security_enabled", False)
+    assert runtime.security_enabled
+    assert _write(manager) is PermissionResult.DENY
 
-    manager.on_runtime_config_change("security_enabled", False)
+
+@pytest.mark.asyncio
+async def test_api_cannot_disable_checks_or_partially_change_mode(
+    manager: ToolManager,
+) -> None:
+    from penguin.web.routes import (
+        SecurityConfigUpdate,
+        get_security_config,
+        toggle_yolo_mode,
+        update_security_config,
+    )
+
+    runtime = RuntimeConfig({"security": {"enabled": False}})
+    core = SimpleNamespace(runtime_config=runtime, tool_manager=manager)
+    with pytest.raises(HTTPException) as exc:
+        await update_security_config(
+            SecurityConfigUpdate(mode="full", enabled=False), core
+        )
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        await toggle_yolo_mode(True, core)
+    assert exc.value.status_code == 400
+    state = await get_security_config(core)
+    assert state["enabled"] and not state["yolo_mode"]
+    assert state["mode"] == "workspace"
+
+
+@pytest.mark.asyncio
+async def test_restoring_checks_overrides_yolo_on_lazy_enforcer_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.web.routes import get_security_config, toggle_yolo_mode
+
+    monkeypatch.setenv("PENGUIN_YOLO", "true")
+    config = {"security": {"mode": "read_only", "enabled": True}}
+    manager = ToolManager(config, lambda *_args: None, fast_startup=True)
+    runtime = RuntimeConfig(config)
+    runtime.register_observer(manager.on_runtime_config_change)
+    core = SimpleNamespace(runtime_config=runtime, tool_manager=manager)
+
+    assert not SecurityConfig.from_dict(config["security"]).enabled
+    assert (await get_security_config(core))["yolo_mode"]
     assert _write(manager) is None
-
-    manager.on_runtime_config_change("security_enabled", True)
+    await toggle_yolo_mode(False, core)
+    assert (await get_security_config(core))["enabled"]
     assert _write(manager) is PermissionResult.DENY

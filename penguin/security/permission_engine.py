@@ -12,11 +12,21 @@ This module provides the foundational permission checking infrastructure:
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional
+
+from penguin.config_security import security_enabled
+
+__all__ = [
+    "Operation",
+    "PermissionCheck",
+    "PermissionDeniedError",
+    "PermissionEnforcer",
+    "PermissionMode",
+    "PermissionResult",
+    "PolicyEngine",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -261,27 +271,24 @@ class PermissionEnforcer:
     def __init__(
         self,
         mode: PermissionMode = PermissionMode.WORKSPACE,
-        yolo: bool = False,
+        yolo: bool | None = None,
         audit_all: bool = True,
     ):
         """Initialize the permission enforcer.
         
         Args:
             mode: Default permission mode
-            yolo: If True, bypass all permission checks (--yolo flag)
+            yolo: Explicit enforcement override. Defaults to the startup environment.
             audit_all: If True, log all checks; if False, only log denials
         """
         self._mode = mode
-        self._yolo = yolo
+        self._yolo = not security_enabled() if yolo is None else yolo
         self._audit_all = audit_all
         self._policies: List[PolicyEngine] = []
         self._audit_log: List[PermissionCheck] = []
-        self._session_allowlist: Set[str] = set()  # "operation:resource" patterns allowed for session
         
-        # Check for YOLO mode via environment
-        if os.environ.get("PENGUIN_YOLO", "").lower() in ("1", "true", "yes"):
-            self._yolo = True
-            logger.warning("YOLO mode enabled via environment variable - all permission checks bypassed!")
+        if self._yolo:
+            logger.warning("YOLO mode enabled - permission checks bypassed")
     
     @property
     def mode(self) -> PermissionMode:
@@ -320,104 +327,61 @@ class PermissionEnforcer:
                 return True
         return False
     
-    def add_session_allowlist(self, pattern: str) -> None:
-        """Add a pattern to the session allowlist.
-        
-        Pattern format: "operation:resource_pattern"
-        Example: "filesystem.write:*.py" allows writing to Python files
-        """
-        self._session_allowlist.add(pattern)
-        logger.info(f"Added session allowlist pattern: {pattern}")
-    
-    def clear_session_allowlist(self) -> None:
-        """Clear all session allowlist patterns."""
-        self._session_allowlist.clear()
-        logger.info("Cleared session allowlist")
-    
-    def _check_session_allowlist(self, operation: Operation, resource: str) -> bool:
-        """Check if operation+resource matches session allowlist."""
-        import fnmatch
-        
-        for pattern in self._session_allowlist:
-            if ":" in pattern:
-                op_pattern, res_pattern = pattern.split(":", 1)
-                if fnmatch.fnmatch(operation.value, op_pattern) and fnmatch.fnmatch(resource, res_pattern):
-                    return True
-            elif fnmatch.fnmatch(operation.value, pattern):
-                return True
-        return False
-    
     def check(
         self,
         operation: Operation,
         resource: str,
-        context: Optional[Dict[str, Any]] = None,
+        context: dict[str, Any] | None = None,
     ) -> PermissionResult:
-        """Check if an operation is allowed.
-        
-        Policy evaluation order:
-        1. YOLO mode bypasses everything
-        2. Session allowlist checked
-        3. Policies evaluated in priority order
-        4. First DENY wins
-        5. If any ASK, return ASK
-        6. Otherwise ALLOW
-        
-        Args:
-            operation: The operation to check
-            resource: The resource being accessed
-            context: Additional context (agent_id, tool_name, etc.)
-        
-        Returns:
-            PermissionResult indicating whether to allow, ask, or deny
+        """Return the current policy decision, before any session approvals."""
+        return self.check_with_reason(operation, resource, context)[0]
+
+    def check_with_reason(
+        self,
+        operation: Operation,
+        resource: str,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[PermissionResult, str]:
+        """Evaluate one operation and return its own result and audit reason.
+
+        A hard denial takes precedence over any prompt. Only the dispatcher
+        may resolve a prompt from ApprovalManager after checking all targets.
         """
         context = context or {}
-        
-        # YOLO mode bypasses everything
+
+        def record(
+            result: PermissionResult, reason: str, policy: str
+        ) -> tuple[PermissionResult, str]:
+            self._log_check(operation, resource, result, reason, policy, context)
+            return result, reason
+
         if self._yolo:
-            self._log_check(operation, resource, PermissionResult.ALLOW, "YOLO mode", "yolo", context)
-            return PermissionResult.ALLOW
-        
-        # Check session allowlist
-        if self._check_session_allowlist(operation, resource):
-            self._log_check(operation, resource, PermissionResult.ALLOW, "Session allowlist", "session", context)
-            return PermissionResult.ALLOW
-        
-        # Evaluate policies
-        ask_reasons: List[str] = []
-        
+            return record(PermissionResult.ALLOW, "YOLO mode", "yolo")
+
+        ask_reasons: list[str] = []
         for policy in self._policies:
             if not policy.enabled:
                 continue
-            
             try:
                 result, reason = policy.check_operation(operation, resource, context)
-            except Exception as e:
-                # A policy that cannot answer has not allowed anything.
-                logger.error(f"Policy '{policy.name}' raised exception: {e}", exc_info=True)
-                reason = f"Policy '{policy.name}' failed to evaluate: {e}"
-                self._log_check(
-                    operation, resource, PermissionResult.DENY, reason, policy.name, context
+                if not isinstance(result, PermissionResult):
+                    raise ValueError("Invalid permission decision")
+            except Exception as exc:
+                logger.exception("Policy '%s' failed", policy.name)
+                return record(
+                    PermissionResult.DENY,
+                    f"Policy '{policy.name}' failed to evaluate: {exc}",
+                    policy.name,
                 )
-                return PermissionResult.DENY
-            
             if result == PermissionResult.DENY:
-                self._log_check(operation, resource, result, reason, policy.name, context)
-                return PermissionResult.DENY
-            
+                return record(result, reason, policy.name)
             if result == PermissionResult.ASK:
                 ask_reasons.append(f"{policy.name}: {reason}")
-        
-        # If any policy said ASK, return ASK
+
         if ask_reasons:
-            combined_reason = "; ".join(ask_reasons)
-            self._log_check(operation, resource, PermissionResult.ASK, combined_reason, "combined", context)
-            return PermissionResult.ASK
-        
-        # Default: ALLOW
-        self._log_check(operation, resource, PermissionResult.ALLOW, "No policy denied", "default", context)
-        return PermissionResult.ALLOW
-    
+            return record(PermissionResult.ASK, "; ".join(ask_reasons), "combined")
+        return record(PermissionResult.ALLOW, "No policy denied", "default")
+
     def check_and_raise(
         self,
         operation: Operation,
@@ -428,12 +392,12 @@ class PermissionEnforcer:
         
         Does NOT raise for ASK - caller must handle approval flow separately.
         """
-        result = self.check(operation, resource, context)
+        result, reason = self.check_with_reason(operation, resource, context)
         if result == PermissionResult.DENY:
             raise PermissionDeniedError(
                 operation=operation,
                 resource=resource,
-                reason=self._get_last_denial_reason(),
+                reason=reason,
                 mode=self._mode,
                 suggestion=self._get_suggestion(operation, resource),
             )
@@ -488,13 +452,6 @@ class PermissionEnforcer:
         # Also log to standard logger
         level = logging.DEBUG if result == PermissionResult.ALLOW else logging.INFO
         logger.log(level, f"Permission check: {operation.value} on {resource} -> {result.value} ({reason})")
-    
-    def _get_last_denial_reason(self) -> str:
-        """Get the reason from the last DENY result."""
-        for check in reversed(self._audit_log):
-            if check.result == PermissionResult.DENY:
-                return check.reason
-        return "Permission denied"
     
     def _get_suggestion(self, operation: Operation, resource: str) -> Optional[str]:
         """Generate a helpful suggestion for denied operations."""

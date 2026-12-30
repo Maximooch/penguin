@@ -218,7 +218,7 @@ async def test_full_access_command_and_session_specific_approval_reset(runtime):
         result = await asyncio.wait_for(
             tools.execute_tool_async(
                 "execute_command",
-                {"command": "printf full-access"},
+                {"command": "echo full-access"},
                 ctx,
             ),
             2,

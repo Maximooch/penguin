@@ -226,6 +226,8 @@ class HealthMonitor:
         health = {
             **runtime_identity(),
             "status": status,
+            "ready": True,
+            "service": "penguin",
             "timestamp": datetime.utcnow().isoformat(),
             "uptime": self.get_uptime(),
             "resource_usage": resource_usage,

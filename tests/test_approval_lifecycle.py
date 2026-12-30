@@ -75,6 +75,55 @@ def test_pattern_scope_without_a_pattern_is_recorded_as_once(
     assert approvals.get_session_approvals("s1") == []
 
 
+def test_session_grant_is_an_exact_resource_in_one_session(
+    approvals: ApprovalManager,
+) -> None:
+    request = _request(approvals, session_id="__global__")
+    request.resource = "literal[*?].txt"
+    approvals.approve(request.id, scope=ApprovalScope.SESSION)
+    check = approvals.check_pre_approved
+    assert check(request.operation, request.resource, "__global__")
+    assert not check(request.operation, request.resource, "other")
+    assert not check(request.operation, "literal*.txt", "__global__")
+    assert not check(request.operation, "other.txt", "__global__")
+    assert not check("filesystem.delete", request.resource, "__global__")
+    assert approvals.clear_session_approvals("__global__") == 1
+    assert not check(request.operation, request.resource, "__global__")
+
+
+def test_pattern_without_session_cannot_create_global_grant(
+    approvals: ApprovalManager,
+) -> None:
+    request = _request(approvals, session_id=None)
+    resolved = approvals.approve(request.id, scope=ApprovalScope.PATTERN, pattern="*")
+    assert resolved and resolved.resolution_scope == ApprovalScope.ONCE
+    assert not approvals.check_pre_approved(request.operation, "any", "other")
+
+
+@pytest.mark.parametrize("scope", [ApprovalScope.SESSION, ApprovalScope.PATTERN])
+def test_agent_and_policy_bound_grants_are_not_transferable(
+    approvals: ApprovalManager, scope: ApprovalScope
+) -> None:
+    request = _request(approvals)
+    request.context.update(
+        agent_id="worker",
+        approval_policy={"fileWrite": "ask"},
+        agent_mode="build",
+        permission_mode="workspace",
+    )
+    approvals.approve(request.id, scope=scope, pattern="*.txt")
+    check = approvals.check_pre_approved
+    args = (request.operation, request.resource, request.session_id)
+    assert check(*args, tool_name=request.tool_name, context=request.context)
+    assert not check(*args, tool_name="edit_file", context=request.context)
+    for key in request.context:
+        assert not check(
+            *args, tool_name=request.tool_name, context={**request.context, key: None}
+        )
+    request.context["approval_policy"]["fileWrite"] = "allow"
+    assert not check(*args, tool_name=request.tool_name, context=request.context)
+
+
 def test_resolved_history_is_bounded(
     approvals: ApprovalManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:

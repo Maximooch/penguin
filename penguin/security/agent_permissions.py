@@ -16,7 +16,8 @@ from __future__ import annotations
 import fnmatch
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from penguin.security.permission_engine import (
     Operation,
@@ -74,6 +75,9 @@ class AgentPermissionConfig:
     
     # Parent agent to inherit from (refinement only)
     inherit_from: Optional[str] = None
+    # Each parent's allowlist is an independent constraint. Globs cannot be
+    # safely intersected by comparing their textual prefixes.
+    _inherited_paths: tuple[tuple[str, ...], ...] = field(default_factory=tuple)
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AgentPermissionConfig":
@@ -83,7 +87,7 @@ class AgentPermissionConfig:
         
         return cls(
             mode=data.get("mode"),
-            operations=list(data.get("operations", [])) if data.get("operations") else None,
+            operations=list(data["operations"]) if data.get("operations") is not None else None,
             allowed_paths=list(data.get("allowed_paths", [])),
             denied_paths=list(data.get("denied_paths", [])),
             require_approval=list(data.get("require_approval", [])),
@@ -129,9 +133,9 @@ class AgentPermissionConfig:
         # Operations: intersection (child cannot add operations)
         refined_ops = self._refine_operations(self.operations, child.operations)
         
-        # Allowed paths: intersection-like (child paths must be within parent)
-        refined_allowed = self._refine_allowed_paths(self.allowed_paths, child.allowed_paths)
-        
+        path_groups = self._inherited_paths + child._inherited_paths
+        if self.allowed_paths:
+            path_groups += (tuple(self.allowed_paths),)
         # Denied paths: union (child adds more denials)
         refined_denied = list(dict.fromkeys(self.denied_paths + child.denied_paths))
         
@@ -141,7 +145,8 @@ class AgentPermissionConfig:
         return AgentPermissionConfig(
             mode=refined_mode,
             operations=refined_ops,
-            allowed_paths=refined_allowed,
+            allowed_paths=list(child.allowed_paths),
+            _inherited_paths=path_groups,
             denied_paths=refined_denied,
             require_approval=refined_approval,
             inherit_from=None,  # Resolved, no further inheritance
@@ -175,39 +180,24 @@ class AgentPermissionConfig:
             # Child doesn't restrict, use parent's
             return parent
         
-        # Intersection: child ops must match parent patterns
-        refined = []
-        for child_op in child:
-            for parent_op in parent:
-                if fnmatch.fnmatch(child_op, parent_op) or fnmatch.fnmatch(parent_op, child_op):
-                    refined.append(child_op)
-                    break
-        
-        return refined if refined else []
-    
+        # Match the concrete operation set. Matching one wildcard against a
+        # second wildcard can grant more operations than either parent allows.
+        return [
+            op.value
+            for op in Operation
+            if any(fnmatch.fnmatch(op.value, p) for p in parent)
+            and any(fnmatch.fnmatch(op.value, p) for p in child)
+        ]
+
     @staticmethod
-    def _refine_allowed_paths(parent: List[str], child: List[str]) -> List[str]:
-        """Refine allowed paths - child must be within parent bounds."""
-        if not parent:
-            # Parent has no explicit allowlist, use child's
-            return child
-        if not child:
-            # Child has no explicit allowlist, use parent's
-            return parent
-        
-        # For each child path, check if it's within any parent path
-        # This is a simplified check; true containment would need path resolution
-        refined = []
-        for child_path in child:
-            for parent_path in parent:
-                # Child path is allowed if it starts with parent or matches glob
-                if (child_path.startswith(parent_path.rstrip("/*")) or 
-                    fnmatch.fnmatch(child_path, parent_path)):
-                    refined.append(child_path)
-                    break
-        
-        return refined if refined else parent  # Fall back to parent if no refinement
-    
+    def _matches_path(path: Path, pattern: str, base: Path) -> bool:
+        target = base / Path(pattern).expanduser()
+        if any(char in pattern for char in "*?["):
+            return fnmatch.fnmatch(str(path), str(target)) or fnmatch.fnmatch(
+                str(path), pattern
+            )
+        return path.is_relative_to(target.resolve())
+
     def is_operation_allowed(self, operation: str) -> bool:
         """Check if an operation is in the allowed list.
         
@@ -225,7 +215,7 @@ class AgentPermissionConfig:
                 return True
         return False
     
-    def is_path_allowed(self, path: str) -> Tuple[bool, str]:
+    def is_path_allowed(self, path: str, base: str | None = None) -> Tuple[bool, str]:
         """Check if a path is allowed by this config.
         
         Args:
@@ -234,20 +224,21 @@ class AgentPermissionConfig:
         Returns:
             Tuple of (is_allowed, reason)
         """
-        # Check denials first (denials take precedence)
+        if not (self.denied_paths or self.allowed_paths or self._inherited_paths):
+            return True, "No path restrictions"
+        root = Path(base or ".").expanduser().resolve()
+        candidate = (root / Path(path).expanduser()).resolve()
         for pattern in self.denied_paths:
-            if fnmatch.fnmatch(path, pattern):
+            if self._matches_path(candidate, pattern, root):
                 return False, f"Path matches denied pattern: {pattern}"
-        
-        # If there's an allowlist, path must match
-        if self.allowed_paths:
-            for pattern in self.allowed_paths:
-                if fnmatch.fnmatch(path, pattern) or path.startswith(pattern.rstrip("/*")):
-                    return True, "Path in allowed list"
-            return False, "Path not in allowed list"
-        
-        return True, "No path restrictions"
-    
+
+        for group in (*self._inherited_paths, self.allowed_paths):
+            if group and not any(
+                self._matches_path(candidate, pattern, root) for pattern in group
+            ):
+                return False, "Path not in allowed list"
+        return True, "No path restrictions violated"
+
     def requires_approval(self, operation: str) -> bool:
         """Check if an operation requires approval.
         
@@ -352,8 +343,10 @@ class AgentPermissionPolicy(PolicyEngine):
             )
         
         # Check path restrictions
-        if resource:
-            allowed, reason = self._agent_config.is_path_allowed(resource)
+        if resource and operation.category == "filesystem":
+            allowed, reason = self._agent_config.is_path_allowed(
+                resource, context.get("project_root") or context.get("directory")
+            )
             if not allowed:
                 return PermissionResult.DENY, (
                     f"Agent '{self.agent_id}': {reason}"
@@ -394,7 +387,9 @@ class AgentPermissionPolicy(PolicyEngine):
         }
 
 
-# Registry of agent permission policies
+# The standalone API has an explicit root policy. ToolManager owns a separate
+# registry so runtime-created agents cannot leak into another manager.
+_default_policy = AgentPermissionPolicy("default", AgentPermissionConfig())
 _agent_policies: Dict[str, AgentPermissionPolicy] = {}
 
 
@@ -414,9 +409,11 @@ def register_agent_policy(
         The created AgentPermissionPolicy
     """
     parent_config = None
-    if parent_agent_id and parent_agent_id in _agent_policies:
-        parent_config = _agent_policies[parent_agent_id].agent_config
-    
+    if parent_agent_id:
+        parent = get_agent_policy(parent_agent_id)
+        if parent is None:
+            raise ValueError(f"Agent '{parent_agent_id}' has no registered policy")
+        parent_config = parent.agent_config
     policy = AgentPermissionPolicy(
         agent_id=agent_id,
         config=config,
@@ -429,7 +426,7 @@ def register_agent_policy(
 
 def get_agent_policy(agent_id: str) -> Optional[AgentPermissionPolicy]:
     """Get the permission policy for an agent."""
-    return _agent_policies.get(agent_id)
+    return _agent_policies.get(agent_id, _default_policy if agent_id == "default" else None)
 
 
 def unregister_agent_policy(agent_id: str) -> bool:

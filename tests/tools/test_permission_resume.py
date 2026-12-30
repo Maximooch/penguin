@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -310,12 +311,22 @@ async def test_approval_does_not_leak_to_concurrent_session(permissions):
 @pytest.mark.asyncio
 async def test_changed_symlink_cannot_expand_approved_targets(permissions):
     manager, approvals, context, sibling = permissions
-    original = sibling / "original.ts"
+    original = sibling / "original" / "target.ts"
+    original.parent.mkdir()
     original.write_text("original")
-    alternate = sibling / "alternate.ts"
+    alternate = sibling / "alternate" / "target.ts"
+    alternate.parent.mkdir()
     alternate.write_text("alternate")
-    link = sibling / "link.ts"
-    link.symlink_to(original)
+    if os.name == "nt":
+        # A directory junction exercises real path resolution on Windows
+        # without requiring administrator or Developer Mode privileges.
+        import _winapi
+
+        link = sibling / "junction" / "target.ts"
+        _winapi.CreateJunction(str(original.parent), str(link.parent))
+    else:
+        link = sibling / "link.ts"
+        link.symlink_to(original)
     queue = asyncio.Queue()
     approvals.on_request_created(queue.put_nowait)
     task = asyncio.create_task(
@@ -328,8 +339,12 @@ async def test_changed_symlink_cannot_expand_approved_targets(permissions):
     try:
         request = await asyncio.wait_for(queue.get(), 2)
         assert request.resource == str(original)
-        link.unlink()
-        link.symlink_to(alternate)
+        if os.name == "nt":
+            link.parent.rmdir()
+            _winapi.CreateJunction(str(alternate.parent), str(link.parent))
+        else:
+            link.unlink()
+            link.symlink_to(alternate)
         approvals.approve(request.id)
         await asyncio.wait_for(task, 2)
         assert alternate.read_text() == "alternate"
@@ -349,7 +364,7 @@ async def test_approved_command_keeps_grant_through_cancellation_context(permiss
     task = asyncio.create_task(
         manager.execute_tool_async(
             "execute_command",
-            {"command": "printf approved"},
+            {"command": "echo approved"},
             context,
         )
     )

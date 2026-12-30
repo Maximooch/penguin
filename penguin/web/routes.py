@@ -109,11 +109,13 @@ from penguin.web.services.session_view import (
 )
 from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
+    SessionGoalTimeRequest,
     SessionGoalUpdateRequest,
 )
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
+    is_session_goal_command,
     parse_session_goal_command,
 )
 from penguin.web.services.session_events import (
@@ -1642,7 +1644,7 @@ class SecurityConfigUpdate(BaseModel):
     """Request body for updating security configuration."""
 
     mode: Optional[str] = None  # read_only | workspace | full
-    enabled: Optional[bool] = None  # Toggle permission checks (YOLO mode)
+    enabled: Optional[bool] = None  # May restore checks after a YOLO startup.
 
 
 class ApprovalAction(BaseModel):
@@ -3616,14 +3618,19 @@ async def handle_chat_message(
                 detail="Link execution or policy requires an authenticated HTTP request.",
             )
         authenticate_link_service_request(http_request)
+        if is_session_goal_command(request.text):
+            raise HTTPException(
+                status_code=403,
+                detail="A Link turn cannot authorize durable goal commands",
+            )
     if request.permission_mode is not None and not has_link_execution_authority:
         raise HTTPException(
             status_code=403,
             detail="Runtime permission overrides require Link execution authority.",
         )
-    if (
-        request.permission_mode is not None or request.approval_policy is not None
-    ) and os.environ.get("PENGUIN_YOLO", "").lower() in {"1", "true", "yes"}:
+    if (request.permission_mode is not None or has_link_assignment_policy) and not (
+        _runtime_security_enabled(core)
+    ):
         raise HTTPException(
             status_code=503,
             detail="Runtime permission enforcement is disabled by PENGUIN_YOLO.",
@@ -3833,7 +3840,10 @@ async def _process_chat_message(
             resolved_agent_mode,
         )
 
-        goal_command = parse_session_goal_command(request.text)
+        try:
+            goal_command = parse_session_goal_command(request.text)
+        except GoalValidationError as exc:
+            _raise_goal_http_error(exc)
         if goal_command is not None:
             if not request_session_id:
                 raise HTTPException(
@@ -3841,7 +3851,9 @@ async def _process_chat_message(
                     detail="/goal commands require a persisted session",
                 )
 
-        if request_session_id:
+        # The goal runtime takes this same session gate and registers the task
+        # itself. A second reservation here would reject its own HTTP request.
+        if request_session_id and goal_command is None:
             request_task = asyncio.current_task()
             if process_lifecycle.track_session_task(
                 core, request_session_id, request_task
@@ -4112,23 +4124,28 @@ async def _process_chat_message(
                 request.client_message_id or "",
             )
             try:
-                goal_result = await execute_session_goal_command(
-                    core,
-                    request_session_id,
-                    goal_command,
-                    client_message_id=request.client_message_id,
-                    client_part_id=request.client_part_id,
-                    directory=bound_directory or request.directory,
-                )
+                with execution_context_scope(execution_context):
+                    goal_result = await execute_session_goal_command(
+                        core,
+                        request_session_id,
+                        goal_command,
+                        client_message_id=request.client_message_id,
+                        client_part_id=request.client_part_id,
+                        directory=bound_directory or request.directory,
+                    )
             except Exception as exc:
                 _raise_goal_http_error(exc)
 
-            assistant_response = str(goal_result.get("assistant_response") or "")
+            outcome = goal_result.get("result") or {}
+            assistant_response = str(
+                goal_result.get("assistant_response") or outcome.get("message") or ""
+            )
             return {
                 "response": assistant_response,
                 "action_results": goal_result.get("action_results", []),
                 "aborted": bool(goal_result.get("aborted")),
                 "goal": goal_result.get("goal"),
+                "result": outcome,
                 "iterations": goal_result.get("iterations"),
                 "status": goal_result.get("status", "ok"),
                 "usage": goal_result.get("usage", {}),
@@ -6157,6 +6174,38 @@ async def session_goal_update(
     return {"goal": goal, "status": "ok"}
 
 
+@router.post("/api/v1/session/{session_id}/goal/pause")
+@router.post("/session/{session_id}/goal/pause")
+async def session_goal_pause(session_id: str, core: PenguinCore = Depends(get_core)):
+    """Fence late completion and disable future goal attempts."""
+    return await session_goal_update(
+        session_id, SessionGoalUpdateRequest(status="paused"), core=core
+    )
+
+
+@router.post("/api/v1/session/{session_id}/goal/resume")
+@router.post("/session/{session_id}/goal/resume")
+async def session_goal_resume(session_id: str, core: PenguinCore = Depends(get_core)):
+    """Resume an eligible goal without replenishing an expired budget."""
+    return await session_goal_update(
+        session_id, SessionGoalUpdateRequest(status="active"), core=core
+    )
+
+
+@router.post("/api/v1/session/{session_id}/goal/time")
+@router.post("/session/{session_id}/goal/time")
+async def session_goal_time(
+    session_id: str, payload: SessionGoalTimeRequest, core: PenguinCore = Depends(get_core)
+):
+    """Apply a wall-clock allowance to a saved goal."""
+    request = _goal_request(SessionGoalTimeRequest, payload)
+    try:
+        goal = await session_goal_service.set_goal_time(core, session_id, request.duration)
+    except Exception as exc:
+        _raise_goal_http_error(exc)
+    return {"goal": goal, "status": "ok"}
+
+
 @router.post("/session/{session_id}/goal/run")
 async def session_goal_run(
     session_id: str,
@@ -7767,6 +7816,15 @@ def _get_default_capabilities(mode: str, enabled: bool) -> Dict[str, Any]:
         }
 
 
+def _runtime_security_enabled(core: PenguinCore) -> bool:
+    """Prefer the effective runtime state after a user restores checks."""
+    from penguin.config_security import security_enabled
+
+    runtime = getattr(core, "runtime_config", None)
+    enabled = getattr(runtime, "security_enabled", None)
+    return enabled if isinstance(enabled, bool) else security_enabled()
+
+
 @router.get("/api/v1/security/config")
 async def get_security_config(core: PenguinCore = Depends(get_core)):
     """Get current security/permission configuration.
@@ -7785,7 +7843,7 @@ async def get_security_config(core: PenguinCore = Depends(get_core)):
         else:
             # Fallback to defaults
             mode = "workspace"
-            enabled = True
+            enabled = _runtime_security_enabled(core)
             workspace_root = str(WORKSPACE_PATH)
             project_root = os.getcwd()
 
@@ -7824,7 +7882,7 @@ async def update_security_config(
 
     Allows changing:
     - mode: Permission mode (read_only, workspace, full)
-    - enabled: Toggle permission checks (False = YOLO mode)
+    - enabled: Restore permission checks (True)
 
     Changes take effect immediately for new tool executions.
     """
@@ -7835,6 +7893,11 @@ async def update_security_config(
                 status_code=503, detail="Runtime configuration not available"
             )
 
+        if request.enabled is False:
+            raise HTTPException(
+                status_code=400,
+                detail="Only PENGUIN_YOLO at startup may disable security checks",
+            )
         results = []
 
         # Update mode if provided
@@ -7877,13 +7940,7 @@ async def update_security_config(
 
 @router.post("/api/v1/security/yolo")
 async def toggle_yolo_mode(enable: bool = True, core: PenguinCore = Depends(get_core)):
-    """Quick toggle for YOLO mode (disable/enable all permission checks).
-
-    Args:
-        enable: True to enable YOLO mode (disable checks), False to restore checks
-
-    This is a convenience endpoint equivalent to PATCH /api/v1/security/config with enabled=!enable
-    """
+    """Restore permission checks with enable=false after a YOLO startup."""
     try:
         runtime_config = getattr(core, "runtime_config", None)
         if not runtime_config:
@@ -7891,8 +7948,12 @@ async def toggle_yolo_mode(enable: bool = True, core: PenguinCore = Depends(get_
                 status_code=503, detail="Runtime configuration not available"
             )
 
-        # YOLO mode means checks are DISABLED
-        result = runtime_config.set_security_enabled(not enable)
+        if enable:
+            raise HTTPException(
+                status_code=400,
+                detail="Only PENGUIN_YOLO at startup may disable security checks",
+            )
+        result = runtime_config.set_security_enabled(True)
 
         return {
             "success": True,
@@ -8107,21 +8168,7 @@ async def reply_permission_request(
         elif reply == "once":
             resolved = manager.approve(request_id, scope=ApprovalScope.ONCE)
         elif reply == "always":
-            raw_pattern = existing_dict.get("resource")
-            pattern = (
-                raw_pattern.strip()
-                if isinstance(raw_pattern, str) and raw_pattern.strip()
-                else "*"
-            )
-            # A displayed literal target must not become a glob grant.
-            pattern = (
-                pattern.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
-            )
-            resolved = manager.approve(
-                request_id,
-                scope=ApprovalScope.PATTERN,
-                pattern=pattern,
-            )
+            resolved = manager.approve(request_id, scope=ApprovalScope.SESSION)
         else:
             raise HTTPException(
                 status_code=400,
@@ -8336,6 +8383,8 @@ async def get_session_approvals(session_id: str):
                 {
                     "operation": a.operation,
                     "pattern": a.pattern,
+                    "resource": a.resource,
+                    "tool_name": a.tool_name,
                     "created_at": a.created_at.isoformat(),
                     "expires_at": a.expires_at.isoformat() if a.expires_at else None,
                 }
@@ -8462,7 +8511,7 @@ async def approve_request(
 
         return {
             "success": True,
-            "message": f"Request approved with scope '{action.scope}'",
+            "message": f"Request approved with scope '{result.resolution_scope.value}'",
             "request": result.to_dict(),
         }
 

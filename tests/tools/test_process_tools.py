@@ -17,6 +17,12 @@ from penguin.system.execution_context import ExecutionContext
 from penguin.tools.process_runtime import ProcessRuntime
 from penguin.tools.process_tools import ProcessTools
 from penguin.tools.tool_manager import ToolManager
+from tests.tools.process_commands import (
+    QUIET_COMMAND,
+    WAIT_FOR_INPUT,
+    python_command,
+    write_stdout,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -37,15 +43,17 @@ def test_command_returns_output_or_resumable_handle(
     manager: ToolManager, tool: str
 ) -> None:
     context = {"session_id": "one", "agent_id": "agent"}
-    quick = manager.execute_tool(
-        "execute_command", {"command": "printf 'hello\\n'"}, context
-    )
+    quick = manager.execute_tool("execute_command", {"command": "echo hello"}, context)
     assert quick["process_status"] == "exited"
     assert quick["returncode"] == 0
     assert "hello" in quick["output"]
     slow = manager.execute_tool(
         tool,
-        {"command": "read go; printf 'done\\n'", "stdin": True, "yield_time_ms": 0},
+        {
+            "command": python_command("input(); print('done')"),
+            "stdin": True,
+            "yield_time_ms": 0,
+        },
         context,
     )
     assert slow["process_status"] == "running"
@@ -63,9 +71,9 @@ def test_explicit_timeout_preserves_partial_output(manager: ToolManager) -> None
     result = manager.execute_tool(
         "execute_command",
         {
-            "command": "printf 'before-timeout\\n'; read go",
+            "command": python_command("print('before-timeout'); input()"),
             "stdin": True,
-            "timeout_seconds": 0.15,
+            "timeout_seconds": 0.75,
             "yield_time_ms": 2000,
         },
     )
@@ -79,7 +87,7 @@ def test_timeout_continues_after_yield(manager: ToolManager) -> None:
     result = manager.execute_tool(
         "execute_command",
         {
-            "command": "read go",
+            "command": WAIT_FOR_INPUT,
             "stdin": True,
             "timeout_seconds": 0.1,
             "yield_time_ms": 0,
@@ -99,7 +107,9 @@ def test_other_sessions_cannot_access_process(
     manager: ToolManager, operation: str
 ) -> None:
     started = manager.execute_tool(
-        "process_start", {"command": "read go", "stdin": True}, {"session_id": "one"}
+        "process_start",
+        {"command": WAIT_FOR_INPUT, "stdin": True},
+        {"session_id": "one"},
     )
     result = manager.execute_tool(
         operation,
@@ -115,7 +125,7 @@ def test_other_sessions_cannot_access_process(
 
 def test_command_retry_returns_same_process_and_output(manager: ToolManager) -> None:
     context = {"session_id": "one", "tool_call_id": "call-1"}
-    args = {"command": "printf 'once\\n'", "yield_time_ms": 2000}
+    args = {"command": "echo once", "yield_time_ms": 2000}
     first = manager.execute_tool("execute_command", args, context)
     retry = manager.execute_tool("execute_command", args, context)
     assert retry == first
@@ -138,7 +148,7 @@ async def test_completion_is_delivered_once_to_owning_conversation(
     prepare_process_step(manager, cm, context)
     result = manager.execute_tool(
         "execute_command",
-        {"command": "read go", "stdin": True, "yield_time_ms": 0},
+        {"command": WAIT_FOR_INPUT, "stdin": True, "yield_time_ms": 0},
         context.as_dict(),
     )
     pid = result["process_id"]
@@ -174,7 +184,7 @@ async def test_cancellation_stops_command_without_blocking_loop(
         manager.execute_tool_async(
             "execute_command",
             {
-                "command": "read go",
+                "command": WAIT_FOR_INPUT,
                 "stdin": True,
                 "yield_time_ms": 60000,
             },
@@ -250,7 +260,11 @@ async def test_native_scheduler_quiet_waits_then_delivers_final_output(
         started = await call(
             "execute_command",
             "start",
-            {"command": "read go; printf 'done\\n'", "stdin": True, "yield_time_ms": 0},
+            {
+                "command": python_command("input(); print('done')"),
+                "stdin": True,
+                "yield_time_ms": 0,
+            },
         )
         pid = started[0]["process_id"]
         state = LoopState()
@@ -278,7 +292,9 @@ def test_invalid_command_parameters_do_not_launch_process(manager: ToolManager) 
         {"max_chars": -1},
         {"stdin": "false"},
     ):
-        result = manager.execute_tool("execute_command", {"command": "read go", **args})
+        result = manager.execute_tool(
+            "execute_command", {"command": WAIT_FOR_INPUT, **args}
+        )
         assert result["status"] == "error"
     assert not manager.process_runtime._processes
 
@@ -288,7 +304,7 @@ async def test_cancelled_poll_leaves_background_process_running(
     manager: ToolManager,
 ) -> None:
     started = manager.execute_tool(
-        "process_start", {"command": "read go", "stdin": True}
+        "process_start", {"command": WAIT_FOR_INPUT, "stdin": True}
     )
     task = asyncio.create_task(
         manager.execute_tool_async(
@@ -313,8 +329,12 @@ def test_registry_reaps_observed_results_and_retains_logs(tmp_path: Path) -> Non
     runtime = ProcessRuntime(log_dir=tmp_path, max_processes=1)
     service = ProcessTools(runtime)
     try:
-        first = service.execute("execute_command", {"command": "printf first"}, {})
-        second = service.execute("execute_command", {"command": "printf second"}, {})
+        first = service.execute(
+            "execute_command", {"command": write_stdout("first")}, {}
+        )
+        second = service.execute(
+            "execute_command", {"command": write_stdout("second")}, {}
+        )
         assert second["process_status"] == "exited"
         assert first["process_id"] not in runtime._processes
         assert (tmp_path / first["log_path"]).read_text() == "first"
@@ -326,13 +346,17 @@ def test_registry_skips_unobserved_record_when_reaping(tmp_path: Path) -> None:
     runtime = ProcessRuntime(log_dir=tmp_path, max_processes=2)
     service = ProcessTools(runtime)
     try:
-        unobserved = service.execute("process_start", {"command": "printf pending"}, {})
+        unobserved = service.execute(
+            "process_start", {"command": write_stdout("pending")}, {}
+        )
         observed = service.execute(
-            "execute_command", {"command": "printf observed"}, {}
+            "execute_command", {"command": write_stdout("observed")}, {}
         )
         service.acknowledge(("", "agent"), observed["process_id"])
 
-        latest = service.execute("execute_command", {"command": "printf latest"}, {})
+        latest = service.execute(
+            "execute_command", {"command": write_stdout("latest")}, {}
+        )
 
         assert latest["status"] == "completed"
         assert unobserved["process_id"] in runtime._processes
@@ -361,7 +385,7 @@ def test_launch_uses_resolved_execution_root(
     monkeypatch.setenv("PENGUIN_WRITE_ROOT", "project")
     manager.set_project_root(root)
     manager.set_execution_root("project")
-    arguments = {"command": "pwd"}
+    arguments = {"command": python_command("import os; print(os.getcwd())")}
     if directory_kind == "override":
         arguments["cwd"] = str(override)
     expected = override if directory_kind == "override" else root
@@ -392,7 +416,7 @@ def test_terminal_outcome_is_identical_after_yield_or_immediate_completion(
     started = manager.execute_tool(
         "execute_command",
         {
-            "command": f"read go; exit {exit_code}",
+            "command": python_command(f"import sys; input(); sys.exit({exit_code})"),
             "stdin": True,
             "yield_time_ms": 0,
         },
@@ -420,12 +444,11 @@ async def test_cancel_backpressured_stdin_leaves_child_available(
     manager: ToolManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import os
     import threading
 
     context = {"session_id": "stdin", "agent_id": "agent"}
     pid = manager.execute_tool(
-        "process_start", {"command": "sleep 3", "stdin": True}, context
+        "process_start", {"command": QUIET_COMMAND, "stdin": True}, context
     )["process_id"]
     wrote = threading.Event()
     original_write = os.write
@@ -453,7 +476,7 @@ async def test_cancel_backpressured_stdin_leaves_child_available(
 def test_stdin_tool_forwards_deadline(manager: ToolManager) -> None:
     context = {"session_id": "stdin", "agent_id": "agent"}
     pid = manager.execute_tool(
-        "process_start", {"command": "sleep 3", "stdin": True}, context
+        "process_start", {"command": QUIET_COMMAND, "stdin": True}, context
     )["process_id"]
     with manager.process_runtime._processes[pid].write_lock:
         result = manager.execute_tool(
@@ -475,7 +498,7 @@ def test_completed_explicit_polls_do_not_exhaust_shared_runtime(tmp_path: Path) 
                 "tool_call_id": f"start-{index}",
             }
             started = service.execute(
-                "process_start", {"command": "printf done"}, context
+                "process_start", {"command": write_stdout("done")}, context
             )
             assert started["status"] == "completed", started
             record = runtime._processes[started["process_id"]]
@@ -501,7 +524,11 @@ def test_retirement_preserves_logs_retries_and_owner_isolation(
     service = ProcessTools(runtime)
     context = {"session_id": "owner", "tool_call_id": "once"}
     counter = tmp_path / "counter"
-    args = {"command": f"printf once >> {counter}"}
+    args = {
+        "command": python_command(
+            "import sys; open(sys.argv[1], 'a').write('once')", str(counter)
+        )
+    }
     try:
         first = service.execute("process_start", args, context)
         pid = first["process_id"]
@@ -514,7 +541,7 @@ def test_retirement_preserves_logs_retries_and_owner_isolation(
             )
         next_result = service.execute(
             "execute_command",
-            {"command": "printf next"},
+            {"command": write_stdout("next")},
             {"session_id": "other", "tool_call_id": "next"},
         )
         assert next_result["status"] == "completed"
@@ -549,15 +576,17 @@ def test_active_capacity_reports_counts_and_does_not_stop_commands(
     context = {"session_id": "owner"}
     try:
         first = service.execute(
-            "process_start", {"command": "read go", "stdin": True}, context
+            "process_start", {"command": WAIT_FOR_INPUT, "stdin": True}, context
         )
-        denied = service.execute("execute_command", {"command": "printf blocked"}, {})
+        denied = service.execute(
+            "execute_command", {"command": write_stdout("blocked")}, {}
+        )
         assert denied["error"] == "process_limit_reached"
         assert denied["process_counts"] == {"running": 1, "draining": 0, "exited": 0}
         assert denied["owned_processes"] == []
         assert first["process_id"] not in denied["result"]
         owned = service.execute(
-            "execute_command", {"command": "printf blocked"}, context
+            "execute_command", {"command": write_stdout("blocked")}, context
         )
         (active,) = owned["owned_processes"]
         assert active["process_id"] == first["process_id"]
@@ -567,18 +596,16 @@ def test_active_capacity_reports_counts_and_does_not_stop_commands(
         assert runtime._processes[first["process_id"]].process.poll() is None
         service.execute("process_stop", {"process_id": first["process_id"]}, context)
         assert (
-            service.execute("execute_command", {"command": "printf resumed"}, {})[
-                "status"
-            ]
+            service.execute(
+                "execute_command", {"command": write_stdout("resumed")}, {}
+            )["status"]
             == "completed"
         )
     finally:
         service.cleanup()
 
 
-@pytest.mark.skipif(
-    os.name != "posix" or shutil.which("rg") is None, reason="requires Bash and ripgrep"
-)
+@pytest.mark.skipif(shutil.which("rg") is None, reason="requires ripgrep")
 @pytest.mark.parametrize("tool", ["execute_command", "process_start"])
 def test_noninteractive_search_releases_single_process_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
@@ -591,14 +618,17 @@ def test_noninteractive_search_releases_single_process_slot(
     runtime = ProcessRuntime(log_dir=tmp_path, max_processes=1)
     service = ProcessTools(runtime)
     try:
+        head = python_command("import sys; sys.stdout.write(sys.stdin.readline())")
         result = service.execute(
-            tool, {"command": "rg needle | head -1", "cwd": str(workdir)}, {}
+            tool, {"command": f"rg needle | {head}", "cwd": str(workdir)}, {}
         )
         final = runtime.poll(result["process_id"], wait_ms=1000, wait_for_exit=True)
         assert final["process_status"] == "exited", final
         assert final["returncode"] == 0
         assert "example.txt:needle" in final["output"]
-        next_result = service.execute("execute_command", {"command": "printf next"}, {})
+        next_result = service.execute(
+            "execute_command", {"command": write_stdout("next")}, {}
+        )
         assert next_result["status"] == "completed", next_result
         assert next_result["output"] == "[stdout] next"
     finally:
@@ -610,10 +640,15 @@ def test_command_retry_after_retirement_does_not_execute_twice(tmp_path: Path) -
     service = ProcessTools(runtime)
     context = {"session_id": "owner", "tool_call_id": "once"}
     counter = tmp_path / "counter"
-    args = {"command": f"printf once >> {counter}; printf result"}
+    args = {
+        "command": python_command(
+            "import sys; open(sys.argv[1], 'a').write('once'); print('result')",
+            str(counter),
+        )
+    }
     try:
         first = service.execute("execute_command", args, context)
-        service.execute("execute_command", {"command": "printf next"}, {})
+        service.execute("execute_command", {"command": write_stdout("next")}, {})
         assert first["process_id"] not in runtime._processes
         assert service.execute("execute_command", args, context) == first
         assert counter.read_text() == "once"
@@ -628,14 +663,18 @@ def test_retirement_write_failure_keeps_handle_and_prevents_launch(
     runtime = ProcessRuntime(log_dir=tmp_path, max_processes=1)
     service = ProcessTools(runtime)
     try:
-        first = service.execute("execute_command", {"command": "printf first"}, {})
+        first = service.execute(
+            "execute_command", {"command": write_stdout("first")}, {}
+        )
 
         def fail_replace(*args: Any, **kwargs: Any) -> None:
             raise OSError("archive unavailable")
 
         monkeypatch.setattr(Path, "replace", fail_replace)
         with pytest.raises(OSError, match="archive unavailable"):
-            service.execute("execute_command", {"command": "printf forbidden"}, {})
+            service.execute(
+                "execute_command", {"command": write_stdout("forbidden")}, {}
+            )
         assert list(runtime._processes) == [first["process_id"]]
         assert runtime.poll(first["process_id"])["output"] == "[stdout] first"
     finally:
