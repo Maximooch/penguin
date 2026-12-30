@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from collections import ChainMap
 from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
+from dotenv.variables import Variable, parse_variables
 
 from penguin.config_mcp import filter_project_mcp
 
@@ -38,6 +41,9 @@ DEFAULT_RESTRICTIONS = {
 _PROCESS_ONLY = frozenset(
     {
         "APPDATA",
+        "GITHUB_REPOSITORY",
+        "GITHUB_TOKEN",
+        "GITHUB_WEBHOOK_SECRET",
         "HOME",
         "LINK_API_KEY",
         "OPENROUTER_BASE_URL",
@@ -70,6 +76,7 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_WORKSPACE",
         "PENGUIN_WRITE_ROOT",
         "PENGUIN_YOLO",
+        "PYTHON_DOTENV_DISABLED",
         "USERPROFILE",
         "XDG_CONFIG_HOME",
     }
@@ -82,10 +89,32 @@ _AUTH_PREFIXES = (
     "PENGUIN_JWT_",
     "PENGUIN_SESSION_",
     "PENGUIN_BROWSER_",
+    "GITHUB_APP_",
+    "PENGUIN_GITHUB_",
     "BU_",
     "BH_",
     "BROWSER_USE_",
 )
+
+# Do not make process credentials available to arbitrary project settings via
+# ${...}. Keep ordinary directory references usable in existing .env files.
+_PATH_VARIABLES = frozenset({"APPDATA", "HOME", "USERPROFILE", "XDG_CONFIG_HOME"})
+_CREDENTIAL_NAME = re.compile(
+    r"(?:^|_)(?:API_?KEYS?|ACCESS_KEY|PRIVATE_KEY|AUTH|JWT|SECRET|PASSWORD|PASSWD|"
+    r"TOKEN|CREDENTIALS?)(?:_|$)"
+)
+
+
+def _process_only(key: str) -> bool:
+    name = key.upper()
+    return name in _PROCESS_ONLY or name.startswith(_AUTH_PREFIXES)
+
+
+def _can_expand(key: str) -> bool:
+    name = key.upper()
+    return name in _PATH_VARIABLES or (
+        not _process_only(name) and _CREDENTIAL_NAME.search(name) is None
+    )
 
 
 def security_enabled() -> bool:
@@ -103,12 +132,21 @@ def load_env_defaults(path: str) -> None:
         "y",
     }:
         return
-    for key, value in dotenv_values(path).items():
-        name = key.upper()
-        if name in _PROCESS_ONLY or name.startswith(_AUTH_PREFIXES):
+    # python-dotenv normally interpolates the process environment and earlier
+    # assignments before returning. Filter the source and destination first.
+    defaults: dict[str, str] = {}
+    available = ChainMap(defaults, os.environ)
+    for key, value in dotenv_values(path, interpolate=False).items():
+        if value is None or _process_only(key):
             continue
-        if value is not None:
-            os.environ.setdefault(key, value)
+        parts = tuple(parse_variables(value))
+        if any(
+            isinstance(part, Variable) and not _can_expand(part.name) for part in parts
+        ):
+            continue
+        resolved = "".join(part.resolve(available) for part in parts)
+        defaults[key] = resolved
+        os.environ.setdefault(key, resolved)
 
 
 def _user_trust(user: dict[str, Any], section: str, key: str) -> bool:
