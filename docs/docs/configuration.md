@@ -688,6 +688,49 @@ The resolved model config is produced by
 environment variables listed above, the `model:` block, and `model_configs:`.
 Use `penguin config test-routing` to debug provider/model routing.
 
+### Modal Endpoints and Model APIs
+
+Penguin calls an existing [Modal Endpoint](https://modal.com/docs/guide/endpoints)
+or [Model API](https://modal.com/docs/guide/model-apis) through Chat Completions.
+Create the service in Modal first. An Endpoint uses dedicated capacity. A shared
+Model API bills by token. Switching between them requires an explicit choice.
+
+Use a [Proxy Token](https://modal.com/docs/guide/webhook-proxy-auth) with
+access to the service's environment. Supply both `MODAL_PROXY_TOKEN_ID` and
+`MODAL_PROXY_TOKEN_SECRET` through the launching process or save a complete
+Modal credential through the provider API. Penguin sends the pair in
+`Modal-Key` and `Modal-Secret` over HTTPS. A workspace token, a generic API
+key or one half of the pair cannot authenticate a request.
+
+| Setting | Dedicated Endpoint | Shared Model API |
+| --- | --- | --- |
+| `MODAL_AUTH_MODE` | `proxy_token` (default) | `shared_api` |
+| `MODAL_ENDPOINT` | Your Endpoint URL, such as `https://demo.us-west.modal.direct` | Your region's inference gateway, such as `https://inference.us-west.modal.direct/v1` |
+| `MODAL_MODEL` | Leave unset | The dashboard hostname, such as `demo.us-west.modal.direct` |
+| `model.default` | Your deployment's exact model name | The same hostname as `MODAL_MODEL` |
+
+For example, replace the demonstration hostname in this shared configuration
+with the [hostname and region from the Modal dashboard](https://modal.com/docs/guide/endpoint-integrations).
+
+```yaml
+model:
+  provider: modal
+  client_preference: native
+  default: demo.us-west.modal.direct
+```
+
+For a saved credential, use `type: modal` with `endpoint`, `tokenId` and
+`tokenSecret`. Shared mode also requires `authMode: shared_api` and
+`model` set to the dashboard hostname. Existing dedicated credentials
+continue to work. If you previously set only `api_base` in YAML, set
+`MODAL_ENDPOINT` in the process as well. An explicit `api_base` must match
+the authorized endpoint. The only optional path suffix is `/v1`.
+
+Penguin ignores automatically loaded `.env` entries for Modal. A partial
+process configuration prevents fallback to a saved selection. Redirects
+and ambient proxies are disabled. A project cannot redirect these tokens
+by setting `api_base` or substituting a different shared model.
+
 ### Local inference
 
 Run setup on the machine hosting Penguin. A loopback address points to that
