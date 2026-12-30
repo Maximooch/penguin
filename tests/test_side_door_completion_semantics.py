@@ -73,7 +73,7 @@ async def test_execute_task_from_project_reports_runmode_result_without_terminal
         return_value={"status": "pending_review", "assistant_response": "ok"}
     )
 
-    with patch("penguin.web.routes.RunMode", return_value=run_mode):
+    with patch("penguin.web.services.tasks.RunMode", return_value=run_mode):
         result = await execute_task_from_project("task-1", core=core)
 
     run_mode.start.assert_awaited_once()

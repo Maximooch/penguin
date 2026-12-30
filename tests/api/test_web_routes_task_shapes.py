@@ -166,7 +166,7 @@ async def test_resume_task_clarification_returns_resumed_result():
     from unittest.mock import patch
     from penguin.web.routes import ClarificationAnswerRequest, resume_task_clarification
 
-    with patch("penguin.web.routes.RunMode", return_value=run_mode_instance):
+    with patch("penguin.web.services.tasks.RunMode", return_value=run_mode_instance):
         response = await resume_task_clarification(
             "task-1",
             ClarificationAnswerRequest(answer="Use rotating refresh tokens", answered_by="human"),
@@ -250,7 +250,7 @@ async def test_execute_task_from_project_preserves_waiting_input_truth():
     from unittest.mock import patch
     from penguin.web.routes import execute_task_from_project
 
-    with patch("penguin.web.routes.RunMode", return_value=run_mode_instance):
+    with patch("penguin.web.services.tasks.RunMode", return_value=run_mode_instance):
         response = await execute_task_from_project("task-1", core=core)
 
     run_mode_instance.start.assert_awaited_once()
@@ -290,7 +290,7 @@ async def test_execute_task_from_project_preserves_time_limit_truth():
     from unittest.mock import patch
     from penguin.web.routes import execute_task_from_project
 
-    with patch("penguin.web.routes.RunMode", return_value=run_mode_instance):
+    with patch("penguin.web.services.tasks.RunMode", return_value=run_mode_instance):
         response = await execute_task_from_project("task-1", core=core)
 
     assert response["task_id"] == "task-1"
@@ -327,7 +327,7 @@ async def test_execute_task_from_project_preserves_idle_no_ready_work_truth():
     from unittest.mock import patch
     from penguin.web.routes import execute_task_from_project
 
-    with patch("penguin.web.routes.RunMode", return_value=run_mode_instance):
+    with patch("penguin.web.services.tasks.RunMode", return_value=run_mode_instance):
         response = await execute_task_from_project("task-1", core=core)
 
     assert response["task_id"] == "task-1"
