@@ -13,6 +13,7 @@ from penguin.config_browser import BrowserConfig, BrowserHarnessConfig
 from penguin.config_context import ContextPolicy
 from penguin.config_memory import memory_settings, tool_settings
 from penguin.config_security import DEFAULT_RESTRICTIONS, security_enabled
+from penguin.config_skills import SkillsConfig
 
 if TYPE_CHECKING:
     from penguin.security.agent_permissions import AgentPermissionConfig
@@ -29,6 +30,7 @@ __all__ = [
     "DiagnosticsConfig",
     "OutputConfig",
     "SecurityConfig",
+    "SkillsConfig",
 ]
 
 logger = logging.getLogger(__name__)
@@ -502,7 +504,7 @@ class Config:
     fast_startup: bool = field(default=False)
     model_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
     agent_personas: dict[str, AgentPersonaConfig] = field(default_factory=dict)
-    skills: dict[str, Any] = field(default_factory=dict)
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
     mcp: dict[str, Any] = field(default_factory=dict)
     elastic: Any = field(default=None)
     context: ContextPolicy = field(default_factory=ContextPolicy)
@@ -532,8 +534,7 @@ class Config:
             self.model_configs = {}
         if self.agent_personas is None:
             self.agent_personas = {}
-        if self.skills is None:
-            self.skills = {}
+        self.skills = SkillsConfig.from_config(self)
         if self.output is None:
             self.output = OutputConfig()
         if self.elastic is None:
@@ -574,7 +575,7 @@ class Config:
                 "show_tool_results": getattr(self.output, "show_tool_results", True),
             },
             "workspace_dir": str(self.workspace_dir),
-            "skills": deepcopy(self.skills),
+            "skills": self.skills.model_dump(mode="json"),
             "mcp": deepcopy(self.mcp),
             "browser": self.browser.model_dump(mode="json", exclude_none=True),
             "cache_dir": str(self.cache_dir),

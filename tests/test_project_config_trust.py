@@ -178,7 +178,10 @@ def test_project_cannot_replace_trusted_server_or_skill_roots(
             },
         )
     config = Config.load_config()
-    assert config.skills == {"scan_paths": {"user": ["good"]}}
+    assert config.skills.scan_paths.user == ("good",)
+    assert config.skills.scan_paths.bundled == ("bundled_skills",)
+    assert config.skills.trust_project_skills is False
+    assert config.to_dict()["skills"]["scan_paths"]["user"] == ["good"]
     assert config.mcp["servers"]["trusted"]["command"] == "user-server"
 
 
