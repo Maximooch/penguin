@@ -185,7 +185,8 @@ def test_provider_failure_is_terminal_and_the_next_reply_is_clean(
         socket.send_json({"text": "next", "session_id": "A"})
         assert socket.receive_json()["event"] == "start"
         assert _reply(socket)[0] == "fresh"
-    assert len(finalized) == 1
+    # The engine closed its own turn before returning to this socket.
+    assert not finalized
     assert not bus._handlers.get("opencode_event")
 
 

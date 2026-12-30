@@ -7,12 +7,15 @@ import inspect
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .stream_scope import StreamScope, resolve_stream_scope
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 __all__ = [
     "EngineProcessContext",
     "prepare_engine_process_context",
+    "stream_callback_scope",
 ]
 
 
@@ -52,38 +55,52 @@ async def _invoke_external_stream_callback(
         await asyncio.to_thread(callback, chunk)
 
 
-def _resolve_scoped_ids(
-    conversation_manager: Any,
-    *,
-    conversation_id: str | None,
-    execution_context: Any,
-) -> tuple[str | None, str | None]:
-    scoped_conversation_id = conversation_id
-    scoped_session_id = conversation_id
+@dataclass(frozen=True)
+class _ProcessStream:
+    """Capture the original scope even if callbacks run under another context."""
 
-    if execution_context is not None:
-        scoped_conversation_id = (
-            getattr(execution_context, "conversation_id", None)
-            or getattr(execution_context, "session_id", None)
-            or scoped_conversation_id
+    owner: Any
+    scope: StreamScope
+    external: Any
+    log: Any
+
+    async def receive(self, chunk: str, message_type: str = "assistant") -> None:
+        await self.owner._handle_stream_chunk(
+            chunk,
+            message_type=message_type,
+            agent_id=self.scope.agent_id,
+            stream_scope_id=self.scope.key,
+            session_id=self.scope.session_id,
+            conversation_id=self.scope.conversation_id,
         )
-        scoped_session_id = (
-            getattr(execution_context, "session_id", None)
-            or scoped_conversation_id
-            or scoped_session_id
-        )
+        if self.external:
+            try:
+                await _invoke_external_stream_callback(
+                    self.external, chunk, message_type
+                )
+            except Exception as exc:
+                self.log.error("Error in external stream_callback: %s", exc)
 
-    if not scoped_session_id:
-        try:
-            active_session = conversation_manager.get_current_session()
-            scoped_session_id = active_session.id if active_session else None
-        except Exception:
-            scoped_session_id = None
 
-    if not scoped_conversation_id:
-        scoped_conversation_id = scoped_session_id
+def stream_callback_scope(callback: Any) -> StreamScope | None:
+    """Return the identity bound to a process callback, if it has one."""
+    stream = getattr(callback, "__self__", None)
+    return stream.scope if isinstance(stream, _ProcessStream) else None
 
-    return scoped_conversation_id, scoped_session_id
+
+def _fallback_session_id(
+    conversation_manager: Any, conversation_id: str | None, execution_context: Any
+) -> str | None:
+    if (
+        conversation_id
+        or getattr(execution_context, "session_id", None)
+        or getattr(execution_context, "conversation_id", None)
+    ):
+        return conversation_id
+    getter = getattr(conversation_manager, "get_current_session", None)
+    if not callable(getter):
+        return None
+    return getattr(getter(), "id", None)
 
 
 def _prime_engine_conversation_manager(
@@ -111,56 +128,26 @@ def prepare_engine_process_context(
     log: Any,
 ) -> EngineProcessContext:
     """Resolve engine process scope and build the optional stream callback."""
-    stream_scope_id = owner._resolve_stream_scope_id(execution_context, agent_id)
-    scoped_conversation_id, scoped_session_id = _resolve_scoped_ids(
-        conversation_manager,
-        conversation_id=conversation_id,
+    engine_default = getattr(getattr(owner, "engine", None), "default_agent_id", None)
+    scope = resolve_stream_scope(
+        conversation_manager=conversation_manager,
         execution_context=execution_context,
+        agent_id=agent_id
+        or getattr(execution_context, "agent_id", None)
+        or engine_default,
+        fallback_session_id=_fallback_session_id(
+            conversation_manager, conversation_id, execution_context
+        ),
     )
     _prime_engine_conversation_manager(
         owner,
         conversation_manager,
-        agent_id=agent_id,
+        agent_id=scope.agent_id,
     )
-
-    async def scoped_stream_callback(
-        chunk: str,
-        message_type: str = "assistant",
-    ) -> None:
-        await owner._handle_stream_chunk(
-            chunk,
-            message_type=message_type,
-            agent_id=agent_id,
-            stream_scope_id=stream_scope_id,
-            session_id=scoped_session_id,
-            conversation_id=scoped_conversation_id,
-        )
-
-    if not streaming:
-        engine_stream_callback = None
-    elif stream_callback:
-
-        async def combined_stream_callback(
-            chunk: str,
-            message_type: str = "assistant",
-        ) -> None:
-            await scoped_stream_callback(chunk, message_type)
-            try:
-                await _invoke_external_stream_callback(
-                    stream_callback,
-                    chunk,
-                    message_type,
-                )
-            except Exception as cb_err:
-                log.error(f"Error in external stream_callback: {cb_err}")
-
-        engine_stream_callback = combined_stream_callback
-    else:
-        engine_stream_callback = scoped_stream_callback
-
+    callback = _ProcessStream(owner, scope, stream_callback, log).receive
     return EngineProcessContext(
-        stream_callback=engine_stream_callback,
-        scoped_conversation_id=scoped_conversation_id,
-        scoped_session_id=scoped_session_id,
-        stream_scope_id=stream_scope_id,
+        stream_callback=callback if streaming else None,
+        scoped_conversation_id=scope.conversation_id,
+        scoped_session_id=scope.session_id,
+        stream_scope_id=scope.key,
     )

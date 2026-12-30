@@ -19,6 +19,7 @@ from . import (
     process_lifecycle,
 )
 from .runmode_lifecycle import in_runmode_run
+from .stream_scope import resolve_stream_scope
 
 __all__ = [
     "abort_session",
@@ -200,22 +201,11 @@ def resolve_stream_scope_id(
 ) -> str:
     """Resolve the stream-state key for concurrent session isolation."""
 
-    resolved_agent = agent_id
-    if not resolved_agent and execution_context is not None:
-        resolved_agent = getattr(execution_context, "agent_id", None)
-    if not resolved_agent:
-        resolved_agent = getattr(conversation_manager, "current_agent_id", None)
-    resolved_agent = resolved_agent or "default"
-
-    if execution_context is None:
-        return resolved_agent
-
-    session_scope = getattr(execution_context, "session_id", None) or getattr(
-        execution_context, "conversation_id", None
-    )
-    if not session_scope:
-        return resolved_agent
-    return f"{session_scope}:{resolved_agent}"
+    return resolve_stream_scope(
+        conversation_manager=conversation_manager,
+        execution_context=execution_context,
+        agent_id=agent_id,
+    ).key
 
 
 async def emit_opencode_session_status(
@@ -594,7 +584,11 @@ def persist_finalized_message(
             len(persisted_message.content or ""),
             category,
         )
-    return saved
+    if not saved:
+        # The in-memory append has already happened. Reporting a missing
+        # store here would cause the fallback conversation to append it again.
+        raise OSError("Could not save the finalized assistant message")
+    return True
 
 
 def finalize_streaming_message(
@@ -612,116 +606,28 @@ def finalize_streaming_message(
 
     execution_context = get_current_execution_context()
     conversation_manager = getattr(owner, "conversation_manager", None)
+    scope = resolve_stream_scope(
+        conversation_manager=conversation_manager,
+        execution_context=execution_context,
+        agent_id=agent_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        stream_scope_id=stream_scope_id,
+    )
+    resolved_session_id = scope.session_id
+    resolved_conversation_id = scope.conversation_id
+    resolved_agent_id = scope.agent_id
+    resolved_stream_scope_id = scope.key
 
-    if agent_id is None:
-        if execution_context and execution_context.agent_id:
-            agent_id = execution_context.agent_id
-        else:
-            agent_id = getattr(conversation_manager, "current_agent_id", "default")
-
-    resolved_agent_id = agent_id
-    if resolved_agent_id is None and execution_context and execution_context.agent_id:
-        resolved_agent_id = execution_context.agent_id
-    if resolved_agent_id is None:
-        resolved_agent_id = getattr(
-            conversation_manager,
-            "current_agent_id",
-            "default",
-        )
-    resolved_agent_id = resolved_agent_id or "default"
-
-    resolved_conversation_id = conversation_id
-    resolved_session_id = session_id or conversation_id
-    if execution_context:
-        resolved_conversation_id = (
-            execution_context.conversation_id
-            or execution_context.session_id
-            or resolved_conversation_id
-        )
-        resolved_session_id = (
-            execution_context.session_id
-            or resolved_conversation_id
-            or resolved_session_id
-        )
-
-    resolved_stream_scope_id = stream_scope_id
-    if not resolved_stream_scope_id and resolved_session_id:
-        resolved_stream_scope_id = f"{resolved_session_id}:{resolved_agent_id}"
-    if not resolved_stream_scope_id:
-        scope_resolver = getattr(owner, "_resolve_stream_scope_id", None)
-        if callable(scope_resolver):
-            resolved_stream_scope_id = scope_resolver(
-                execution_context,
-                resolved_agent_id,
-            )
-        else:
-            resolved_stream_scope_id = resolve_stream_scope_id(
-                conversation_manager=conversation_manager,
-                execution_context=execution_context,
-                agent_id=resolved_agent_id,
-            )
-
-    message, events = owner._stream_manager.finalize(agent_id=resolved_stream_scope_id)
+    message, events = owner._stream_manager.finalize(agent_id=scope.key)
     if message is None:
-        active_scopes = owner._stream_manager.get_active_agents()
-        allow_unscoped_fallback = not (
-            isinstance(resolved_session_id, str) and resolved_session_id
-        ) and not (
-            isinstance(resolved_conversation_id, str) and resolved_conversation_id
+        # A late finalizer must never take the sole remaining buffer from
+        # another session or agent. A provider can also return no chunks.
+        logger.debug(
+            "stream.finalize.scope_miss request=%s scope=%s",
+            getattr(execution_context, "request_id", None) or "unknown",
+            scope.key,
         )
-        log_fn = logger.warning if active_scopes else logger.debug
-        log_fn(
-            "stream.finalize.scope_miss request=%s session=%s conversation=%s "
-            "agent=%s scope=%s active_scopes=%s allow_unscoped_fallback=%s",
-            execution_context.request_id if execution_context else "unknown",
-            resolved_session_id or "",
-            resolved_conversation_id or "",
-            resolved_agent_id,
-            resolved_stream_scope_id,
-            active_scopes,
-            allow_unscoped_fallback,
-        )
-        if allow_unscoped_fallback:
-            logical_agent_id = resolved_agent_id
-            if resolved_stream_scope_id != logical_agent_id:
-                message, events = owner._stream_manager.finalize(
-                    agent_id=logical_agent_id
-                )
-                if message is not None:
-                    logger.warning(
-                        "stream.finalize.fallback_used request=%s session=%s "
-                        "conversation=%s requested_scope=%s fallback_scope=%s",
-                        (
-                            execution_context.request_id
-                            if execution_context
-                            else "unknown"
-                        ),
-                        resolved_session_id or "",
-                        resolved_conversation_id or "",
-                        resolved_stream_scope_id,
-                        logical_agent_id,
-                    )
-            if message is None and len(active_scopes) == 1:
-                message, events = owner._stream_manager.finalize(
-                    agent_id=active_scopes[0]
-                )
-                if message is not None:
-                    logger.warning(
-                        "stream.finalize.single_active_fallback request=%s "
-                        "session=%s conversation=%s requested_scope=%s "
-                        "fallback_scope=%s",
-                        (
-                            execution_context.request_id
-                            if execution_context
-                            else "unknown"
-                        ),
-                        resolved_session_id or "",
-                        resolved_conversation_id or "",
-                        resolved_stream_scope_id,
-                        active_scopes[0],
-                    )
-
-    if message is None:
         return None
 
     meta_dict = (
@@ -764,49 +670,30 @@ def finalize_streaming_message(
             category=category,
         )
         trace_session_id = target_session_id if persisted else None
-        try:
-            if not persisted:
+        if not persisted:
+            try:
                 conv = conversation_manager.get_agent_conversation(resolved_agent_id)
-                current_session_id = getattr(getattr(conv, "session", None), "id", None)
-                trace_session_id = current_session_id or trace_session_id
-                if target_session_id and current_session_id != target_session_id:
-                    logger.warning(
-                        "Skipping shared-conversation finalize persistence for "
-                        "agent '%s': target session '%s' != current session '%s'",
-                        resolved_agent_id,
-                        target_session_id,
-                        current_session_id,
-                    )
-                else:
-                    conv.add_message(
-                        role=message.role,
-                        content=message.content,
-                        category=category,
-                        metadata=message.metadata,
-                    )
-                    if hasattr(conv, "save"):
-                        conv.save()
-        except (KeyError, AttributeError):
-            if not persisted:
+            except (KeyError, AttributeError):
                 conv = conversation_manager.conversation
-                current_session_id = getattr(getattr(conv, "session", None), "id", None)
-                trace_session_id = current_session_id or trace_session_id
-                if target_session_id and current_session_id != target_session_id:
-                    logger.warning(
-                        "Skipping fallback finalize persistence: target session "
-                        "'%s' != current session '%s'",
-                        target_session_id,
-                        current_session_id,
-                    )
-                else:
-                    conv.add_message(
-                        role=message.role,
-                        content=message.content,
-                        category=category,
-                        metadata=message.metadata,
-                    )
-                    if hasattr(conv, "save"):
-                        conv.save()
+            trace_session_id = getattr(getattr(conv, "session", None), "id", None)
+            if target_session_id and trace_session_id != target_session_id:
+                logger.warning(
+                    "Skipping fallback finalize persistence for agent '%s': "
+                    "target session '%s' differs from current session '%s'",
+                    resolved_agent_id,
+                    target_session_id,
+                    trace_session_id,
+                )
+            else:
+                conv.add_message(
+                    role=message.role,
+                    content=message.content,
+                    category=category,
+                    metadata=message.metadata,
+                )
+                persisted = True
+                if hasattr(conv, "save") and conv.save() is False:
+                    raise OSError("Could not save the finalized assistant message")
 
         if callable(trace_log):
             trace_log(
@@ -846,26 +733,8 @@ def finalize_streaming_message(
         event_data = (
             dict(event.data) if isinstance(event.data, dict) else {"data": event.data}
         )
-        scoped_conversation_id = resolved_conversation_id
-        scoped_session_id = resolved_session_id
-        if execution_context:
-            scoped_conversation_id = (
-                execution_context.conversation_id
-                or execution_context.session_id
-                or scoped_conversation_id
-            )
-            scoped_session_id = (
-                execution_context.session_id
-                or scoped_conversation_id
-                or scoped_session_id
-            )
-
-        if scoped_conversation_id:
-            event_data["session_id"] = scoped_session_id or scoped_conversation_id
-            event_data["conversation_id"] = scoped_conversation_id
-        else:
-            event_data["session_id"] = "unknown"
-            event_data["conversation_id"] = "unknown"
+        scope.stamp(event_data)
+        if not resolved_session_id:
             logger.warning(
                 "stream.finalize.unknown_scope request=%s agent=%s scope=%s "
                 "active_scopes=%s",
@@ -875,12 +744,11 @@ def finalize_streaming_message(
                 owner._stream_manager.get_active_agents(),
             )
 
-        event_data["agent_id"] = resolved_agent_id
         event_data = owner._filter_internal_markers_from_event(event_data)
-        if event_data.get("is_final") and scoped_session_id:
+        if event_data.get("is_final") and resolved_session_id:
             # Delivery runs in the background. A new step may start before
             # this accepted end reaches the UI bridge.
-            state = stream_state_for(owner, scoped_session_id)
+            state = stream_state_for(owner, resolved_session_id)
             if state.get("active") and state.get("stream_id") == event_data.get(
                 "stream_id"
             ):
@@ -915,58 +783,18 @@ def abort_streaming_message(
 
     execution_context = get_current_execution_context()
     conversation_manager = getattr(owner, "conversation_manager", None)
-    explicit_agent_id = agent_id is not None
-    if agent_id is None:
-        if execution_context and execution_context.agent_id:
-            agent_id = execution_context.agent_id
-        else:
-            agent_id = getattr(conversation_manager, "current_agent_id", "default")
-
-    resolved_agent_id = agent_id or "default"
-    resolved_conversation_id = conversation_id
-    resolved_session_id = session_id or conversation_id
-    if execution_context:
-        resolved_conversation_id = (
-            resolved_conversation_id
-            or execution_context.conversation_id
-            or execution_context.session_id
-        )
-        resolved_session_id = (
-            resolved_session_id
-            or execution_context.session_id
-            or resolved_conversation_id
-        )
-
-    resolved_stream_scope_id = stream_scope_id
-    if not resolved_stream_scope_id and resolved_session_id:
-        resolved_stream_scope_id = f"{resolved_session_id}:{resolved_agent_id}"
-    if not resolved_stream_scope_id:
-        scope_resolver = getattr(owner, "_resolve_stream_scope_id", None)
-        if callable(scope_resolver):
-            resolved_stream_scope_id = scope_resolver(
-                execution_context,
-                resolved_agent_id,
-            )
-        else:
-            resolved_stream_scope_id = resolve_stream_scope_id(
-                conversation_manager=conversation_manager,
-                execution_context=execution_context,
-                agent_id=resolved_agent_id,
-            )
-
-    if resolved_stream_scope_id and not explicit_agent_id:
-        _scope_session, _, scope_agent_id = resolved_stream_scope_id.partition(":")
-        if scope_agent_id.strip():
-            resolved_agent_id = scope_agent_id.strip()
-    if (
-        resolved_stream_scope_id
-        and ":" in resolved_stream_scope_id
-        and (not resolved_session_id or not resolved_conversation_id)
-    ):
-        scope_session_id = resolved_stream_scope_id.split(":", 1)[0].strip()
-        if scope_session_id:
-            resolved_session_id = resolved_session_id or scope_session_id
-            resolved_conversation_id = resolved_conversation_id or resolved_session_id
+    scope = resolve_stream_scope(
+        conversation_manager=conversation_manager,
+        execution_context=execution_context,
+        agent_id=agent_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        stream_scope_id=stream_scope_id,
+    )
+    resolved_session_id = scope.session_id
+    resolved_conversation_id = scope.conversation_id
+    resolved_agent_id = scope.agent_id
+    resolved_stream_scope_id = scope.key
 
     events = owner._stream_manager.abort(agent_id=resolved_stream_scope_id)
     if not events:
@@ -976,16 +804,7 @@ def abort_streaming_message(
         event_data = (
             dict(event.data) if isinstance(event.data, dict) else {"data": event.data}
         )
-        if resolved_conversation_id:
-            event_data["session_id"] = resolved_session_id or resolved_conversation_id
-            event_data["conversation_id"] = resolved_conversation_id
-        elif resolved_session_id:
-            event_data["session_id"] = resolved_session_id
-            event_data["conversation_id"] = resolved_session_id
-        else:
-            event_data["session_id"] = "unknown"
-            event_data["conversation_id"] = "unknown"
-        event_data["agent_id"] = resolved_agent_id
+        scope.stamp(event_data)
         event_data = owner._filter_internal_markers_from_event(event_data)
         _schedule_background_task(
             owner,
@@ -1022,32 +841,16 @@ async def handle_stream_chunk(
 
     execution_context = get_current_execution_context()
     conversation_manager = getattr(owner, "conversation_manager", None)
-    if agent_id is None:
-        if execution_context and execution_context.agent_id:
-            agent_id = execution_context.agent_id
-        else:
-            agent_id = getattr(conversation_manager, "current_agent_id", "default")
+    scope = resolve_stream_scope(
+        conversation_manager=conversation_manager,
+        execution_context=execution_context,
+        agent_id=agent_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+        stream_scope_id=stream_scope_id,
+    )
 
-    resolved_scope_id = stream_scope_id
-    if not resolved_scope_id:
-        scope_resolver = getattr(owner, "_resolve_stream_scope_id", None)
-        if callable(scope_resolver):
-            resolved_scope_id = scope_resolver(execution_context, agent_id)
-        else:
-            resolved_scope_id = resolve_stream_scope_id(
-                conversation_manager=conversation_manager,
-                execution_context=execution_context,
-                agent_id=agent_id,
-            )
-
-    resolved_session_id = session_id or conversation_id
-    if execution_context:
-        resolved_session_id = (
-            execution_context.session_id
-            or execution_context.conversation_id
-            or resolved_session_id
-        )
-
+    resolved_session_id = scope.session_id
     if process_lifecycle.consume_session_abort(owner, resolved_session_id):
         raise asyncio.CancelledError(f"Session {resolved_session_id} aborted")
 
@@ -1058,7 +861,7 @@ async def handle_stream_chunk(
 
     events = owner._stream_manager.handle_chunk(
         chunk,
-        agent_id=resolved_scope_id,
+        agent_id=scope.key,
         message_type=message_type,
         role=role,
     )
@@ -1067,37 +870,15 @@ async def handle_stream_chunk(
         event_data = (
             dict(event.data) if isinstance(event.data, dict) else {"data": event.data}
         )
-        scoped_conversation_id = conversation_id
-        scoped_session_id = session_id or conversation_id
-        if execution_context:
-            scoped_conversation_id = (
-                execution_context.conversation_id
-                or execution_context.session_id
-                or scoped_conversation_id
-            )
-            scoped_session_id = (
-                execution_context.session_id
-                or scoped_conversation_id
-                or scoped_session_id
-            )
-
-        if scoped_conversation_id:
-            event_data["conversation_id"] = scoped_conversation_id
-            event_data["session_id"] = scoped_session_id or scoped_conversation_id
-        else:
-            event_data["session_id"] = "unknown"
-            event_data["conversation_id"] = "unknown"
+        scope.stamp(event_data)
+        if not resolved_session_id:
             logger.warning(
-                "stream.event.unknown_scope request=%s event=%s agent=%s scope=%s "
-                "chunk_preview=%r",
-                execution_context.request_id if execution_context else "unknown",
+                "stream.event.unknown_scope request=%s event=%s agent=%s scope=%s",
+                getattr(execution_context, "request_id", None) or "unknown",
                 event.event_type,
-                agent_id or "default",
-                resolved_scope_id,
-                (chunk or "")[:120],
+                scope.agent_id,
+                scope.key,
             )
-
-        event_data["agent_id"] = agent_id
         event_data = filter_event(event_data)
         await owner.emit_ui_event(event.event_type, event_data)
 

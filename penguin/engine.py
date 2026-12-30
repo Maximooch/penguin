@@ -75,6 +75,8 @@ from penguin.llm.runtime import (
 )
 from penguin.tools import ToolManager  # type: ignore
 from penguin.core_runtime.process_notifications import process_session_scope
+from penguin.core_runtime.process_streaming import stream_callback_scope
+from penguin.core_runtime.stream_scope import StreamScope, resolve_stream_scope
 from penguin.tools.process_wait import ProcessWaitGuard
 from penguin.multi.mailbox import AgentMailbox
 from penguin.tools.runtime import (
@@ -599,6 +601,7 @@ class EngineRunState:
     api_client: Optional[Any] = None
     model_config: Optional[Any] = None
     provider_attempt_usage: Dict[str, Any] = field(default_factory=dict)
+    stream_scope: StreamScope | None = None
     openai_spending: Optional[Spending] = None
     codex_routing: Dict[tuple[int, str, str], CodexRouting] = field(default_factory=dict)
     openrouter_replay: Dict[tuple[int, str, str, str], OpenRouterReplay] = field(
@@ -1853,19 +1856,9 @@ class Engine:
                     f"response_len={len(last_response or '')}, actions={len(iteration_results)}"
                 )
 
-                # Finalize streaming message after each iteration (for UI panel boundaries)
+                # _llm_step has already closed this turn. Let the scheduled
+                # terminal event reach the UI before the next step starts.
                 if config.manage_streaming_state and hasattr(cm, "core") and cm.core:
-                    session = (
-                        cm.get_current_session()
-                        if hasattr(cm, "get_current_session")
-                        else None
-                    )
-                    session_id = getattr(session, "id", None)
-                    cm.core.finalize_streaming_message(
-                        agent_id=self.current_agent_id,
-                        session_id=session_id,
-                        conversation_id=session_id,
-                    )
                     await asyncio.sleep(UI_ASYNC_SLEEP_SECONDS)
 
                 # Save conversation state
@@ -3398,6 +3391,20 @@ class Engine:
             usage=self._extract_usage_from_api_client(api_client),
         )
 
+    def _response_stream_scope(
+        self, cm: ConversationManager, agent_id: str | None
+    ) -> StreamScope:
+        """Reuse the original request identity even after a session switch."""
+        run_state = _CURRENT_ENGINE_RUN_STATE.get()
+        if run_state is not None and run_state.stream_scope is not None:
+            return run_state.stream_scope
+        return resolve_stream_scope(
+            conversation_manager=cm,
+            execution_context=get_current_execution_context(),
+            agent_id=agent_id or self.current_agent_id or self.default_agent_id,
+            fallback_session_id=self._conversation_session_id(cm),
+        )
+
     async def _inject_reasoning_fallback_note(
         self,
         cm: ConversationManager,
@@ -3405,6 +3412,7 @@ class Engine:
         *,
         agent_id: Optional[str],
         session_id: Optional[str],
+        conversation_id: Optional[str] = None,
     ) -> None:
         """Inject fallback reasoning text into the active stream before finalize."""
 
@@ -3428,7 +3436,7 @@ class Engine:
             message_type="reasoning",
             agent_id=agent_id or self.current_agent_id,
             session_id=session_id,
-            conversation_id=session_id,
+            conversation_id=conversation_id or session_id,
         )
 
     async def _finalize_streaming_response(
@@ -3459,122 +3467,57 @@ class Engine:
             streaming,
             len(assistant_response or ""),
         )
-        if not streaming:
-            # Non-streaming: check if message already added, add if not
+        # Each provider turn owns its own commit. Consecutive turns may emit
+        # identical text and must retain separate native tool call groups.
+        finalizer = getattr(
+            getattr(cm, "core", None), "finalize_streaming_message", None
+        )
+        finalized = None
+        scope = self._response_stream_scope(cm, agent_id)
+        if streaming and callable(finalizer):
             try:
-                session_messages = (
-                    cm.conversation.session.messages
-                    if hasattr(cm.conversation, "session")
-                    else []
+                await self._inject_reasoning_fallback_note(
+                    cm,
+                    api_client,
+                    agent_id=scope.agent_id,
+                    session_id=scope.session_id,
+                    conversation_id=scope.conversation_id,
                 )
-                last_msg = session_messages[-1] if session_messages else None
-                message_already_added = (
-                    last_msg
-                    and last_msg.role == "assistant"
-                    and last_msg.content == assistant_response
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to check if message already added to conversation"
-                )
-                message_already_added = False
+                finalize_kwargs: Dict[str, Any] = {
+                    "agent_id": scope.agent_id,
+                    "session_id": scope.session_id,
+                    "conversation_id": scope.conversation_id,
+                }
+                if api_client is not None and handler_has_pending_tool_call(api_client):
+                    try:
+                        sig = inspect.signature(finalizer)
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        if "has_pending_tool_calls" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            finalize_kwargs["has_pending_tool_calls"] = True
+                finalized = finalizer(**finalize_kwargs)
+            except BaseException:
+                # Finalization itself can be cancelled during a reasoning
+                # callback. Never append a second copy after an uncertain save.
+                self._abort_streaming_response(cm, streaming, agent_id=agent_id)
+                raise
 
-            if not message_already_added:
-                # add_assistant_message automatically strips action tags
-                cm.conversation.add_assistant_message(assistant_response)
-                logger.debug(
-                    f"Added assistant message to conversation ({len(assistant_response)} chars)"
-                )
-
-            _trace_log_info(
-                "engine.stream.finalize.done request=%s session=%s agent=%s conv_session=%s response_len=%s finalized=%s",
-                request_id,
-                request_session_id or "unknown",
-                agent_id or self.current_agent_id or self.default_agent_id,
-                self._conversation_session_id(cm) or "unknown",
-                len(assistant_response or ""),
-                False,
-            )
-
-            return assistant_response
-
-        # Streaming: finalize streaming message
-        if not hasattr(cm, "core") or not cm.core:
-            return assistant_response
-
-        finalized_content = ""
-        try:
-            session = (
-                cm.get_current_session() if hasattr(cm, "get_current_session") else None
-            )
-            session_id = getattr(session, "id", None)
-            await self._inject_reasoning_fallback_note(
-                cm,
-                api_client,
-                agent_id=agent_id,
-                session_id=session_id,
-            )
-            has_pending_tools = bool(
-                api_client is not None and handler_has_pending_tool_call(api_client)
-            )
-            finalize_kwargs: Dict[str, Any] = {
-                "agent_id": agent_id or self.current_agent_id,
-                "session_id": session_id,
-                "conversation_id": session_id,
-            }
-            if has_pending_tools:
-                try:
-                    sig = inspect.signature(cm.core.finalize_streaming_message)
-                    if "has_pending_tool_calls" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    ):
-                        finalize_kwargs["has_pending_tool_calls"] = True
-                except (TypeError, ValueError):
-                    pass
-            finalized = cm.core.finalize_streaming_message(**finalize_kwargs)
-            if finalized and finalized.get("content"):
-                old_len = len(assistant_response) if assistant_response else 0
-                assistant_response = finalized["content"]
-                finalized_content = assistant_response
-                logger.debug(
-                    f"[AUTO-CONTINUE FIX] Using finalized content for parsing. "
-                    f"Length: {old_len} -> {len(assistant_response)}"
-                )
-            else:
-                logger.debug(
-                    f"[AUTO-CONTINUE FIX] No finalized content available. "
-                    f"Using original response (len={len(assistant_response) if assistant_response else 0})"
-                )
-            logger.debug("Finalized streaming message with reasoning")
-        except Exception as _fin_err:
-            logger.warning("Failed to finalise streaming message: %s", _fin_err)
-
-        if assistant_response and not finalized_content:
-            try:
-                session_messages = (
-                    cm.conversation.session.messages
-                    if hasattr(cm.conversation, "session")
-                    else []
-                )
-                last_msg = session_messages[-1] if session_messages else None
-                message_already_added = (
-                    last_msg
-                    and last_msg.role == "assistant"
-                    and last_msg.content == assistant_response
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to inspect conversation for streaming fallback persistence"
-                )
-                message_already_added = False
-
-            if not message_already_added:
-                cm.conversation.add_assistant_message(assistant_response)
-                logger.debug(
-                    "Persisted non-chunk streaming response as assistant message (%s chars)",
-                    len(assistant_response),
-                )
+        if finalized is not None:
+            assistant_response = finalized.get("content") or assistant_response
+        elif assistant_response or not streaming:
+            # Some providers return all text without sending a single chunk.
+            target = self._conversation_session_id(cm)
+            if (
+                scope.session_id
+                and isinstance(target, str)
+                and target != scope.session_id
+            ):
+                raise RuntimeError("Conversation changed during an assistant response")
+            cm.conversation.add_assistant_message(assistant_response)
 
         _trace_log_info(
             "engine.stream.finalize.done request=%s session=%s agent=%s conv_session=%s response_len=%s finalized=%s",
@@ -3583,7 +3526,7 @@ class Engine:
             agent_id or self.current_agent_id or self.default_agent_id,
             self._conversation_session_id(cm) or "unknown",
             len(assistant_response or ""),
-            bool(finalized_content),
+            finalized is not None,
         )
 
         return assistant_response
@@ -3602,14 +3545,11 @@ class Engine:
         if not callable(aborter):
             return
         try:
-            session = (
-                cm.get_current_session() if hasattr(cm, "get_current_session") else None
-            )
-            session_id = getattr(session, "id", None)
+            scope = self._response_stream_scope(cm, agent_id)
             aborter(
-                agent_id=agent_id or self.current_agent_id,
-                session_id=session_id,
-                conversation_id=session_id,
+                agent_id=scope.agent_id,
+                session_id=scope.session_id,
+                conversation_id=scope.conversation_id,
             )
         except Exception:
             logger.debug(
@@ -3819,6 +3759,11 @@ class Engine:
         # before deciding how much history fits.
         llm_step_started = time.perf_counter()
         run_state = _CURRENT_ENGINE_RUN_STATE.get()
+        if streaming and run_state is not None and run_state.stream_scope is None:
+            run_state.stream_scope = (
+                stream_callback_scope(stream_callback)
+                or self._response_stream_scope(cm, agent_id)
+            )
         model_config = (
             (run_state.model_config if run_state is not None else None)
             or getattr(api_client, "model_config", None)
