@@ -9,11 +9,11 @@ from __future__ import annotations
 import json
 import os
 import stat
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penguin.system.session_paths import is_indirect_path, is_session_id
+from penguin.tools.core.file_reads import open_no_follow as _open_archive_file
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -70,35 +70,6 @@ def _session_files(
                 and path.is_file()
             ):
                 yield agent, path
-
-
-@contextmanager
-def _open_archive_file(path: Path) -> Iterator[int]:
-    """Open each path component without following symlinks or junctions."""
-    if os.name == "nt":
-        from penguin.tools.core.windows_archive import open_archive_file
-
-        with open_archive_file(path) as descriptor:
-            yield descriptor
-        return
-
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    directory_flag = getattr(os, "O_DIRECTORY", None)
-    if nofollow is None or directory_flag is None:
-        raise OSError("No descriptor-based containment support")
-    with ExitStack() as stack:
-        flags = os.O_RDONLY | directory_flag | nofollow
-        directory = os.open(path.anchor, flags)
-        stack.callback(os.close, directory)
-        for component in path.parts[1:-1]:
-            directory = os.open(component, flags, dir_fd=directory)
-            stack.callback(os.close, directory)
-        # A replaced FIFO must not block before fstat can reject it.
-        descriptor = os.open(
-            path.name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=directory
-        )
-        stack.callback(os.close, descriptor)
-        yield descriptor
 
 
 def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:

@@ -2,33 +2,28 @@ from __future__ import annotations
 
 import base64
 import difflib
+import fnmatch
+import io
 import json
 import logging
-import subprocess
-import io
 import os
-import traceback
-from pathlib import Path
-
-from penguin.system.tool_environment import build_tool_environment
-from penguin.utils.path_utils import enforce_allowed_path, get_default_write_root
-import fnmatch
 import time
+import traceback
 from collections import defaultdict
-from typing import Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
 
-from PIL import Image  # type: ignore
+from PIL import Image
 
+from penguin.tools.core.project_analysis import analyze_sources, parse_python_source
+from penguin.tools.core.source_files import SKIP_DIRECTORIES
+from penguin.utils.path_utils import enforce_allowed_path, get_default_write_root
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ANALYZE_PROJECT_MAX_FILES = 2_000
-_ANALYZE_PROJECT_SKIP_DIRS = {
-    ".git",
-    ".venv",
-    ".worktrees",
-    "__pycache__",
-    "node_modules",
-    "venv",
-}
+_ANALYZE_PROJECT_SKIP_DIRS = SKIP_DIRECTORIES
 
 
 def create_folder(path: str, workspace_path: Optional[str] = None) -> str:
@@ -405,8 +400,8 @@ def enhanced_diff(file1, file2, context_lines=3, semantic=True):
             try:
                 import ast
 
-                tree1 = ast.parse(content1)
-                tree2 = ast.parse(content2)
+                tree1 = parse_python_source(content1, path1)
+                tree2 = parse_python_source(content2, path2)
 
                 # Extract function and class definitions
                 def extract_definitions(tree):
@@ -542,226 +537,36 @@ def find_files_enhanced(
 
 
 def analyze_project_structure(
-    directory=".",
-    include_external=False,
-    workspace_path=None,
-    respect_gitignore=True,
-):
-    """
-    Analyze project structure and dependencies.
-    Always prints the directory being analyzed.
-    """
+    directory: str | Path = ".",
+    include_external: bool = False,
+    workspace_path: str | Path | None = None,
+    respect_gitignore: bool = True,
+    *,
+    format: str = "text",
+    allowed: Callable[[Path], bool] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    workspace: Path | None = None,
+) -> str | dict[str, Any]:
+    """Report the source inventory separately from Python syntax-tree metrics."""
     try:
-        # Handle workspace-relative paths
-        if workspace_path and not os.path.isabs(directory):
-            target_path = Path(workspace_path) / directory
-        else:
-            target_path = Path(directory)
-
-        target_path = target_path.resolve()
-
-        # Log for debugging (not shown to user)
-        logging.getLogger(__name__).debug(
-            f"Analyzing project structure in: {target_path}"
+        target = Path(directory).expanduser()
+        if workspace_path and not target.is_absolute():
+            target = Path(workspace_path) / target
+        return analyze_sources(
+            target,
+            include_external=include_external,
+            respect_gitignore=respect_gitignore,
+            format=format,
+            max_python_files=_ANALYZE_PROJECT_MAX_FILES,
+            excluded=_ANALYZE_PROJECT_SKIP_DIRS,
+            allowed=allowed,
+            cancelled=cancelled,
+            workspace=workspace,
         )
-
-        if not target_path.exists():
-            return f"Error: Directory does not exist: {target_path}"
-
-        if not target_path.is_dir():
-            return f"Error: Not a directory: {target_path}"
-
-        python_files = None
-        if respect_gitignore:
-            try:
-                git_files = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(target_path),
-                        "ls-files",
-                        "--cached",
-                        "--others",
-                        "--exclude-standard",
-                        "--",
-                        "*.py",
-                    ],
-                    env=build_tool_environment(),
-                    capture_output=True,
-                    text=True,
-                )
-            except OSError:
-                git_files = None
-            if git_files is not None and git_files.returncode == 0:
-                python_files = [
-                    target_path / path
-                    for path in git_files.stdout.splitlines()
-                    if path
-                ]
-
-        if python_files is None:
-            python_files = []
-            for root, dirs, files in os.walk(target_path):
-                dirs[:] = [
-                    name for name in dirs if name not in _ANALYZE_PROJECT_SKIP_DIRS
-                ]
-                python_files.extend(
-                    Path(root) / name for name in files if name.endswith(".py")
-                )
-                if len(python_files) > _ANALYZE_PROJECT_MAX_FILES:
-                    break
-
-        if len(python_files) > _ANALYZE_PROJECT_MAX_FILES:
-            return (
-                "Error: Project analysis exceeds "
-                f"{_ANALYZE_PROJECT_MAX_FILES} Python files; narrow the directory."
-            )
-
-        if not python_files:
-            return f"No Python files found in: {target_path}"
-
-        # Analyze structure
-        import ast
-
-        dependency_graph = defaultdict(set)
-        all_functions = []
-        all_classes = []
-        file_stats = {}
-
-        for py_file in python_files:
-            try:
-                content = py_file.read_text(encoding="utf-8")
-                tree = ast.parse(content)
-
-                # Get relative path for cleaner output
-                relative_path = py_file.relative_to(target_path)
-
-                # Count lines
-                lines = len(content.splitlines())
-
-                # Extract imports
-                imports = []
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            imports.append(alias.name)
-                    elif isinstance(node, ast.ImportFrom):
-                        if node.module:
-                            imports.append(node.module)
-
-                # Extract functions and classes
-                functions = []
-                classes = []
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.FunctionDef):
-                        functions.append(node.name)
-                        all_functions.append(f"{relative_path}:{node.name}")
-                    elif isinstance(node, ast.ClassDef):
-                        classes.append(node.name)
-                        all_classes.append(f"{relative_path}:{node.name}")
-
-                # Store file stats
-                file_stats[str(relative_path)] = {
-                    "lines": lines,
-                    "functions": len(functions),
-                    "classes": len(classes),
-                    "imports": len(imports),
-                }
-
-                # Build dependency graph
-                for imp in imports:
-                    if include_external or not _is_external_import(imp):
-                        dependency_graph[str(relative_path)].add(imp)
-
-            except (SyntaxError, UnicodeDecodeError):
-                # Skip files we can't parse
-                continue
-
-        # Generate summary
-        total_lines = sum(stats["lines"] for stats in file_stats.values())
-        total_functions = len(all_functions)
-        total_classes = len(all_classes)
-
-        result = [
-            f"Project Structure Analysis for: {target_path}",
-            f"Files analyzed: {len(file_stats)}",
-            f"Total lines: {total_lines}",
-            f"Total functions: {total_functions}",
-            f"Total classes: {total_classes}",
-            "",
-            "File breakdown:",
-        ]
-
-        # Sort files by lines (largest first)
-        sorted_files = sorted(
-            file_stats.items(), key=lambda x: x[1]["lines"], reverse=True
-        )
-
-        for file_path, stats in sorted_files[:10]:  # Show top 10
-            result.append(
-                f"  {file_path}: {stats['lines']} lines, {stats['functions']} functions, {stats['classes']} classes"
-            )
-
-        if len(sorted_files) > 10:
-            result.append(f"  ... and {len(sorted_files) - 10} more files")
-
-        # Show most common imports
-        if dependency_graph:
-            all_imports = []
-            for imports in dependency_graph.values():
-                all_imports.extend(imports)
-
-            from collections import Counter
-
-            common_imports = Counter(all_imports).most_common(5)
-
-            result.append("")
-            result.append("Most common imports:")
-            for imp, count in common_imports:
-                result.append(f"  {imp}: {count} files")
-
-        return "\n".join(result)
-
-    except Exception as e:
-        return f"Error analyzing project structure: {str(e)}"
-
-
-def _is_external_import(import_name):
-    """Check if an import is external (not local to the project)."""
-    external_patterns = [
-        "os",
-        "sys",
-        "json",
-        "asyncio",
-        "logging",
-        "pathlib",
-        "datetime",
-        "time",
-        "typing",
-        "collections",
-        "itertools",
-        "functools",
-        "operator",
-        "math",
-        "requests",
-        "httpx",
-        "flask",
-        "django",
-        "fastapi",
-        "numpy",
-        "pandas",
-        "torch",
-        "tensorflow",
-        "sklearn",
-        "matplotlib",
-        "seaborn",
-        "pytest",
-        "unittest",
-        "mock",
-        "click",
-        "argparse",
-    ]
-    return any(import_name.startswith(pattern) for pattern in external_patterns)
+    except (OSError, TypeError, ValueError) as exc:
+        if format == "json":
+            return {"error": str(exc), "tool": "analyze_project"}
+        return f"Error: {exc}"
 
 
 def _strip_diff_fences(diff_content: str) -> str:

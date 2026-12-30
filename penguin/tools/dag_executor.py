@@ -139,12 +139,17 @@ def extract_structured_tool_fields(tool_name: str, raw_output: Any) -> dict[str,
             item_text = str(item.get("text") or "")
             text_parts.append(item_text)
             file_path = ""
-            match_text = ""
-            for line in item_text.splitlines():
-                if line.startswith("File: "):
-                    file_path = line[len("File: ") :].strip()
-                elif line.startswith("Match: "):
-                    match_text = line[len("Match: ") :].strip()
+            match_text = str(item.get("match") or "")
+            if item.get("source") == "files":
+                file_path = str(item.get("path") or "")
+            elif "source" not in item:
+                # Legacy text blocks put the path on the first line. Never
+                # accept metadata from arbitrary file or conversation text.
+                first = item_text.partition("\n")[0]
+                if first.startswith("File: "):
+                    file_path = first.removeprefix("File: ").strip()
+                if "\nMatch: " in item_text:
+                    match_text = item_text.rsplit("\nMatch: ", 1)[1].strip()
             if file_path and file_path not in seen_files:
                 seen_files.add(file_path)
                 files.append(file_path)

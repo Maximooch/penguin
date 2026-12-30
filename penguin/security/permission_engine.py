@@ -347,12 +347,34 @@ class PermissionEnforcer:
         A hard denial takes precedence over any prompt. Only the dispatcher
         may resolve a prompt from ApprovalManager after checking all targets.
         """
-        context = context or {}
+        return self._evaluate(operation, resource, context or {}, audit_allow=True)
 
+    def allows_discovered_read(
+        self, resource: str, context: dict[str, Any]
+    ) -> bool:
+        """Filter descendants of an authorized scan before opening each file.
+
+        The directory check already records the scan. Preserve denials and
+        requests for approval without issuing a prompt for every match.
+        """
+        result, _ = self._evaluate(
+            Operation.FILESYSTEM_READ, resource, context, audit_allow=False
+        )
+        return result == PermissionResult.ALLOW
+
+    def _evaluate(
+        self,
+        operation: Operation,
+        resource: str,
+        context: dict[str, Any],
+        *,
+        audit_allow: bool,
+    ) -> tuple[PermissionResult, str]:
         def record(
             result: PermissionResult, reason: str, policy: str
         ) -> tuple[PermissionResult, str]:
-            self._log_check(operation, resource, result, reason, policy, context)
+            if audit_allow or result != PermissionResult.ALLOW:
+                self._log_check(operation, resource, result, reason, policy, context)
             return result, reason
 
         if self._yolo:
