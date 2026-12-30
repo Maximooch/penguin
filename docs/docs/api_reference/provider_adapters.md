@@ -92,6 +92,8 @@ prove that a provider accepts an API key or serves a model.
 
 `penguin.llm.client.LLMClient` remains available for existing integrations.
 It delegates chat requests to `APIClient`. Generic gateway URLs and legacy
-Link headers cannot authorize Link execution. The unused
+Link headers cannot authorize Link execution. See
+[Run-scoped Link inference](../api/link-runtime-inference.md) for the
+service-only authorization and settlement requirements. The unused
 `penguin.llm.openai_assistant` module has been removed. Use the native
 OpenAI adapter with `use_responses_api` for Responses requests.

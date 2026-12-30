@@ -40,6 +40,8 @@ _PROCESS_ONLY = frozenset(
         "APPDATA",
         "HOME",
         "LINK_API_KEY",
+        "OPENROUTER_BASE_URL",
+        "PENGUIN_API_BASE",
         "PENGUIN_A2A_API_KEY",
         "PENGUIN_ALLOW_INSECURE_NO_AUTH",
         "PENGUIN_API_KEYS",
@@ -51,6 +53,7 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_MCP_HTTP_TOKEN",
         "PENGUIN_MCP_SERVERS_JSON",
         "PENGUIN_OPENCODE_DIR",
+        "PENGUIN_OPENROUTER_BASE_URL",
         "PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION",
         "PENGUIN_PROJECT_ROOT",
         "PENGUIN_PROVIDER_AUTH_STORE",
@@ -72,6 +75,8 @@ _PROCESS_ONLY = frozenset(
     }
 )
 _AUTH_PREFIXES = (
+    "LINK_INFERENCE_",
+    "LINK_INTERNAL_",
     "MODAL_",
     "PENGUIN_AUTH_",
     "PENGUIN_JWT_",

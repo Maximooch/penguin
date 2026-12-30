@@ -23,28 +23,70 @@ The Link control plane owns those operations.
 
 ## Broker restart recovery
 
-Run-scoped Chat Completions calls regenerate an interrupted model attempt after a
-transport failure or an HTTP 429, 502, 503, or 504 response. This does not restart
-the task. The replacement uses the same conversation input, including completed
-tool results, and a new inference request ID. Link rechecks authority and reserves
-credit for that new call. The old uncertain charge is not erased or reused.
+Standalone run-token Chat Completions calls can reconnect twice, with
+backoff, when dispatch demonstrably never started or the broker explicitly
+rejected it before generation. An Engine-managed invocation uses its
+existing retry budget. The two loops do not multiply attempts. A retry
+receives a new request ID and keeps completed tool results in context.
 
-Each replacement can incur provider cost and produce different text. This is not
-resumption of the original provider generation, and it is not exactly-once model
-billing. Set an explicit workspace/provider budget for live testing.
+Penguin buffers run-token attempts until a terminal response. Cancellation
+interrupts the call or backoff. A write timeout, read timeout, disconnect
+after headers, partial content or an ambiguous charge stops the invocation.
+Penguin cannot resume a lost generation or reconcile a pending Link charge
+by resubmitting it.
 
-Penguin buffers each model attempt's text and reasoning until the attempt has a
-terminal response. Failed partial output and tool calls are discarded. This
-trades token-by-token display for an unambiguous transcript; completed tool calls
-still run through the normal engine. Already-completed tools are not rerun by the
-retry loop.
+## Optional server-authorized OpenRouter handoff
 
-Connection retries use backoff without a retry-count deadline. There is no default
-idle-read timeout. Explicit cancellation interrupts both the request and backoff.
-Authorization, budget, validation, and explicit in-band provider errors are not
-treated as transport loss. Service-token and Responses calls retain their existing
-non-replay behavior.
+**Disabled by default.** Penguin ships the integration contract and fake
+tests. It ships no Link implementation that grants or settles a handoff.
+An existing runtime token, request flag, project setting, environment variable
+or ordinary OpenRouter key cannot opt a session into this behavior.
 
-This recovers a broker connection while Penguin remains alive. It does not recover
-a crashed Penguin process, replay an exact lost generation, or reconcile an
-uncertain provider charge automatically.
+A trusted Link service can explicitly construct `LinkProviderConfig` with
+`protocol="chat_completions"`, a service credential and
+`openrouter_fallback=OpenRouterFallback(authority)`. The contract lives in
+`penguin.llm.providers.link.fallback`. This is a server integration point.
+Runtime-token and Responses configurations reject it.
+
+A handoff is eligible only for a connection error or connection timeout
+before broker response headers. HTTP failures, pool saturation, writes,
+reads, in-band errors and failures after any output or tools cannot trigger
+it. The original Link invocation and its scheduler reservation remain active.
+
+The Link service must implement both operations before deployment.
+
+1. `reserve(intent)` must atomically exclude prior or concurrent broker
+   acceptance, verify the workspace, user, run, session, agent, model and
+   spend limit, and authorize sending this exact request to OpenRouter.
+   The intent includes the original and outgoing payload hashes, output
+   ceiling and fixed destination. Return a matching, unexpired
+   `FallbackGrant` with a dedicated Link-funded
+   [OpenRouter API key](https://openrouter.ai/docs/api/reference/authentication).
+   Link must limit that credential to this reservation and revoke it after
+   use. A repeated reservation cannot authorize a second submission.
+2. `settle(intent, receipt)` must durably verify the OpenRouter response ID
+   and token counts against that reservation, debit Link credits at most
+   once and confirm success with `True`. A missing receipt leaves the
+   reservation pending for Link reconciliation. Link must also recover
+   reservations when the process exits before settlement, a grant expires
+   or an authority call times out.
+
+Penguin uses a fresh HTTPS client for one buffered completion. It strips
+local message metadata and sends no Link headers, cookies, operator keys,
+ambient proxies or redirects. Streaming callers receive buffered output
+after settlement. Missing confirmation blocks output and tools. A failed
+handoff cannot cause replay through either provider.
+
+## Direct OpenRouter access
+
+The old proxy example using `OPENAI_BASE_URL`, `X-Link-*` headers or
+`sk-link-*` keys is superseded. The compatibility client can report legacy
+settings, but its generic provider path rejects Link attribution.
+
+For separately billed access, choose `client_preference: openrouter` and
+supply your own OpenRouter API key without Link context. An explicit
+OpenRouter endpoint remains in effect. OpenAI-specific base URLs cannot
+redirect this key. Supply endpoint overrides and Link service configuration
+through the trusted launching process. Automatically loaded `.env` files
+cannot set `OPENROUTER_BASE_URL`, `PENGUIN_OPENROUTER_BASE_URL`,
+`PENGUIN_API_BASE`, `LINK_INFERENCE_*` or `LINK_INTERNAL_*`.

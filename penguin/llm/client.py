@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from .adapters import get_adapter
 from .api_client import APIClient
+from .link_boundary import is_link_endpoint
 from .litellm_support import load_litellm_gateway_class
 from .provider_registry import ProviderRegistry
 
@@ -105,9 +106,17 @@ class LLMClientConfig:
     _source: str = "default"  # "default", "env", "runtime_api"
 
     @classmethod
-    def from_env(cls) -> LLMClientConfig:
+    def from_env(cls, model_config: ModelConfig | None = None) -> LLMClientConfig:
         """Load configuration from environment variables."""
         base_url = os.getenv("OPENAI_BASE_URL")
+        # An OpenAI URL is not an endpoint selection for other credentials.
+        # Keep legacy Link URLs visible so they are denied, never bypassed.
+        if not is_link_endpoint(base_url) and (
+            model_config is None
+            or model_config.client_preference != "native"
+            or model_config.provider.lower() not in {"openai", "openai_compatible"}
+        ):
+            base_url = None
         link = LinkConfig.from_env()
 
         config = cls(
@@ -126,15 +135,7 @@ class LLMClientConfig:
     @property
     def is_link_proxy(self) -> bool:
         """Check if we're routing through Link's proxy (not direct to OpenRouter)."""
-        if not self.base_url:
-            return False
-        # Link proxy URLs contain 'link' or are localhost:3001
-        lower_url = self.base_url.lower()
-        return (
-            "link" in lower_url
-            or "localhost:3001" in lower_url
-            or "127.0.0.1:3001" in lower_url
-        )
+        return is_link_endpoint(self.base_url)
 
 
 class LLMClient:
@@ -153,7 +154,7 @@ class LLMClient:
             config: LLM client config including Link settings. If None, loads from env.
         """
         self.model_config = model_config
-        self._config = config or LLMClientConfig.from_env()
+        self._config = config or LLMClientConfig.from_env(model_config)
         self._link_context = link_context
         self._config_lock = threading.RLock()
         self._api_client: APIClient | None = None
@@ -166,7 +167,7 @@ class LLMClient:
     @classmethod
     def from_env(cls, model_config: ModelConfig) -> LLMClient:
         """Create LLM client with configuration from environment variables."""
-        return cls(model_config, LLMClientConfig.from_env())
+        return cls(model_config, LLMClientConfig.from_env(model_config))
 
     @property
     def config(self) -> LLMClientConfig:
@@ -252,7 +253,7 @@ class LLMClient:
     def _reject_legacy_link_proxy(self) -> None:
         """Prevent Link execution through a generic provider/base-URL path."""
 
-        if self._config.is_link_proxy or self._config.link.is_configured:
+        if self._config.is_link_proxy or any(vars(self._config.link).values()):
             raise ValueError(
                 "Legacy Link proxy routing is disabled. Link-managed execution "
                 "must use the first-class LinkProvider with request-scoped context."
