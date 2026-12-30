@@ -124,6 +124,15 @@ unavailable attempts. Missing IDs remain visible. A timeout sets
 `wait_timed_out` and leaves child work running. Only an explicitly supplied
 `execution_timeout` on a spawn imposes a deadline after the turn starts.
 
+A parent that starts or waits for child tasks returns a `child_aggregation`.
+It groups immutable task IDs under `successful`, `partial`, `failed`,
+`cancelled`, `running` and `unavailable`. A successful finish with outstanding
+or unsuccessful child work becomes partial. Task mode keeps `pending_review`
+and sets `finish_status` to `partial`. Events and callbacks use the same
+snapshot. A parent provider failure retains its own status and includes
+references to completed child evidence. Cancelling a parent cancels the work it
+started. A wait on an earlier task leaves ownership with the original caller.
+
 Each turn settles as `completed`, `failed`, `aborted`, `cancelled`,
 `timed_out` or `unknown`. A disconnected attempt with no authoritative
 outcome reports `lifecycle: outcome_uncertain` and is never retried implicitly.

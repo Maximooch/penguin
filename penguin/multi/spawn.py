@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from penguin.multi.admission import validate_spawn_request
+from penguin.multi.aggregation import record_observations
 from penguin.multi.controller import agent_tree_for, agent_trees_for
 from penguin.multi.environments import (
     WorktreeProvision,
@@ -461,6 +462,10 @@ class AgentAdmissionService:
         else:
             receipt = self._publish(plan, None, None)
         if receipt.replayed:
+            if receipt.task:
+                record_observations(
+                    self.tree.executor, {receipt.task.task_id: receipt.task}
+                )
             return receipt
         spec = receipt.spec
         task = receipt.task

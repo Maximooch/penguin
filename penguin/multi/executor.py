@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from penguin.multi.aggregation import forget_child, record_child
 from penguin.multi.outcomes import (
     AgentExecutionOutcome,
     AgentState,
@@ -275,6 +276,7 @@ class AgentExecutor:
                         self._history.pop(prior.task_id, None)
         self._history[record.task_id] = record
         self._tasks[record.agent_id] = record
+        record_child(self, record)
 
     def _persist(self, record: AgentTask) -> None:
         """Keep private evidence and the corresponding visible state in one write."""
@@ -330,6 +332,7 @@ class AgentExecutor:
 
     def discard(self, record: AgentTask) -> None:
         """Roll back an uncommitted admission without affecting another task."""
+        forget_child(record)
         self._history.pop(record.task_id, None)
         if self._tasks.get(record.agent_id) is record:
             del self._tasks[record.agent_id]
