@@ -77,6 +77,7 @@ from penguin.security.approval import (
     get_approval_manager,
 )
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
+from penguin.tools.editing.observation import action_edit_scope
 from penguin.tools.providers.client import client_tool_scope
 from penguin.tools.providers.mcp import mcp_provider_scope
 
@@ -1062,6 +1063,8 @@ class PenguinACPAgent:
                     ),
                 )
             with contextlib.ExitStack() as scopes:
+                if session.filesystem == "local":
+                    scopes.enter_context(action_edit_scope(self._events.on_event))
                 if session.filesystem == "client":
                     scopes.enter_context(
                         client_tool_scope(

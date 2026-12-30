@@ -205,7 +205,8 @@ class EventBridge:
                         if change.get("omitted"):
                             diffs.extend(
                                 _contents(
-                                    "Full-file diff omitted (deleted or over 128 KiB)."
+                                    "Full-file diff omitted (deletion, "
+                                    "binary data or size limit)."
                                 )
                             )
                         else:
@@ -216,6 +217,11 @@ class EventBridge:
                                     old_text=change.get("old_text"),
                                     new_text=change["new_text"],
                                 )
+                            )
+                        omitted = change.get("additional_omitted")
+                        if omitted:
+                            diffs.extend(
+                                _contents(f"{omitted} additional edits omitted.")
                             )
                     await self.send(
                         sid,

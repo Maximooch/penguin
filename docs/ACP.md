@@ -191,6 +191,21 @@ core/scope fixtures over raw stdio, plus cancellation and replay contracts. They
 do not claim verification in a particular GUI editor. Background shell-task
 client-specific goal extensions remain separate work.
 
+## File changes in the editor
+
+Canonical local writes, exact edits and patches report complete snapshots
+after successful publication, including the actual line endings. Both native
+tool dispatch and legacy action handlers use the same transaction evidence.
+The create-only tool refuses an existing path. Use `write_file` to replace
+an existing text file. The editor receives no file image for a failed create,
+a denied action or a rolled-back transaction.
+
+Each image pair is limited to 128 KiB. A dispatch can include at most 16 paths
+and 256 KiB of snapshot content. Deletion, binary data and oversized images
+produce omission notices. Snapshots never contain a truncated file.
+Client buffer RPCs and externally applied Git patches lack a verified pair of
+transaction images. These operations keep their textual results.
+
 ## Background processes
 
 Real scoped process events create separate execution cards that remain live after
