@@ -295,7 +295,6 @@ class ToolManager:
 
             # PenguinCore reference for sub-agent tools
             self._core = None
-            self._agent_executor = None
             self._async_tool_dispatcher = AsyncToolDispatcher(self)
             self._code_execution_lock = threading.Lock()
             # The worker of an execution that timed out and is still running.
@@ -4934,20 +4933,14 @@ class ToolManager:
         Args:
             core: The PenguinCore instance
         """
-        if (
-            self._core is not None
-            and self._core is not core
-            and self._agent_executor is not None
-            and (
-                self._agent_executor.running_count > 0
-                or self._agent_executor.pending_count > 0
-            )
+        from penguin.multi.controller import agent_trees_for
+
+        if self._core is not core and any(
+            tree.active for tree in agent_trees_for(self._core)
         ):
             raise RuntimeError(
                 "Cannot replace ToolManager core while background agents are active"
             )
-        if self._core is not core:
-            self._agent_executor = None
         self._core = core
         conversation_manager = getattr(core, "conversation_manager", None)
         if conversation_manager is not None and hasattr(
@@ -4962,52 +4955,20 @@ class ToolManager:
             self._mcp_provider.core = core
 
     def _get_agent_executor(self, *, create: bool) -> Any:
-        """Return this ToolManager's executor for its owning core.
+        """Look up this request's root without caching another session's executor."""
+        from penguin.multi.executor import get_executor
 
-        Args:
-            create: Create the executor when it does not yet exist.
-
-        Returns:
-            The core-scoped ``AgentExecutor`` or ``None``.
-
-        Raises:
-            RuntimeError: If creation is requested before a core is attached.
-        """
-
-        if self._agent_executor is None and create:
-            if self._core is None:
+        if self._core is None:
+            if create:
                 raise RuntimeError("Core unavailable for background agent execution")
-            from penguin.core_runtime.isolation import runtime_isolated
-            from penguin.multi.executor import (
-                AgentExecutor,
-                get_executor,
-                set_executor,
-            )
-
-            if runtime_isolated():
-                self._agent_executor = get_executor(self._core)
-            else:
-                # One executor per core: ActionXML tags and CLI commands use
-                # the global accessor, so share it when it serves this core.
-                existing = get_executor()
-                if existing is not None and existing._core is self._core:
-                    self._agent_executor = existing
-                else:
-                    self._agent_executor = AgentExecutor(self._core)
-                    set_executor(self._agent_executor)
-        return self._agent_executor
+            return None
+        return get_executor(self._core, create=create)
 
     async def shutdown_background_agents(self) -> int:
-        """Cancel and await all background agents owned by this manager.
+        """Cancel and await every session tree belonging to this core."""
+        from penguin.multi.controller import shutdown_agent_trees
 
-        Returns:
-            Number of active child tasks cancelled during shutdown.
-        """
-
-        executor = self._get_agent_executor(create=False)
-        if executor is None:
-            return 0
-        return await executor.shutdown()
+        return await shutdown_agent_trees(self._core)
 
     def _resolve_subagent_tool_call_id(
         self, tool_input: Optional[Dict[str, Any]]

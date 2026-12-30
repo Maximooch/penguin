@@ -2497,7 +2497,7 @@ def agent_status(
 
         try:
             from penguin.multi.executor import get_executor
-            executor = get_executor()
+            executor = get_executor(_core, create=False)
         except ImportError:
             executor = None
 
@@ -2772,7 +2772,7 @@ def agent_tasks(
 
         try:
             from penguin.multi.executor import get_executor
-            executor = get_executor()
+            executor = get_executor(_core, create=False)
         except ImportError:
             executor = None
 

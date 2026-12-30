@@ -8,9 +8,14 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from penguin.multi.controller import AgentTreeController
 
 __all__ = [
     "AgentExecutionOutcome",
@@ -41,7 +46,7 @@ class AgentExecutionOutcome:
     """Normalized terminal state derived from an agent execution payload."""
 
     state: AgentState
-    error: Optional[str] = None
+    error: str | None = None
 
 
 def classify_agent_result(result: Any) -> AgentExecutionOutcome:
@@ -77,12 +82,12 @@ class AgentTask:
     agent_id: str
     prompt: str
     state: AgentState = AgentState.PENDING
-    result: Optional[str] = None
-    error: Optional[str] = None
-    task: Optional[asyncio.Task] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    started_at: Optional[float] = None
-    finished_at: Optional[float] = None
+    result: str | None = None
+    error: str | None = None
+    task: asyncio.Task | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    started_at: float | None = None
+    finished_at: float | None = None
 
 
 class AgentExecutor:
@@ -113,7 +118,7 @@ class AgentExecutor:
     def __init__(
         self,
         core: Any,
-        max_concurrent: Optional[int] = None,
+        max_concurrent: int | None = None,
     ):
         """Initialize the executor.
 
@@ -122,11 +127,13 @@ class AgentExecutor:
             max_concurrent: Maximum concurrent agents (default from env or 10)
         """
         self._core = core
+        self.owner: AgentTreeController | None = None
+        self._closing = False
         self._max_concurrent = max_concurrent or int(
             os.getenv("PENGUIN_MAX_CONCURRENT_TASKS", "10")
         )
         self._semaphore = asyncio.Semaphore(self._max_concurrent)
-        self._tasks: Dict[str, AgentTask] = {}
+        self._tasks: dict[str, AgentTask] = {}
         self._lock = asyncio.Lock()
 
     @property
@@ -148,7 +155,7 @@ class AgentExecutor:
         self,
         agent_id: str,
         prompt: str,
-        metadata: Optional[Dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
     ) -> str:
         """Spawn a single agent as a background task.
 
@@ -164,6 +171,8 @@ class AgentExecutor:
             ValueError: If agent_id already exists
         """
         async with self._lock:
+            if self._closing:
+                raise RuntimeError("Agent executor is shutting down")
             if agent_id in self._tasks:
                 raise ValueError(f"Agent '{agent_id}' already exists")
 
@@ -175,17 +184,23 @@ class AgentExecutor:
             )
             self._tasks[agent_id] = agent_task
 
-        # Start the background task
-        task = asyncio.create_task(self._run_agent(agent_task))
-        agent_task.task = task
+        # A child may switch its session ID. Its root's ownership stays fixed.
+        with self.owner.activate() if self.owner else nullcontext():
+            coroutine = self._run_agent(agent_task)
+            try:
+                agent_task.task = asyncio.create_task(coroutine)
+            except BaseException:
+                coroutine.close()
+                del self._tasks[agent_id]
+                raise
 
         return agent_id
 
     async def spawn_agents(
         self,
-        agents: List[Tuple[str, str]],
-        metadata: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> List[str]:
+        agents: list[tuple[str, str]],
+        metadata: dict[str, dict[str, Any]] | None = None,
+    ) -> list[str]:
         """Spawn multiple agents in parallel.
 
         Args:
@@ -265,8 +280,8 @@ class AgentExecutor:
     async def wait_for(
         self,
         agent_id: str,
-        timeout: Optional[float] = None,
-    ) -> Optional[str]:
+        timeout: float | None = None,
+    ) -> str | None:
         """Wait for a specific agent to complete.
 
         Args:
@@ -297,9 +312,9 @@ class AgentExecutor:
 
     async def wait_for_all(
         self,
-        agent_ids: Optional[List[str]] = None,
-        timeout: Optional[float] = None,
-    ) -> Dict[str, Optional[str]]:
+        agent_ids: list[str] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, str | None]:
         """Wait for multiple agents to complete.
 
         Args:
@@ -329,7 +344,7 @@ class AgentExecutor:
         return {aid: self._tasks[aid].result for aid in agent_ids if aid in self._tasks}
 
     async def wait_for_change(
-        self, agent_ids: List[str], timeout: Optional[float] = None
+        self, agent_ids: list[str], timeout: float | None = None
     ) -> None:
         """Wait for a selected child's termination without polling or cancelling it.
 
@@ -340,13 +355,14 @@ class AgentExecutor:
         tasks = {
             record.task
             for aid in agent_ids
-            if (record := self._tasks.get(aid)) is not None
-            and record.task is not None
+            if (record := self._tasks.get(aid)) is not None and record.task is not None
         }
         if tasks:
-            await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
 
-    def get_status(self, agent_id: str) -> Optional[Dict[str, Any]]:
+    def get_status(self, agent_id: str) -> dict[str, Any] | None:
         """Get status of a specific agent.
 
         Args:
@@ -370,10 +386,12 @@ class AgentExecutor:
             "metadata": agent_task.metadata,
             "started_at": agent_task.started_at,
             "finished_at": agent_task.finished_at,
-            "messaging": mailbox.status(agent_id) if isinstance(mailbox, AgentMailbox) else None,
+            "messaging": mailbox.status(agent_id)
+            if isinstance(mailbox, AgentMailbox)
+            else None,
         }
 
-    def get_all_status(self) -> Dict[str, Dict[str, Any]]:
+    def get_all_status(self) -> dict[str, dict[str, Any]]:
         """Get status of all agents.
 
         Returns:
@@ -432,6 +450,7 @@ class AgentExecutor:
             Number of tasks cancelled during shutdown.
         """
 
+        self._closing = True
         cancelled = await self.cancel_all()
         unfinished = [
             agent_task.task
@@ -509,7 +528,7 @@ class AgentExecutor:
                 cleaned += 1
         return cleaned
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         """Get executor statistics.
 
         Returns:
@@ -527,39 +546,30 @@ class AgentExecutor:
         }
 
 
-# Singleton instance for global access
-_executor_instance: Optional[AgentExecutor] = None
+def get_executor(core: Any = None, *, create: bool = True) -> AgentExecutor | None:
+    """Get the active root's executor, never one from another core.
 
-
-def get_executor(core: Any = None) -> Optional[AgentExecutor]:
-    """Get the global executor instance.
-
-    Args:
-        core: PenguinCore instance (required on first call)
-
-    Returns:
-        The global AgentExecutor instance
+    The no-argument form is retained only for explicitly injected services
+    inside a RuntimeServices scope.
     """
-    from penguin.core_runtime.isolation import runtime_isolated, scoped_service
-    scoped = scoped_service(
-        "agent_executor", lambda: AgentExecutor(core) if core else None
-    )
-    if runtime_isolated():
-        return scoped
-    global _executor_instance
-    if _executor_instance is None and core is not None:
-        _executor_instance = AgentExecutor(core)
-    return _executor_instance
+    if core is None:
+        from penguin.core_runtime.isolation import scoped_service
+
+        return scoped_service("agent_executor", lambda: None)
+
+    from penguin.multi.controller import agent_tree_for
+
+    tree = agent_tree_for(core, create=create)
+    return tree.executor if tree is not None else None
 
 
 def set_executor(executor: AgentExecutor) -> None:
-    """Set the global executor instance.
-
-    Args:
-        executor: The AgentExecutor to use globally
-    """
+    """Inject a custom executor into its owning root for compatibility."""
     from penguin.core_runtime.isolation import set_scoped_service
-    if set_scoped_service("agent_executor", executor):
-        return
-    global _executor_instance
-    _executor_instance = executor
+    from penguin.multi.controller import agent_tree_for
+
+    tree = agent_tree_for(executor._core)
+    if tree is None:
+        raise ValueError("Executor must have a core")
+    tree.attach(executor)
+    set_scoped_service("agent_executor", executor)

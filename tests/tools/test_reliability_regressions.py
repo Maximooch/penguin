@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from penguin.engine import Engine, EngineSettings, LoopState
-from penguin.multi.executor import AgentExecutor
+from penguin.multi.executor import AgentExecutor, set_executor
 from penguin.multi.mailbox import AgentMailbox
 from penguin.system.message_bus import MessageBus, ProtocolMessage
 from penguin.system.state import MessageCategory, Session, create_message
@@ -211,7 +211,7 @@ def test_archive_pages_persisted_tool_schema(tmp_path, stopped):
 def make_manager(executor):
     manager = ToolManager.__new__(ToolManager)
     manager._core = executor._core
-    manager._agent_executor = executor
+    set_executor(executor)
     return manager
 
 
@@ -245,7 +245,8 @@ async def test_running_child_receives_steering_at_next_step(monkeypatch):
     monkeypatch.setattr(engine, "_persist_llm_request_lifecycle", lambda *args: None)
     provider_requests = []
 
-    async def provider(client, messages, *args):
+    async def provider(client, messages, *args, **kwargs):
+        assert kwargs["cm"] is cm
         provider_requests.append(messages)
         raise RuntimeError("fake provider boundary")
 

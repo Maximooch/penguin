@@ -1,0 +1,135 @@
+"""Own child execution within one core and one root session."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import RLock
+from typing import TYPE_CHECKING, Any
+
+from penguin.multi.executor import AgentExecutor
+from penguin.system.execution_context import get_current_execution_context
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+__all__ = [
+    "AgentTreeController",
+    "agent_tree_for",
+    "agent_trees_for",
+    "shutdown_agent_trees",
+]
+
+_ACTIVE_TREE: ContextVar[AgentTreeController | None] = ContextVar(
+    "penguin_agent_tree", default=None
+)
+
+
+class AgentTreeController:
+    """A root's children share this controller even in separate conversations."""
+
+    def __init__(self, core: Any, root_session_id: str | None) -> None:
+        self.core = core
+        self.root_session_id = root_session_id
+        self.executor = AgentExecutor(core)
+        self.executor.owner = self
+        self._shutdown: asyncio.Task[int] | None = None
+
+    @contextmanager
+    def activate(self) -> Iterator[AgentTreeController]:
+        """Propagate ownership independently of the child's execution context."""
+        token = _ACTIVE_TREE.set(self)
+        try:
+            yield self
+        finally:
+            _ACTIVE_TREE.reset(token)
+
+    @property
+    def active(self) -> bool:
+        """Whether detaching this controller would abandon work."""
+        return bool(self.executor.pending_count or self.executor.running_count)
+
+    def attach(self, executor: AgentExecutor) -> None:
+        """Install a custom executor before work starts on this root."""
+        if executor is self.executor:
+            return
+        if executor._core is not self.core or executor.owner not in (None, self):
+            raise ValueError("The executor belongs to a different agent tree")
+        if self.active or self._shutdown is not None:
+            raise RuntimeError("Cannot replace an active or closing agent executor")
+        self.executor = executor
+        executor.owner = self
+
+    async def shutdown(self) -> int:
+        """Join the same disposal operation even if a waiter is cancelled."""
+        if self._shutdown is None:
+            self._shutdown = asyncio.create_task(self.executor.shutdown())
+        return await asyncio.shield(self._shutdown)
+
+
+class _AgentTrees:
+    """Owned by the core. No process-wide map holds cores or their event loops."""
+
+    def __init__(self) -> None:
+        self.lock = RLock()
+        self.by_root: dict[str | None, AgentTreeController] = {}
+        self.closing = False
+
+
+def _registry(core: Any, *, create: bool) -> _AgentTrees | None:
+    if core is None:
+        return None
+    attributes = vars(core)
+    registry = attributes.get("_agent_trees")
+    if registry is None and create:
+        registry = attributes.setdefault("_agent_trees", _AgentTrees())
+    return registry
+
+
+def agent_tree_for(
+    core: Any, *, create: bool = True, root_session_id: str | None = None
+) -> AgentTreeController | None:
+    """Resolve by inherited ownership, then by the explicit request session.
+
+    Never infer a root from the conversation manager's mutable current session.
+    Unscoped Python calls have their own runtime-local root.
+    """
+    if root_session_id is None:
+        active = _ACTIVE_TREE.get()
+        if active is not None and active.core is core:
+            return active
+        context = get_current_execution_context()
+        if context is not None:
+            root_session_id = context.session_id or context.conversation_id or None
+    registry = _registry(core, create=create)
+    if registry is None:
+        return None
+    with registry.lock:
+        tree = registry.by_root.get(root_session_id)
+        if create and registry.closing:
+            raise RuntimeError("Agent trees are shutting down")
+        if tree is None and create:
+            tree = AgentTreeController(core, root_session_id)
+            registry.by_root[root_session_id] = tree
+        return tree
+
+
+def agent_trees_for(core: Any) -> tuple[AgentTreeController, ...]:
+    """Snapshot all roots for runtime shutdown and administrative use only."""
+    registry = _registry(core, create=False)
+    if registry is None:
+        return ()
+    with registry.lock:
+        return tuple(registry.by_root.values())
+
+
+async def shutdown_agent_trees(core: Any) -> int:
+    """Stop admission before taking a stable snapshot of all owned roots."""
+    registry = _registry(core, create=True)
+    if registry is None:
+        return 0
+    with registry.lock:
+        registry.closing = True
+        trees = tuple(registry.by_root.values())
+    return sum(await asyncio.gather(*(tree.shutdown() for tree in trees)))
