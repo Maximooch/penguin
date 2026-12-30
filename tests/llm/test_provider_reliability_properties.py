@@ -12,7 +12,6 @@ from penguin.llm.contracts import (
 from penguin.llm.runtime import should_retry_provider_failure
 from penguin.tools.runtime import hash_tool_output, prepare_model_visible_tool_output
 
-
 text_strategy = st.text(
     alphabet=st.characters(blacklist_categories=("Cs",)),
     max_size=1000,
@@ -117,6 +116,10 @@ def test_lifecycle_serialization_property_round_trips_canonical_fields(
         ended_at=3.0,
         provider_response_id="resp-property",
         last_event_type="event",
+        terminal_event="response.completed",
+        attempt_group_id="group-1234",
+        previous_request_id="req-1",
+        previous_error_category="network",
         finish_reason=finish_reason,
         error=error,
         provider_data={"key": "value"},
@@ -125,6 +128,10 @@ def test_lifecycle_serialization_property_round_trips_canonical_fields(
     reloaded = LLMRequestLifecycle.from_dict(lifecycle.to_dict())
 
     assert reloaded.request_id == lifecycle.request_id
+    assert reloaded.terminal_event == lifecycle.terminal_event
+    assert reloaded.attempt_group_id == lifecycle.attempt_group_id
+    assert reloaded.previous_request_id == lifecycle.previous_request_id
+    assert reloaded.previous_error_category == lifecycle.previous_error_category
     assert reloaded.provider == lifecycle.provider
     assert reloaded.model == lifecycle.model
     assert reloaded.status == status

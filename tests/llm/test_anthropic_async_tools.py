@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from functools import partial
 from typing import Any
 
 import pytest
@@ -126,7 +127,7 @@ async def test_adapter_does_not_inject_wait_tool_for_older_claude(
     assert len(prepared.body["tools"]) == 1
 
 
-def test_format_messages_handles_running_and_late_tool_result_without_duplicate_tool_use(
+def test_format_messages_preserves_running_and_late_result_without_duplicate_tool_use(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter = _make_adapter(monkeypatch, "claude-opus-4-8")
@@ -235,6 +236,9 @@ async def test_process_runtime_async_bridge_running_then_wait_and_drain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = ProcessRuntime()
+    # Hold the child at input() until the running acknowledgement was observed.
+    # Startup latency varies across Windows hosts and under concurrent CI load.
+    monkeypatch.setattr(runtime, "start", partial(runtime.start, stdin=True))
     bridge = AnthropicAsyncToolBridge(
         runtime, default_quick_wait_ms=40, poll_slice_ms=25
     )
@@ -246,7 +250,7 @@ async def test_process_runtime_async_bridge_running_then_wait_and_drain(
         fast_msg = await bridge.start_async_process(
             "toolu_fast",
             f'"{py}" -u -c "print(\'instant ok\', flush=True)"',
-            quick_wait_ms=500,
+            quick_wait_ms=5_000,
         )
         assert fast_msg["status"] == "completed"
         assert "instant ok" in fast_msg["content"]
@@ -255,13 +259,15 @@ async def test_process_runtime_async_bridge_running_then_wait_and_drain(
         # 2. Slow command returns status="running", then completes via handle_wait_tool.
         running_msg = await bridge.start_async_process(
             "toolu_slow",
-            f"\"{py}\" -u -c \"import time; print('started', flush=True); time.sleep(0.25); print('42 passed', flush=True)\"",
+            f"\"{py}\" -u -c \"print('started', flush=True); "
+            "input(); print('42 passed', flush=True)\"",
             quick_wait_ms=40,
         )
         assert running_msg["status"] == "running"
         assert bridge.open_tool_use_ids == ["toolu_slow"]
 
-        wait_msgs = await bridge.handle_wait_tool("toolu_wait", seconds=3.0)
+        runtime.write_stdin(running_msg["metadata"]["process_id"], "go\n")
+        wait_msgs = await bridge.handle_wait_tool("toolu_wait", seconds=5.0)
         assert len(wait_msgs) == 2
         assert wait_msgs[0]["tool_call_id"] == "toolu_wait"
         assert wait_msgs[1]["tool_call_id"] == "toolu_slow"
@@ -305,18 +311,25 @@ async def test_process_runtime_async_bridge_running_then_wait_and_drain(
             "toolu_slow",
         ]
 
-        # 3. Background job completing while Claude is busy is picked up by drain_completed_results.
+        # 3. Drain the completed background job exactly once.
         bg_msg = await bridge.start_async_process(
             "toolu_bg",
-            f'"{py}" -u -c "import time; time.sleep(0.12); print(\'bg done\', flush=True)"',
+            f'"{py}" -u -c "input(); print(\'bg done\', flush=True)"',
             quick_wait_ms=20,
         )
         assert bg_msg["status"] == "running"
-        await asyncio.sleep(0.22)
+        process_id = bg_msg["metadata"]["process_id"]
+        assert not await bridge.drain_completed_results()
+        runtime.write_stdin(process_id, "go\n")
+        snapshot = await asyncio.to_thread(
+            runtime.poll, process_id, wait_ms=5_000, wait_for_exit=True
+        )
+        assert snapshot["process_status"] == "exited"
         drained = await bridge.drain_completed_results()
         assert len(drained) == 1
         assert drained[0]["tool_call_id"] == "toolu_bg"
         assert drained[0]["status"] == "completed"
         assert "bg done" in drained[0]["content"]
+        assert not await bridge.drain_completed_results()
     finally:
         runtime.cleanup()

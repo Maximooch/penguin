@@ -15,7 +15,6 @@ from openai import AsyncOpenAI  # type: ignore
 
 from penguin.llm.contracts import LLMPreparedRequest, LLMProviderCapabilities
 
-from ..tool_call_accumulator import ToolCallAccumulator
 from .openrouter import OpenRouterGateway
 
 if TYPE_CHECKING:
@@ -49,14 +48,6 @@ class RunInfraAdapter(OpenRouterGateway):
         self.site_url = None
         self.site_title = "Penguin"
         self._telemetry: dict[str, Any] = {"interrupts": 0, "streamed_bytes": 0}
-        self._tool_calls = ToolCallAccumulator()
-        self._last_usage: dict[str, Any] = {}
-        self._last_error = None
-        self._last_finish_reason = __import__(
-            "penguin.llm.contracts", fromlist=["FinishReason"]
-        ).FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._last_request_lifecycle = None
         self.extra_headers: dict[str, str] = {}
 
         resolved_key = (
@@ -74,6 +65,7 @@ class RunInfraAdapter(OpenRouterGateway):
             base_url=self.base_url,
             api_key=resolved_key.strip(),
             timeout=None,
+            max_retries=0,
         )
 
     @staticmethod

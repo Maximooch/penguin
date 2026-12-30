@@ -246,7 +246,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                 "properties": {
                     "handle": {
                         "type": "string",
-                        "description": "The ref_id (or artifact path) from a truncated tool output.",
+                        "description": (
+                            "The ref_id returned to this session and agent. "
+                            "Use read_file for file paths."
+                        ),
                     },
                     "offset": {
                         "type": "integer",

@@ -178,7 +178,7 @@ async def test_resolve_request_runtime_uses_runtime_helper(
 ) -> None:
     core.system_prompt = "system"
     core.resolve_request_runtime = PenguinCore.resolve_request_runtime.__get__(core)
-    requested_config = ModelConfig(model="gpt-5", provider="openai")
+    requested_config = ModelConfig(model="gpt-5", provider="openai", api_key="fake")
     core._build_model_config_for_model = AsyncMock(
         return_value=(requested_config, 1000)
     )

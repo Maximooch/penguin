@@ -19,7 +19,16 @@ class LLMEmptyResponseError(Exception):
     - Model refusing to respond
     - Network/timeout issues
     """
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        diagnostics: dict[str, Any] | None = None,
+        diagnostic_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.diagnostics = dict(diagnostics or {})
+        self.diagnostic_id = diagnostic_id
 
 
 class PenguinError(Exception):

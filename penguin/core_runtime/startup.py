@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
+from penguin.config_context import ContextPolicy
 from penguin.core_runtime.model_runtime import provider_credential_available
 
 ActionExecutorFactory = Callable[..., Any]
@@ -534,6 +535,7 @@ def build_initial_model_config(
     """Build the startup model config from live config plus explicit overrides."""
 
     source_model_config = getattr(config, "model_config", None)
+    history = getattr(source_model_config, "max_history_tokens", None)
     return model_config_factory(
         model=model or getattr(source_model_config, "model", default_model),
         provider=provider or getattr(source_model_config, "provider", default_provider),
@@ -555,6 +557,7 @@ def build_initial_model_config(
         ),
         service_tier=getattr(source_model_config, "service_tier", None),
         vision_enabled=getattr(source_model_config, "vision_enabled", None),
+        **({"max_history_tokens": history} if isinstance(history, int) else {}),
     )
 
 
@@ -773,6 +776,7 @@ def initialize_conversation_action_state(
     checkpoint_config = build_default_checkpoint_config(
         checkpoint_config_factory=checkpoint_config_factory,
     )
+    policy = getattr(owner.config, "context", None)
     owner.conversation_manager = conversation_manager_factory(
         model_config=owner.model_config,
         api_client=owner.api_client,
@@ -784,6 +788,7 @@ def initialize_conversation_action_state(
         checkpoint_config=checkpoint_config,
         skills_config=_safe_config_dict(owner.config),
         project_root=getattr(tool_manager, "project_root", None),
+        **({"context_policy": policy} if isinstance(policy, ContextPolicy) else {}),
     )
     owner.conversation_manager.core = owner
 

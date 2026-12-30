@@ -109,6 +109,7 @@ class TestConfiguration:
         assert config.read_timeout is None
         assert config.write_timeout == 10.0
         assert config.to_timeout().read is None
+        assert config.to_timeout().pool == 10.0
 
     def test_custom_config_values(self):
         """Test custom configuration values."""
@@ -119,6 +120,7 @@ class TestConfiguration:
             connect_timeout=15.0,
             read_timeout=180.0,
             write_timeout=20.0,
+            pool_timeout=5.0,
         )
 
         assert config.max_keepalive_connections == 50
@@ -127,6 +129,7 @@ class TestConfiguration:
         assert config.connect_timeout == 15.0
         assert config.read_timeout == 180.0
         assert config.write_timeout == 20.0
+        assert config.to_timeout().pool == 5.0
 
     def test_to_limits_creates_httpx_limits(self):
         """Test that to_limits creates valid httpx.Limits."""

@@ -1,6 +1,4 @@
 import glob
-import html
-import json
 import logging
 import os
 import uuid
@@ -17,6 +15,8 @@ from penguin.config import CONVERSATION_CONFIG
 from penguin.system.session_paths import validate_session_id
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.context_epoch import ContextEpoch
+from penguin.system.context_messages import format_messages
+from penguin.system.context_window import ContextWindowManager
 from penguin.utils.diagnostics import diagnostics
 
 try:
@@ -105,6 +105,13 @@ class ConversationSystem:
         self.system_prompt = prompt
         self.system_prompt_sent = False
 
+    def _require_writable_session(self) -> None:
+        """Stop a stale view before changing messages or native tool records."""
+        if callable(
+            getattr(type(self.session_manager), "require_writable_session", None)
+        ):
+            self.session_manager.require_writable_session(self.session)
+
     def add_message(
         self,
         role: str,
@@ -128,6 +135,8 @@ class ConversationSystem:
         Returns:
             The created Message object
         """
+        self._require_writable_session()
+
         # Set default category based on role if not specified
         if category is None:
             if role == "system":
@@ -340,28 +349,32 @@ class ConversationSystem:
         Returns:
             The created Message object for the tool result.
         """
-        # Find the last assistant message to attach the tool call ID to
+        self._require_writable_session()
+        # Only the immediately preceding call group can own a result. A new
+        # user message or context note ends that group, even after a silent turn.
         last_assistant_message = None
         for msg in reversed(self.session.messages):
+            if msg.role == "tool":
+                continue
             if msg.role == "assistant":
                 last_assistant_message = msg
-                break
+            break
+        if last_assistant_message is None:
+            last_assistant_message = self.add_message(
+                "assistant", "", MessageCategory.DIALOG, {"tool_only_turn": True}
+            )
 
         # Generate a unique ID for this tool interaction
         resolved_tool_call_id = tool_call_id or f"call_{uuid.uuid4().hex[:8]}"
 
-        if last_assistant_message:
-            # Ensure the assistant message's metadata is a dict
-            if not isinstance(last_assistant_message.metadata, dict):
-                last_assistant_message.metadata = {}
-
-            # Add tool_calls information to the assistant's message
-            if "tool_calls" not in last_assistant_message.metadata:
-                last_assistant_message.metadata["tool_calls"] = []
-
-            # This part is a simplification. A real implementation would parse
-            # the tool call from the assistant's content. Here, we just log it.
-            last_assistant_message.metadata["tool_calls"].append(
+        if not isinstance(last_assistant_message.metadata, dict):
+            last_assistant_message.metadata = {}
+        calls = last_assistant_message.metadata.setdefault("tool_calls", [])
+        if not any(
+            isinstance(call, dict) and call.get("id") == resolved_tool_call_id
+            for call in calls
+        ):
+            calls.append(
                 {
                     "id": resolved_tool_call_id,
                     "type": "function",
@@ -380,32 +393,42 @@ class ConversationSystem:
                 tool_result_record_from_tool_result,
             )
 
-            self.session.add_tool_call_record(
-                tool_call_record_from_tool_call(
-                    ToolCall(
-                        id=resolved_tool_call_id,
-                        name=action_type,
-                        arguments=tool_arguments or "{}",
-                        source="internal",
+            # Native execution already persisted canonical records with timing,
+            # hashes and artifact metadata. A display preview cannot reconstruct
+            # those fields, so synthesize records only for legacy callers.
+            if not any(
+                record.get("call_id") == resolved_tool_call_id
+                for record in self.session.tool_call_records
+            ):
+                self.session.add_tool_call_record(
+                    tool_call_record_from_tool_call(
+                        ToolCall(
+                            id=resolved_tool_call_id,
+                            name=action_type,
+                            arguments=tool_arguments or "{}",
+                            source="internal",
+                        )
                     )
                 )
-            )
-
-            tool_result = tool_result_from_action_result(
-                {
-                    "action": action_type,
-                    "result": result,
-                    "status": status,
-                },
-                call_id=resolved_tool_call_id,
-                structured_output={"tool_arguments": tool_arguments or "{}"},
-            )
-            self.session.add_tool_result_record(
-                tool_result_record_from_tool_result(
-                    tool_result,
-                    arguments=tool_arguments or "{}",
+            if not any(
+                record.get("call_id") == resolved_tool_call_id
+                for record in self.session.tool_result_records
+            ):
+                tool_result = tool_result_from_action_result(
+                    {
+                        "action": action_type,
+                        "result": result,
+                        "status": status,
+                    },
+                    call_id=resolved_tool_call_id,
+                    structured_output={"tool_arguments": tool_arguments or "{}"},
                 )
-            )
+                self.session.add_tool_result_record(
+                    tool_result_record_from_tool_result(
+                        tool_result,
+                        arguments=tool_arguments or "{}",
+                    )
+                )
         except Exception as exc:
             logger.warning("Failed to persist tool runtime records: %s", exc)
 
@@ -480,154 +503,19 @@ class ConversationSystem:
         ]
 
     def get_formatted_messages(
-        self, *, epoch: Optional[ContextEpoch] = None
+        self,
+        *,
+        epoch: Optional[ContextEpoch] = None,
+        request_window: Optional[ContextWindowManager] = None,
     ) -> List[Dict[str, Any]]:
         """Derive a budgeted model request without changing persisted history."""
-        request_session = (epoch or ContextEpoch()).select(
-            self.session, self.context_window
-        )
-        return self._format_session_messages(request_session)
+        selection = epoch or ContextEpoch()
+        packet = selection.select(self.session, request_window or self.context_window)
+        return format_messages(packet, prefix_ids=selection.prefix_ids)
 
     def _format_session_messages(self, session: Session) -> List[Dict[str, Any]]:
-        """
-        Get formatted messages optimized for API consumption.
-
-        Organizes messages by category priority and formats for the AI model.
-        Returns:
-            List of formatted message dictionaries
-        """
-        # Group by category
-        categorized = {category: [] for category in MessageCategory}
-
-        # Populate categories
-        for msg in session.messages:
-            categorized[msg.category].append(msg)
-
-        # Create ordered list with proper priority
-        messages = []
-
-        # System messages first (highest priority)
-        messages.extend(
-            [
-                {"role": msg.role, "content": msg.content}
-                for msg in categorized[MessageCategory.SYSTEM]
-            ]
-        )
-
-        # Context information next
-        messages.extend(
-            [
-                {
-                    "role": msg.role,
-                    "content": self._format_context_content_for_model(msg),
-                }
-                for msg in categorized[MessageCategory.CONTEXT]
-            ]
-        )
-
-        # Merge dialogue and system output by timestamp
-        dialog_and_output = [
-            msg for msg in session.messages
-            if msg.category not in {MessageCategory.SYSTEM, MessageCategory.CONTEXT}
-        ]
-
-        def _tool_records_by_call_id(name: str) -> Dict[str, Dict[str, Any]]:
-            records = getattr(session, name, [])
-            if not isinstance(records, list):
-                return {}
-            return {
-                str(record.get("call_id") or "").strip(): record
-                for record in records
-                if isinstance(record, dict)
-                and str(record.get("call_id") or "").strip()
-            }
-
-        def _render_tool_arguments(arguments: Any) -> str:
-            if isinstance(arguments, str):
-                return arguments if arguments.strip() else "{}"
-            if arguments is None:
-                return "{}"
-            try:
-                return json.dumps(arguments, sort_keys=True)
-            except Exception:
-                return str(arguments)
-
-        tool_call_records = _tool_records_by_call_id("tool_call_records")
-        tool_result_records = _tool_records_by_call_id("tool_result_records")
-
-        # Add merged messages
-        for msg in dialog_and_output:
-            # --- START MODIFICATION: Handle 'tool' role ---
-            if msg.role == "tool":
-                tool_call_id = str(msg.metadata.get("tool_call_id", "")).strip()
-                call_record = tool_call_records.get(tool_call_id, {})
-                result_record = tool_result_records.get(tool_call_id, {})
-                action_type = (
-                    msg.metadata.get("action_type")
-                    or msg.metadata.get("name")
-                    or call_record.get("name")
-                )
-                tool_arguments = msg.metadata.get("tool_arguments")
-                if tool_arguments is None:
-                    tool_arguments = call_record.get("arguments")
-                # For 'tool' role, the API expects 'tool_call_id' and 'content'
-                api_msg = {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": msg.content,
-                }
-                # Optionally add 'name' if the action_type is available
-                if action_type:
-                    api_msg["name"] = action_type
-                if tool_arguments is not None:
-                    api_msg["tool_arguments"] = _render_tool_arguments(tool_arguments)
-                status = msg.metadata.get("status") or result_record.get("status")
-                if status:
-                    api_msg["status"] = status
-                messages.append(api_msg)
-            else:
-                # Standard message format
-                api_msg = {"role": msg.role, "content": msg.content}
-                if msg.role == "assistant" and isinstance(msg.metadata, dict):
-                    tool_calls = msg.metadata.get("tool_calls")
-                    if isinstance(tool_calls, list) and tool_calls:
-                        api_msg["tool_calls"] = tool_calls
-                messages.append(api_msg)
-            # --- END MODIFICATION ---
-
-        # If no messages, add a default user message to prevent API errors
-        if not messages:
-            messages.append(
-                {"role": "user", "content": "Placeholder message to prevent API errors"}
-            )
-
-        # --- Add logging here ---
-        # try:
-        #     # Use json.dumps for potentially complex content structures
-        #     messages_json = json.dumps(messages, indent=2)
-        #     logger.debug(f"Formatted messages being sent to LLM:\n{messages_json}")
-        # except Exception as e:
-        #     logger.error(f"Error logging formatted messages: {e}") # Log formatting errors too
-        # --- End logging ---
-
-        return messages
-
-    def _format_context_content_for_model(self, message: Message) -> Any:
-        """Format context messages with source metadata visible to the model."""
-        if not isinstance(message.content, str):
-            return message.content
-
-        metadata = message.metadata if isinstance(message.metadata, dict) else {}
-        source = metadata.get("source")
-        if not isinstance(source, str) or not source.strip():
-            return message.content
-
-        escaped_source = html.escape(source.strip(), quote=True)
-        return (
-            f'<context source="{escaped_source}">\n'
-            f"{message.content}\n"
-            "</context>"
-        )
+        """Render an unbudgeted session for replay and transfer consumers."""
+        return format_messages(session)
 
     def save(self) -> bool:
         """

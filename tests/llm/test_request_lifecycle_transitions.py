@@ -97,8 +97,10 @@ async def test_link_marks_the_attempt_retrying_while_it_waits_to_reconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     waiting = asyncio.Event()
+    lifecycles = []
 
     async def backoff(_seconds: float) -> None:
+        lifecycles.append(provider.get_last_request_lifecycle())
         waiting.set()
         await asyncio.Event().wait()
 
@@ -114,9 +116,10 @@ async def test_link_marks_the_attempt_retrying_while_it_waits_to_reconnect(
         )
         await asyncio.wait_for(waiting.wait(), 1)
 
-        assert provider.get_last_request_lifecycle().status is S.RETRYING
+        assert lifecycles[0].status is S.RETRYING
+        assert provider.get_last_request_lifecycle() is None
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert provider.get_last_request_lifecycle().status is S.CANCELLED
+        assert lifecycles[0].status is S.CANCELLED

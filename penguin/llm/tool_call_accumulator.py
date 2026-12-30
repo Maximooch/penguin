@@ -14,8 +14,8 @@ streaming apart from calls that are complete. The rule every adapter follows:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
 import json
+from collections.abc import Callable, Hashable
 from typing import Any, Optional
 
 __all__ = ["ToolCallAccumulator"]
@@ -41,6 +41,17 @@ class ToolCallAccumulator:
         self._open: dict[Hashable, dict[str, Any]] = {}
         self._pending: list[dict[str, Any]] = []
         self._on_call_ready = on_call_ready
+        self._observed = False
+
+    @property
+    def observed(self) -> bool:
+        """Whether any call began this attempt, even if later discarded."""
+        return self._observed
+
+    def begin_attempt(self) -> None:
+        """Reset a request while preserving any registered eager read hook."""
+        self.discard()
+        self._observed = False
 
     def set_on_call_ready(
         self,
@@ -61,6 +72,7 @@ class ToolCallAccumulator:
         arguments: Optional[str] = None,
     ) -> None:
         """Start a streamed call, or fill in fields of one already started."""
+        self._observed = True
         call = self._open.setdefault(
             key, {"item_id": None, "call_id": None, "name": None, "arguments": ""}
         )
@@ -148,6 +160,7 @@ class ToolCallAccumulator:
         Returns:
             The pending call, or ``None`` when it has no name.
         """
+        self._observed = True
         incoming = {
             "item_id": _text(call.get("item_id")),
             "call_id": _text(call.get("call_id")),
@@ -193,9 +206,13 @@ class ToolCallAccumulator:
         """The most recently recorded pending call."""
         return self._pending[-1] if self._pending else None
 
+    def snapshot(self) -> list[dict[str, Any]]:
+        """Copy pending tool calls for an explicit per-request result."""
+        return [dict(call) for call in self._pending]
+
     def drain(self) -> list[dict[str, Any]]:
         """Return the pending calls as copies and clear all state."""
-        calls = [dict(call) for call in self._pending]
+        calls = self.snapshot()
         self.discard()
         return calls
 

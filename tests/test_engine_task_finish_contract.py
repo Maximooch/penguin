@@ -429,9 +429,12 @@ async def test_run_task_reports_typed_provider_timeout_without_implicit_completi
 
     assert result["status"] == "provider_recoverable_error"
     assert result["finish_status"] is None
-    assert result["error"] == provider_error.to_dict()
+    assert result["error"]["category"] == "timeout"
+    assert result["error"]["retryable"] is True
+    assert result["error"]["diagnostic_id"].startswith("llm_")
+    assert provider_error.message not in repr(result["error"])
     assert result["recoverable"] is True
-    assert messages == [("Provider Error: OpenRouter SDK stream stalled", "error")]
+    assert messages == [(result["error"]["message"], "error")]
     engine._check_wallet_guard_termination.assert_not_called()
 
 
