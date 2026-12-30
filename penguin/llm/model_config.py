@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 
 from penguin.constants import get_default_max_history_tokens
+from penguin.llm.local_endpoint import LOCAL_PROVIDERS, resolve_local_selector
 from penguin.llm.reasoning_variants import (
     is_openai_astra_63,
     model_reasoning_levels,
@@ -131,7 +132,20 @@ class ModelConfig:
         if self.supported_reasoning_levels is None and is_modal_kimi_k3:
             self.supported_reasoning_levels = ["low", "high", "max"]
 
-        if self.api_key is None and self.provider:
+        if provider_lower in LOCAL_PROVIDERS:
+            # A local selection cannot inherit the global OpenRouter preference,
+            # OpenAI-compatible flags or an ambient cloud API key.
+            self.client_preference = "native"
+            self.api_key = None
+            self.native_tools = False
+            self.use_responses_api = False
+            self.vision_enabled = False
+            self.reasoning_enabled = False
+            self.supports_reasoning = False
+            self.supported_reasoning_levels = None
+            self.reasoning_effort = None
+            self.service_tier = None
+        elif self.api_key is None and self.provider:
             self.api_key = os.getenv(f"{self.provider.upper()}_API_KEY")
 
         if self.client_preference == "litellm" and "/" not in self.model:
@@ -368,7 +382,12 @@ class ModelConfig:
         provider = os.getenv("PENGUIN_PROVIDER", default_provider)
 
         default_model = "anthropic/claude-3-5-sonnet-20240620"
-        if client_pref == "litellm":
+        local = resolve_local_selector(provider, os.getenv("PENGUIN_MODEL"))
+        if local:
+            provider, default_model = local
+            if not default_model:
+                raise ValueError("Choose an installed local model first.")
+        elif client_pref == "litellm":
             default_model = os.getenv(
                 "PENGUIN_MODEL", f"{provider}/claude-3-5-sonnet-20240620"
             )
@@ -423,7 +442,7 @@ class ModelConfig:
             model=default_model,
             provider=provider,
             client_preference=client_pref,
-            api_base=os.getenv("PENGUIN_API_BASE"),
+            api_base=None if local else os.getenv("PENGUIN_API_BASE"),
             max_output_tokens=int(max_output_env) if max_output_env else None,
             max_context_window_tokens=int(max_context_env) if max_context_env else None,
             temperature=float(os.getenv("PENGUIN_TEMPERATURE"))
@@ -485,6 +504,11 @@ class ModelConfig:
 
         # Look up model-specific config
         model_specific = model_configs.get(model_name, {})
+        local = resolve_local_selector(
+            provider or model_specific.get("provider"), model_name
+        )
+        if local:
+            provider, model_name = local
 
         # Extract provider from model name if not provided
         if provider is None:
@@ -562,7 +586,11 @@ class ModelConfig:
             model=model_name,
             provider=provider,
             client_preference=client_preference,
-            api_base=model_specific.get("api_base") or os.getenv("PENGUIN_API_BASE"),
+            api_base=(
+                None
+                if local
+                else model_specific.get("api_base") or os.getenv("PENGUIN_API_BASE")
+            ),
             max_output_tokens=model_specific.get("max_output_tokens")
             or model_specific.get("max_tokens")
             or (
