@@ -169,6 +169,9 @@ Penguin exposes the same runtime through several surfaces:
 - [Protected file paths](docs/docs/advanced/security.md#sensitive-path-protection)
   take precedence over approval and full-access mode for structured file
   tools. This includes reads, comparisons, directory listings and searches.
+- [MCP desktop OAuth](docs/docs/system/mcp.md#desktop-oauth) supports
+  explicitly configured HTTPS servers. Use `penguin mcp login NAME` for local
+  sign-in and `penguin mcp logout NAME` to remove the encrypted local grant.
 - The [MCP server](docs/docs/system/mcp.md#restoring-a-checkpoint) can restore
   a conversation transcript with `--allow-checkpoint-restore SESSION_ID`. The
   local stdio host must ask the operator for each restore.

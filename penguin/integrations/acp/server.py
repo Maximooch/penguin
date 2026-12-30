@@ -70,6 +70,7 @@ from penguin.integrations.acp.replay import SessionReplay, retire_provider
 from penguin.integrations.acp.retained_terminals import ClientTerminalPool
 from penguin.integrations.acp.sessions import SessionRegistry
 from penguin.integrations.mcp.manager import HAS_MCP_SDK
+from penguin.integrations.mcp.operator import delegated_mcp_scope
 from penguin.security.approval import (
     ApprovalRequest,
     ApprovalScope,
@@ -1079,6 +1080,7 @@ class PenguinACPAgent:
                             else ClientFiles(self, session_id),
                         )
                     )
+                scopes.enter_context(delegated_mcp_scope())
                 if session.mcp_provider is not None:
                     scopes.enter_context(
                         mcp_provider_scope(self.core.tool_manager, session.mcp_provider)

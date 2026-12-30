@@ -387,7 +387,8 @@ Privacy/safety note: Chrome DevTools MCP can inspect browser state. Use an isola
 
 ## Current Limitations
 
-- STDIO, Streamable HTTP, and legacy SSE host/client transports are implemented. Full OAuth/client-registration remains future work.
+- Desktop OAuth requires an HTTPS Streamable HTTP server with dynamic public
+  client registration, PKCE S256 and an explicitly configured issuer.
 - Runtime job records persist locally in ProjectStorage when a ProjectManager is available; orphaned non-terminal records survive restarts but are not controllable.
 
 ## Related Internal Docs
@@ -487,4 +488,63 @@ mcp:
       tool_timeout_sec: 120
 ```
 
-Legacy SSE servers can use `transport: sse` with the same `url` and header fields. Full OAuth/client-registration flows are intentionally deferred.
+Legacy SSE servers can use `transport: sse` with the same `url` and header fields.
+
+### Desktop OAuth
+
+Use the `mcp` and `keyring` extras with MCP Python SDK 1.30 or later in the
+1.x series. Unlock your system keyring. Define the entire server in your user
+configuration file (`~/.config/penguin/config.yml` on Linux or
+`%APPDATA%\penguin\config.yml` on Windows). If you set
+`PENGUIN_CONFIG_PATH`, sign-in reads that absolute file alone.
+Project definitions cannot opt into OAuth, even with remote server trust.
+
+```yaml
+mcp:
+  servers:
+    files:
+      transport: streamable_http
+      url: https://mcp.example.org/mcp
+      oauth:
+        issuer: https://login.example.org
+        scopes: [files.read]
+      default_tools_approval_mode: prompt
+```
+
+Replace the example addresses and scope with values supplied by your operator.
+The resource and issuer must be HTTPS URLs with no credentials, query or
+fragment. The resource metadata must identify this exact resource and name the
+configured issuer first. Registration, authorization and token endpoints must
+use the issuer's origin. Penguin refuses redirects and additional scopes.
+OAuth cannot be combined with custom headers, bearer-token variables or a
+local command. Servers must support public client registration with a
+loopback redirect and PKCE S256.
+
+```bash
+penguin mcp login files
+penguin mcp status --refresh --json
+penguin --prompt "Use the files server to list the team handbook."
+penguin mcp logout files
+```
+
+Only `login` opens the system browser. Its one-time callback listens on a
+random port at `127.0.0.1` for up to three minutes. No prompt, status request,
+tool invocation or refresh can start a new login. Missing or rejected grants
+put discovery in `needs_auth` until a new sign-in and explicit reconnect or
+a new CLI process. Run `penguin mcp login files` again after changing the
+server name, resource, issuer or scopes.
+
+Penguin encrypts each grant in a separate vault under the user configuration
+directory. The native keyring holds its key. OAuth has no plaintext fallback.
+A running client checks the current grant before each new HTTP request and can
+refresh an expired access token. Logout deletes local credentials. It cannot
+recall requests already sent or revoke an issuer's registration. Sign out
+before renaming or removing the entry and revoke access at the issuer if
+needed.
+
+The local default agent can use these grants during headless `--prompt`,
+`--run` and `mcp` commands. Desktop credentials are excluded from delegated
+agents, ACP and web providers. A trusted local Python caller can wrap a
+ToolManager operation with `mcp_operator_scope()` from
+`penguin.integrations.mcp.operator`. Leaving the scope closes those
+connections and invalidates inherited references.

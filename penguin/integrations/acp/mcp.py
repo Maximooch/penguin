@@ -71,8 +71,9 @@ def session_provider(
     servers: list[Any], cwd: Path, config: dict[str, Any]
 ) -> MCPToolProvider:
     """Validate client descriptors without shell parsing or environment expansion."""
-    configs = list(load_mcp_server_configs(config))
-    names = {item.name for item in configs}
+    configured = load_mcp_server_configs(config)
+    names = {item.name for item in configured}
+    configs = [item for item in configured if item.oauth is None]
     try:
         for server in servers:
             name = server.name
