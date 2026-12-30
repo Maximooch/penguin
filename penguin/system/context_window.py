@@ -4,7 +4,7 @@ import copy
 import logging
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,6 +14,7 @@ from penguin.constants import (
     DEFAULT_MAX_CONTEXT_IMAGES,
     get_default_context_window_emergency_fallback_tokens,
 )
+from penguin.system.context_messages import native_exchanges
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.utils.errors import ContextWindowExceededError
 
@@ -170,6 +171,7 @@ class ContextWindowManager:
             else getattr(config_obj, "model_config", None)
         )
         self._explicit_counter = token_counter
+        self.include_message_framing = False
         self.max_context_images = max(
             0,
             DEFAULT_MAX_CONTEXT_IMAGES
@@ -220,6 +222,7 @@ class ContextWindowManager:
     ) -> "ContextWindowManager":
         """Isolate selection, budget borrowing and model overrides for one request."""
         manager = copy.copy(self)
+        manager.include_message_framing = True
         manager.truncation_tracker = TruncationTracker()
         manager._budgets = {}
         client = api_client if api_client is not None else self.api_client
@@ -241,6 +244,15 @@ class ContextWindowManager:
             )
         manager._initialize_token_budgets()
         return manager
+
+    def estimate_tokens(self, content: Any) -> int:
+        """Keep the safety bound active even with provider counting disabled."""
+        if not content:
+            return 0
+        count = self.token_counter(content)
+        if isinstance(count, int) and count > 0:
+            return count
+        return max(1, self._default_token_counter(content))
 
     def _default_token_counter(self, content: Any) -> int:
         """Default token counter when none is provided"""
@@ -481,124 +493,59 @@ class ContextWindowManager:
             stats = self.analyze_session(session_with_image_placeholders)
             session = session_with_image_placeholders
 
-        # Group messages by category
-        categorized = {}
-        for category in MessageCategory:
-            categorized[category] = [
-                msg for msg in session.messages if msg.category == category
-            ]
-
-        # Get the order for trimming based on priority, from lowest to highest.
-        # SYSTEM is intentionally excluded because it must never be trimmed.
-        trim_order = [
-            category
-            for category in reversed(list(MessageCategory))
-            if category != MessageCategory.SYSTEM
-        ]
-
-        # Check if total is over budget
-        total_over_budget = stats["total_tokens"] > self.max_context_window_tokens
-        tokens_to_trim = (
-            max(0, stats["total_tokens"] - self.max_context_window_tokens)
-            if total_over_budget
-            else 0
-        )
-
-        # Trim categories in priority order
-        for category in trim_order:
-            budget = self._budgets.get(category)
-            if budget is None:
+        # A native call and its adjacent results are one protocol unit. When an
+        # output is evicted, immediately credit its owner and sibling rows too.
+        # Otherwise a later DIALOG pass can unnecessarily evict the user's prompt.
+        groups = {
+            member.id: group
+            for group, _ in native_exchanges(session.messages)
+            if all(row.category is not MessageCategory.SYSTEM for row in group)
+            for member in group
+        }
+        per_category = stats["per_category"]
+        total = stats["total_tokens"]
+        removed: set[str] = set()
+        for category in reversed(list(MessageCategory)):
+            if category is MessageCategory.SYSTEM:
                 continue
-            category_msgs = categorized[category]
-            category_tokens = stats["per_category"].get(category, 0)
-
-            # A category over its own budget is trimmed back to it. While the
-            # whole session is still over the window, lower-priority categories
-            # are trimmed further (down to their minimum) even when within
-            # their own budget: the category budgets add up to more than the
-            # window, so a session can be over it with every category within.
-            category_excess = max(0, category_tokens - budget.max_category_tokens)
-            if total_over_budget:
-                category_excess = max(
-                    category_excess,
-                    min(tokens_to_trim, category_tokens - budget.min_tokens),
+            budget = self._budgets.get(category)
+            if not budget:
+                continue
+            # The transcript is append-only. Wall-clock timestamps can regress.
+            for message in session.messages:
+                if message.category is not category or message.id in removed:
+                    continue
+                category_over = per_category[category] > budget.max_category_tokens
+                total_over = (
+                    total > self.max_context_window_tokens
+                    and per_category[category] > budget.min_tokens
                 )
-            if category_excess > 0:
+                if not (category_over or total_over):
+                    break
+                for member in groups.get(message.id, [message]):
+                    removed.add(member.id)
+                    total -= member.tokens
+                    per_category[member.category] -= member.tokens
 
-                # Always preserve recency by sorting oldest first for trimming
-                # This is now a required behavior for coherent trimming
-                category_msgs.sort(key=lambda m: m.timestamp)
-
-                # Strictly chronological trimming - remove oldest messages first
-                remaining_msgs = []
-                tokens_removed = 0
-
-                # First pass: Remove oldest messages until we reach our token target
-                msgs_to_keep = []
-                for msg in category_msgs:
-                    msg_tokens = msg.tokens or self.token_counter(msg.content)
-
-                    if tokens_removed < category_excess:
-                        # Remove this message (oldest first)
-                        tokens_removed += msg_tokens
-                        # Update the overall token trimming target
-                        tokens_to_trim = max(0, tokens_to_trim - msg_tokens)
-                        # Log the removed message
-                        logger.debug(
-                            f"Trimmed {category.name} message: {msg.id} ({msg_tokens} tokens)"
-                        )
-                    else:
-                        # Keep this message
-                        msgs_to_keep.append(msg)
-
-                # Replace the category's messages with trimmed version
-                categorized[category] = msgs_to_keep
-
-                # Update statistics for next category
-                stats["per_category"][category] = category_tokens - tokens_removed
-                stats["total_tokens"] -= tokens_removed
-
-                # Calculate messages removed count
-                messages_removed_count = len(category_msgs) - len(msgs_to_keep)
-
-                # Log the trimming operation
-                logger.debug(
-                    f"Trimmed {category.name}: removed {tokens_removed} tokens "
-                    + f"({messages_removed_count} messages)"
-                )
-
-                # Record truncation event if messages were actually removed
-                if messages_removed_count > 0:
-                    total_messages_before = len(session.messages)
-                    total_messages_after = (
-                        total_messages_before - messages_removed_count
-                    )
-
-                    self.truncation_tracker.record_truncation(
-                        category=category,
-                        messages_removed=messages_removed_count,
-                        tokens_freed=tokens_removed,
-                        total_messages_before=total_messages_before,
-                        total_messages_after=total_messages_after,
-                    )
-
-                # Check if we've trimmed enough overall
-                if tokens_to_trim <= 0:
-                    total_over_budget = False
-
-        # Reconstruct the message list preserving original order
-        # We'll use a dictionary to track which messages to keep
-        kept_messages = {}
-
-        # Add every surviving category so ERROR/INTERNAL/UNKNOWN are not dropped.
-        for category in MessageCategory:
-            for msg in categorized[category]:
-                kept_messages[msg.id] = msg
-
-        # Build the result session maintaining original order
         result_session.messages = [
-            msg for msg in session.messages if msg.id in kept_messages
+            message for message in session.messages if message.id not in removed
         ]
+        before = len(session.messages)
+        for category in reversed(list(MessageCategory)):
+            dropped = [
+                message
+                for message in session.messages
+                if message.category is category and message.id in removed
+            ]
+            if dropped:
+                self.truncation_tracker.record_truncation(
+                    category=category,
+                    messages_removed=len(dropped),
+                    tokens_freed=sum(message.tokens for message in dropped),
+                    total_messages_before=before,
+                    total_messages_after=before - len(dropped),
+                )
+                before -= len(dropped)
 
         # Update message counts in metadata
         result_session.metadata["message_count"] = len(result_session.messages)
@@ -633,97 +580,41 @@ class ContextWindowManager:
             and (part.get("type") in ["image", "image_url"] or "image_path" in part)
         )
 
-    def _create_placeholder_message(self, msg: Message) -> Message:
-        """Create a message with image replaced by placeholder text."""
-        if not isinstance(msg.content, list):
-            return msg
-
-        new_content = []
+    def _create_placeholder_message(self, msg: Message, count: int) -> Message:
+        """Replace just the oldest excess image parts in this message."""
+        content = []
         for part in msg.content:
-            if self._contains_image([part]):
-                url_ref = part.get("image_url") or part.get("image_path")
-                new_part = {"type": "text", "text": "[Image removed to save tokens]"}
-                if url_ref:
-                    new_part["metadata"] = {"original_image_reference": url_ref}
-                new_content.append(new_part)
+            if count > 0 and self._contains_image([part]):
+                # The source transcript owns the image. A URL can itself contain
+                # the entire encoded image and must not leak into a placeholder.
+                content.append(
+                    {"type": "text", "text": "[Image removed to save tokens]"}
+                )
+                count -= 1
             else:
-                new_content.append(part)
-
-        return Message(
-            role=msg.role,
-            content=new_content,
-            category=msg.category,
-            id=msg.id,
-            timestamp=msg.timestamp,
-            metadata={**msg.metadata, "image_replaced": True},
-            tokens=self.token_counter(new_content),
+                content.append(part)
+        return replace(
+            msg,
+            content=content,
+            metadata={**(msg.metadata or {}), "image_replaced": True},
+            tokens=self.estimate_tokens(content),
         )
 
     def _handle_image_trimming(self, session: Session) -> Session:
-        """
-        Replace oldest images with placeholders, keeping up to max_context_images.
-
-        Args:
-            session: Session object with messages
-
-        Returns:
-            New Session with oldest image content trimmed
-        """
-        if not session.messages:
-            return session
-
-        # Find messages with image part counts
-        image_messages = [
-            (i, msg, self._image_part_count(msg.content))
-            for i, msg in enumerate(session.messages)
-            if self._contains_image(msg.content)
-        ]
-        image_count = sum(count for _, _, count in image_messages)
-
-        # Nothing to trim if within limit
-        if image_count <= self.max_context_images:
-            return Session(
-                id=session.id,
-                created_at=session.created_at,
-                last_active=session.last_active,
-                metadata=session.metadata.copy(),
-                messages=[msg for msg in session.messages],
-                llm_request_lifecycles=[
-                    self._copy_record(record)
-                    for record in session.llm_request_lifecycles
-                ],
-                tool_call_records=[
-                    self._copy_record(record)
-                    for record in session.tool_call_records
-                ],
-                tool_result_records=[
-                    self._copy_record(record)
-                    for record in session.tool_result_records
-                ],
-            )
-
-        # Sort by timestamp to identify oldest vs newest
-        image_messages.sort(key=lambda x: x[1].timestamp)
-
-        messages_to_trim = set()
-        remaining_images = image_count
-        for _, msg, count in image_messages:
-            if remaining_images <= self.max_context_images:
-                break
-            messages_to_trim.add(msg.id)
-            remaining_images -= count
-        trimmed_count = image_count - remaining_images
-
-        logger.info(
-            f"Trimming {trimmed_count} oldest images, keeping {remaining_images} image parts"
-        )
-
-        # Create result with replaced images
-        result = Session(
-            id=session.id,
-            created_at=session.created_at,
-            last_active=session.last_active,
+        """Retain the newest configured number of images in append order."""
+        counts = [self._image_part_count(msg.content) for msg in session.messages]
+        excess = max(0, sum(counts) - self.max_context_images)
+        messages = []
+        for msg, count in zip(session.messages, counts):
+            removed = min(excess, count)
+            if removed:
+                msg = self._create_placeholder_message(msg, removed)
+                excess -= removed
+            messages.append(msg)
+        return replace(
+            session,
             metadata=session.metadata.copy(),
+            messages=messages,
             llm_request_lifecycles=[
                 self._copy_record(record) for record in session.llm_request_lifecycles
             ],
@@ -734,17 +625,6 @@ class ContextWindowManager:
                 self._copy_record(record) for record in session.tool_result_records
             ],
         )
-
-        # Process each message
-        for msg in session.messages:
-            if msg.id in messages_to_trim:
-                # Replace old image with placeholder
-                result.messages.append(self._create_placeholder_message(msg))
-            else:
-                # Keep message as is
-                result.messages.append(msg)
-
-        return result
 
     def get_current_allocations(self) -> Dict[MessageCategory, float]:
         """Get the current token allocations as percentages"""
