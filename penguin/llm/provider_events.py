@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 __all__ = [
     "emit_provider_event",
     "failure_result",
+    "is_identifier_only_reply",
     "public_provider_error",
     "retry_properties",
 ]
@@ -40,11 +41,47 @@ _MESSAGES = {
     "rate_limit": "The provider rate limit was reached. Wait a moment and retry.",
     "runtime": "The provider could not complete the request.",
     "empty_response": "The provider returned no answer. Try again with less context.",
+    "identifier_only": (
+        "The provider returned only a message identifier. Check the last tool "
+        "result before continuing. Do not repeat an unconfirmed action."
+    ),
     "unknown": "The provider request failed.",
 }
 _FAILURES = frozenset(
     {"provider_recoverable_error", "provider_error", "llm_empty_response_error"}
 )
+
+
+def is_identifier_only_reply(
+    text: str, session_id: str | None, messages: list[dict[str, Any]]
+) -> bool:
+    """Identify bare local message IDs, allowing literals from the latest prompt."""
+    if not isinstance(text, str) or not text.strip().startswith("msg_"):
+        return False
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    # Match PartEventAdapter._next_id exactly for this conversation. Never
+    # treat arbitrary IDs in a code example or a different session as an error.
+    fragment = re.sub(r"[^a-zA-Z0-9]+", "_", session_id).strip("_")
+    token = text.strip()
+    if not fragment or not re.fullmatch(
+        rf"msg_{fragment}_[0-9]{{13}}_[0-9]{{2,}}", token
+    ):
+        return False
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return token not in content
+        if isinstance(content, list):
+            return not any(
+                token in block["text"]
+                for block in content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            )
+        break
+    return True
 
 
 def _diagnostic_id(value: Any) -> str:
@@ -66,7 +103,7 @@ def public_provider_error(result: Mapping[str, Any]) -> dict[str, Any] | None:
     if not isinstance(error, dict):
         error = {}
     category = error.get("category")
-    if status == "llm_empty_response_error":
+    if status == "llm_empty_response_error" and category != "identifier_only":
         category = "empty_response"
     elif not isinstance(category, str) or category not in _MESSAGES:
         category = "unknown"
@@ -118,6 +155,8 @@ def failure_result(error: LLMProviderError | LLMEmptyResponseError) -> dict[str,
         )
     else:
         status = "llm_empty_response_error"
+        if error.diagnostics.get("identifier_only") is True:
+            details["category"] = "identifier_only"
     return {
         "assistant_response": "",
         "status": status,

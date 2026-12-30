@@ -196,7 +196,7 @@ def _tool_turn(text: str, index: int) -> dict[str, Any]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", MODES)
 async def test_a_guard_stop_is_not_reported_as_a_finished_run(mode: str) -> None:
-    turns = [_tool_turn("Checking the file again.", index) for index in range(3)]
+    turns = [_tool_turn("Checking the file again.", 0) for _ in range(3)]
     engine = _ScriptedTaskEngine(turns)
 
     result = await _run(engine, mode)
