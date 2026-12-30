@@ -535,19 +535,33 @@ def build_initial_model_config(
 ) -> Any:
     """Build the startup model config from live config plus explicit overrides."""
 
+    from penguin.llm.local_endpoint import LOCAL_PROVIDERS, resolve_local_selector
+
     source_model_config = getattr(config, "model_config", None)
+    configured_provider = getattr(source_model_config, "provider", default_provider)
+    selected_provider = provider or configured_provider
+    selected_model = model or getattr(source_model_config, "model", default_model)
+    if model or (provider and provider != configured_provider):
+        # Config.load_config has already removed the outer selector from a saved
+        # model. Only parse an explicit override so an actual tag can begin with
+        # the provider's own name.
+        local = resolve_local_selector(selected_provider, model)
+        if local:
+            selected_provider, selected_model = local
+    is_local = str(selected_provider).lower() in LOCAL_PROVIDERS
+    if is_local and selected_provider != configured_provider:
+        source_model_config = None
     history = getattr(source_model_config, "max_history_tokens", None)
     return model_config_factory(
-        model=model or getattr(source_model_config, "model", default_model),
-        provider=provider or getattr(source_model_config, "provider", default_provider),
-        api_base=_initial_api_base(config, source_model_config),
-        use_assistants_api=bool(
-            getattr(source_model_config, "use_assistants_api", False)
-        ),
-        client_preference=getattr(
-            source_model_config,
-            "client_preference",
-            "openrouter",
+        model=selected_model,
+        provider=selected_provider,
+        api_base=None if is_local else _initial_api_base(config, source_model_config),
+        use_assistants_api=not is_local
+        and bool(getattr(source_model_config, "use_assistants_api", False)),
+        client_preference=(
+            "native"
+            if is_local
+            else getattr(source_model_config, "client_preference", "openrouter")
         ),
         streaming_enabled=bool(getattr(source_model_config, "streaming_enabled", True)),
         max_output_tokens=_initial_max_output_tokens(source_model_config),
@@ -556,8 +570,12 @@ def build_initial_model_config(
             "max_context_window_tokens",
             None,
         ),
-        service_tier=getattr(source_model_config, "service_tier", None),
-        vision_enabled=getattr(source_model_config, "vision_enabled", None),
+        service_tier=None
+        if is_local
+        else getattr(source_model_config, "service_tier", None),
+        vision_enabled=False
+        if is_local
+        else getattr(source_model_config, "vision_enabled", None),
         **({"max_history_tokens": history} if isinstance(history, int) else {}),
     )
 

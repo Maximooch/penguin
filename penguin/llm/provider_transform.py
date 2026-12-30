@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from .contracts import ErrorCategory, FinishReason, LLMError
+from .local_endpoint import LOCAL_PROVIDERS
 
 if TYPE_CHECKING:
     from .model_config import ModelConfig
@@ -95,6 +96,11 @@ def apply_model_config_transforms(model_config: ModelConfig) -> ModelConfig:
     derived.client_preference = normalize_client_preference(
         getattr(model_config, "client_preference", "openrouter")
     )
+    if derived.provider in LOCAL_PROVIDERS:
+        derived.client_preference = "native"
+        derived.api_key = None
+        derived.use_responses_api = False
+        derived.native_tools = False
     derived.model = canonicalize_native_model_name(
         getattr(model_config, "model", ""), derived.provider, derived.client_preference
     )
@@ -524,6 +530,8 @@ def native_tool_format(model_config: Any) -> Optional[str]:
         str(getattr(model_config, "client_preference", "") or "")
     )
 
+    if provider in LOCAL_PROVIDERS:
+        return None
     if provider == "openrouter" and preference == "openrouter":
         return "openai_chat"
     if (

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from scripts.server_log_inventory import inventory
 
 
@@ -30,16 +32,29 @@ def test_inventory_ignores_embedded_errors_and_does_not_export_payloads(
         "stream_scope_miss": 1,
     }
     assert secret not in repr(result)
-    assert result["scanned_bytes"] == len("".join(lines).encode())
+    assert result["scanned_bytes"] == (tmp_path / "penguin-web-test.txt").stat().st_size
 
 
-def test_inventory_rotations_invalid_utf8_and_symlinks(tmp_path: Path) -> None:
+def test_inventory_rotations_invalid_utf8_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "penguin-web-test.txt.1"
     source.write_bytes(
         b"2026-10-14 02:05:00,001 - penguin.tools.process_runtime - ERROR - "
         b"Process capture failed: \xff\n"
     )
-    (tmp_path / "penguin-web-link.txt").symlink_to(source)
+    link = tmp_path / "penguin-web-link.txt"
+    try:
+        link.symlink_to(source)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Exercise link exclusion even on Windows without symlink privileges.
+        link.write_bytes(source.read_bytes())
+        is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path, "is_symlink", lambda path: path == link or is_symlink(path)
+        )
     result = inventory(tmp_path)
     assert result["files"] == 1
     assert result["categories"] == {"process_capture_failure": 1}

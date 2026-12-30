@@ -20,6 +20,7 @@ class FakeAPIClient:
 @pytest.fixture(autouse=True)
 def _fake_api_client(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("penguin.core.APIClient", FakeAPIClient)
+    monkeypatch.setattr("penguin.core_runtime.agent_lifecycle.APIClient", FakeAPIClient)
 
 
 @pytest.mark.asyncio

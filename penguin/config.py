@@ -1,16 +1,25 @@
 import logging
 import os
 import sys
-from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import yaml
 from dotenv import find_dotenv
 
 from penguin.config_context import ContextPolicy
 from penguin.config_memory import memory_settings, tool_settings
+from penguin.config_schema import (
+    APIConfig,
+    AgentModelSettings,
+    AgentPersonaConfig,
+    AuditConfig,
+    Config,
+    DiagnosticsConfig,
+    OutputConfig,
+    SecurityConfig,
+)
 from penguin.config_security import (
     DEFAULT_RESTRICTIONS,
     load_env_defaults,
@@ -18,14 +27,23 @@ from penguin.config_security import (
     security_enabled,
 )
 
-if TYPE_CHECKING:
-    from penguin.security.agent_permissions import AgentPermissionConfig
 
 logger = logging.getLogger(__name__)
 
-# LinkAI Workspace Configuration
-# LINKAI_WORKSPACE_ID = os.getenv('LINKAI_WORKSPACE_ID')
-# LINKAI_API_KEY = os.getenv('LINKAI_API_KEY')
+__all__ = [
+    "APIConfig", "AgentModelSettings", "AgentPersonaConfig", "AuditConfig",
+    "Config", "DiagnosticsConfig", "OutputConfig", "SecurityConfig",
+    "RuntimeConfig", "Colors", "FeatureFlags", "ContextPolicy",
+    "get_api_key", "get_config_value", "get_project_config_paths",
+    "get_project_root", "get_user_config_path", "get_workspace_root",
+    "init_diagnostics", "load_config", "set_config_value", "config",
+    "get_assistant_config", "get_model_config", "substitute_path_variables",
+    "PROJECT_ROOT", "WORKSPACE_PATH", "CONVERSATIONS_PATH", "CONVERSATION_CONFIG",
+    "MODEL_CONFIGS", "DEFAULT_MODEL", "DEFAULT_PROVIDER", "DEFAULT_API_BASE",
+    "USE_ASSISTANTS_API", "GITHUB_REPOSITORY", "ASSISTANT_CONFIG",
+    "TASK_COMPLETION_PHRASE", "CONTINUOUS_COMPLETION_PHRASE",
+    "EMERGENCY_STOP_PHRASE", "NEED_USER_CLARIFICATION_PHRASE",
+]
 
 def get_project_root() -> Path:
     """Get the absolute path to the project root."""
@@ -674,19 +692,20 @@ class RuntimeConfig:
 def init_diagnostics(config_data: dict):
     """Initialize diagnostics based on configuration. Call this after config is loaded."""
     if "diagnostics" in config_data:
+        settings = DiagnosticsConfig.from_dict(config_data.get("diagnostics"))
         try:
             from penguin.utils.diagnostics import (
                 disable_diagnostics,
                 enable_diagnostics,
             )
 
-            if not config_data["diagnostics"].get("enabled", False):
+            if not settings.enabled:
                 disable_diagnostics()
             else:
                 enable_diagnostics()
         except ImportError as e:
             # Only show warning if diagnostics is explicitly enabled
-            if config_data["diagnostics"].get("enabled", False):
+            if settings.enabled:
                 logger.warning(f"Could not import diagnostics module: {e}")
             # Continue without diagnostics
 
@@ -939,723 +958,178 @@ class Colors:
     RESULT_COLOR = "green"
 
 
-# Configuration class
-class Config:
-    @classmethod
-    def get(cls, key, default=None):
-        return getattr(cls, key, default)
+def _load_typed_config(cls: type[Config], config_path: Path | None) -> Config:
+    """Build typed settings from the same effective inputs used by the CLI."""
+    # Import ModelConfig here to avoid circular imports
+    from penguin.llm.model_config import ModelConfig as LLMModelConfig
 
-    @classmethod
-    def set(cls, key, value):
-        setattr(cls, key, value)
-
-    @classmethod
-    def enable_feature(cls, feature):
-        setattr(FeatureFlags, feature, True)
-
-    @classmethod
-    def disable_feature(cls, feature):
-        setattr(FeatureFlags, feature, False)
-
-    @classmethod
-    def is_feature_enabled(cls, feature):
-        return getattr(FeatureFlags, feature, False)
-
-
-# You can add more configuration settings here as needed
-
-
-# Show tool output in the UI
-
-# Show iteration messages in the UI.
-
-# Show memory search results in the UI. ( I mean it is tool output, but it's a lot of output so we should have a flag for it )
-
-#
-
-
-@dataclass
-class OutputConfig:
-    prompt_style: str = field(default="steps_final")
-    show_tool_results: bool = field(default=True)
-
-
-@dataclass
-class DiagnosticsConfig:
-    enabled: bool = field(default=False)
-    max_context_tokens: int = field(default=200000)
-    log_to_file: bool = field(default=False)
-    log_path: Optional[Path] = field(default=None)
-
-
-@dataclass
-class AuditConfig:
-    """Configuration for permission audit logging.
-    
-    Controls what permission checks are logged and where.
-    
-    Verbosity levels per category:
-    - "off": No logging for this category
-    - "deny_only": Only log DENY results
-    - "ask_and_deny": Log ASK and DENY results
-    - "all": Log all permission checks (ALLOW, ASK, DENY)
-    
-    Example config:
-        ```yaml
-        security:
-          audit:
-            enabled: true
-            log_file: ".penguin/permission_audit.log"
-            categories:
-              filesystem: all
-              process: deny_only
-              network: off
-        ```
-    """
-    # Enable/disable audit logging
-    enabled: bool = field(default=True)
-    # Log file path (relative to workspace or absolute)
-    log_file: str = field(default=".penguin/permission_audit.log")
-    # Per-category verbosity settings
-    categories: Dict[str, str] = field(default_factory=lambda: {
-        "filesystem": "all",
-        "process": "ask_and_deny",
-        "network": "deny_only",
-        "git": "ask_and_deny",
-        "memory": "off",
-    })
-    # Maximum number of entries to keep in memory (for API queries)
-    max_memory_entries: int = field(default=1000)
-    # Include full context in logs (may contain sensitive data)
-    include_context: bool = field(default=False)
-    
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "AuditConfig":
-        """Create from config dictionary."""
-        if not isinstance(data, dict):
-            return cls()
-        
-        # Validate categories is a dict before converting
-        default_categories = {
-            "filesystem": "all",
-            "process": "ask_and_deny",
-            "network": "deny_only",
-            "git": "ask_and_deny",
-            "memory": "off",
-        }
-        categories_raw = data.get("categories", default_categories)
-        categories = dict(categories_raw) if isinstance(categories_raw, dict) else default_categories
-        
-        return cls(
-            enabled=data.get("enabled", True),
-            log_file=data.get("log_file", ".penguin/permission_audit.log"),
-            categories=categories,
-            max_memory_entries=data.get("max_memory_entries", 1000),
-            include_context=data.get("include_context", False),
-        )
-    
-    def to_dict(self) -> Dict[str, Any]:
-        """Serialize to dictionary."""
-        return {
-            "enabled": self.enabled,
-            "log_file": self.log_file,
-            "categories": dict(self.categories),
-            "max_memory_entries": self.max_memory_entries,
-            "include_context": self.include_context,
-        }
-    
-    def should_log(self, category: str, result: str) -> bool:
-        """Check if a permission check should be logged.
-        
-        Args:
-            category: Operation category (e.g., "filesystem", "process")
-            result: Permission result ("allow", "ask", "deny")
-            
-        Returns:
-            True if this check should be logged
-        """
-        if not self.enabled:
-            return False
-        
-        verbosity = self.categories.get(category, "deny_only")
-        
-        if verbosity == "off":
-            return False
-        elif verbosity == "deny_only":
-            return result == "deny"
-        elif verbosity == "ask_and_deny":
-            return result in ("ask", "deny")
-        elif verbosity == "all":
-            return True
-        else:
-            # Unknown verbosity, default to deny_only
-            return result == "deny"
-
-
-@dataclass
-class SecurityConfig:
-    """Security and permission configuration.
-    
-    Controls permission enforcement for tool operations.
-    Lists (allowed_paths, denied_paths, require_approval) are merged
-    additively from project configs.
-    """
-    # Permission mode: read_only | workspace | full
-    mode: str = field(default="workspace")
-    # Additional paths to allow (glob patterns)
-    allowed_paths: List[str] = field(default_factory=list)
-    # Paths to always deny (glob patterns)
-    denied_paths: List[str] = field(
-        default_factory=lambda: list(DEFAULT_RESTRICTIONS["denied_paths"])
-    )
-    # Operations requiring user approval
-    require_approval: List[str] = field(
-        default_factory=lambda: list(DEFAULT_RESTRICTIONS["require_approval"])
-    )
-    # Effective startup state. YAML cannot disable checks.
-    enabled: bool = field(default_factory=security_enabled)
-    # Audit logging configuration
-    audit: AuditConfig = field(default_factory=AuditConfig)
-    
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "SecurityConfig":
-        """Create from config dictionary."""
-        return cls(
-            mode=data.get("mode", "workspace"),
-            allowed_paths=list(data.get("allowed_paths", [])),
-            denied_paths=list(
-                data.get("denied_paths", DEFAULT_RESTRICTIONS["denied_paths"])
-            ),
-            require_approval=list(
-                data.get("require_approval", DEFAULT_RESTRICTIONS["require_approval"])
-            ),
-            enabled=security_enabled(),
-            audit=AuditConfig.from_dict(data.get("audit", {})),
-        )
-    
-    def to_dict(self) -> Dict[str, Any]:
-        """Serialize to dictionary."""
-        return {
-            "mode": self.mode,
-            "allowed_paths": list(self.allowed_paths),
-            "denied_paths": list(self.denied_paths),
-            "require_approval": list(self.require_approval),
-            "enabled": self.enabled,
-            "audit": self.audit.to_dict(),
-        }
-    
-    def merge_additive(self, other: "SecurityConfig") -> "SecurityConfig":
-        """Merge another SecurityConfig additively.
-        
-        Lists are combined (deduplicated), mode is NOT changed.
-        This allows project configs to add paths without escalating mode.
-        """
-        return SecurityConfig(
-            mode=self.mode,  # Keep original mode (no escalation)
-            allowed_paths=list(dict.fromkeys(self.allowed_paths + other.allowed_paths)),
-            denied_paths=list(dict.fromkeys(self.denied_paths + other.denied_paths)),
-            require_approval=list(dict.fromkeys(self.require_approval + other.require_approval)),
-            enabled=self.enabled,  # Keep original enabled state
-            audit=self.audit,  # Keep original audit config
-        )
-
-
-@dataclass
-class AgentModelSettings:
-    """Model override declaration for an agent persona."""
-
-    id: Optional[str] = None
-    model: Optional[str] = None
-    provider: Optional[str] = None
-    client_preference: Optional[str] = None
-    api_base: Optional[str] = None
-    temperature: Optional[float] = None
-    max_output_tokens: Optional[int] = None
-    streaming_enabled: Optional[bool] = None
-    vision_enabled: Optional[bool] = None
-    use_assistants_api: Optional[bool] = None
-    service_tier: Optional[str] = None
-    reasoning: Dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "AgentModelSettings":
-        """Create settings from raw config dictionary."""
-
-        return cls(
-            id=data.get("id") or data.get("name"),
-            model=data.get("model"),
-            provider=data.get("provider"),
-            client_preference=data.get("client_preference"),
-            api_base=data.get("api_base"),
-            temperature=data.get("temperature"),
-            max_output_tokens=data.get("max_output_tokens", data.get("max_tokens")),
-            streaming_enabled=data.get("streaming_enabled"),
-            vision_enabled=data.get("vision_enabled"),
-            use_assistants_api=data.get("use_assistants_api"),
-            service_tier=data.get("service_tier"),
-            reasoning=dict(data.get("reasoning", {})),
-        )
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Return a serialisable copy of the settings."""
-
-        payload: Dict[str, Any] = {
-            "id": self.id,
-            "model": self.model,
-            "provider": self.provider,
-            "client_preference": self.client_preference,
-            "api_base": self.api_base,
-            "temperature": self.temperature,
-            "max_output_tokens": self.max_output_tokens,
-            "streaming_enabled": self.streaming_enabled,
-            "vision_enabled": self.vision_enabled,
-            "use_assistants_api": self.use_assistants_api,
-            "service_tier": self.service_tier,
-        }
-        if self.reasoning:
-            payload["reasoning"] = dict(self.reasoning)
-        return {k: v for k, v in payload.items() if v is not None}
-
-
-@dataclass
-class AgentPersonaConfig:
-    """Declarative configuration for a reusable agent persona.
-    
-    `permissions` restricts operations and paths. `default_tools` restricts
-    tool names. When both are set, both must allow a tool call.
-    
-    Example config:
-        ```yaml
-        agents:
-          analyzer:
-            description: "Read-only code analyzer"
-            permissions:
-              mode: read_only
-              operations: [filesystem.read, memory.read]
-              allowed_paths: ["src/", "tests/"]
-          implementer:
-            permissions:
-              operations: [filesystem.read, filesystem.write, process.execute]
-              denied_paths: ["**/.env*"]
-        ```
-    """
-
-    name: str
-    description: Optional[str] = None
-    system_prompt: Optional[str] = None
-    model: Optional[AgentModelSettings] = None
-    # None inherits the parent's tools while [] permits no tools.
-    default_tools: Optional[List[str]] = None
-    # New: unified permission config (operations, paths, mode)
-    permissions: Optional[Dict[str, Any]] = None
-    share_session_with: Optional[str] = None
-    share_context_window_with: Optional[str] = None
-    shared_context_window_max_tokens: Optional[int] = None
-    model_output_max_tokens: Optional[int] = None
-    activate_by_default: bool = False
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, name: str, data: Dict[str, Any]) -> "AgentPersonaConfig":
-        """Build a persona config from raw configuration data."""
-
-        model_block = data.get("model") or {}
-        model_settings = None
-        if isinstance(model_block, dict) and model_block:
-            model_settings = AgentModelSettings.from_dict(model_block)
-
-        tools_block = data.get("default_tools")
-        if tools_block is None:
-            tools_block = data.get("tools")
-        default_tools = list(tools_block) if isinstance(tools_block, list) else None
-
-        # Parse permissions block
-        permissions_block = data.get("permissions")
-        permissions = None
-        if isinstance(permissions_block, dict):
-            permissions = dict(permissions_block)
-        elif isinstance(permissions_block, list):
-            # Short form: just a list of operations
-            permissions = {"operations": list(permissions_block)}
-
-        return cls(
-            name=name,
-            description=data.get("description"),
-            system_prompt=data.get("system_prompt"),
-            model=model_settings,
-            default_tools=default_tools,
-            permissions=permissions,
-            share_session_with=data.get("share_session_with"),
-            share_context_window_with=data.get("share_context_window_with"),
-            shared_context_window_max_tokens=data.get("shared_context_window_max_tokens", data.get("shared_cw_max_tokens")),
-            model_output_max_tokens=data.get("model_output_max_tokens", data.get("model_max_tokens")),
-            activate_by_default=bool(data.get("activate") or data.get("activate_by_default", False)),
-            metadata=dict(data.get("metadata", {})),
-        )
-    
-    def get_permission_config(self) -> Optional["AgentPermissionConfig"]:
-        """Get the AgentPermissionConfig for this persona.
-        
-        Lazily imports from security module to avoid circular imports.
-        Returns None if no permissions configured.
-        """
-        if self.permissions is None:
-            return None
-        
+    # Prefer the merged config resolver, unless an explicit file path was provided
+    if config_path is None:
+        config_data = load_config(_include_resolution_metadata=True)
+    else:
         try:
-            from penguin.security.agent_permissions import AgentPermissionConfig
-            return AgentPermissionConfig.from_dict(self.permissions)
-        except ImportError:
-            logger.warning("Security module not available, skipping permission config")
-            return None
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Return a serialisable mapping representing the persona."""
-
-        payload: Dict[str, Any] = {
-            "name": self.name,
-            "description": self.description,
-            "system_prompt": self.system_prompt,
-            "default_tools": (
-                list(self.default_tools) if self.default_tools is not None else None
-            ),
-            "permissions": dict(self.permissions) if self.permissions else None,
-            "share_session_with": self.share_session_with,
-            "share_context_window_with": self.share_context_window_with,
-            "shared_context_window_max_tokens": self.shared_context_window_max_tokens,
-            "model_output_max_tokens": self.model_output_max_tokens,
-            "activate": self.activate_by_default,
-            "metadata": dict(self.metadata) if self.metadata else None,
-        }
-        if self.model:
-            payload["model"] = self.model.to_dict()
-        return {k: v for k, v in payload.items() if v is not None}
-
-
-@dataclass
-class APIConfig:
-    base_url: Optional[str] = None
-
-
-@dataclass
-class Config:
-    # Use forward reference for type hint to avoid circular import
-    model_config: Any = None  # Will be set in load_config
-    api: APIConfig = field(default_factory=APIConfig)
-    workspace_path: Path = field(default_factory=lambda: Path(WORKSPACE_PATH))
-    temperature: float = field(default=0.7)
-    max_output_tokens: Optional[int] = field(default=None)
-    diagnostics: DiagnosticsConfig = field(default_factory=DiagnosticsConfig)
-    security: SecurityConfig = field(default_factory=SecurityConfig)
-    output: OutputConfig = field(default_factory=OutputConfig)
-    workspace_dir: Path = field(default_factory=Path.cwd)
-    cache_dir: Path = field(
-        default_factory=lambda: Path(
-            os.getenv("PENGUIN_CACHE_DIR", "~/.cache/penguin")
-        ).expanduser()
-    )
-    # Fast startup configuration
-    fast_startup: bool = field(default=False)
-    model_configs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    agent_personas: Dict[str, AgentPersonaConfig] = field(default_factory=dict)
-    skills: Dict[str, Any] = field(default_factory=dict)
-    mcp: Dict[str, Any] = field(default_factory=dict)
-    elastic: Any = field(default=None)
-    context: ContextPolicy = field(default_factory=ContextPolicy)
-    memory: dict[str, Any] = field(default_factory=memory_settings)
-    tools: dict[str, Any] = field(default_factory=tool_settings)
-    
-    # Dictionary-like access to model settings
-    @property
-    def model(self) -> Dict[str, Any]:
-        """
-        Provide dictionary-like access to model settings.
-        For compatibility with code expecting a dict-like interface.
-        """
-        if self.model_config is None:
-            return {}
-            
-        result = {}
-        # Common model parameters
-        attrs = [
-            "provider",
-            "client_preference",
-            "streaming_enabled",
-            "api_base",
-            "max_output_tokens",
-            "temperature",
-            "vision_enabled",
-            "use_assistants_api",
-            "service_tier",
-        ]
-        
-        for attr in attrs:
-            if hasattr(self.model_config, attr):
-                result[attr] = getattr(self.model_config, attr)
-        
-        # Add method for dictionary-like access
-        def get(key, default=None):
-            return result.get(key, default)
-            
-        result["get"] = get
-        return result
-
-    def __post_init__(self):
-        self.context = ContextPolicy.from_config(self)
-        # Initialize model_config if it's None
-        if self.model_config is None:
-            # Import inside the method to avoid circular imports
-            from penguin.llm.model_config import ModelConfig as LLMModelConfig
-            self.model_config = LLMModelConfig.from_env()
-        if self.model_configs is None:
-            self.model_configs = {}
-        if self.agent_personas is None:
-            self.agent_personas = {}
-        if self.skills is None:
-            self.skills = {}
-        if self.output is None:
-            self.output = OutputConfig()
-        if self.elastic is None:
-            from penguin.core_runtime.elastic_governor import ElasticRuntimeConfig
-
-            self.elastic = ElasticRuntimeConfig.from_dict_and_env()
-
-    @classmethod
-    def load_config(cls, config_path: Optional[Path] = None) -> "Config":
-        """Load effective Penguin config using the central resolver.
-
-        This delegates to the top‑level load_config() in this module, which
-        merges config from (in order): package defaults, dev repo defaults,
-        user config (~/.config/penguin/config.yml), project overrides, and
-        an explicit PENGUIN_CONFIG_PATH override. This avoids divergence
-        between different config loading paths across the codebase.
-        """
-        # Import ModelConfig here to avoid circular imports
-        from penguin.llm.model_config import ModelConfig as LLMModelConfig
-
-        # Prefer the merged config resolver, unless an explicit file path was provided
-        if config_path is None:
-            config_data = load_config(_include_resolution_metadata=True)
-        else:
-            try:
-                with open(config_path) as f:
-                    config_data = yaml.safe_load(f) or {}
-            except (FileNotFoundError, yaml.YAMLError):
-                config_data = {}
-
-        if not isinstance(config_data, dict):
+            with open(config_path, encoding="utf-8") as f:
+                config_data = yaml.safe_load(f) or {}
+        except (FileNotFoundError, yaml.YAMLError):
             config_data = {}
 
-        if not config_data:
-            logging.getLogger(__name__).warning(
-                "No resolved config found. Falling back to environment defaults."
-            )
-            # Fall back to environment defaults
-            default_llm_model_config = LLMModelConfig.from_env()
-            return cls(model_config=default_llm_model_config)
+    if not isinstance(config_data, dict):
+        config_data = {}
 
-        workspace_path = _workspace_path_from_config_data(config_data)
-
-        diagnostics_config = DiagnosticsConfig(
-            enabled=config_data.get("diagnostics", {}).get("enabled", False),
-            max_context_tokens=config_data.get("diagnostics", {}).get(
-                "max_context_tokens", 400000 # TODO: Possible culprit. Make this a default value in the config.yml
-            ),
-            log_to_file=config_data.get("diagnostics", {}).get("log_to_file", False),
-            log_path=Path(config_data["diagnostics"]["log_path"]) if config_data.get("diagnostics", {}).get("log_path") else None
+    if not config_data:
+        logging.getLogger(__name__).warning(
+            "No resolved config found. Falling back to environment defaults."
         )
+        # Fall back to environment defaults
+        default_llm_model_config = LLMModelConfig.from_env()
+        return cls(model_config=default_llm_model_config)
 
-        output_settings = config_data.get("output", {})
-        if not isinstance(output_settings, dict):
-            output_settings = {}
+    workspace_path = _workspace_path_from_config_data(config_data)
 
-        prompt_style_value = output_settings.get("prompt_style", "steps_final")
-        if prompt_style_value is None:
-            prompt_style_value = "steps_final"
-        prompt_style = str(prompt_style_value).strip()
-        if not prompt_style:
-            prompt_style = "steps_final"
+    diagnostics_config = DiagnosticsConfig.from_dict(config_data.get("diagnostics"))
+    output_config = OutputConfig.from_dict(config_data.get("output"))
 
-        show_tool_results_value = output_settings.get("show_tool_results", True)
-        if isinstance(show_tool_results_value, str):
-            show_tool_results = show_tool_results_value.strip().lower() in {"1", "true", "yes", "on"}
-        else:
-            show_tool_results = bool(show_tool_results_value)
-
-        output_config = OutputConfig(
-            prompt_style=prompt_style,
-            show_tool_results=show_tool_results,
-        )
-
-        if diagnostics_config.enabled:
-            log_level = logging.DEBUG if os.getenv("PENGUIN_DEBUG") else logging.INFO
-            _configure_diagnostics_logging(
-                diagnostics_config,
-                log_level,
-                workspace_path=workspace_path,
-            )
-            logging.getLogger(__name__).info("Diagnostics enabled via config.yml.")
-            
-        # Initialize diagnostics using the loaded config
-        init_diagnostics(config_data)
-
-        # --- Determine Model Config --- #
-        default_model_settings = config_data.pop("_explicit_model_settings", None)
-        if not isinstance(default_model_settings, dict):
-            default_model_settings = config_data.get("model", {})
-        if not isinstance(default_model_settings, dict):
-            default_model_settings = {}
-        default_model_id = str(
-            os.getenv("PENGUIN_DEFAULT_MODEL")
-            or default_model_settings.get("default")
-            or ""
-        ).strip()
-        default_provider = str(
-            os.getenv("PENGUIN_DEFAULT_PROVIDER")
-            or default_model_settings.get("provider")
-            or ""
-        ).strip()
-        model_explicitly_configured = bool(default_model_id or default_provider)
-        # A workspace-only or partially tuned config is valid. Missing model and
-        # provider values stay empty until the user explicitly connects one.
-        default_client_pref = (
-            os.getenv("PENGUIN_CLIENT_PREFERENCE")
-            or default_model_settings.get("client_preference")
-            or ("openrouter" if model_explicitly_configured else "native")
-        )
-
-        model_configs_section = config_data.get("model_configs")
-        if not isinstance(model_configs_section, dict):
-            model_configs_section = {}
-
-        # A named model's limits take precedence over generic model settings.
-        # Supply fallbacks to the constructor so it computes history only once.
-        limits = dict(model_configs_section.get(default_model_id) or {})
-        if not (
-            limits.get("max_context_window_tokens") or limits.get("context_window")
-        ):
-            limits["context_window"] = (
-                default_model_settings.get("max_context_window_tokens")
-                or default_model_settings.get("context_window")
-            )
-        limits.setdefault(
-            "max_history_tokens", default_model_settings.get("max_history_tokens")
-        )
-        llm_model_config = LLMModelConfig.for_model(
-            model_name=default_model_id,
-            provider=default_provider,
-            client_preference=default_client_pref,
-            model_configs={**model_configs_section, default_model_id: limits},
-        )
-
-        # Apply top-level model overrides (e.g., vision_enabled).
-        # User's explicit config takes precedence over auto-detection in ModelConfig.__post_init__.
-        if isinstance(default_model_settings, dict):
-            if "vision_enabled" in default_model_settings:
-                llm_model_config.vision_enabled = bool(
-                    default_model_settings.get("vision_enabled")
-                )
-            if "service_tier" in default_model_settings:
-                from penguin.llm.model_config import normalize_openai_service_tier
-
-                llm_model_config.service_tier = normalize_openai_service_tier(
-                    default_model_settings.get("service_tier")
-                )
-
-        # Resolve agent personas (Phase 1+ configuration surface)
-        raw_personas = config_data.get("agents")
-        if raw_personas is None:
-            raw_personas = config_data.get("personas", {})
-        agent_personas: Dict[str, AgentPersonaConfig] = {}
-        if isinstance(raw_personas, dict):
-            for persona_name, persona_config in raw_personas.items():
-                if not isinstance(persona_config, dict):
-                    logger.warning("Skipping persona '%s': expected a mapping, got %s", persona_name, type(persona_config).__name__)
-                    continue
-                try:
-                    agent_personas[persona_name] = AgentPersonaConfig.from_dict(persona_name, persona_config)
-                except Exception as exc:  # pragma: no cover - defensive, config errors should surface in logs
-                    logger.warning("Failed to load agent persona '%s': %s", persona_name, exc)
-
-        # Parse security config
-        security_data = config_data.get("security", {})
-        if not isinstance(security_data, dict):
-            security_data = {}
-        security_config = SecurityConfig.from_dict(security_data)
-
-        from penguin.core_runtime.elastic_governor import ElasticRuntimeConfig
-
-        elastic_data = config_data.get("elastic", {})
-        elastic_config = ElasticRuntimeConfig.from_dict_and_env(
-            elastic_data if isinstance(elastic_data, dict) else {}
-        )
-
-        mcp_config = config_data.get("mcp")
-        mcp_config = dict(mcp_config) if isinstance(mcp_config, dict) else {}
-        # A trust flag alone must not shadow a compatible top-level server map.
-        if not (mcp_config.get("servers") or mcp_config.get("mcpServers")):
-            mcp_config["servers"] = (
-                config_data.get("mcpServers") or config_data.get("mcp_servers") or {}
-            )
-
-        return cls(
-            model_config=llm_model_config,
-            api=APIConfig(base_url=config_data.get("api", {}).get("base_url")),
+    if diagnostics_config.enabled:
+        log_level = logging.DEBUG if os.getenv("PENGUIN_DEBUG") else logging.INFO
+        _configure_diagnostics_logging(
+            diagnostics_config,
+            log_level,
             workspace_path=workspace_path,
-            temperature=config_data.get("temperature", llm_model_config.temperature), # Use model temp if global not set
-            max_output_tokens=config_data.get("max_output_tokens", config_data.get("max_tokens", llm_model_config.max_output_tokens)),  # Accepts both old and new key
-            diagnostics=diagnostics_config,
-            security=security_config,
-            output=output_config,
-            skills=config_data.get("skills", {}) if isinstance(config_data.get("skills", {}), dict) else {},
-            fast_startup=config_data.get("performance", {}).get("fast_startup", False),
-            model_configs=model_configs_section,
-            agent_personas=agent_personas,
-            mcp=mcp_config,
-            elastic=elastic_config,
-            context=ContextPolicy.from_config(config_data),
-            memory=memory_settings(config_data),
-            tools=tool_settings(config_data),
+        )
+        logging.getLogger(__name__).info("Diagnostics enabled via config.yml.")
+
+    # Initialize diagnostics using the loaded config
+    init_diagnostics(config_data)
+
+    # --- Determine Model Config --- #
+    default_model_settings = config_data.pop("_explicit_model_settings", None)
+    if not isinstance(default_model_settings, dict):
+        default_model_settings = config_data.get("model", {})
+    if not isinstance(default_model_settings, dict):
+        default_model_settings = {}
+    default_model_id = str(
+        os.getenv("PENGUIN_DEFAULT_MODEL")
+        or default_model_settings.get("default")
+        or ""
+    ).strip()
+    default_provider = str(
+        os.getenv("PENGUIN_DEFAULT_PROVIDER")
+        or default_model_settings.get("provider")
+        or ""
+    ).strip()
+    model_explicitly_configured = bool(default_model_id or default_provider)
+    # A workspace-only or partially tuned config is valid. Missing model and
+    # provider values stay empty until the user explicitly connects one.
+    default_client_pref = (
+        os.getenv("PENGUIN_CLIENT_PREFERENCE")
+        or default_model_settings.get("client_preference")
+        or ("openrouter" if model_explicitly_configured else "native")
+    )
+
+    model_configs_section = config_data.get("model_configs")
+    if not isinstance(model_configs_section, dict):
+        model_configs_section = {}
+
+    # A named model's limits take precedence over generic model settings.
+    # Supply fallbacks to the constructor so it computes history only once.
+    limits = dict(model_configs_section.get(default_model_id) or {})
+    if not (
+        limits.get("max_context_window_tokens") or limits.get("context_window")
+    ):
+        limits["context_window"] = (
+            default_model_settings.get("max_context_window_tokens")
+            or default_model_settings.get("context_window")
+        )
+    limits.setdefault(
+        "max_history_tokens", default_model_settings.get("max_history_tokens")
+    )
+    for key in ("max_output_tokens", "temperature", "streaming_enabled", "api_base"):
+        if key in default_model_settings and default_model_settings[key] is not None:
+            if key == "max_output_tokens" and "max_tokens" in limits:
+                continue
+            limits.setdefault(key, default_model_settings[key])
+    if "max_output_tokens" not in limits and "max_tokens" in default_model_settings:
+        limits.setdefault("max_tokens", default_model_settings.get("max_tokens"))
+    llm_model_config = LLMModelConfig.for_model(
+        model_name=default_model_id,
+        provider=default_provider,
+        client_preference=default_client_pref,
+        model_configs={**model_configs_section, default_model_id: limits},
+    )
+
+    # Apply top-level model overrides (e.g., vision_enabled).
+    # User's explicit config takes precedence over auto-detection in ModelConfig.__post_init__.
+    if isinstance(default_model_settings, dict):
+        if "vision_enabled" in default_model_settings:
+            llm_model_config.vision_enabled = bool(
+                default_model_settings.get("vision_enabled")
+            )
+        if "service_tier" in default_model_settings:
+            from penguin.llm.model_config import normalize_openai_service_tier
+
+            llm_model_config.service_tier = normalize_openai_service_tier(
+                default_model_settings.get("service_tier")
+            )
+
+    # Resolve agent personas (Phase 1+ configuration surface)
+    raw_personas = config_data.get("agents")
+    if raw_personas is None:
+        raw_personas = config_data.get("personas", {})
+    agent_personas: Dict[str, AgentPersonaConfig] = {}
+    if isinstance(raw_personas, dict):
+        for persona_name, persona_config in raw_personas.items():
+            if not isinstance(persona_config, dict):
+                logger.warning("Skipping persona '%s': expected a mapping, got %s", persona_name, type(persona_config).__name__)
+                continue
+            try:
+                agent_personas[persona_name] = AgentPersonaConfig.from_dict(persona_name, persona_config)
+            except Exception as exc:  # pragma: no cover - defensive, config errors should surface in logs
+                logger.warning("Failed to load agent persona '%s': %s", persona_name, exc)
+
+    # Parse security config
+    security_data = config_data.get("security", {})
+    if not isinstance(security_data, dict):
+        security_data = {}
+    security_config = SecurityConfig.from_dict(security_data)
+
+    from penguin.core_runtime.elastic_governor import ElasticRuntimeConfig
+
+    elastic_data = config_data.get("elastic", {})
+    elastic_config = ElasticRuntimeConfig.from_dict_and_env(
+        elastic_data if isinstance(elastic_data, dict) else {}
+    )
+
+    mcp_config = config_data.get("mcp")
+    mcp_config = dict(mcp_config) if isinstance(mcp_config, dict) else {}
+    # A trust flag alone must not shadow a compatible top-level server map.
+    if not (mcp_config.get("servers") or mcp_config.get("mcpServers")):
+        mcp_config["servers"] = (
+            config_data.get("mcpServers") or config_data.get("mcp_servers") or {}
         )
 
-    def to_dict(self) -> Dict[str, Any]:
-        model_config = (
-            self.model_config.get_config()
-            if self.model_config is not None and self.model_config.model
-            else {}
-        )
-        return {
-            "default_model_config": model_config,
-            "context": self.context.model_dump(mode="json"),
-            "memory": memory_settings(self),
-            "tools": tool_settings(self),
-            "global_temperature": self.temperature,
-            "global_max_output_tokens": self.max_output_tokens,
-            "diagnostics": {
-                "enabled": self.diagnostics.enabled,
-                "max_context_tokens": self.diagnostics.max_context_tokens,
-                "log_to_file": self.diagnostics.log_to_file,
-                "log_path": str(self.diagnostics.log_path)
-                if self.diagnostics.log_path
-                else None,
-            },
-            "security": self.security.to_dict(),
-            "output": {
-                "prompt_style": getattr(self.output, "prompt_style", "steps_final"),
-                "show_tool_results": getattr(self.output, "show_tool_results", True),
-            },
-            "workspace_dir": str(self.workspace_dir),
-            "skills": dict(self.skills),
-            "mcp": dict(self.mcp),
-            "cache_dir": str(self.cache_dir),
-            "workspace_path": str(self.workspace_path),
-            "model_configs": self.model_configs,
-            "agent_personas": {name: persona.to_dict() for name, persona in self.agent_personas.items()},
-            "elastic": self.elastic.to_dict() if hasattr(self.elastic, "to_dict") else {},
-        }
+    return cls(
+        model_config=llm_model_config,
+        api=APIConfig.from_dict(config_data.get("api")),
+        workspace_path=workspace_path,
+        temperature=config_data.get("temperature", llm_model_config.temperature),
+        max_output_tokens=config_data.get(
+            "max_output_tokens", config_data.get("max_tokens", llm_model_config.max_output_tokens)
+        ),
+        diagnostics=diagnostics_config,
+        security=security_config,
+        output=output_config,
+        skills=config_data.get("skills", {}) if isinstance(config_data.get("skills", {}), dict) else {},
+        fast_startup=config_data.get("performance", {}).get("fast_startup", False),
+        model_configs=model_configs_section,
+        agent_personas=agent_personas,
+        mcp=mcp_config,
+        elastic=elastic_config,
+        context=ContextPolicy.from_config(config_data),
+        memory=memory_settings(config_data),
+        tools=tool_settings(config_data),
+    )
 
 
-# Add to existing config.py
 CONVERSATIONS_PATH = WORKSPACE_PATH / "conversations"
 CONVERSATIONS_PATH.mkdir(exist_ok=True)
 
@@ -1665,13 +1139,6 @@ CONVERSATION_CONFIG = {
     "auto_save": True,
     "save_format": "json",
 }
-
-# Add after loading config
-# print("Loaded DEEPSEEK_API_KEY exists:", os.getenv("DEEPSEEK_API_KEY") is not None)  # Debug check
-
-# class BrowserConfig:
-#     preferred_browser: str = 'chromium'  # 'chrome' or 'chromium'
-#     suppress_popups: bool = True
 
 def _workspace_path_from_config_data(config_data: Dict[str, Any]) -> Path:
     """Resolve workspace path using env, effective config, then module default."""

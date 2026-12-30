@@ -85,8 +85,11 @@ git:
     prompt: true
 
 diagnostics:
-  enabled: true
-  verbose_logging: true
+  enabled: false
+  # Diagnostic value only. Model and history budgets are configured separately.
+  max_context_tokens: 400000
+  log_to_file: false
+  log_path: null
 
 # Elastic Cores (Phase A parallel waves + Phase B ephemeral E-core LLM pulses)
 # Override any field via PENGUIN_ELASTIC_* environment variables.
