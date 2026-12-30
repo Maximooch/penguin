@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from ..core.support import generate_diff_patch
 from .contracts import EditOperation, FileEditResult
+from .metadata import EditMetadata
 from .transaction import (
     EditCommitError,
     FileChange,
@@ -29,6 +30,14 @@ _PATCH_FILE_OPERATION_TYPES = {
     "regex_replace",
 }
 _EDIT_SHAPE_MAX_BYTES = 2_000_000
+
+
+class _ContextError(ValueError):
+    """An update hunk that needs fresh or more specific matching context."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        self.reason = reason
+        super().__init__(message)
 
 
 class EditService:
@@ -189,6 +198,7 @@ class EditService:
             return self._failure_result(
                 "write_file",
                 str(exc),
+                reason="path_denied",
                 requested_paths=[operation.path],
                 warnings=operation.warnings,
             )
@@ -209,6 +219,7 @@ class EditService:
             return self._failure_result(
                 "edit_file",
                 str(exc),
+                reason="path_denied",
                 requested_paths=[operation.path],
                 warnings=operation.warnings,
             )
@@ -262,6 +273,7 @@ class EditService:
                 return self._failure_result(
                     "edit_file",
                     str(exc),
+                    reason="read_failed",
                     requested_paths=[operation.path],
                     warnings=operation.warnings,
                 )
@@ -274,6 +286,7 @@ class EditService:
                     return self._failure_result(
                         "edit_file",
                         f"edit_file edits[{idx}] old_string was not found in current file contents",
+                        reason="old_string_not_found",
                         requested_paths=[operation.path],
                         warnings=operation.warnings,
                     )
@@ -282,6 +295,7 @@ class EditService:
                         "edit_file",
                         f"edit_file edits[{idx}] old_string matched multiple locations; "
                         "set replace_all=true or provide more context",
+                        reason="ambiguous_match",
                         requested_paths=[operation.path],
                         warnings=operation.warnings,
                         diagnostics={
@@ -352,6 +366,7 @@ class EditService:
             return self._failure_result(
                 "edit_file",
                 str(exc),
+                reason="read_failed",
                 requested_paths=[operation.path],
                 warnings=operation.warnings,
             )
@@ -361,6 +376,7 @@ class EditService:
             return self._failure_result(
                 "edit_file",
                 "edit_file old_string was not found in current file contents",
+                reason="old_string_not_found",
                 requested_paths=[operation.path],
                 warnings=operation.warnings,
             )
@@ -369,6 +385,7 @@ class EditService:
                 "edit_file",
                 "edit_file old_string matched multiple locations; "
                 "set replace_all=true or provide more context",
+                reason="ambiguous_match",
                 requested_paths=[operation.path],
                 warnings=operation.warnings,
                 diagnostics={
@@ -421,6 +438,9 @@ class EditService:
             return self._failure_result(
                 "apply_patch",
                 str(exc),
+                reason=(
+                    exc.reason if isinstance(exc, _ContextError) else "invalid_patch"
+                ),
                 warnings=operation.warnings,
             )
 
@@ -472,6 +492,7 @@ class EditService:
             "patch_files",
             "patch_files is deprecated; use apply_patch for contextual "
             "multi-file patches",
+            reason="deprecated_operation",
             requested_paths=[
                 op.path
                 for op in operation.payload.get("operations", [])
@@ -496,6 +517,7 @@ class EditService:
             return self._failure_result(
                 tool_name,
                 str(exc),
+                reason="read_failed",
                 requested_paths=[requested_path],
                 warnings=warnings,
             )
@@ -524,6 +546,7 @@ class EditService:
         return self._failure_result(
             operation.type,
             message,
+            reason="deprecated_operation",
             requested_paths=[operation.path],
             warnings=warnings,
         )
@@ -554,6 +577,7 @@ class EditService:
             return self._failure_result(
                 tool_name,
                 f"{tool_name} produced no file changes",
+                reason="no_changes",
                 warnings=warnings,
             )
 
@@ -576,6 +600,7 @@ class EditService:
             return self._failure_result(
                 tool_name,
                 "Markdown sanity check failed: " + "; ".join(markdown_errors),
+                reason="markdown_validation",
                 requested_paths=[
                     str(change.get("requested_path", "")) for change in changes
                 ],
@@ -584,7 +609,7 @@ class EditService:
 
         display_files: List[str] = []
         resolved_files: List[str] = []
-        diffs: List[str] = []
+        diffs: dict[str, str] = {}
         requested_by_target: dict[Path, str] = {}
         started = time.perf_counter()
 
@@ -598,9 +623,11 @@ class EditService:
             resolved_files.append(str(resolved_path))
             diff_new_content = new_content if isinstance(new_content, str) else ""
             diff = generate_diff_patch(old_content, diff_new_content, display_path)
-            if diff:
-                diffs.append(diff)
+            if diff or not change["existed_before"] or new_content is None:
+                diffs[display_path] = diff
             requested_by_target[resolved_path] = requested_path
+
+        edit = EditMetadata.from_diffs(diffs)
 
         def validate_target(path: Path) -> None:
             if self._resolve_target_path(requested_by_target[path]) != path:
@@ -628,9 +655,18 @@ class EditService:
                 planned.append(FileChange(snapshot, encoded, mode=mode))
             commit_changes(planned, validate=validate_target)
         except (OSError, ValueError) as exc:
+            reason = "write_failed"
+            if isinstance(exc, StaleEditError):
+                reason = "stale_file"
+            elif isinstance(exc, EditCommitError):
+                if exc.unrestored:
+                    reason = "rollback_incomplete"
+                elif exc.stale:
+                    reason = "stale_file"
             result = self._failure_result(
                 tool_name,
                 f"{tool_name} failed while writing files: {exc}",
+                reason=reason,
                 requested_paths=display_files,
                 warnings=warnings,
             )
@@ -649,10 +685,11 @@ class EditService:
         from .observation import record_edits
 
         record_edits(changes)
-        diff_text = "\n".join(diffs)
+        diff_text = "\n".join(diff for diff in diffs.values() if diff)
         legacy_payload = {
             "success": True,
             "tool": tool_name,
+            **edit.to_dict(),
             "files": display_files,
             "files_edited": display_files,
             "files_failed": [],
@@ -675,6 +712,7 @@ class EditService:
         )
         return FileEditResult(
             ok=True,
+            edit=edit,
             files=display_files,
             message=success_message,
             backup_paths=[],
@@ -687,14 +725,17 @@ class EditService:
         tool_name: str,
         message: str,
         *,
+        reason: str = "invalid_request",
         requested_paths: Optional[List[str]] = None,
         warnings: Optional[List[str]] = None,
         diagnostics: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> FileEditResult:
         files = self._normalize_paths(requested_paths or [])
         unique_warnings = self._unique_strings(warnings or [])
+        edit = EditMetadata(failure_reason=reason)
         legacy_payload = {
             "success": False,
+            **edit.to_dict(),
             "tool": tool_name,
             "files": files,
             "files_edited": [],
@@ -707,6 +748,7 @@ class EditService:
         }
         return FileEditResult(
             ok=False,
+            edit=edit,
             files=files,
             message=message,
             diagnostics=diagnostics or {},
@@ -1038,7 +1080,8 @@ class EditService:
             old_lines = hunk.get("old", [])
             new_lines = hunk.get("new", [])
             if not old_lines:
-                raise ValueError(
+                raise _ContextError(
+                    "missing_context",
                     f"Patch hunk {hunk_index} for {display_path} has no context; "
                     "add exact context lines"
                 )
@@ -1048,11 +1091,13 @@ class EditService:
                 start_index=cursor,
             )
             if not matches:
-                raise ValueError(
+                raise _ContextError(
+                    "missing_context",
                     f"Patch context for {display_path} hunk {hunk_index} was not found"
                 )
             if len(matches) > 1:
-                raise ValueError(
+                raise _ContextError(
+                    "ambiguous_context",
                     f"Patch context for {display_path} hunk {hunk_index} is ambiguous"
                 )
             match_index = matches[0]

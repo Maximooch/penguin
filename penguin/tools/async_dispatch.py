@@ -195,6 +195,13 @@ class AsyncToolDispatcher:
         """Send the single-use grant directly to the owning worker or event loop."""
         manager = self._tool_manager
         canonical_name = grant.call.name
+        if canonical_name == "browser_open_tab":
+            from penguin.tools.browser_open import dispatch_open_tab
+
+            return await dispatch_open_tab(
+                grant.call.arguments,
+                lambda: _run_in_tool_pool(manager._dispatch_granted, grant),
+            )
         if canonical_name in PROCESS_TOOL_NAMES:
             cancellation = threading.Event()
             task = asyncio.create_task(
