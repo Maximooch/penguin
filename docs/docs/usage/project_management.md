@@ -116,11 +116,13 @@ tasks = pm.list_tasks(project_id=project.id)
 pm.update_task_status(task.id, TaskStatus.ACTIVE)
 ```
 
-### Notes on current Python surface truth
-- `ProjectManager` is the real project/task entry point documented today.
-- Project workspaces are managed under the manager workspace root; `create_project(...)` does **not** currently accept a separate `workspace=` keyword.
-- There is no public `AsyncProjectManager`, `TaskManager`, or `AgentMatcher` API shipped today.
-- Dependency-policy semantics, Blueprint diagnostics, recipes, and clarification-aware task execution exist in the runtime/backend, but the broader Python embedding surface still needs its own dedicated refresh pass.
+### Using the same manager in an application
+
+Project workspaces live under the manager root. To combine writes with
+[PenguinAPI](python_api_reference.md#penguinapi), create the task through
+`client.core.project_manager` and pass `client.core` to `PenguinAPI`. Use
+`get_project(id, include_tasks=True)` or `list_tasks(project_id=id)` to
+inspect saved state. The inspection helpers return detached dictionaries.
 
 ## Web/API Interface
 
@@ -147,21 +149,32 @@ The web/API surface is still being audited, but it now reflects current runtime 
 ## Advanced Features
 
 ### Clarification-aware task execution
+
 ```python
-from penguin.web.app import PenguinAPI
+from penguin import PenguinAPI
 
-api = PenguinAPI()
-result = await api.run_task("Implement auth flow")
 
-if result.get("status") == "waiting_input":
-    resumed = await api.resume_with_clarification(
+async def execute(api: PenguinAPI, task_id: str, session_id: str) -> dict:
+    result = await api.run_task(task_id=task_id, session_id=session_id)
+    if result["status"] == "waiting_input":
+        print(result["clarification"]["question"])
+    return result
+
+
+async def reply(api: PenguinAPI, result: dict, session_id: str, answer: str) -> dict:
+    return await api.resume_with_clarification(
         task_id=result["task_id"],
-        answer="Use rotating refresh tokens",
+        question_id=result["question_id"],
+        session_id=session_id,
+        answer=answer,
         answered_by="human",
     )
 ```
 
-This Python embedding surface is usable, but it still has a dedicated follow-up plan because it has not received the same depth of audit/ergonomics cleanup as the CLI and web/API surfaces.
+Keep the pending task and question IDs until the user answers. A reply must
+match the original task scope, including any directory supplied at launch.
+Only one reply can resume the pending run. A run ending in `pending_review`
+still needs review before task approval.
 
 ### Additional notes
 Project templates, richer event-driven integrations, and other higher-level orchestration surfaces remain active design/runtime territory. Prefer the explicit CLI and web/API surfaces documented above when you need current public behavior.

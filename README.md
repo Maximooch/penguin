@@ -125,9 +125,10 @@ Penguin exposes the same runtime through several surfaces:
   Goal control and run operations use explicit `404`, `409`, and `422` responses
   for missing state, lifecycle conflicts, and invalid input.
 - `GET /api/v1/events/sse` streams OpenCode-compatible events and now includes session-scoped clarification status visibility for web clients.
-- `PenguinAPI.run_task(...)` and `PenguinAPI.resume_with_clarification(...)` are aligned with the web route behavior so programmatic callers see the same lifecycle truth.
-
-These surfaces are still under active audit, but the current direction is explicit: web/API consumers should receive the same task/clarification truth that the backend runtime uses internally.
+- [PenguinAPI](docs/docs/usage/python_api_reference.md#penguinapi) can inspect
+  projects and tasks, run an existing task by ID, and resume a pending
+  clarification with the original question ID. A task awaiting review still
+  requires separate approval.
 
 ### Quick Python Example
 
@@ -135,9 +136,11 @@ These surfaces are still under active audit, but the current direction is explic
 from penguin import PenguinAgent
 
 with PenguinAgent() as agent:
-    response = agent.chat("Summarize the current task charter")
-    print(response["assistant_response"])
+    print(agent.chat("Summarize the current task charter", tools_enabled=False))
 ```
+
+Use [PenguinClient](docs/docs/api_reference/python_api_reference.md) or
+`PenguinAgentAsync` in an application with a running event loop.
 
 ## Installation
 
