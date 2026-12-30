@@ -139,7 +139,9 @@ Penguin exposes the same runtime through several surfaces:
   `PENGUIN_YOLO=true`. The [security API](docs/docs/advanced/security.md)
   can restore checks. Automatically discovered [project MCP servers](docs/docs/system/mcp.md)
   require `mcp.trust_project_mcp` in the user configuration. Remote project
-  servers also require `mcp.trust_project_remote_mcp`. Unregistered agents and
+  servers also require `mcp.trust_project_remote_mcp`. Set a server's
+  [`default_tools_approval_mode`](docs/docs/system/mcp.md#host-tool-policy-and-output-caps)
+  to `prompt` to require fresh consent on every call. Unregistered agents and
   unclassified tools are denied. A subagent's `default_tools` list limits its
   visible and executable tools, and an empty list disables all tools.
 - `PenguinAPI.run_task(...)` and `PenguinAPI.resume_with_clarification(...)` are aligned with the web route behavior so programmatic callers see the same lifecycle truth.

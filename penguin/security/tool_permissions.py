@@ -577,7 +577,13 @@ def check_tool_permission(
             return PermissionResult.DENY, "Unknown tools are denied by request policy"
         return PermissionResult.DENY, "Unknown tool has no permission classification"
 
-    resources = extract_resources_from_input(tool_name, tool_input, context)
+    # An argument named "path" or "target" in an external schema cannot
+    # establish a network destination. Host allowlists need a proven target.
+    resources = (
+        []
+        if mcp_tool or tool_name.startswith("mcp__")
+        else extract_resources_from_input(tool_name, tool_input, context)
+    )
     ctx = dict(context or {})
     ctx["tool_name"] = tool_name
 

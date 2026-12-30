@@ -19,6 +19,7 @@ from penguin.security.tool_approval import (
     normalize_process_launch,
 )
 from penguin.tools.providers.client import active_client_tools
+from penguin.tools.providers.mcp import MCPToolProvider
 
 if TYPE_CHECKING:
     from penguin.tools.tool_manager import ToolManager
@@ -99,10 +100,22 @@ def prepare_tool_call(
         arguments = {**arguments, "directory": directory}
     provider = manager._get_mcp_provider()
     mcp = provider if provider.is_mcp_tool(name) else None
+    ctx.pop("_mcp_resource", None)
+    ctx.pop("mcp", None)
+    mcp_approval = None
     try:
         if mcp is not None:
+            if isinstance(mcp, MCPToolProvider):
+                mcp_approval = mcp.approval_for(name)
+            if mcp_approval is None:
+                return json.dumps({
+                    "error": "permission_denied", "tool": name,
+                    "reason": "MCP tool unavailable. Refresh the server catalog first.",
+                })
             # Paths in an MCP payload belong to the server's own input schema.
             arguments = copy.deepcopy(arguments)
+            ctx["mcp"] = mcp_approval.labels()
+            ctx["_mcp_resource"] = mcp_approval.resource(arguments)
         else:
             arguments = manager._normalize_tool_input_paths(arguments, root)
             if name in {"execute_command", "process_start"}:
@@ -110,7 +123,7 @@ def prepare_tool_call(
             if name in {"conversation_search", "conversation_open"}:
                 ctx, arguments = manager._archive_permission_input(ctx, arguments)
         paths = filesystem_targets(name, arguments, ctx)
-    except (ValueError, OSError, RuntimeError):
+    except (ValueError, TypeError, OSError, RuntimeError):
         return json.dumps(
             {
                 "error": "permission_denied",
@@ -118,7 +131,7 @@ def prepare_tool_call(
                 "reason": "Cannot resolve tool targets safely.",
             }
         )
-    client = active_client_tools(manager)
+    client = active_client_tools(manager) if mcp is None else None
     return PreparedToolCall(
         requested_name=requested_name,
         name=name,
@@ -127,4 +140,5 @@ def prepare_tool_call(
         paths=paths,
         client=client if client is not None and client.handles(name) else None,
         mcp=mcp,
+        mcp_approval=mcp_approval,
     )

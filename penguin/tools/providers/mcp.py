@@ -16,6 +16,8 @@ from penguin.security.mcp_isolation import isolated_mcp_config
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from penguin.config_schema import Config
+    from penguin.integrations.mcp.approval import MCPApproval
     from penguin.integrations.mcp.manager import MCPClientManager
 
 logger = logging.getLogger(__name__)
@@ -43,8 +45,11 @@ def active_mcp_provider(owner: Any, default: Any) -> Any:
 class MCPToolProvider:
     """Expose external MCP server tools through Penguin's ToolManager."""
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
-        self.config = isolated_mcp_config(config or {})
+    def __init__(self, config: dict[str, Any] | Config | None = None) -> None:
+        data = (
+            config if isinstance(config, dict) else {"mcp": getattr(config, "mcp", {})}
+        )
+        self.config = isolated_mcp_config(data)
         self._manager: MCPClientManager | None = None
         self._manager_lock = threading.RLock()
         # Closed for good: a provider owned by a closed ACP session must not
@@ -76,6 +81,13 @@ class MCPToolProvider:
         """Return whether a public tool name belongs to this provider."""
         return is_mcp_tool_name(tool_name)
 
+    def approval_for(self, tool_name: str) -> MCPApproval | None:
+        """Return a published definition without connecting to a server."""
+        manager = self._manager
+        if self._closed or manager is None:
+            return None
+        return manager.approval_for(tool_name)
+
     def _has_mcp_sdk(self) -> bool:
         from penguin.integrations.mcp.manager import HAS_MCP_SDK
 
@@ -94,7 +106,11 @@ class MCPToolProvider:
         ]
 
     def execute_tool(
-        self, tool_name: str, tool_input: dict[str, Any] | None = None
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any] | None = None,
+        *,
+        expected: MCPApproval | None = None,
     ) -> str:
         """Execute an MCP tool and return a JSON string payload."""
         if self._closed:
@@ -114,10 +130,12 @@ class MCPToolProvider:
                 }
             )
         try:
-            result = self.manager.call_tool_sync(tool_name, tool_input or {})
+            result = self.manager.call_tool_sync(
+                tool_name, tool_input or {}, expected=expected
+            )
             return json.dumps({"status": "ok", "result": result}, indent=2)
         except (ValueError, RuntimeError) as exc:
-            logger.debug("MCP tool '%s' expected failure: %s", tool_name, exc)
+            logger.debug("MCP tool '%s' failed (%s)", tool_name, type(exc).__name__)
             return json.dumps(
                 {
                     "error": "mcp_tool_error",
@@ -126,8 +144,8 @@ class MCPToolProvider:
                 },
                 indent=2,
             )
-        except Exception:
-            logger.exception("MCP tool '%s' unexpected failure", tool_name)
+        except Exception as exc:
+            logger.warning("MCP tool '%s' failed (%s)", tool_name, type(exc).__name__)
             return json.dumps(
                 {
                     "error": "internal_mcp_error",

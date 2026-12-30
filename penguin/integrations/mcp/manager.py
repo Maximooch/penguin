@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from penguin.integrations.mcp.approval import MCPApproval, risk_label
 from penguin.integrations.mcp.names import make_tool_name
 
 if TYPE_CHECKING:
@@ -59,6 +60,14 @@ class MCPToolDefinition:
     raw_name: str
     description: str
     input_schema: dict[str, Any]
+    approval: MCPApproval | None = None
+
+    def __post_init__(self) -> None:
+        """Give manually constructed definitions the conservative defaults."""
+        if self.approval is None:
+            self.approval = MCPApproval(
+                self.server_name, self.raw_name, "stdio", "auto", "unknown"
+            )
 
     def to_penguin_schema(self) -> dict[str, Any]:
         """Return ToolManager-compatible schema."""
@@ -70,6 +79,7 @@ class MCPToolDefinition:
                 "provider": "mcp",
                 "mcp_server": self.server_name,
                 "mcp_tool": self.raw_name,
+                "mcp_approval": self.approval.labels() if self.approval else {},
             },
         }
 
@@ -112,7 +122,9 @@ class MCPClientManager:
         self._discovery_lock = asyncio.Lock()
         self._closed = False
         self._states = {
-            server.name: MCPServerState(config=server) for server in servers
+            server.name: MCPServerState(config=server)
+            for server in servers
+            if server.enabled and server.default_tools_approval_mode != "deny"
         }
         self._tool_index: dict[str, MCPToolDefinition] = {}
         # A permission grant names the public tool. Never reassign that name
@@ -139,6 +151,9 @@ class MCPClientManager:
                 name: {
                     "status": state.status.value,
                     "transport": state.config.transport,
+                    "default_tools_approval_mode": (
+                        state.config.default_tools_approval_mode
+                    ),
                     "command": state.config.command,
                     "url": state.config.url,
                     "tool_count": len(state.tools),
@@ -169,9 +184,22 @@ class MCPClientManager:
                 return list(self._tool_index.values())
             return self._run_async(self.discover())
 
-    def call_tool_sync(self, public_name: str, arguments: dict[str, Any]) -> Any:
+    def approval_for(self, public_name: str) -> MCPApproval | None:
+        """Read the published catalog without performing I/O on the caller's loop."""
+        tool = self._tool_index.get(public_name)
+        return tool.approval if tool and not self._closed else None
+
+    def call_tool_sync(
+        self,
+        public_name: str,
+        arguments: dict[str, Any],
+        *,
+        expected: MCPApproval | None = None,
+    ) -> Any:
         """Call an MCP tool synchronously for ToolManager integration."""
-        return self._run_async(self.call_tool(public_name, arguments))
+        return self._run_async(
+            self.call_tool(public_name, arguments, expected=expected)
+        )
 
     def refresh_sync(self) -> list[MCPToolDefinition]:
         """Force rediscovery synchronously."""
@@ -234,7 +262,13 @@ class MCPClientManager:
                     await self._discover_server(state)
             self._discovered = True
 
-    async def call_tool(self, public_name: str, arguments: dict[str, Any]) -> Any:
+    async def call_tool(
+        self,
+        public_name: str,
+        arguments: dict[str, Any],
+        *,
+        expected: MCPApproval | None = None,
+    ) -> Any:
         """Resolve changes before dispatch. A failed call is never replayed."""
         tool = self._tool_index.get(public_name)
         if (
@@ -246,6 +280,12 @@ class MCPClientManager:
             tool = self._tool_index.get(public_name)
         if tool is None:
             raise ValueError(f"Unknown MCP tool: {public_name}")
+        if expected is not None and tool.approval is not expected:
+            raise ValueError("MCP tool changed during approval. Refresh and retry.")
+        if tool.approval is None or (
+            expected is None and tool.approval.prompt
+        ):
+            raise ValueError("This MCP tool requires approval through ToolManager.")
         state = self._states[tool.server_name]
         session = state.session
         if session is None or state.status != MCPServerStatus.CONNECTED:
@@ -390,6 +430,16 @@ class MCPClientManager:
                         description or f"MCP tool {raw_name} from {state.config.name}"
                     ),
                     input_schema=input_schema,
+                    approval=MCPApproval(
+                        state.config.name,
+                        raw_name,
+                        state.config.transport,
+                        state.config.default_tools_approval_mode,
+                        risk_label(
+                            state.config.name, raw_name,
+                            getattr(raw_tool, "annotations", None),
+                        ),
+                    ),
                 )
                 definitions[public_name] = definition
             # Publish only a complete list. Failed iteration must not leave a

@@ -134,8 +134,32 @@ mcp:
         - "get_*"
       disabled_tools:
         - "delete_*"
+      default_tools_approval_mode: prompt
       output_token_limit: 12000
 ```
+
+An empty `enabled_tools` list hides all tools. The server setting
+`default_tools_approval_mode` controls additional approval checks for visible
+tools. Invalid modes raise a configuration error.
+
+| Mode | Effect |
+| --- | --- |
+| `auto` (default) | Follow Penguin's ordinary tool policy. |
+| `approve` | Explicitly delegate approval to the ordinary policy. |
+| `prompt` | Ask for fresh consent on each call, even with full access. |
+| `writes` | Ask on every call except tools with a true `readOnlyHint`. Destructive hints and recognized browser tools always prompt. |
+| `deny` | Exclude this server before starting discovery and reject its tools. |
+
+MCP annotations come from the server. Choose `prompt` for servers whose
+annotations you cannot verify. All external calls remain classified as
+`network.post`. A read-only hint never relaxes an existing restriction. A
+network host allowlist alone cannot approve an external tool, since its
+arguments cannot prove which hosts it will contact.
+
+Approval prompts show server and tool names, transport, risk, policy, argument
+names and short operation labels. The original arguments go only to the
+approved call. A reconnect or a changed tool definition invalidates a pending
+grant. Refresh the catalog and request approval again before retrying.
 
 `output_token_limit` caps oversized MCP tool results before they enter Penguin's
 conversation/tool-result flow. This is intentionally conservative: noisy external

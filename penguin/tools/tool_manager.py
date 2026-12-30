@@ -41,7 +41,7 @@ from penguin.security import (
 )
 from penguin.security.agent_registry import AgentPolicyRegistry
 from penguin.security.session_access import bind_tool_scope
-from penguin.security.tool_permissions import check_tool_permission, get_tool_operations
+from penguin.security.tool_permissions import check_tool_permission
 from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
 from penguin.tools.dispatch_authorization import prepare_tool_call
@@ -701,10 +701,21 @@ class ToolManager:
         Returns:
             Tuple of (PermissionResult, reason) or (None, None) if permissions disabled
         """
+        name = self._canonical_tool_name(tool_name)
+        mcp_approval = None
+        if name.startswith("mcp__"):
+            from penguin.tools.providers.mcp import MCPToolProvider
+
+            provider = self._get_mcp_provider()
+            if isinstance(provider, MCPToolProvider):
+                mcp_approval = provider.approval_for(name)
+            if mcp_approval is None or mcp_approval.mode == "deny":
+                return PermissionResult.DENY, "MCP server tool is not available."
         if not self._permission_enabled:
+            if mcp_approval and mcp_approval.prompt:
+                return PermissionResult.ASK, mcp_approval.reason()
             return None, None
 
-        name = self._canonical_tool_name(tool_name)
         try:
             ctx = bind_tool_scope(get_current_execution_context_dict(), context)
             self._bind_file_roots(ctx, name)
@@ -719,17 +730,18 @@ class ToolManager:
         enforcer = self.permission_enforcer
         if enforcer is None:
             return PermissionResult.DENY, "Permission service is unavailable"
-        return check_tool_permission(
+        decision, reason = check_tool_permission(
             name,
             tool_input,
             enforcer,
             ctx,
             agent_registry=self.agent_policies,
-            mcp_tool=(
-                not get_tool_operations(name)
-                and self._get_mcp_provider().is_mcp_tool(name)
-            ),
+            mcp_tool=mcp_approval is not None,
         )
+        if mcp_approval and decision is not PermissionResult.DENY:
+            if decision is PermissionResult.ASK or mcp_approval.prompt:
+                return PermissionResult.ASK, mcp_approval.reason()
+        return decision, reason
 
     def _permission_response(
         self,
@@ -771,7 +783,8 @@ class ToolManager:
                             "reason": str(exc),
                         }
                     )
-        if not self._permission_enabled:
+        mcp = context.get("mcp") or {}
+        if not self._permission_enabled and not mcp.get("requires_prompt"):
             return None
 
         result, reason = self.check_tool_permission(tool_name, tool_input, context)
@@ -823,6 +836,7 @@ class ToolManager:
             # stdin payloads, agents, or policy snapshots.
             if (
                 tool_name not in PROCESS_TOOL_NAMES
+                and not mcp.get("requires_prompt")
                 and approval_manager.check_pre_approved(
                     operation,
                     resource,
@@ -841,6 +855,7 @@ class ToolManager:
                 reason=reason,
                 session_id=session_id,
                 context={
+                    **({"mcp": dict(mcp)} if mcp else {}),
                     "tool_input": self._redact_tool_input_for_diagnostics(
                         tool_name,
                         tool_input,
@@ -854,7 +869,8 @@ class ToolManager:
                     "permission_mode": context.get("permission_mode"),
                     "resources": resources,
                     "can_enable_full_access": (
-                        context.get("approval_policy") is None
+                        not mcp
+                        and context.get("approval_policy") is None
                         and not context.get("permission_mode")
                         and context.get("agent_mode") != "plan"
                     ),
@@ -864,6 +880,7 @@ class ToolManager:
             return json.dumps(
                 {
                     "status": "pending_approval",
+                    **({"mcp": dict(mcp)} if mcp else {}),
                     "approval_id": approval_request.id,
                     "tool": tool_name,
                     "operation": operation,
@@ -1596,7 +1613,7 @@ class ToolManager:
         self.effective_tool_policy().require(requested_tool_name, tool_name)
         provider = self._get_mcp_provider()
         if provider.is_mcp_tool(tool_name):
-            return lambda **kwargs: provider.execute_tool(tool_name, kwargs)
+            return lambda **kwargs: self.execute_tool(tool_name, kwargs)
 
         if tool_name in self._tool_instances:
             return self._tool_instances[tool_name]
@@ -2763,6 +2780,10 @@ class ToolManager:
             return {"grep": "<private>"}
         if tool_name == "browser_open_tab":
             return {"url": "<private>"}
+        if tool_name.startswith("mcp__"):
+            from penguin.integrations.mcp.approval import approval_arguments
+
+            return approval_arguments(tool_input)
 
         sensitive_keys = {
             "content",
@@ -3007,7 +3028,9 @@ class ToolManager:
                     "process_cancel_event": cancellation,
                 }
             if call.mcp is not None:
-                return call.mcp.execute_tool(tool_name, tool_input)
+                return call.mcp.execute_tool(
+                    tool_name, tool_input, expected=call.mcp_approval
+                )
             tool_map = {
                 "create_folder": lambda: self._execute_file_operation(
                     "create_folder", tool_input, file_root=file_root
