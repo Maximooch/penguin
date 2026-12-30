@@ -113,6 +113,16 @@ def test_artifact_ready_dependency_unlocks_when_valid_artifact_exists(tmp_path: 
 
     loaded = manager.get_task(task.id)
     assert loaded is not None
+    assert manager._is_task_blocked(loaded) is True
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "client.json").write_text("{}")
+    # A historical flag carries no verified receipt, even if the file exists.
+    assert manager._is_task_blocked(loaded) is True
+    manager.record_artifact(
+        dep.id, ArtifactEvidence(
+            key="generated_client", kind="file", path="artifacts/client.json", valid=True
+        )
+    )
     assert manager._is_task_blocked(loaded) is False
 
 

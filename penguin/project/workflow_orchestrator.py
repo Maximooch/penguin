@@ -187,8 +187,11 @@ class WorkflowOrchestrator:
 
                 if (
                     validation_result.get("validated") is not True
-                    or validation_result.get("acceptance_criteria_gate_passed", True)
-                    is not True
+                    or (
+                        not owner
+                        and validation_result.get("acceptance_criteria_gate_passed", True)
+                        is not True
+                    )
                 ):
                     # Validation failed - mark as failed
                     success = settle(
@@ -265,6 +268,21 @@ class WorkflowOrchestrator:
                     TaskPhase.VERIFY,
                     "Validation passed; verifying completion artifacts.",
                 )
+
+                if owner:
+                    verification = await execute_claim(
+                        self.project_manager, task.id, owner,
+                        lambda: self.validation_manager.verify_task_completion(
+                            self.project_manager.storage, task.id, owner,
+                        ),
+                    )
+                    validation_result.update(verification)
+                    # Run the full review gate before any publication side effect.
+                    await asyncio.to_thread(
+                        self.project_manager.mark_task_execution_ready_for_review,
+                        task.id, claim_id=owner, dry_run=True,
+                        context={"changed_files": changed_files},
+                    )
 
                 # 6. Create PR for validated task
                 self._debug("Creating pull-request for validated task")

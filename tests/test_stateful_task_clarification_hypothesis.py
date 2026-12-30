@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,8 +9,10 @@ from hypothesis import given, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
 
 from penguin.project.exceptions import StateTransitionError
+from penguin.project.artifacts import prepare_artifact
 from penguin.project.manager import ProjectManager
 from penguin.project.models import (
+    ArtifactEvidence,
     ExecutionResult,
     Task,
     TaskDependency,
@@ -215,24 +218,17 @@ def test_artifact_ready_only_unlocks_on_matching_valid_artifact(
         )
 
         task = make_task(task_id="dep-1", status=status, phase=phase)
-        if matching_key:
-            task.artifact_evidence = [
-                {
-                    "key": artifact_key,
-                    "kind": "file",
-                    "producer_task_id": "dep-1",
-                    "valid": True,
-                }
-            ]
-        else:
-            task.artifact_evidence = [
-                {
-                    "key": "other_bundle",
-                    "kind": "file",
-                    "producer_task_id": "dep-1",
-                    "valid": True,
-                }
-            ]
+        (Path(tmpdir) / "bundle").write_bytes(b"client")
+        task.artifact_evidence = [
+            prepare_artifact(
+                task,
+                ArtifactEvidence(
+                    key=artifact_key if matching_key else "other_bundle",
+                    kind="file", path="bundle", valid=True,
+                ),
+                workspace=manager.artifact_root,
+            )
+        ]
 
         satisfied = manager._is_dependency_satisfied(dependency, task)
         expected = matching_key and status not in {

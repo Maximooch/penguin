@@ -123,17 +123,44 @@ def _valid_test(item: Evidence) -> bool:
     )
 
 
-def _acceptance(item: Evidence, criteria: tuple[str, ...], tested: bool) -> bool:
+def _acceptance(
+    item: Evidence, criteria: tuple[str, ...], test: Evidence, usage: Evidence
+) -> bool:
     checks = item.payload.get("checks")
     if not criteria:
         return item.status == "not_applicable" and _text(item.payload.get("reason"))
     if not isinstance(checks, list) or len(checks) != len(criteria):
         return False
+    manual = False
     for criterion, check in zip(criteria, checks):
         if not isinstance(check, dict) or check.get("criterion") != criterion:
             return False
-        if item.status == "validated":
-            if not tested or check.get("status") != "covered_by_test_evidence":
+        if item.status in {"validated", "review_required"}:
+            source = check.get("source")
+            if source == "manual" and check.get("status") == "manual_review":
+                manual = True
+            elif check.get("status") != "verified":
+                return False
+            elif source == "pytest":
+                if (
+                    test.status != "validated"
+                    or not _valid_test(test)
+                    or not _text(check.get("case"))
+                    or check["case"] not in test.payload.get("passed_cases", [])
+                ):
+                    return False
+            elif source == "recipe_step":
+                if (
+                    usage.status != "validated"
+                    or type(check.get("step")) is not int
+                    or type(usage.payload.get("steps")) is not int
+                    or not 1 <= check["step"] <= usage.payload["steps"]
+                ):
+                    return False
+            elif source == "artifact":
+                if not _text(check.get("key")) or not _text(check.get("receipt")):
+                    return False
+            else:
                 return False
         elif (
             item.status != "reported"
@@ -141,7 +168,7 @@ def _acceptance(item: Evidence, criteria: tuple[str, ...], tested: bool) -> bool
             or not _text(check.get("summary"))
         ):
             return False
-    return True
+    return manual == (item.status == "review_required")
 
 
 def evaluate_review_readiness(
@@ -200,6 +227,6 @@ def evaluate_review_readiness(
         )
     ):
         issues.append("usage evidence")
-    if not _acceptance(get("acceptance"), policy.criteria, _valid_test(test)):
+    if not _acceptance(get("acceptance"), policy.criteria, test, usage):
         issues.append("acceptance evidence")
     return Readiness(tuple(issues))

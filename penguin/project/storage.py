@@ -16,6 +16,7 @@ from penguin.runtime.attempts import begin_attempt, record_task_transition
 from penguin.runtime.automations import ensure_automation_schema
 from penguin.runtime.evidence import admit_review, ensure_evidence_schema
 from penguin.runtime.persistence import ensure_run_schema, write_job
+from penguin.runtime.verification import recheck_approval
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
 from .runtime_jobs import RuntimeJobRecord
@@ -39,6 +40,7 @@ class ProjectStorage:
         """
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.artifact_root = self.db_path.parent.resolve()
         
         # Initialize database schema
         self._init_schema()
@@ -486,10 +488,18 @@ class ProjectStorage:
                 return None
             if not task.transition_to(TaskStatus.RUNNING, reason, owner):
                 return None
+            # Every claim starts a new evidence generation, including when an
+            # interrupted worker is retried under the same owner identifier.
+            for artifact in task.artifact_evidence:
+                artifact.valid = False
             updated = conn.execute(
-                "UPDATE tasks SET status='running', phase=?, phase_started_at=?, updated_at=? "
+                "UPDATE tasks SET status='running', phase=?, phase_started_at=?, "
+                "updated_at=?, artifact_evidence=? "
                 "WHERE id = ? AND status = 'active'",
-                (task.phase.value, task.phase_started_at, task.updated_at, task_id),
+                (
+                    task.phase.value, task.phase_started_at, task.updated_at,
+                    json.dumps([a.to_dict() for a in task.artifact_evidence]), task_id,
+                ),
             )
             if updated.rowcount != 1:
                 return None
@@ -523,6 +533,9 @@ class ProjectStorage:
             old_status, old_phase = TaskStatus(previous["status"]), TaskPhase(
                 previous["phase"] or "pending"
             )
+            if old_status != TaskStatus.ACTIVE and task.status == TaskStatus.ACTIVE:
+                for artifact in task.artifact_evidence:
+                    artifact.valid = False
             if (old_status, old_phase) != (task.status, task.phase):
                 if self.one_shot_active(conn, task.id):
                     raise StateTransitionError(
@@ -542,6 +555,7 @@ class ProjectStorage:
                         "Only a pending_review task can be approved",
                         previous["status"], task.status.value, task.id,
                     )
+                recheck_approval(conn, self.artifact_root, task)
             if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
                 admit_review(conn, self, task, previous["status"], review_context)
             if preview_review:

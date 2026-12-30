@@ -18,6 +18,7 @@ from penguin.project.exceptions import (
     ValidationError,
 )
 from penguin.project.models import TaskPhase
+from penguin.project.verification import AcceptancePlan
 from penguin.runtime.evidence import record_changes, record_usage, record_validation
 from penguin.runtime.lifecycle import Evidence, ReviewPolicy, evaluate_review_readiness
 from penguin.web.routes import get_core
@@ -51,12 +52,16 @@ def _validation() -> dict[str, Any]:
         "validated": True,
         "acceptance_criteria_gate_passed": True,
         "acceptance_criteria_results": [
-            {"criterion": CRITERION, "status": "covered_by_test_evidence"}
+            {"criterion": CRITERION, "status": "manual_review", "source": "manual"}
         ],
         "evidence": {
             "command": ["python", "-m", "pytest", "private/name.py"],
             "pytest_exit_code": 0,
             "tests_passed": True,
+            "tests_run": True,
+            "failed": 0,
+            "passed_cases": [],
+            "acceptance_plan": AcceptancePlan.parse([CRITERION], {}, "smoke").signature,
             "executed": 3,
         },
         "details": "3 executed",
@@ -258,19 +263,21 @@ def test_verified_checks_bound_to_one_claim_and_retries_require_fresh_evidence(
         {
             "recipe": "smoke",
             "success": True,
-            "steps": [{"returncode": 0}],
+            "steps": [{"index": 1, "returncode": 0}],
         },
     )
     manager.mark_task_execution_ready_for_review(task.id, claim_id="second")
     latest, first = manager.runs.list()
     assert latest.status == "succeeded" and first.status == "cancelled"
-    assert len(manager.runs.evidence(first.run_id)) == 2
+    # The first claim ended before VERIFY. No acceptance outcome was inferred.
+    assert len(manager.runs.evidence(first.run_id)) == 1
     records = {
         item.evidence_type: item for item in manager.runs.evidence(latest.run_id)
     }
     assert set(records) == {"run", "change", "test", "usage", "acceptance"}
     assert records["test"].status == "validated"
     assert records["test"].payload["executed"] == 3
+    assert records["acceptance"].status == "review_required"
     assert records["change"].payload["paths"] == ["client.py"]
     assert "private change" not in str(records)
 

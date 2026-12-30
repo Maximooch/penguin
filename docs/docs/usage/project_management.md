@@ -148,6 +148,111 @@ The web/API surface is still being audited, but it now reflects current runtime 
 
 ## Advanced Features
 
+### Checked task artifacts
+
+An `artifact_ready` dependency names a producer task and a specific output key.
+First save the file under the **ProjectManager workspace**. Record it while the
+worker owns the claim, or as an operator on an unclaimed task.
+
+```python
+from penguin.project.models import ArtifactEvidence
+
+artifact = ArtifactEvidence(
+    key="client_bundle",
+    kind="json",
+    path="artifacts/client.json",
+    valid=True,
+    metadata={
+        "required_keys": ["version"],
+        "schema": {"type": "object", "properties": {"version": {"type": "integer"}}},
+        "max_age_seconds": 3600,
+    },
+)
+pm.record_artifact(task.id, artifact, dry_run=True)
+pm.record_artifact(task.id, artifact)
+```
+
+For a running task pass the current owner's `claim_id`. The MCP tool
+`penguin_ituv_record_artifact` defaults to a preview. Use `dry_run=false` to
+save a receipt. Set `valid=false` to retract a receipt, even if the file was
+deleted. Keep file contents, tokens and other secrets out of metadata.
+
+| Kind | Required saved evidence |
+| --- | --- |
+| `file` | Regular file up to 8 MiB |
+| `screenshot` | PNG, JPEG, GIF or WebP signature, up to 8 MiB |
+| `json` | UTF-8 JSON up to 2 MiB, without duplicate keys or nonfinite numbers |
+| `api_response` | Same JSON checks and an integer `status_code` in the 200–299 range |
+| `command_output` or `command` | UTF-8 text up to 2 MiB, integer `exit_code` of zero and every literal in `success_markers` |
+
+JSON checks support optional top-level `required_keys` and a local `schema`.
+Each schema node needs one `type`. Object nodes allow `properties`, `required`
+and boolean `additionalProperties`. Array nodes allow `items`. Unknown keywords
+and external references fail validation. Command checks inspect the saved
+output and reported exit code. They never execute a command or replace a
+permission-checked test or usage run.
+
+Penguin rechecks the file, timestamp and content digest during scheduling and
+claiming. The optional positive integer `max_age_seconds` limits the age of
+both the receipt and file. Links, private stores, sensitive filenames and
+paths outside the current execution scope are ineligible. Requeueing or
+claiming the producer retires prior receipts. Record changed files again.
+Historical declarations without a verified receipt remain readable, but
+they cannot unlock dependencies. MCP `penguin_artifacts_list` with
+`valid_only=true` returns only currently eligible receipts.
+
+### Acceptance checks
+
+Use `acceptance_checks` on a YAML or JSON Blueprint task to say which
+observation supports each criterion. The key must match the criterion text
+exactly. A reviewer handles criteria without a binding.
+
+```yaml
+title: Client export
+project_key: CLIENT
+recipes:
+  - name: smoke
+    steps:
+      - shell: "penguin --help"
+tasks:
+  - id: CLIENT-1
+    title: Export the client
+    description: Save a versioned client bundle
+    recipe: smoke
+    acceptance_criteria:
+      - Export passes the version check
+      - CLI help opens
+      - Client bundle is available
+      - Help text is clear
+    acceptance_checks:
+      Export passes the version check:
+        pytest: "tests.test_export::test_version"
+      CLI help opens:
+        recipe_step: 1
+      Client bundle is available:
+        artifact: client_bundle
+```
+
+Each rule has one source. `pytest` matches the JUnit report's exact
+`classname::name`, including any class and parameter suffix. The named case
+must execute and pass exactly once. `recipe_step` uses a one-based index
+into a declared recipe. Every step still needs permission and a successful
+exit. `artifact` refers to a [checked task artifact](#checked-task-artifacts)
+recorded by this task's current worker. Declaring the key alone supplies no
+evidence. An automated workflow still requires a passing pytest run.
+
+Python callers can pass `acceptance_criteria` and `acceptance_checks` to
+`ProjectManager.create_task`. For usage checks include `recipe` and
+`blueprint_source` so the manager can resolve the declared commands.
+
+TEST reports later checks as pending. VERIFY reads this attempt's test and
+usage results and rechecks artifacts. A missing check stops submission.
+`manual_review_count` counts free-text criteria still needing human judgment.
+`acceptance_fully_verified` remains false while any such criterion is open.
+A task can enter `pending_review` with those criteria, and completing it
+always requires an explicit reviewer. Changing a checked file or replacing
+the receipt after submission requires a new review.
+
 ### Clarification-aware task execution
 
 ```python

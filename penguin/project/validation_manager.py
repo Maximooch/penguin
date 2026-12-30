@@ -1,4 +1,4 @@
-"""Evidence-based pytest validation for project workflows."""
+"""Collect test outcomes and verify current project evidence before review."""
 
 from __future__ import annotations
 
@@ -6,20 +6,25 @@ import asyncio
 import logging
 import os
 import signal
+import stat
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
+from penguin.runtime.verification import verify_claim
 from penguin.system.tool_environment import build_tool_environment, hosted_tools_enabled
+from penguin.tools.core.file_reads import open_no_follow
 
 from .exceptions import ValidationError
 from .gate_commands import command_line, run_check
+from .verification import AcceptancePlan, Verification, verify
 
 if TYPE_CHECKING:
     from .gate_commands import CheckTools
     from .models import Task
+    from .storage import ProjectStorage
 
 __all__ = ["ValidationManager"]
 
@@ -29,25 +34,40 @@ _MAX_REPORT_BYTES = 8 * 1024 * 1024
 _MAX_OUTPUT_BYTES = 8192
 
 
-def _read_counts(report: Path) -> tuple[int, int]:
-    """Count executed cases. A zero exit code alone also permits all-skipped runs."""
-    if not report.is_file() or report.is_symlink():
-        return 0, 0
-    with report.open("rb") as stream:
-        data = stream.read(_MAX_REPORT_BYTES + 1)
+def _read_counts(report: Path, requested: set[str]) -> tuple[int, int, list[str]]:
+    """Count executed cases and retain only unambiguous, requested test matches."""
+    try:
+        with open_no_follow(report) as descriptor:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValidationError("Invalid test report file")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                data = stream.read(_MAX_REPORT_BYTES + 1)
+    except FileNotFoundError:
+        return 0, 0, []
     if len(data) > _MAX_REPORT_BYTES or b"<!DOCTYPE" in data or b"\0" in data:
         raise ValidationError("Invalid or oversized test report")
     root = ET.fromstring(data)
     if root.tag not in {"testsuite", "testsuites"}:
         raise ValidationError("Invalid pytest report")
     count = failed = 0
+    matched = set()
     for case in root.iter("testcase"):
+        name = case.get("name")
+        if not name or not name.strip():
+            raise ValidationError("Missing test case name")
         if case.find("skipped") is not None:
             continue
         count += 1
         if case.find("failure") is not None or case.find("error") is not None:
             failed += 1
-    return count, failed
+            continue
+        identity = f"{case.get('classname', '')}::{name}"
+        if identity in requested:
+            if identity in matched:
+                raise ValidationError("Ambiguous test case identity")
+            matched.add(identity)
+    return count, failed, sorted(matched)
 
 
 class ValidationManager:
@@ -56,6 +76,13 @@ class ValidationManager:
     def __init__(self, workspace_path: str | Path, *, tools: CheckTools | None = None):
         self.workspace_path = Path(workspace_path).resolve()
         self.tools = tools
+
+    @staticmethod
+    async def verify_task_completion(
+        storage: ProjectStorage, task_id: str, owner: str
+    ) -> dict[str, Any]:
+        """Evaluate the current claim's tests, usage steps and artifacts at VERIFY."""
+        return await asyncio.to_thread(verify_claim, storage, task_id, owner)
 
     def _targets(self, paths: list[str]) -> list[str]:
         targets = []
@@ -130,11 +157,18 @@ class ValidationManager:
             "failed": 0,
         }
         summary = "Tests failed."
+        checks = Verification(
+            [
+                {"criterion": criterion, "status": "unchecked"}
+                for criterion in getattr(task, "acceptance_criteria", []) or []
+            ]
+        )
         try:
+            plan = AcceptancePlan.for_task(task)
             targets = self._targets(changed_files)
             evidence.update(targeted=bool(targets), test_files_to_run=targets)
             with tempfile.TemporaryDirectory(prefix="penguin-check-") as tmp:
-                report = Path(tmp) / "results.xml"
+                report = Path(tmp).resolve() / "results.xml"
                 argv = [
                     sys.executable,
                     "-m",
@@ -153,13 +187,22 @@ class ValidationManager:
                         self.tools, self.workspace_path, command_line(argv), timeout=300
                     )
                 evidence["pytest_exit_code"] = code
-                count, failed = await asyncio.to_thread(_read_counts, report)
-            passed = code == 0 and count > 0 and failed == 0
+                count, failed, matched = await asyncio.to_thread(
+                    _read_counts, report, plan.cases
+                )
+            passed = type(code) is int and code == 0 and count > 0 and failed == 0
             evidence.update(
                 tests_run=count > 0, tests_passed=passed, executed=count, failed=failed
             )
             if passed:
-                summary = "Tests passed."
+                evidence["passed_cases"] = matched
+                evidence["acceptance_plan"] = plan.signature
+                checks = verify(plan, passed_cases=matched)
+                summary = (
+                    "Tests passed."
+                    if checks.test_ready
+                    else "A required pytest case did not execute and pass."
+                )
             elif code == 5:
                 summary = "No tests found to run."
             elif code == 0:
@@ -176,14 +219,7 @@ class ValidationManager:
             logger.warning("Test evidence unavailable (%s)", type(exc).__name__)
             summary = "Could not verify test execution."
 
-        validated = evidence["tests_passed"]
-        criteria = [
-            {
-                "criterion": criterion,
-                "status": "covered_by_test_evidence" if validated else "unchecked",
-            }
-            for criterion in getattr(task, "acceptance_criteria", []) or []
-        ]
+        validated = evidence["tests_passed"] and checks.test_ready
         return {
             "validated": validated,
             "summary": summary,
@@ -192,7 +228,6 @@ class ValidationManager:
                 f"Executed: {evidence['executed']}. Failed: {evidence['failed']}."
             ),
             "evidence": evidence,
-            "review_required": bool(criteria),
-            "acceptance_criteria_results": criteria,
-            "acceptance_criteria_gate_passed": validated or not criteria,
+            "review_required": bool(checks.checks),
+            **checks.result(),
         }
