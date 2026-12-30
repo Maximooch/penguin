@@ -13,11 +13,12 @@ import pytest
 from penguin.web import server
 
 
-def test_inline_socket_lifecycle() -> None:
+@pytest.mark.parametrize("name", ["static_socket_lifecycle", "static_chat_markdown"])
+def test_static_chat_and_dashboard(name: str) -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("Requires Node to execute the shipped JavaScript")
-    script = Path(__file__).with_name("static_socket_lifecycle.cjs")
+    script = Path(__file__).with_name(f"{name}.cjs")
     subprocess.run([node, str(script)], check=True, timeout=15)
 
 

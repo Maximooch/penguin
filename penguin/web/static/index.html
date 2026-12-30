@@ -7,8 +7,7 @@
     <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github-dark.min.css">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+    <script src="/static/chat-markdown.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -146,6 +145,28 @@
         .markdown-content code {
             font-family: ui-monospace, monospace;
             font-size: 0.9em;
+        }
+
+        .markdown-content :is(h1,h2,h3,h4,h5,h6) {
+            font-weight: 600;
+            margin-block: .65em .3em;
+        }
+
+        .markdown-content h1 { font-size: 1.35em; }
+        .markdown-content h2 { font-size: 1.2em; }
+        .markdown-content ul { list-style: disc; padding-left: 1.5em; }
+        .markdown-content ol { list-style: decimal; padding-left: 1.5em; }
+        .markdown-content p + p { margin-top: .75em; }
+        .markdown-content a { text-decoration: underline; overflow-wrap: anywhere; }
+        .markdown-content blockquote {
+            border-left: 3px solid hsl(var(--border));
+            padding-left: .8em;
+        }
+        .markdown-content table { display: block; overflow-x: auto; }
+        .markdown-content :is(th,td) {
+            border: 1px solid hsl(var(--border));
+            padding: .25em .5em;
+            text-align: left;
         }
 
         @keyframes pulse {
@@ -338,9 +359,7 @@
                             <div class="text-xs text-muted-foreground mb-1">
                                 {{ formatTime(message.timestamp) }}
                             </div>
-                            <div class="whitespace-pre-wrap markdown-content" 
-                                 v-html="renderMarkdown(message.content)">
-                            </div>
+                            <chat-markdown :content="message.content"></chat-markdown>
                             <div v-if="message.status" 
                                  class="text-xs text-muted-foreground mt-1">
                                 {{ message.status }}
@@ -412,6 +431,7 @@
         const { createApp, ref, onMounted, onUnmounted, nextTick, watch } = Vue
 
         createApp({
+            components: { ChatMarkdown: window.PenguinChatMarkdown },
             setup() {
                 const conversations = ref([])
                 const messages = ref([])
@@ -627,22 +647,6 @@
                     } catch (error) {
                         console.error('Error creating new conversation:', error);
                         showError('Failed to create new conversation');
-                    }
-                }
-
-                const renderMarkdown = (content) => {
-                    try {
-                        if (!content) return '';
-                        const html = marked.parse(content)
-                        nextTick(() => {
-                            document.querySelectorAll('pre code').forEach((block) => {
-                                hljs.highlightElement(block)
-                            })
-                        })
-                        return html
-                    } catch (e) {
-                        console.error('Markdown rendering error:', e);
-                        return content || '';
                     }
                 }
 
@@ -902,7 +906,6 @@
                     sendMessage,
                     isTyping,
                     error,
-                    renderMarkdown,
                     formatTime,
                     messageInput,
                     handleKeyDown,
