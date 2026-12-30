@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from .schema import DynamicLimits, WorkflowPlan
 
-__all__ = ["WorkflowStore"]
+__all__ = ["WorkflowNotFound", "WorkflowStore"]
 
 _LIMIT = 4 * 1024 * 1024
 _SCHEMA = """
@@ -43,9 +43,13 @@ CREATE INDEX IF NOT EXISTS dynamic_stream ON dynamic_events(workflow_id,sequence
 """
 
 
+class WorkflowNotFound(WorkflowError):
+    """Missing and inaccessible IDs have the same public response."""
+
+
 def _load(row: sqlite3.Row | None) -> WorkflowSnapshot:
     if row is None:
-        raise WorkflowError("Workflow not found")
+        raise WorkflowNotFound("Workflow not found")
     state = read_json(WorkflowSnapshot, row["snapshot"], limit=_LIMIT)
     if (
         state.plan.digest != row["digest"]
@@ -213,7 +217,7 @@ class WorkflowStore:
             (workflow_id, actor),
         ).fetchone()
         if not row:
-            raise WorkflowError("Workflow not found")
+            raise WorkflowNotFound("Workflow not found")
         return row
 
     def _save(
