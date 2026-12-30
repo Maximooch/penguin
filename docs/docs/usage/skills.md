@@ -53,6 +53,21 @@ then trusted project paths. Within one directory Penguin visits shallow paths
 first and sorts siblings by name. A manifest is limited to 256 KiB. Frontmatter
 is limited to 16,384 characters and cannot use YAML anchors or aliases.
 
+### Included skills
+
+The standard package includes four optional skills. Only their catalog entries
+load automatically. Set `skills.include_bundled: false` to disable them all.
+
+| Name | Use it for |
+| --- | --- |
+| `git` | Review staged changes, prepare a commit or resolve conflicts |
+| `testing` | Reproduce failures, design deterministic tests or diagnose flaky runs |
+| `documentation` | Write and verify guides, references or migration instructions |
+| `browser` | Inspect a browser session using the tools available to your agent |
+
+For example, `penguin skill show testing` previews the instructions without
+activating them. A user skill with the same name takes precedence.
+
 ### Python distribution metadata
 
 A wheel can declare a static skill directory in its `pyproject.toml`.
