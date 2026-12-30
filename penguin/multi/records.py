@@ -36,6 +36,7 @@ class AgentRuntimeSpec:
     permission_policy: dict[str, Any] | None = None
     parent_session_id: str | None = None
     environment_id: str | None = None
+    single_turn: bool = False
     context_window_limit: int | None = None
     directory: str | None = None
     agent_mode: str | None = None
