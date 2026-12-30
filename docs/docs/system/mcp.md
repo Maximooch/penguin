@@ -112,11 +112,23 @@ listing resets the delay. Status reads and elapsed time alone never initiate
 connections. Refresh and reconnect can force an immediate attempt. A missing
 MCP SDK requires installation before discovery can succeed.
 
-A server's `notifications/tools/list_changed` invalidates its list. The next
-lookup refreshes that server on the existing connection. Healthy peers retain
-their tools. A failed server loses its cached tools and open connection.
+A server's `notifications/tools/list_changed` invalidates its tool list.
+`notifications/resources/list_changed` and `notifications/prompts/list_changed`
+invalidate only the corresponding descriptor lists. The next lookup refreshes
+that list on the existing connection. A change during a lookup leaves the next
+lookup pending. Healthy peers retain their tools. A failed server loses its
+catalogs and open connection.
 Penguin never automatically repeats a failed tool invocation. Closing a session
 discards all its tools and prevents background callers from reconnecting it.
+
+Python hosts can request resource or prompt descriptors using
+`MCPClientManager.list_resources_sync(server_name)` and
+`list_prompts_sync(server_name)`. Async hosts can await `list_resources` or
+`list_prompts`. Neither operation retrieves resource bodies or renders a prompt.
+Each listing has one startup timeout across all pages, up to 100 pages or
+10,000 entries. Status reports per-list revisions and counts. A null count
+means a current list is unavailable. Connection URLs, commands and raw
+transport exceptions are omitted from status.
 
 ### Host Tool Policy And Output Caps
 

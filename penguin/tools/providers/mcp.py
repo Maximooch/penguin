@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from penguin.integrations.mcp.catalogs import MCPChangeFeed
 from penguin.integrations.mcp.config import load_mcp_server_configs
 from penguin.integrations.mcp.names import is_mcp_tool_name
 from penguin.security.mcp_isolation import isolated_mcp_config
@@ -50,6 +51,7 @@ class MCPToolProvider:
             config if isinstance(config, dict) else {"mcp": getattr(config, "mcp", {})}
         )
         self.config = isolated_mcp_config(data)
+        self.changes = MCPChangeFeed()
         self._manager: MCPClientManager | None = None
         self._manager_lock = threading.RLock()
         # Closed for good: a provider owned by a closed ACP session must not
@@ -75,7 +77,9 @@ class MCPToolProvider:
     def _create_manager(self) -> MCPClientManager:
         from penguin.integrations.mcp.manager import MCPClientManager
 
-        return MCPClientManager(load_mcp_server_configs(self.config))
+        return MCPClientManager(
+            load_mcp_server_configs(self.config), changes=self.changes
+        )
 
     def is_mcp_tool(self, tool_name: str) -> bool:
         """Return whether a public tool name belongs to this provider."""
