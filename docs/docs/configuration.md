@@ -110,6 +110,40 @@ example, `product` maps to work mode `build` plus the product overlay, while
 `terse` maps to build mode plus minimal personality and plain response style.
 New configuration should use the orthogonal fields above.
 
+### Per-session prompts
+
+Python callers can render a prompt without a running core.
+
+```python
+from penguin.system_prompt import PromptComposition, render_prompt
+
+settings = PromptComposition(work_mode="review", output_style="plain")
+rendered = render_prompt(settings)
+print(rendered.fingerprint)
+for section in rendered.sections:
+    print(section.name, section.source, section.estimated_tokens)
+```
+
+`core.prompt_composition` and `core.get_rendered_prompt()` return immutable
+snapshots for the active conversation, agent and authenticated caller. Use
+`set_prompt_mode`, `set_work_mode`, `set_output_style` or `set_system_prompt` to
+change the next turn. Changes live in the core process. Set persistent defaults
+in configuration. New agents and model clients start with the installation
+defaults in `core.system_prompt`. A legacy `get_builder()` call returns an
+independent builder with the current task's compatibility defaults.
+
+Fingerprints cover the rendered UTF-8 bytes. Section estimates use four bytes
+per token for diagnostics. The context window manager separately budgets the
+actual request. Avoid logging `rendered.text` or personality preferences.
+
+Each Engine turn on an initialized core adds a small `<runtime_facts>` block
+before the latest user content in a detached request. It includes the local
+timestamp with UTC offset, operating system, architecture, Penguin version,
+recognized provider and model names, and known token limits. The provider and
+model see these facts. Tool calls and retries in the same turn reuse them.
+The transcript retains the original user content. Paths, hostnames, session
+identifiers, credentials and permission decisions stay outside the block.
+
 Prompt settings do not create default execution limits. An unconfigured goal
 still continues until completion, interruption, required input, or a real
 external/runtime failure. Configured token, iteration, and time limits remain
@@ -295,6 +329,10 @@ context:
     - ./
   autoload_project_docs: true
   load_from_project: true
+  project_context:
+    retrieval: selective  # selective | eager | off
+    autoload_budget: 0.10
+    max_tokens: 4096
   scratchpad_dir: context
 
 # --- Security ---
@@ -426,6 +464,38 @@ and the effect of credential changes.
 Model credentials and web deployment options have their own configuration
 paths. The legacy `logging:`, `providers:`, `web:`, `paths:` and
 `project.storage` or `project.execution` examples do not configure them.
+
+## Project references
+
+Penguin selects project references at the start of each user turn. Automatic
+excerpts share at most 10% of the remaining input budget and 4,096 tokens by
+default. Explicit attachments use the category allowance first. Tool calls
+reuse the selected excerpts. The next user turn can pick up file changes.
+
+Use `context.project_context.retrieval: off` to disable automatic document
+reads. Explicit attachments still work. `selective` ranks passages by overlap
+with the latest user message. `eager` considers every eligible passage within
+the same limits. Project settings may turn off automatic reads. Configure
+increases and opt-ins in your user settings.
+
+With `autoload_project_docs` enabled, Penguin checks `PENGUIN.md`, `AGENTS.md`,
+then `README.md` in the approved project and workspace. It uses the first
+available document. Set `load_from_project: false` to use the workspace alone.
+You can nominate additional documents in the workspace's
+`context/context_config.yml`.
+
+```yaml
+core_files:
+  - architecture/runtime.md
+  - tasks/current.md
+```
+
+Names are relative to the context directory. Default discovery excludes
+archives, journals, cached docs, backups, generated logs and session dumps.
+For history, select `context/archive/` as the search root or attach an exact
+document such as `context/archive/plans/old-plan.md`. The same read and root
+checks apply. See [project references](./system/context-window.md#project-references)
+for file types, limits and retention.
 
 ## Context budgets
 

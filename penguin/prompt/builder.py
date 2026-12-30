@@ -7,6 +7,7 @@ references rather than permanent per-turn context.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,7 @@ from penguin.prompt.profiles import (
     normalize_work_mode,
     resolve_prompt_preset,
 )
+from penguin.prompt.schema import PromptComposition, RenderedPrompt
 from penguin.prompt.soul import (
     MINIMAL_PENGUIN_SOUL,
     PENGUIN_SOUL,
@@ -38,6 +40,7 @@ __all__ = [
     "build_system_prompt",
     "get_builder",
     "list_output_styles",
+    "render_prompt",
     "set_output_formatting",
     "set_permission_context_from_config",
 ]
@@ -206,6 +209,53 @@ def list_output_styles() -> list[str]:
     return list(_OUTPUT_STYLE_GUIDANCE)
 
 
+def render_prompt(
+    composition: PromptComposition,
+    *,
+    permission_section: str = "",
+    tool_protocol: str | None = None,
+) -> RenderedPrompt:
+    """Render durable sections with explicit, runtime-owned policy reminders."""
+
+    parts = [
+        (
+            "personality",
+            "soul",
+            get_personality_section(
+                composition.personality_profile, overlay=composition.personality_overlay
+            ),
+        ),
+        ("engineering", "builder", CORE_ENGINEERING_DISCIPLINE),
+        ("operating_contract", "builder", OPERATING_CONTRACT),
+        ("skills_and_delegation", "builder", SKILL_AND_DELEGATION_GUIDANCE),
+        ("permissions", "runtime", permission_section),
+    ]
+    if composition.git_attribution_prompt:
+        parts.append(("git_attribution", "builder", GIT_ATTRIBUTION_GUIDANCE))
+    parts.append(
+        ("work_mode", "profiles", get_work_mode_profile(composition.work_mode).guidance)
+    )
+    parts.extend(
+        (f"quality.{name}", "profiles", get_quality_overlay(name).guidance)
+        for name in composition.quality_overlays
+    )
+    parts.extend(
+        [
+            (
+                "response_style",
+                "builder",
+                _OUTPUT_STYLE_GUIDANCE[composition.output_style],
+            ),
+            (
+                "tool_protocol",
+                "runtime",
+                get_runtime_tool_protocol() if tool_protocol is None else tool_protocol,
+            ),
+        ]
+    )
+    return RenderedPrompt.from_sections(parts)
+
+
 @dataclass
 class PromptBuilder:
     """Compose orthogonal prompt layers into one deterministic system prompt."""
@@ -281,52 +331,27 @@ class PromptBuilder:
         """Build a deterministic prompt for one supported mode."""
 
         preset = self._resolve_preset(mode=mode, work_mode=work_mode)
-        profile = get_work_mode_profile(preset.work_mode)
-        selected_output_style = _normalize_output_style(
-            output_style or preset.output_style or self.output_style
-        )
-        selected_personality = normalize_personality_profile(
-            personality_profile
+        composition = PromptComposition(
+            work_mode=preset.work_mode,
+            output_style=_normalize_output_style(
+                output_style or preset.output_style or self.output_style
+            ),
+            personality_profile=personality_profile
             or preset.personality_profile
-            or self.personality_profile
-        )
-        selected_personality_overlay = (
-            self.personality_overlay
+            or self.personality_profile,
+            personality_overlay=self.personality_overlay
             if personality_overlay is None
-            else str(personality_overlay).strip()
-        )
-        selected_quality_overlays = normalize_quality_overlays(
-            (
+            else personality_overlay,
+            quality_overlays=(
                 *self.quality_overlays,
                 *preset.quality_overlays,
                 *(quality_overlays or ()),
-            )
-        )
-        sections = [
-            get_personality_section(
-                selected_personality,
-                overlay=selected_personality_overlay,
             ),
-            CORE_ENGINEERING_DISCIPLINE,
-            OPERATING_CONTRACT,
-            SKILL_AND_DELEGATION_GUIDANCE,
-        ]
-        if self.permission_section:
-            sections.append(self.permission_section)
-        if git_attribution_prompt:
-            sections.append(GIT_ATTRIBUTION_GUIDANCE)
-        sections.extend(
-            [
-                profile.guidance,
-                *(
-                    get_quality_overlay(name).guidance
-                    for name in selected_quality_overlays
-                ),
-                _OUTPUT_STYLE_GUIDANCE[selected_output_style],
-                get_runtime_tool_protocol(),
-            ]
+            git_attribution_prompt=git_attribution_prompt,
         )
-        return "\n\n".join(section.strip() for section in sections if section.strip())
+        return render_prompt(
+            composition, permission_section=self.permission_section
+        ).text
 
     @staticmethod
     def _resolve_preset(*, mode: str, work_mode: str | None) -> PromptPreset:
@@ -337,13 +362,21 @@ class PromptBuilder:
         return resolve_prompt_preset(mode)
 
 
-_builder = PromptBuilder()
+_legacy_style: ContextVar[str] = ContextVar(
+    "legacy_prompt_style", default="steps_final"
+)
+_legacy_permissions: ContextVar[str] = ContextVar(
+    "legacy_prompt_permissions", default=""
+)
 
 
 def get_builder() -> PromptBuilder:
-    """Return the process-local canonical prompt builder."""
+    """Return an independent builder using this task's compatibility defaults."""
 
-    return _builder
+    return PromptBuilder(
+        output_style=_legacy_style.get(),
+        permission_section=_legacy_permissions.get(),
+    )
 
 
 def build_system_prompt(
@@ -359,7 +392,7 @@ def build_system_prompt(
 ) -> str:
     """Render a system prompt for a supported task mode."""
 
-    return _builder.build(
+    return get_builder().build(
         mode=mode,
         work_mode=work_mode,
         output_style=output_style,
@@ -374,7 +407,7 @@ def build_system_prompt(
 def set_output_formatting(style: str = "steps_final") -> None:
     """Compatibility entry point used by runtime output-style settings."""
 
-    _builder.set_output_style(style)
+    _legacy_style.set(_normalize_output_style(style))
 
 
 def set_permission_context_from_config() -> None:
@@ -387,12 +420,14 @@ def set_permission_context_from_config() -> None:
         security = (
             config_data.get("security", {}) if isinstance(config_data, dict) else {}
         )
-        _builder.set_permission_context(
+        builder = PromptBuilder()
+        builder.set_permission_context(
             mode=str(security.get("mode", "workspace")),
             enabled=bool(security.get("enabled", True)),
             allowed_paths=list(security.get("allowed_paths") or []),
             denied_paths=list(security.get("denied_paths") or []),
             require_approval=list(security.get("require_approval") or []),
         )
-    except Exception:
-        _builder.permission_section = ""
+        _legacy_permissions.set(builder.permission_section)
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):
+        _legacy_permissions.set("")

@@ -36,6 +36,16 @@ tools:
   allow_file_operations: true
   allow_code_execution: true
 
+# Doc excerpts are selected once per user turn. Set retrieval to off to
+# disable automatic reads while keeping explicit attachments available.
+context:
+  autoload_project_docs: true
+  load_from_project: true
+  project_context:
+    retrieval: selective  # selective | eager | off
+    autoload_budget: 0.10
+    max_tokens: 4096
+
 # The first memory operation opens a local database under workspace/memory_db.
 memory:
   enabled: true

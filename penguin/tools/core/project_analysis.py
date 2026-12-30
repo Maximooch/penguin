@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penguin.security.scoped_paths import enforce_execution_path
+from penguin.system.context_hygiene import excluded_context
 from penguin.system.tool_environment import build_tool_environment, hosted_tools_enabled
 from penguin.tools.core.file_reads import pin_source_directory, read_source_text
 from penguin.tools.core.source_files import (
@@ -363,7 +364,10 @@ def analyze_sources(
         for name in sorted(folders):
             path = base / name
             reason = directory_skip_reason(
-                path, include_external=include_external, excluded=excluded
+                path,
+                selected_root=root,
+                include_external=include_external,
+                excluded=excluded,
             )
             if path == workspace or (
                 base == workspace and name.casefold() in WORKSPACE_STORES
@@ -393,7 +397,9 @@ def analyze_sources(
                     if selected is not None and path.relative_to(root) not in selected:
                         analysis.skipped_files["git_ignored"] += 1
                         continue
-                    if name.casefold().startswith(".env"):
+                    if name.casefold().startswith(".env") or excluded_context(
+                        path, selected_root=root
+                    ):
                         analysis.skipped_files["excluded"] += 1
                         continue
                     language = SOURCE_LANGUAGES.get(path.suffix.lower())

@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
+from penguin.system.context_hygiene import context_priority, excluded_context
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.tools.core.file_reads import pin_source_directory, read_source_text
 from penguin.tools.core.source_files import (
@@ -114,11 +115,14 @@ def _file_matches(
     for directory, folders, filenames in os.walk(root):
         base = Path(directory)
         folders[:] = sorted(
-            name
-            for name in folders
-            if not skip_directory(base / name)
-            and base / name != workspace
-            and not (base == workspace and name.casefold() in WORKSPACE_STORES)
+            (
+                name
+                for name in folders
+                if not skip_directory(base / name, selected_root=root)
+                and base / name != workspace
+                and not (base == workspace and name.casefold() in WORKSPACE_STORES)
+            ),
+            key=lambda name: (context_priority(base / name), name),
         )
         if not filenames:
             continue
@@ -126,6 +130,8 @@ def _file_matches(
             with pin_source_directory(base) as opener:
                 for filename in sorted(filenames):
                     path = base / filename
+                    if excluded_context(path, selected_root=root):
+                        continue
                     if path.suffix.lower() not in _TEXT_SUFFIXES or filename.startswith(
                         "."
                     ):

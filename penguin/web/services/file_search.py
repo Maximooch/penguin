@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Literal
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from penguin.system.context_hygiene import excluded_context
+
 if TYPE_CHECKING:
     from watchdog.observers.api import ObservedWatch
 
@@ -257,10 +259,14 @@ class FileSearchService:
     def is_searchable_change(root: str, changed_path: str) -> bool:
         """Return whether a watcher event can affect the searchable index."""
         try:
-            relative = Path(changed_path).resolve().relative_to(Path(root).resolve())
+            base = Path(root).resolve()
+            path = Path(changed_path).resolve()
+            relative = path.relative_to(base)
         except (OSError, ValueError):
             return False
-        return not any(part in _SKIP_DIR_NAMES for part in relative.parts)
+        return not excluded_context(path, selected_root=base) and not any(
+            part in _SKIP_DIR_NAMES for part in relative.parts
+        )
 
     @staticmethod
     def scan_directory(directory: str) -> tuple[list[str], list[str]]:
@@ -279,6 +285,8 @@ class FileSearchService:
                     for entry in entries:
                         name = entry.name
                         path = f"{relative}/{name}" if relative else name
+                        if excluded_context(root / path, selected_root=root):
+                            continue
                         try:
                             is_directory = entry.is_dir(follow_symlinks=True)
                             if is_directory:

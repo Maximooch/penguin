@@ -226,7 +226,9 @@ The ConversationManager automatically resolves configuration from multiple sourc
 - **Session Manager**: Created with optimized caching and persistence
 - **Context Window**: Initialized with provider-aware token counting
 - **Checkpoint Manager**: Lazy initialization with automatic worker startup
-- **Context Loader**: Pre-loads core context files on startup
+- **Context loader** opens approved files on demand. The Engine
+  [selects project references](./context-window.md#project-references) once per
+  turn, keeping automatic excerpts out of persisted conversation history.
 
 ## Key Methods
 

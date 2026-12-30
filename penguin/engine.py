@@ -50,7 +50,7 @@ from penguin.llm.api_client import APIClient  # type: ignore
 from penguin.llm.background_task import new_background_task
 from penguin.llm.contracts import FinishReason, LLMProviderError, stable_payload_hash
 from penguin.system.context_epoch import ContextEpoch
-from penguin.system.context_packet import build_context_packet
+from penguin.system.context_packet import prepare_context_packet
 from penguin.tools.output_artifacts import artifact_directory
 from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.provider_turn import (
@@ -3879,7 +3879,7 @@ class Engine:
                 engine_id=id(self),
                 agent_id=agent_id or self.current_agent_id or self.default_agent_id,
             )
-        packet = build_context_packet(
+        packet = await prepare_context_packet(
             cm.conversation,
             api_client=api_client,
             model_config=model_config,
@@ -3888,6 +3888,8 @@ class Engine:
             epoch=epoch,
             replay=turn.replay,
             artifact_dir=self._tool_output_artifact_dir(cm),
+            core=getattr(cm, "core", None),
+            agent_id=agent_id or self.current_agent_id or self.default_agent_id,
         )
         messages = packet.messages
         if isinstance(cm, _ScopedConversationManager):
@@ -3971,7 +3973,7 @@ class Engine:
                     eager_accumulator = acc
 
             try:
-                with turn.activate():
+                with turn.activate(), packet.activate(api_client):
                     assistant_response = await self._call_llm_with_retry(
                         api_client,
                         messages,
@@ -4227,19 +4229,22 @@ class Engine:
                         queue.put_nowait(chunk)
 
                 # Call provider with streaming enabled
-                packet = build_context_packet(
+                packet = await prepare_context_packet(
                     cm.conversation,
                     api_client=api_client,
                     model_config=getattr(api_client, "model_config", None),
                     tool_kwargs={},
                     apply_notice=self._apply_agent_mode_notice,
                     artifact_dir=self._tool_output_artifact_dir(cm),
+                    core=getattr(cm, "core", None),
+                    agent_id=agent_id or self.current_agent_id or self.default_agent_id,
                 )
-                full_response = await api_client.get_response(
-                    packet.messages,
-                    stream=True,
-                    stream_callback=_cb,
-                )
+                with packet.activate(api_client):
+                    full_response = await api_client.get_response(
+                        packet.messages,
+                        stream=True,
+                        stream_callback=_cb,
+                    )
                 if closing:
                     return
 

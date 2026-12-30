@@ -1,45 +1,54 @@
 # Context Window Manager
 
-The `ContextWindowManager` v0.4.0 handles advanced token budgeting and content trimming for conversation context with multimodal content handling and dynamic budget allocation.
+Penguin builds a detached packet for each provider request. The context window
+manager keeps messages by category and recency. Trimming affects only the
+provider input. The source conversation remains available on disk.
 
-## Overview
+## Message categories and priorities
 
-The ContextWindowManager is responsible for:
+The balanced preset reserves the following category shares after fixed
+prompt and tool costs. See [context budgets](../configuration.md#context-budgets)
+for the other presets.
 
-1. **Advanced Token Budgeting**: Dynamic allocation based on content type and priority
-2. **Image Handling**: Intelligent trimming of multimodal content to preserve tokens
-3. **Category-Based Management**: Fine-grained control over different message types
-4. **Real-time Usage Tracking**: Live monitoring of token consumption
-5. **Smart Trimming Strategies**: Context-aware content removal with recency preservation
-6. **Multi-Provider Token Counting**: Automatic fallback tokenization strategies
-7. **Rich Reporting**: Human-readable and programmatic token usage statistics
+| Category | Share | Retention |
+| --- | ---: | --- |
+| System | 10% | Always retain the operating instructions. |
+| Context | 25% | Prefer deliberate attachments over automatic excerpts. |
+| Dialogue | 60% | Keep the latest user message and favor recent exchanges. |
+| Tool output | 5% | Bound older results and keep calls with their outputs. |
 
-## Message Categories and Priorities
+If the protected inputs cannot fit the model window, Penguin reports a
+context-limit error. Optional images and older messages can be omitted from
+the request.
 
-Messages are categorized into five priority levels for intelligent trimming:
+## Project references
 
-1. **SYSTEM** (highest priority): System instructions and prompts - **never trimmed** (10% budget)
-2. **CONTEXT**: Important reference information, documentation, and context files (30% budget)
-3. **DIALOG**: Main conversation between user and assistant (40% budget)
-4. **SYSTEM_OUTPUT**: Tool outputs, code execution results, and action responses (20% budget)
-5. **ERROR**: Error messages and debugging information (fallback 5% budget)
+The Engine resolves project documents once per user turn. File references in
+the packet include a relative source and line number. The selector never uses
+tool output as a search query. It keeps the opening of an approved
+`PENGUIN.md` or `AGENTS.md`, then ranks excerpts by matches in the document
+name and text. The token budget includes the source label, framing and any
+truncation marker.
 
-### Priority System
+The context configuration file can list up to 32 documents. It has a 64 KiB
+limit. Automatic references accept UTF-8 text, Markdown, MDX, reStructuredText
+and YAML up to 256 KiB per file. The selector considers up to 1,048,576
+characters and 64 passages in a turn. Explicit attachments can also include
+supported source files up to 2 MiB. They become part of the conversation.
+Automatically selected passages stay in the request only.
 
-- **SYSTEM messages**: Guaranteed preservation with strict 10% minimum allocation
-- **Chronological trimming**: Within each category, oldest messages are trimmed first to preserve recency
-- **Dynamic budget management**: Automatic budget redistribution when categories are under-utilized
-- **Image-aware processing**: Special handling for multimodal content with token-intensive elements
-- **Fallback categories**: Automatic handling of new message types with default budgets
+Files must pass the current read policy and stay within configured roots.
+Private runtime folders, hidden paths, links, devices, binary files and
+out-of-root names are excluded. Workflow agents with isolated task context
+cannot read the operator's workspace notes.
 
-```mermaid
-pie title Token Budget Allocation v0.4.0
-    "SYSTEM" : 10
-    "CONTEXT" : 30
-    "DIALOG" : 40
-    "SYSTEM_OUTPUT" : 20
-    "ERROR (fallback)" : 5
-```
+Default context discovery favors `architecture/`, `tasks/`, `rationale/`,
+`process/` and `MEMORY.md`. Cached docs, journals, generated logs, session
+dumps and archives stay out of broad discovery. To inspect historical
+material, select the specific archive directory as a search root or attach a
+known file. For example, `context/archive/plans/old-plan.md` is eligible for a
+deliberate read if permissions allow it. [Configuration](../configuration.md#project-references)
+explains how to change the retrieval mode or budget.
 
 ## Trimming Strategy
 

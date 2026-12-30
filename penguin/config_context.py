@@ -13,6 +13,7 @@ __all__ = [
     "ContextBudgets",
     "ContextPolicy",
     "ContextProviderCapabilities",
+    "ProjectContextPolicy",
     "ToolOutputPolicy",
 ]
 
@@ -35,6 +36,14 @@ class ContextBudgets(_Settings):
         if sum(self.model_dump().values()) > 1 + 1e-9:
             raise ValueError("context.budgets fractions must sum to at most 1")
         return self
+
+
+class ProjectContextPolicy(_Settings):
+    """Cap automatic references independently of explicitly attached files."""
+
+    retrieval: Literal["selective", "eager", "off"] = "selective"
+    autoload_budget: float = Field(0.10, ge=0, le=1)
+    max_tokens: int = Field(4096, ge=0)
 
 
 class ToolOutputPolicy(_Settings):
@@ -84,7 +93,7 @@ _PRESETS = {
 class ContextPolicy(_Settings):
     """Immutable settings shared by the root conversation and its agents."""
 
-    # Context loading (paths, autoload_project_docs, scratchpad_dir) shares
+    # Context loading (paths and scratchpad_dir) shares
     # this YAML section. Preserve those keys for its existing consumers.
     model_config = ConfigDict(extra="allow", frozen=True, strict=True)
 
@@ -93,6 +102,9 @@ class ContextPolicy(_Settings):
     target_prompt_tokens: int | None = Field(48_000, gt=0)
     budgets: ContextBudgets = Field(default_factory=ContextBudgets)
     tool_outputs: ToolOutputPolicy = Field(default_factory=ToolOutputPolicy)
+    autoload_project_docs: bool = True
+    load_from_project: bool = True
+    project_context: ProjectContextPolicy = Field(default_factory=ProjectContextPolicy)
 
     @model_validator(mode="before")
     @classmethod
