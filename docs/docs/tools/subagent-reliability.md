@@ -19,6 +19,38 @@ can run a nested child. A wait deadline returns immediately, and the parent
 rejoins the queue before its next model call. The `scheduler` section of
 `get_agent_status` shows running, queued and waiting turns.
 
+## Provider concurrency
+
+All Engine clients and direct `APIClient` calls in one process share a separate
+provider queue. Set the limits in the process environment before the first
+request. They apply independently of child slots and HTTP connection pools.
+
+| Setting | Example | Scope |
+| --- | --- | --- |
+| `PENGUIN_MAX_PROVIDER_CALLS` | `10` | All active model calls in this process. Defaults to 10. |
+| `PENGUIN_PROVIDER_LIMITS` | `{"openai":4,"openrouter":6}` | All clients of each named provider. |
+| `PENGUIN_PROVIDER_ACCOUNT_LIMITS` | `{"openai":2}` | Each credential bucket for that provider. |
+
+Use positive integers. The optional maps default to empty. Every applicable
+limit must have capacity before a call runs. OpenRouter and Link routes share
+the router's limit across upstream models. Configurations with the same
+explicit API key share an account bucket. Implicit credentials, including
+subscription clients, share one conservative bucket per provider. Multiple
+keys for a single account need an aggregate provider limit. Each worker
+process has its own limits.
+
+The oldest eligible request runs first. An account at capacity does not hold
+up other eligible accounts. Cancellation removes a waiter before dispatch.
+Each attempt releases its slot before retry backoff, tool work or a child
+wait. Start a nested request after the active stream ends if it would need the
+same last slot. The scheduler rejects that self-wait to prevent a deadlock.
+
+`get_agent_status` includes `stats.provider_scheduler` with active, queued,
+available and total capacity. Python callers can use
+`get_provider_scheduler().stats(client)` from `penguin.llm.provider_limiter`
+for the client's provider and account counts. No credential identifiers are
+included in those metrics.
+
 ## Spawning a child
 
 HTTP, native tools, ActionXML and the Python facade all reserve an agent ID
