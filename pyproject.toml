@@ -178,6 +178,16 @@ all = [
     "pydoll-python>=2.0.0; python_version>='3.10'",
     # browser-harness is not on PyPI; install it separately from source.
 ]
+keyring = [
+    "cryptography>=46.0.5",
+    "keyring>=25.6",
+]
+redis = [
+    "redis>=5.0",
+]
+redis-test = [
+    "fakeredis[lua]>=2.24",
+]
 
 [project.urls]
 Homepage = "https://github.com/Maximooch/penguin"
