@@ -61,6 +61,8 @@ Other entrypoints:
 ### Web Server Logs
 
 `penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Check `GET /api/v1/health` for `ready: true` before submitting work. The
+[web interface guide](docs/docs/usage/web_interface.md) describes startup responses.
 Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
