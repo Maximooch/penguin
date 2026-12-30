@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from .model_config import ModelConfig
 from .provider_transform import (
@@ -57,6 +58,24 @@ class ProviderRegistry:
     ) -> Any:
         """Create a handler for the requested provider/runtime path."""
 
+        _, handler = self.resolve_handler(
+            model_config,
+            base_url=base_url,
+            extra_headers=extra_headers,
+            link_context=link_context,
+        )
+        return handler
+
+    def resolve_handler(
+        self,
+        model_config: ModelConfig,
+        *,
+        base_url: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        link_context: LinkInferenceContext | None = None,
+    ) -> tuple[ModelConfig, Any]:
+        """Return a handler and its private configuration for the runtime client."""
+
         prepared = self.prepare_model_config(model_config)
         context = ProviderContext(
             base_url=base_url,
@@ -81,7 +100,7 @@ class ProviderRegistry:
             )
 
         self._apply_extra_headers(handler, context.extra_headers)
-        return handler
+        return prepared, handler
 
     def _create_link_handler(
         self,

@@ -28,9 +28,6 @@ class _Engine:
 
 def _owner() -> SimpleNamespace:
     owner = SimpleNamespace(engine=_Engine())
-    owner._resolve_stream_scope_id = lambda execution_context, agent_id: (
-        f"scope:{agent_id or 'default'}"
-    )
     owner._handle_stream_chunk = AsyncMock()
     return owner
 
@@ -56,7 +53,7 @@ def test_prepare_engine_process_context_resolves_execution_context_and_primes() 
 
     assert context.scoped_conversation_id == "conversation-1"
     assert context.scoped_session_id == "session-1"
-    assert context.stream_scope_id == "scope:agent-1"
+    assert context.stream_scope_id == "session-1:agent-1"
     assert owner.engine.prime_calls == [("agent-1", conversation_manager)]
 
 
@@ -87,7 +84,7 @@ async def test_engine_stream_callback_routes_internal_stream_scope() -> None:
         "hello",
         message_type="reasoning",
         agent_id="agent-1",
-        stream_scope_id="scope:agent-1",
+        stream_scope_id="session-1:agent-1",
         session_id="session-1",
         conversation_id="conversation-1",
     )

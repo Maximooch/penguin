@@ -867,7 +867,7 @@ async def test_finalize_streaming_message_persists_and_emits_scoped_final_event(
     ]
 
 
-def test_finalize_streaming_message_falls_back_only_when_unscoped() -> None:
+def test_unscoped_finalize_never_claims_the_only_other_agent() -> None:
     class _Message:
         def __init__(self) -> None:
             self.role = "assistant"
@@ -897,7 +897,6 @@ def test_finalize_streaming_message_falls_back_only_when_unscoped() -> None:
         _stream_manager=stream_manager,
         _runmode_stream_callback=None,
     )
-    owner._resolve_stream_scope_id = lambda _context, agent_id: agent_id
     owner._persist_finalized_message = lambda **_kwargs: True
 
     result = stream_events.finalize_streaming_message(
@@ -905,8 +904,8 @@ def test_finalize_streaming_message_falls_back_only_when_unscoped() -> None:
         logger=logging.getLogger("test.stream_events"),
     )
 
-    assert result == {"content": "fallback response"}
-    assert stream_manager.calls == ["default", "active-agent"]
+    assert result is None
+    assert stream_manager.calls == ["default"]
 
 
 @pytest.mark.asyncio

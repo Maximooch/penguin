@@ -29,7 +29,6 @@ from contextlib import suppress
 import tempfile
 import time
 import uuid
-from urllib.parse import unquote, urlparse
 import websockets
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -122,6 +121,8 @@ from penguin.web.schemas.session_goal import (
     SessionGoalUpdateRequest,
 )
 from penguin.web.services import session_admission
+from penguin.web.services.file_urls import local_file_url
+from penguin.web.services.provider_chat import chat_failure, process_chat_turn
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
@@ -1289,17 +1290,15 @@ def _resolve_context_file_path(
     if candidate.startswith("data:"):
         return None
 
-    parsed = urlparse(candidate)
-    if parsed.scheme in {"http", "https"}:
-        return None
-    if parsed.scheme == "file":
-        if not parsed.path:
+    if candidate.lower().startswith("file:"):
+        local = local_file_url(candidate)
+        if not local:
             return None
-        candidate = unquote(parsed.path)
+        candidate = local
     elif "://" in candidate:
         return None
-
-    candidate = candidate.split("#", 1)[0].split("?", 1)[0].strip()
+    else:
+        candidate = candidate.split("#", 1)[0].split("?", 1)[0].strip()
     if not candidate:
         return None
 
@@ -1338,6 +1337,8 @@ def _normalize_context_files(
             continue
 
         resolved = _resolve_context_file_path(raw_value, directory=directory)
+        if not resolved and raw_value.lower().startswith("file:"):
+            continue
         candidate = resolved or raw_value
         if candidate in seen:
             continue
@@ -1532,9 +1533,11 @@ def _materialize_image_paths(
             continue
 
         candidate = value
-        if value.startswith("file://"):
-            parsed = urlparse(value)
-            candidate = unquote(parsed.path) if parsed.path else value
+        if value.lower().startswith("file:"):
+            local = local_file_url(value)
+            if not local:
+                continue
+            candidate = local
 
         if not value.startswith("data:"):
             if not os.path.isabs(candidate) and target_directory:
@@ -3165,10 +3168,12 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
 
     authenticate_link_service_request(http_request)
     from penguin.system.tool_environment import tool_environment_capabilities
+    from penguin.web.services import session_transfer
     from penguin.web.services.chat_requests import runtime_instance_id
 
     return {
         "runtime_instance_id": runtime_instance_id(),
+        "session_transfer": session_transfer.capabilities(),
         "tool_environment": tool_environment_capabilities(),
         **(await resolve_external_subscription_capabilities()),
         "durable_chat_requests": {
@@ -3189,6 +3194,34 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
             "supports_deadline_renewal": True,
         },
     }
+
+
+@router.get("/api/v1/link/session/{session_id}/export")
+async def export_link_session(
+    session_id: str, http_request: Request, core: PenguinCore = Depends(get_core)
+) -> Response:
+    """Export native history for an authenticated Link service."""
+    authenticate_link_service_request(http_request)
+    from penguin.web.services import session_transfer
+
+    return await session_transfer.export_session(core, session_id)
+
+
+@router.put("/api/v1/link/session/{session_id}/import")
+async def import_link_session(
+    session_id: str,
+    http_request: Request,
+    core: PenguinCore = Depends(get_core),
+    replace: bool = False,
+    directory: Optional[str] = None,
+) -> Response:
+    """Restore native history for an authenticated Link service."""
+    authenticate_link_service_request(http_request)
+    from penguin.web.services import session_transfer
+
+    return await session_transfer.import_session(
+        core, session_id, http_request, replace=replace, directory=directory
+    )
 
 
 @router.get("/api/v1/provider")
@@ -4119,7 +4152,10 @@ async def _process_chat_message(
                     bool(request_tracked),
                 )
                 process_started = time.perf_counter()
-                process_result = await core.process(
+                process_result = await process_chat_turn(
+                    core,
+                    execution_context,
+                    reasoning_buffer=reasoning_buf if include_reasoning else None,
                     input_data=input_data,
                     context=request.context,
                     conversation_id=effective_session_id,
@@ -4148,6 +4184,17 @@ async def _process_chat_message(
                 process_ms,
                 _preview_text(process_result.get("assistant_response", "")),
             )
+
+        link_turn = (
+            request.link_execution is not None
+            or request.external_subscription_execution is not None
+            or request.approval_policy is not None
+        )
+        failure = chat_failure(process_result, request_session_id)
+        if failure is not None:
+            if request.external_subscription_execution is not None:
+                failure["execution"] = request.external_subscription_execution.public_result()
+            return project_child_result(failure, process_result, link=link_turn)
 
         # Build response
         if (
@@ -4237,15 +4284,7 @@ async def _process_chat_message(
             bool(resp.get("aborted")),
             _preview_text(resp.get("response", "")),
         )
-        return project_child_result(
-            resp,
-            process_result,
-            link=(
-                request.link_execution is not None
-                or request.external_subscription_execution is not None
-                or request.approval_policy is not None
-            ),
-        )
+        return project_child_result(resp, process_result, link=link_turn)
     except asyncio.CancelledError:
         _request_log_info(
             "chat.trace.cancelled request=%s session=%s",
@@ -4318,6 +4357,10 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
 
                 # Handle dict payloads {token, type, include_reasoning}
                 if isinstance(item, dict):
+                    if item.get("event") == "provider.retry":
+                        await websocket.send_json(item)
+                        queue.task_done()
+                        continue
                     tkn = item.get("token", "")
                     mtype = item.get("type", "assistant")
                     inc_reason = bool(item.get("include_reasoning", False))
@@ -4699,7 +4742,10 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 try:
                     with execution_context_scope(execution_context):
                         process_task = asyncio.create_task(
-                            core.process(
+                            process_chat_turn(
+                                core,
+                                execution_context,
+                                stream_queue=response_queue,
                                 input_data=input_data,
                                 conversation_id=effective_session_id,
                                 agent_id=agent_id,
@@ -4735,14 +4781,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     f"core.process finished. Result keys: {list(process_result.keys())}"
                 )
 
-                # Finalize streaming message (adds to conversation with reasoning)
-                if hasattr(core, "finalize_streaming_message"):
-                    core.finalize_streaming_message(
-                        agent_id=agent_id,
-                        session_id=effective_session_id,
-                        conversation_id=effective_session_id,
-                    )
-                    logger.debug("Finalized streaming message with reasoning")
+                failure = chat_failure(process_result, effective_session_id)
 
                 # Signal sender task to finish *after* core.process is done
                 logger.debug("Putting stop signal (None) on queue for sender task.")
@@ -4766,6 +4805,18 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     logger.error(f"Error waiting for sender task: {e}", exc_info=True)
                     if sender_task and not sender_task.done():
                         sender_task.cancel()
+
+                if failure is not None:
+                    project_child_result(failure, process_result)
+                    await websocket.send_json({
+                        "event": "error",
+                        "data": {
+                            **failure,
+                            "code": failure["status"],
+                            "message": failure["error"]["message"],
+                        },
+                    })
+                    continue
 
                 # Send final complete message AFTER sender is done
                 logger.info("Sending 'complete' event to client.")

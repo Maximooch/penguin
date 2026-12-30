@@ -151,11 +151,88 @@ def __init__(self, model_config: ModelConfig):
     """
 ```
 
-The client automatically attempts to use the most appropriate adapter:
-1. First tries to use a native, provider-specific adapter (e.g., direct Anthropic SDK)
-2. Falls back to generic provider adapters via LiteLLM if native adapter isn't available
+The client selects the configured provider through `ProviderRegistry`. Each
+client and its handler share a private copy of the input `ModelConfig`.
+Provider aliases, native model names and transport overrides are resolved on
+that copy. You can reuse the input for another client without carrying over
+the first client's proxy or credentials. Build a new client to apply changes
+to the original configuration. Request-scoped overrides such as reasoning
+effort and service tier belong on the request client's `model_config`.
 
 ## Key Methods
+
+### Concurrent calls
+
+Use `await client.get_response_result(messages, ...)` to receive an
+`LLMCallResult` for one attempt. It carries the text, status, error, lifecycle,
+finish reason, usage, reasoning and a snapshot of completed tool calls. This
+value can cross a task boundary. Tool execution still drains the pending
+queue once in the requesting task.
+
+The compatibility `get_last_*` methods return the current task's most recent
+attempt on that client or adapter. A parent awaiting a child task should read
+the result returned by the child. A child cannot read or drain its parent's
+pending tool calls.
+
+A failed typed result has empty `text`, a structured `error` and a
+`diagnostic_id`. Only the legacy `get_response` interface formats a user-facing
+error string. Streaming callbacks can already have received a partial answer.
+Use `streamed_assistant_chunks` and `tool_call_started` to distinguish such
+attempts from failures before output. Cancellation raises `CancelledError`
+after the provider releases its stream. The cancelled result remains available
+to cleanup code on that task.
+
+### Retry policy
+
+`penguin.llm.runtime.call_with_retry` groups attempts made for a single
+sampling step. Each lifecycle has its own `request_id`, a shared
+`attempt_group_id`, a one-based `attempt`, and links to the previous
+request and failure category. The runtime reports usage after each attempt.
+
+OpenRouter, Anthropic, and run-scoped Link chat calls allow up to two
+additional requests. Other providers allow one. A smaller
+`EngineSettings.retry_attempts` lowers that limit, including zero.
+Transient failures use exponential backoff starting at
+`EngineSettings.backoff_seconds`. A valid server delay takes precedence.
+Delays are capped at 60 seconds. Cancellation interrupts the wait.
+
+The same limit covers all recovery paths. Retries use a buffered response.
+Assistant output or the start of a tool call prevents replay, even if a
+stream breaks before the tool arguments are complete. Link requires
+evidence that a request failed before dispatch or was explicitly rejected.
+An ambiguous disconnect never triggers another billed invocation.
+
+A successful but empty response without tools can trigger one recovery
+request. That request limits tool text to 2,048 characters per result
+and 8,192 total, favoring recent results and preserving call IDs.
+The stored conversation stays intact. A second empty response raises
+`LLMEmptyResponseError` with a diagnostic ID and attempt count.
+
+### OpenRouter requests
+
+`OpenRouterGateway` accepts an optional caller-owned `httpx.AsyncClient`
+through `http_client`. Both the SDK and direct reasoning requests use it.
+Each `get_response` call on the gateway sends one generation request and
+raises `LLMProviderError` on provider failure. Inspect `error.category`,
+`error.status_code`, `error.retryable` and `error.retry_after_seconds` for
+structured diagnostics. A credit or quota error is classified as `billing`.
+Only a pre-generation reservation error reporting affordable tokens can
+reduce this request's allowance. The engine tries that adjustment once,
+reserving 64 tokens of headroom with a floor of 512 tokens when affordable.
+A temporary in-flight budget limit with a valid retry delay uses backoff.
+Other billing errors stop the step.
+
+The gateway closes interrupted streams and drops their incomplete tool calls.
+Connection, pool, and write waits default to ten seconds. Optional positive
+`PENGUIN_OPENROUTER_STREAM_CHUNK_TIMEOUT_SECONDS` and
+`PENGUIN_OPENROUTER_STREAM_TOTAL_TIMEOUT_SECONDS` settings bound idle time
+and total streaming time. With neither set, the gateway leaves reads unbounded.
+Keepalive comments do not reset the idle timer.
+
+For native tool turns, the engine retains ordered OpenRouter reasoning details
+in memory for that run. A subsequent request forwards them only with the same
+client, model, agent, session and matching call group and results. Session
+history and lifecycle diagnostics omit the opaque details.
 
 ### Enhanced Message Processing
 
@@ -197,7 +274,7 @@ Unified interface for both streaming and non-streaming responses with enhanced c
 **Features:**
 - Automatic callback wrapping for async/sync compatibility
 - Enhanced logging with request IDs and token counting
-- Fallback retry logic for empty responses
+- Typed outcome and usage reporting for the engine retry loop
 - Comprehensive error handling and recovery
 
 ### Token Counting with Fallback Strategy
@@ -448,7 +525,7 @@ response = await api_client.get_response(vision_messages)
 - Performance metrics and timing data
 
 ### Error Recovery
-- Automatic retry logic for empty responses
+- Bounded recovery for empty responses in the engine
 - Graceful fallback between streaming and non-streaming modes
 - Comprehensive error reporting with context
 

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Union
+import math
+from collections.abc import Iterable
+from copy import deepcopy
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from .contracts import ErrorCategory, FinishReason, LLMError
 
@@ -15,6 +20,7 @@ OPENAI_COMPATIBLE_PROVIDER_ALIASES = {
     "openai_compat",
 }
 VALID_CLIENT_PREFERENCES = {"native", "litellm", "openrouter", "link"}
+MAX_RETRY_AFTER_SECONDS = 60.0
 
 
 def normalize_provider_name(provider: str) -> str:
@@ -78,33 +84,21 @@ def canonicalize_native_model_name(
     return model_value
 
 
-def apply_model_config_transforms(model_config: "ModelConfig") -> "ModelConfig":
-    """Normalize provider/client/model fields in place for handler resolution."""
+def apply_model_config_transforms(model_config: ModelConfig) -> ModelConfig:
+    """Derive a private, normalized configuration for one runtime client.
 
-    setattr(
-        model_config,
-        "provider",
-        normalize_provider_name(str(getattr(model_config, "provider", "") or "")),
+    Copy the value instead of reconstructing it. Re-running ModelConfig's
+    initialization would re-read credentials and lose reasoning explicitness.
+    """
+    derived = deepcopy(model_config)
+    derived.provider = normalize_provider_name(getattr(model_config, "provider", ""))
+    derived.client_preference = normalize_client_preference(
+        getattr(model_config, "client_preference", "openrouter")
     )
-    setattr(
-        model_config,
-        "client_preference",
-        normalize_client_preference(
-            str(
-                getattr(model_config, "client_preference", "openrouter") or "openrouter"
-            )
-        ),
+    derived.model = canonicalize_native_model_name(
+        getattr(model_config, "model", ""), derived.provider, derived.client_preference
     )
-    setattr(
-        model_config,
-        "model",
-        canonicalize_native_model_name(
-            str(getattr(model_config, "model", "") or ""),
-            model_config.provider,
-            model_config.client_preference,
-        ),
-    )
-    return model_config
+    return derived
 
 
 def normalize_finish_reason(finish_reason: Any) -> FinishReason:
@@ -116,7 +110,9 @@ def normalize_finish_reason(finish_reason: Any) -> FinishReason:
     value = str(finish_reason or "").strip().lower().replace("-", "_")
     if not value:
         return FinishReason.UNKNOWN
-    if value in {"stop", "end_turn", "end", "completed", "message_stop"}:
+    if value in {
+        "stop", "end_turn", "end", "completed", "message_stop", "stop_sequence"
+    }:
         return FinishReason.STOP
     if value in {
         "length",
@@ -134,28 +130,33 @@ def normalize_finish_reason(finish_reason: Any) -> FinishReason:
     return FinishReason.UNKNOWN
 
 
-def extract_retry_after_seconds(source: Any) -> Optional[float]:
-    """Extract retry-after timing from headers or payload-like objects."""
+def extract_retry_after_seconds(source: Any) -> float | None:
+    """Read a finite, bounded delay from headers or OpenRouter metadata."""
 
-    if source is None:
+    getter = getattr(getattr(source, "headers", source), "get", None)
+    if not callable(getter):
         return None
-
-    if hasattr(source, "headers"):
-        source = getattr(source, "headers")
-
-    getter = getattr(source, "get", None)
-    if callable(getter):
-        for key in ("retry-after", "Retry-After", "x-ratelimit-reset-after"):
-            raw = getter(key)
-            if raw is None:
+    for key in (
+        "retry-after",
+        "Retry-After",
+        "x-ratelimit-reset-after",
+        "retry_after_seconds",
+    ):
+        raw = getter(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            seconds = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            if key.lower() != "retry-after" or not isinstance(raw, str):
                 continue
             try:
-                raw_text = str(raw)
-                value = float(raw_text)
-            except Exception:
+                deadline = parsedate_to_datetime(raw)
+                seconds = (deadline - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
                 continue
-            if value >= 0:
-                return value
+        if math.isfinite(seconds) and seconds >= 0:
+            return min(seconds, MAX_RETRY_AFTER_SECONDS)
     return None
 
 
@@ -170,6 +171,12 @@ def normalize_error_category(
 
     if status_code in {401, 403}:
         return ErrorCategory.AUTH
+    if (
+        status_code == 402
+        or "insufficient_quota" in detail_lower
+        or "insufficient credits" in detail_lower
+    ):
+        return ErrorCategory.BILLING
     if status_code == 429:
         return ErrorCategory.RATE_LIMIT
     if status_code in {408, 504, 522, 524}:
@@ -177,6 +184,11 @@ def normalize_error_category(
     if status_code in {400, 404, 409, 422}:
         return ErrorCategory.BAD_REQUEST
     if status_code in {500, 502, 503, 520, 521, 523, 525, 526, 527, 529}:
+        return ErrorCategory.PROVIDER_UNAVAILABLE
+    if any(
+        code in detail_lower
+        for code in ("server_error", "service_unavailable_error", "overloaded_error")
+    ):
         return ErrorCategory.PROVIDER_UNAVAILABLE
 
     if any(
@@ -187,7 +199,7 @@ def normalize_error_category(
         return ErrorCategory.AUTH
     if any(
         token in detail_lower
-        for token in {"rate limit", "rate-limited", "too many requests"}
+        for token in {"rate limit", "rate_limit", "rate-limited", "too many requests"}
     ):
         return ErrorCategory.RATE_LIMIT
     if "request_timeout" in detail_lower or "stream_timeout" in detail_lower:
@@ -536,6 +548,7 @@ def native_tool_format(model_config: Any) -> Optional[str]:
 
 
 __all__ = [
+    "MAX_RETRY_AFTER_SECONDS",
     "OPENAI_COMPATIBLE_PROVIDER",
     "OPENAI_COMPATIBLE_PROVIDER_ALIASES",
     "VALID_CLIENT_PREFERENCES",

@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Literal, List, Callable, Union
 import yaml
 from dotenv import find_dotenv
 
+from penguin.config_context import ContextPolicy
 from penguin.config_security import (
     DEFAULT_RESTRICTIONS,
     load_env_defaults,
@@ -1368,6 +1369,7 @@ class Config:
     skills: Dict[str, Any] = field(default_factory=dict)
     mcp: Dict[str, Any] = field(default_factory=dict)
     elastic: Any = field(default=None)
+    context: ContextPolicy = field(default_factory=ContextPolicy)
     
     # Dictionary-like access to model settings
     @property
@@ -1405,6 +1407,7 @@ class Config:
         return result
 
     def __post_init__(self):
+        self.context = ContextPolicy.from_config(self)
         # Initialize model_config if it's None
         if self.model_config is None:
             # Import inside the method to avoid circular imports
@@ -1531,12 +1534,24 @@ class Config:
         if not isinstance(model_configs_section, dict):
             model_configs_section = {}
 
-        # Use the new for_model() method to dynamically resolve model-specific configs
+        # A named model's limits take precedence over generic model settings.
+        # Supply fallbacks to the constructor so it computes history only once.
+        limits = dict(model_configs_section.get(default_model_id) or {})
+        if not (
+            limits.get("max_context_window_tokens") or limits.get("context_window")
+        ):
+            limits["context_window"] = (
+                default_model_settings.get("max_context_window_tokens")
+                or default_model_settings.get("context_window")
+            )
+        limits.setdefault(
+            "max_history_tokens", default_model_settings.get("max_history_tokens")
+        )
         llm_model_config = LLMModelConfig.for_model(
             model_name=default_model_id,
             provider=default_provider,
             client_preference=default_client_pref,
-            model_configs=model_configs_section
+            model_configs={**model_configs_section, default_model_id: limits},
         )
 
         # Apply top-level model overrides (e.g., vision_enabled).
@@ -1604,6 +1619,7 @@ class Config:
             agent_personas=agent_personas,
             mcp=mcp_config,
             elastic=elastic_config,
+            context=ContextPolicy.from_config(config_data),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1614,6 +1630,7 @@ class Config:
         )
         return {
             "default_model_config": model_config,
+            "context": self.context.model_dump(mode="json"),
             "global_temperature": self.temperature,
             "global_max_output_tokens": self.max_output_tokens,
             "diagnostics": {

@@ -17,6 +17,7 @@ from ..contracts import FinishReason, LLMError, LLMUsage
 from ..litellm_support import _format_feature_message
 from ..model_config import ModelConfig
 from ..provider_transform import build_llm_error, normalize_finish_reason
+from ..request_state import RequestStateOwner, scoped_request
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ def _load_litellm() -> Any:
         raise
 
 
-class LiteLLMGateway:
+class LiteLLMGateway(RequestStateOwner):
     """
     A gateway for interacting with various LLM providers using the LiteLLM library.
 
@@ -56,27 +57,17 @@ class LiteLLMGateway:
         self.model_config = model_config
         self._litellm = _load_litellm()
         self._litellm.set_verbose = False
-        self._last_error: Optional[LLMError] = None
-        self._last_usage: Dict[str, Any] = {}
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
         logger.info(f"LiteLLMGateway initialized for model: {self.model_config.model}")
 
-    def _reset_response_state(self) -> None:
-        self._last_error = None
-        self._last_usage = {}
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-
     def _set_last_error(self, error: Optional[LLMError]) -> None:
-        self._last_error = error
+        self._response.error = error
 
     def get_last_error(self) -> Optional[LLMError]:
-        return self._last_error if isinstance(self._last_error, LLMError) else None
+        return self._response.error if isinstance(self._response.error, LLMError) else None
 
     def _set_last_usage(self, usage: Any) -> None:
         if isinstance(usage, dict):
-            self._last_usage = LLMUsage.from_dict(
+            self._response.usage = LLMUsage.from_dict(
                 {
                     "input_tokens": usage.get("prompt_tokens")
                     or usage.get("input_tokens"),
@@ -89,18 +80,19 @@ class LiteLLMGateway:
             ).to_dict()
 
     def get_last_usage(self) -> Dict[str, Any]:
-        return dict(self._last_usage) if isinstance(self._last_usage, dict) else {}
+        return dict(self._response.usage) if isinstance(self._response.usage, dict) else {}
 
     def _set_last_finish_reason(self, finish_reason: Any) -> FinishReason:
-        self._last_finish_reason = normalize_finish_reason(finish_reason)
-        return self._last_finish_reason
+        self._response.finish_reason = normalize_finish_reason(finish_reason)
+        return self._response.finish_reason
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
+    @scoped_request
     async def get_response(
         self,
         messages: List[Dict[str, Any]],
@@ -125,7 +117,6 @@ class LiteLLMGateway:
         """
         request_id = os.urandom(4).hex()  # Generate a simple request ID for tracking
         logger.info(f"[Request:{request_id}] LiteLLMGateway.get_response called.")
-        self._reset_response_state()
 
         legacy_max_tokens = kwargs.pop("max_tokens", None)
         if max_output_tokens is None and legacy_max_tokens is not None:

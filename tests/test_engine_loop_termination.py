@@ -80,14 +80,14 @@ async def test_an_empty_provider_answer_is_reported_the_same_way(mode: str) -> N
     result = await _run(engine, mode)
 
     assert result["status"] == "llm_empty_response_error"
-    if mode == "response":
-        assert (
-            result["assistant_response"] == "Error occurred: model returned no answer"
-        )
+    assert result["assistant_response"] == ""
+    assert result["error"]["category"] == "empty_response"
+    assert result["error"]["diagnostic_id"].startswith("llm_")
+    assert result["recoverable"] is False
 
 
 @pytest.mark.asyncio
-async def test_a_response_reports_a_provider_error_as_its_answer() -> None:
+async def test_a_failure_is_reported_separately_from_the_answer() -> None:
     engine = _ScriptedTaskEngine([])
     error = LLMError(message="denied", category=ErrorCategory.AUTH, retryable=False)
 
@@ -99,9 +99,11 @@ async def test_a_response_reports_a_provider_error_as_its_answer() -> None:
     result = await _run(engine, "response")
 
     assert result["status"] == "provider_error"
-    assert result["assistant_response"].startswith("Provider error occurred:")
+    assert result["assistant_response"] == ""
     assert result["recoverable"] is False
-    assert result["error"]["message"] == "denied"
+    assert result["error"]["category"] == "auth"
+    assert "denied" not in result["error"]["message"]
+    assert result["error"]["diagnostic_id"].startswith("llm_")
 
 
 @pytest.mark.asyncio

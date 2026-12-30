@@ -1,49 +1,70 @@
-import os
-import logging
-import asyncio
-import json
-import math
-import time
-from typing import List, Dict, Optional, Any, Union, Callable, AsyncIterator, NoReturn
+"""OpenRouter Chat Completions with shared direct HTTP and SDK semantics."""
 
-# --- Added Imports for Vision Handling ---
+from __future__ import annotations
+
+import asyncio
 import base64
 import io
-from PIL import Image as PILImage  # Use alias for PIL Image # type: ignore
-# --- End Added Imports ---
+import json
+import logging
+import math
+import os
+import time
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any, NoReturn
+from uuid import uuid4
 
-import httpx  # type: ignore
-import tiktoken  # type: ignore
-from openai import AsyncOpenAI, APIError  # type: ignore
+import httpx
+import tiktoken
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AsyncOpenAI,
+    Timeout as SDKTimeout,
+)
+from PIL import Image as PILImage
 
-# Connection pooling for parallel LLM calls
-from penguin.llm.api_client import ConnectionPoolManager
+from penguin.llm.api_client import ConnectionPoolConfig, ConnectionPoolManager
 from penguin.llm.contracts import (
     ErrorCategory,
     FinishReason,
     LLMError,
-    LLMProviderError,
     LLMPreparedRequest,
     LLMProviderCapabilities,
+    LLMProviderError,
     LLMRequestLifecycle,
     ProviderRequestStatus,
 )
-from penguin.llm.provider_transform import (
-    build_llm_error,
-    extract_retry_after_seconds,
-    normalize_finish_reason,
-)
+from penguin.llm.openrouter_errors import openrouter_error
+from penguin.llm.openrouter_reasoning import ReasoningDetails
+from penguin.llm.provider_transform import build_llm_error, normalize_finish_reason
+from penguin.utils.callbacks import adapt_stream_callback
 
-from ..model_config import ModelConfig
+from ..request_state import RequestStateOwner, scoped_request
 from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
-from ..tool_call_accumulator import ToolCallAccumulator
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
+    from ..model_config import ModelConfig
+
+try:
+    # SDK versions that default to httpx2 can raise its transport errors while
+    # streaming. Explicitly injected httpx clients still raise httpx errors.
+    import httpx2 as sdk_httpx
+except ImportError:
+    import httpx as sdk_httpx
+
+__all__ = ["OpenRouterGateway"]
 
 logger = logging.getLogger(__name__)
+_DONE = object()
 
 _PLACEHOLDER_OPENROUTER_KEYS = {"sk-test", "sk-or-test", "sk-or-catalog"}
 
 
-class OpenRouterGateway:
+class OpenRouterGateway(RequestStateOwner):
     """
     A gateway to interact with the OpenRouter API using the OpenAI SDK compatibility.
     Supports configurable base_url for Link proxy integration:
@@ -58,12 +79,13 @@ class OpenRouterGateway:
     def __init__(
         self,
         model_config: ModelConfig,
-        site_url: Optional[str] = None,
-        site_title: Optional[str] = None,
-        base_url: Optional[str] = None,
-        extra_headers: Optional[Dict[str, str]] = None,
+        site_url: str | None = None,
+        site_title: str | None = None,
+        base_url: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+        http_client: httpx.AsyncClient | None = None,
         **kwargs: Any,
-    ):
+    ) -> None:
         """
         Initializes the OpenRouterGateway.
 
@@ -75,9 +97,11 @@ class OpenRouterGateway:
                       Set to Link proxy URL for billing integration.
             extra_headers: Optional additional headers to include in requests.
                            Used for X-Link-* headers for billing attribution.
+            http_client: Optional caller-owned client for both transports.
             **kwargs: Additional keyword arguments.
         """
         self.model_config = model_config
+        self._http_client = http_client
         self.logger = logging.getLogger(__name__)
         self.site_url = site_url or os.getenv(
             "OPENROUTER_SITE_URL", "https://penguinagents.com"
@@ -85,17 +109,10 @@ class OpenRouterGateway:
         self.site_title = site_title or os.getenv("OPENROUTER_SITE_TITLE", "Penguin")
 
         # Simple telemetry counters
-        self._telemetry: Dict[str, Any] = {
+        self._telemetry: dict[str, Any] = {
             "interrupts": 0,
             "streamed_bytes": 0,
         }
-        # Tool-call accumulation for SSE
-        self._tool_calls = ToolCallAccumulator()
-        self._last_usage: Dict[str, Any] = {}
-        self._last_error: Optional[LLMError] = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._last_request_lifecycle: Optional[LLMRequestLifecycle] = None
 
         # --- Determine Base URL (before API key check) ---
         # Priority: explicit param > model_config > OpenRouter env override >
@@ -133,7 +150,7 @@ class OpenRouterGateway:
         if not api_key and not is_link_proxy:
             # Only require API key for direct OpenRouter access
             self.logger.error(
-                "OpenRouter API key not found in model_config or OPENROUTER_API_KEY env var."
+                "OpenRouter API key missing from config and OPENROUTER_API_KEY"
             )
             raise ValueError("Missing OpenRouter API Key.")
 
@@ -146,10 +163,14 @@ class OpenRouterGateway:
             self.client = AsyncOpenAI(
                 base_url=self.base_url,
                 api_key=api_key,
-                timeout=None,
+                http_client=http_client,
+                timeout=SDKTimeout(**ConnectionPoolConfig().to_timeout().as_dict()),
+                max_retries=0,
             )
             self.logger.info(
-                f"OpenRouterGateway initialized for model: {model_config.model} at {self.base_url}"
+                "OpenRouterGateway initialized for %s at %s",
+                model_config.model,
+                self.base_url,
             )
             self.logger.info(
                 f"Site URL: {self.site_url}, Site Title: {self.site_title}"
@@ -163,7 +184,7 @@ class OpenRouterGateway:
             raise ValueError(f"Could not initialize OpenRouter client: {e}") from e
 
         # --- Prepare Headers ---
-        self.extra_headers: Dict[str, str] = {}
+        self.extra_headers: dict[str, str] = {}
 
         # Add site headers for OpenRouter leaderboards
         if self.site_url:
@@ -187,7 +208,7 @@ class OpenRouterGateway:
 
         return "openrouter"
 
-    def _stream_timeout_seconds(self, env_name: str) -> Optional[float]:
+    def _stream_timeout_seconds(self, env_name: str) -> float | None:
         """Return an explicitly configured positive streaming timeout.
 
         A missing or invalid setting intentionally leaves the stream unbounded.
@@ -216,13 +237,13 @@ class OpenRouterGateway:
             return None
         return parsed
 
-    def _stream_chunk_timeout_seconds(self) -> Optional[float]:
+    def _stream_chunk_timeout_seconds(self) -> float | None:
         """Return the explicitly configured maximum wait for one stream chunk."""
         return self._stream_timeout_seconds(
             "PENGUIN_OPENROUTER_STREAM_CHUNK_TIMEOUT_SECONDS"
         )
 
-    def _stream_total_timeout_seconds(self) -> Optional[float]:
+    def _stream_total_timeout_seconds(self) -> float | None:
         """Return the explicitly configured maximum duration for one stream."""
         return self._stream_timeout_seconds(
             "PENGUIN_OPENROUTER_STREAM_TOTAL_TIMEOUT_SECONDS"
@@ -232,13 +253,13 @@ class OpenRouterGateway:
         self,
         iterator: AsyncIterator[Any],
         *,
-        wait_timeout: Optional[float],
-        total_timeout: Optional[float],
+        wait_timeout: float | None,
+        total_timeout: float | None,
         started_at: float,
         phase: str,
     ) -> Any:
         """Wait for the next stream item, applying only configured guards."""
-        configured_timeouts: List[float] = []
+        configured_timeouts: list[float] = []
         if wait_timeout is not None:
             configured_timeouts.append(wait_timeout)
 
@@ -259,7 +280,7 @@ class OpenRouterGateway:
             timeout=min(configured_timeouts),
         )
 
-    def _to_dict(self, value: Any) -> Dict[str, Any]:
+    def _to_dict(self, value: Any) -> dict[str, Any]:
         if isinstance(value, dict):
             return value
         if hasattr(value, "model_dump"):
@@ -298,7 +319,7 @@ class OpenRouterGateway:
             return 0.0
         return parsed if parsed > 0 else 0.0
 
-    def _normalize_usage(self, usage: Any) -> Dict[str, Any]:
+    def _normalize_usage(self, usage: Any) -> dict[str, Any]:
         payload = self._to_dict(usage)
         if not payload:
             return {}
@@ -333,10 +354,10 @@ class OpenRouterGateway:
     def _set_last_usage(self, usage: Any) -> None:
         normalized = self._normalize_usage(usage)
         if normalized:
-            self._last_usage = normalized
+            self._response.usage = normalized
 
     def _log_last_usage(self, phase: str) -> None:
-        usage = self._last_usage if isinstance(self._last_usage, dict) else {}
+        usage = self._response.usage if isinstance(self._response.usage, dict) else {}
         uvicorn_logger = logging.getLogger("uvicorn.error")
         if not usage:
             message = "[OpenRouterGateway] No usage data captured (%s)"
@@ -363,14 +384,16 @@ class OpenRouterGateway:
         if uvicorn_logger is not self.logger:
             uvicorn_logger.info(message, *args)
 
-    def _set_last_error(self, error: Optional[LLMError]) -> None:
-        self._last_error = error
+    def _set_last_error(self, error: LLMError | None) -> None:
+        self._response.error = error
 
-    def get_last_error(self) -> Optional[LLMError]:
-        return self._last_error if isinstance(self._last_error, LLMError) else None
+    def get_last_error(self) -> LLMError | None:
+        return (
+            self._response.error if isinstance(self._response.error, LLMError) else None
+        )
 
-    def get_last_request_lifecycle(self) -> Optional[LLMRequestLifecycle]:
-        return self._last_request_lifecycle
+    def get_last_request_lifecycle(self) -> LLMRequestLifecycle | None:
+        return self._response.lifecycle
 
     def get_capabilities(self) -> LLMProviderCapabilities:
         """Return OpenRouter Chat Completions capability metadata."""
@@ -399,29 +422,46 @@ class OpenRouterGateway:
 
     def _apply_reasoning_request_params(
         self,
-        request_params: Dict[str, Any],
-        reasoning_config: Dict[str, Any],
+        request_params: dict[str, Any],
+        reasoning_config: dict[str, Any],
     ) -> None:
         """Apply the provider-specific reasoning payload to a request."""
         request_params["reasoning"] = reasoning_config
 
     def _uses_direct_reasoning_transport(
         self,
-        reasoning_config: Optional[Dict[str, Any]],
+        reasoning_config: dict[str, Any] | None,
     ) -> bool:
         """Return whether reasoning requires the direct HTTP transport."""
         return bool(reasoning_config)
 
     async def prepare_request(
         self,
-        messages: List[Dict[str, Any]],
-        max_output_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        stream: Optional[bool] = None,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        stream: bool | None = None,
         **kwargs: Any,
     ) -> LLMPreparedRequest:
         """Prepare the OpenRouter request without sending it."""
+        return await self._prepare_chat_request(
+            messages,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            stream=stream,
+            **kwargs,
+        )
 
+    async def _prepare_chat_request(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_output_tokens: int | None,
+        temperature: float | None,
+        stream: bool | None,
+        **kwargs: Any,
+    ) -> LLMPreparedRequest:
+        """Prepare vision and chat messages for all compatible endpoints."""
         legacy_max_tokens = kwargs.pop("max_tokens", None)
         if max_output_tokens is None and legacy_max_tokens is not None:
             max_output_tokens = legacy_max_tokens
@@ -433,7 +473,7 @@ class OpenRouterGateway:
         processed_messages = self._clean_conversation_format(processed_messages)
         reasoning_config = self.model_config.get_reasoning_config()
 
-        request_params: Dict[str, Any] = {
+        request_params: dict[str, Any] = {
             "model": self.model_config.model,
             "messages": processed_messages,
             "max_tokens": max_output_tokens or self.model_config.max_output_tokens,
@@ -470,6 +510,10 @@ class OpenRouterGateway:
         direct_reasoning_transport = self._uses_direct_reasoning_transport(
             reasoning_config
         )
+        if direct_reasoning_transport and getattr(
+            self.model_config, "debug_upstream", False
+        ):
+            body["debug"] = {"echo_upstream_body": True}
         transport = (
             "http_sse"
             if direct_reasoning_transport and use_streaming
@@ -483,10 +527,10 @@ class OpenRouterGateway:
             provider=self.provider,
             model=str(self.model_config.model),
             protocol="openai_chat_completions",
-            route="openrouter.chat_completions",
+            route=f"{self.provider}.chat_completions",
             body=body,
             transport=transport,
-            headers=dict(self.extra_headers or {}),
+            headers=dict(request_params.get("extra_headers") or {}),
             capabilities=self.get_capabilities(),
             diagnostics={
                 "message_count": len(messages),
@@ -501,12 +545,12 @@ class OpenRouterGateway:
         self,
         *,
         stream: bool,
-        messages: List[Dict[str, Any]],
+        messages: list[dict[str, Any]],
     ) -> None:
         now = time.time()
-        self._last_request_lifecycle = LLMRequestLifecycle(
-            request_id=f"openrouter-{int(now * 1000)}",
-            provider="openrouter",
+        self._response.lifecycle = LLMRequestLifecycle(
+            request_id=f"{self.provider}-{uuid4().hex}",
+            provider=self.provider,
             model=getattr(self.model_config, "model", ""),
             status=ProviderRequestStatus.RUNNING,
             stream=stream,
@@ -520,12 +564,12 @@ class OpenRouterGateway:
         self,
         *,
         status: ProviderRequestStatus,
-        finish_reason: Optional[FinishReason] = None,
-        error: Optional[LLMError] = None,
-        event_type: Optional[str] = None,
-        provider_response_id: Optional[str] = None,
+        finish_reason: FinishReason | None = None,
+        error: LLMError | None = None,
+        event_type: str | None = None,
+        provider_response_id: str | None = None,
     ) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.advance(
@@ -537,7 +581,7 @@ class OpenRouterGateway:
         )
 
     def _finish_request_lifecycle_from_state(self) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.finish(
@@ -546,23 +590,23 @@ class OpenRouterGateway:
         )
 
     def _set_last_finish_reason(self, finish_reason: Any) -> FinishReason:
-        self._last_finish_reason = normalize_finish_reason(finish_reason)
-        return self._last_finish_reason
+        self._response.finish_reason = normalize_finish_reason(finish_reason)
+        return self._response.finish_reason
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def _append_reasoning(self, text: Any) -> None:
         if isinstance(text, str) and text:
-            self._last_reasoning += text
+            self._response.reasoning += text
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
     @staticmethod
     def _describe_unexpected_error(
         exc: BaseException,
-    ) -> tuple[str, Optional[ErrorCategory]]:
+    ) -> tuple[str, ErrorCategory | None]:
         """Describe an unexpected exception and classify transport failures by type.
 
         Upstream disconnects mid-stream often raise httpx/asyncio exceptions with
@@ -571,203 +615,166 @@ class OpenRouterGateway:
         """
         detail = str(exc).strip() or type(exc).__name__
         message = f"Unexpected error communicating with OpenRouter - {detail}"
-        if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        if isinstance(
+            exc,
+            (httpx.TimeoutException, sdk_httpx.TimeoutException, asyncio.TimeoutError),
+        ):
             return message, ErrorCategory.TIMEOUT
-        if isinstance(exc, httpx.TransportError):
+        if isinstance(exc, (httpx.TransportError, sdk_httpx.TransportError)):
             return message, ErrorCategory.NETWORK
         return message, None
 
-    def _record_error(
+    def _error(
         self,
-        *,
         message: str,
-        status_code: Optional[int] = None,
-        retry_after_seconds: Optional[float] = None,
-        finish_reason: Any = None,
-        provider_data: Optional[Dict[str, Any]] = None,
-        category: Any = None,
-        retryable: Optional[bool] = None,
-    ) -> None:
-        error = build_llm_error(
+        *,
+        category: ErrorCategory | None = None,
+        finish_reason: FinishReason = FinishReason.ERROR,
+        provider_data: dict[str, Any] | None = None,
+    ) -> LLMError:
+        return build_llm_error(
             message=message,
-            provider="openrouter",
+            provider=self.provider,
             model=self.model_config.model,
-            status_code=status_code,
-            retry_after_seconds=retry_after_seconds,
             finish_reason=finish_reason,
-            provider_data=provider_data,
             category=category,
-            retryable=retryable,
-        )
-        self._set_last_error(error)
-        status = (
-            ProviderRequestStatus.DISCONNECTED
-            if error.category in {ErrorCategory.NETWORK, ErrorCategory.TIMEOUT}
-            else ProviderRequestStatus.FAILED
-        )
-        self._update_request_lifecycle(
-            status=status,
-            finish_reason=error.finish_reason or self.get_last_finish_reason(),
-            error=error,
+            provider_data=provider_data,
         )
 
-    def _record_stream_incomplete(self, output_state: str) -> str:
-        message = (
-            "OpenRouter stream ended before finish_reason "
-            f"(output_state={output_state})"
-        )
-        self._record_error(
-            message=message,
-            finish_reason=FinishReason.ERROR,
-            category=ErrorCategory.NETWORK,
-            retryable=True,
-        )
-        self._set_last_finish_reason(FinishReason.ERROR)
-        self._clear_pending_tool_state()
-        self._finish_request_lifecycle_from_state()
-        return f"[Error: {message}]"
-
-    def _stream_output_state(self, has_text: bool) -> str:
-        return stream_output_state(
-            pending_tool=self.has_pending_tool_call() or self._tool_calls.has_open(),
-            has_text=has_text,
-        )
-
-    def _settle_stream_end(
-        self, *, saw_error: bool, saw_terminal: bool, has_text: bool
-    ) -> StreamEnd:
-        """Classify the end of a stream and settle the tool calls it gathered.
-
-        Tool calls still being accumulated are promoted to pending only when the
-        stream ended cleanly. After a provider error they are discarded, because
-        their arguments may be partial. An incomplete stream keeps them until
-        ``_record_stream_incomplete`` has described what was lost.
-        """
-        end = classify_stream_end(
-            saw_error=saw_error,
-            saw_terminal=saw_terminal,
-            pending_tool=self.has_pending_tool_call() or self._tool_calls.has_open(),
-            has_text=has_text,
-        )
-        if end is StreamEnd.PROVIDER_ERROR:
-            self._clear_pending_tool_state()
-            self._set_last_finish_reason(FinishReason.ERROR)
-        elif end is not StreamEnd.INCOMPLETE:
-            self._tool_calls.close_all()
-            if self._tool_calls.has_pending():
-                self._set_last_finish_reason(FinishReason.TOOL_CALLS)
-        return end
-
-    def _clear_pending_tool_state(self) -> None:
-        """Discard incomplete tool-call state after an interrupted stream."""
+    def _fail(self, error: LLMError) -> NoReturn:
+        """Settle once and release every incomplete call before surfacing a failure."""
+        if self._tool_calls.has_open() or self._tool_calls.has_pending():
+            # An eager read might have started before the provider failed.
+            error.provider_data["tool_call_started"] = True
+        if self._response.provider_data.get("generation_started"):
+            error.provider_data["generation_started"] = True
         self._tool_calls.discard()
+        self._set_last_error(error)
+        self._set_last_finish_reason(error.finish_reason or FinishReason.ERROR)
+        self._finish_request_lifecycle_from_state()
+        raise LLMProviderError(error)
+
+    def _provider_error(
+        self,
+        body: Any,
+        *,
+        status: int | None = None,
+        headers: Any = None,
+    ) -> NoReturn:
+        """Handle both an HTTP status error and an error inside HTTP 200."""
+        self._fail(
+            openrouter_error(
+                body,
+                provider=self.provider,
+                model=self.model_config.model,
+                status=status,
+                headers=headers,
+            )
+        )
 
     def _raise_stream_timeout(
         self,
         exc: Exception,
         *,
         phase: str,
-        chunk_timeout_seconds: Optional[float],
-        total_timeout_seconds: Optional[float],
+        chunk_timeout_seconds: float | None,
+        total_timeout_seconds: float | None,
     ) -> NoReturn:
-        """Record and raise a canonical failure for an explicit watchdog timeout."""
-        provider_data: Dict[str, Any] = {"phase": phase}
+        """Record a typed failure for an explicitly configured watchdog."""
+        data: dict[str, Any] = {"phase": phase}
         if chunk_timeout_seconds is not None:
-            provider_data["chunk_timeout_seconds"] = chunk_timeout_seconds
+            data["chunk_timeout_seconds"] = chunk_timeout_seconds
         if total_timeout_seconds is not None:
-            provider_data["total_timeout_seconds"] = total_timeout_seconds
-
-        self._record_error(
-            message=(f"{phase} stalled for {self.model_config.model}: {exc}"),
-            finish_reason=FinishReason.ERROR,
-            category=ErrorCategory.TIMEOUT,
-            retryable=True,
-            provider_data=provider_data,
+            data["total_timeout_seconds"] = total_timeout_seconds
+        self._fail(
+            self._error(
+                f"{phase} stalled for {self.model_config.model}: {exc}",
+                category=ErrorCategory.TIMEOUT,
+                provider_data=data,
+            )
         )
-        self._set_last_finish_reason(FinishReason.ERROR)
-        self._clear_pending_tool_state()
-        error = self.get_last_error()
-        if error is None:
-            raise RuntimeError("Failed to record OpenRouter stream timeout") from exc
-        raise LLMProviderError(error) from exc
 
-    def _tool_call_payload(self, tool_call: Any) -> Dict[str, Any]:
-        payload = tool_call if isinstance(tool_call, dict) else {}
-        if not payload and tool_call is not None:
-            try:
-                payload = vars(tool_call)
-            except Exception:
-                payload = {}
-        return payload if isinstance(payload, dict) else {}
-
-    def _function_payload(self, tool_call: Any) -> Dict[str, Any]:
-        payload = self._tool_call_payload(tool_call)
-        function_payload = payload.get("function")
-        if function_payload is None and tool_call is not None:
-            function_payload = getattr(tool_call, "function", None)
-        if isinstance(function_payload, dict):
-            return function_payload
-        try:
-            return vars(function_payload) if function_payload is not None else {}
-        except Exception:
-            return {}
+    def _malformed_tool_call(self) -> NoReturn:
+        """Reject ambiguous or truncated arguments before handing a call to Engine."""
+        self._fail(
+            self._error(
+                "Provider returned malformed tool calls",
+                category=ErrorCategory.RUNTIME,
+                provider_data={"tool_call_started": True},
+            )
+        )
 
     def _store_tool_call(self, tool_call: Any) -> None:
-        """Record complete tool calls from a non-streaming response."""
-        tool_calls = (
-            list(tool_call)
-            if isinstance(tool_call, (list, tuple))
-            else [tool_call]
-            if tool_call is not None
-            else []
-        )
-        for current_call in tool_calls:
-            payload = self._tool_call_payload(current_call)
-            function_payload = self._function_payload(current_call)
-            call_id = payload.get("id")
-            if not call_id and current_call is not None:
-                call_id = getattr(current_call, "id", None)
-            if self._tool_calls.add(
+        """Record a complete non-streaming tool group."""
+        calls = tool_call if isinstance(tool_call, (list, tuple)) else [tool_call]
+        for raw in calls:
+            payload = self._to_dict(raw)
+            function = self._to_dict(payload.get("function"))
+            if not self._tool_calls.add(
                 {
-                    "item_id": call_id,
-                    "call_id": call_id,
-                    "name": function_payload.get("name"),
-                    "arguments": function_payload.get("arguments") or "",
+                    "item_id": payload.get("id"),
+                    "call_id": payload.get("id"),
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments") or "",
                 }
             ):
-                self._set_last_finish_reason(FinishReason.TOOL_CALLS)
+                self._malformed_tool_call()
+        self._set_last_finish_reason(FinishReason.TOOL_CALLS)
 
     def _record_tool_call_delta(self, tool_calls_delta: Any) -> None:
-        """Record streamed tool-call fragments; they run once the stream ends."""
-        tool_calls = (
-            list(tool_calls_delta)
+        """Assemble split calls by index without combining conflicting IDs."""
+        if not tool_calls_delta:
+            return
+        calls = (
+            tool_calls_delta
             if isinstance(tool_calls_delta, (list, tuple))
             else [tool_calls_delta]
-            if tool_calls_delta is not None
-            else []
         )
-        for offset, current_call in enumerate(tool_calls):
-            payload = self._tool_call_payload(current_call)
+        indices = self._response.provider_data.setdefault("tool_indices", {})
+        for offset, raw in enumerate(calls):
+            payload = self._to_dict(raw)
             index = payload.get("index")
-            if index is None and current_call is not None:
-                index = getattr(current_call, "index", None)
-            try:
-                call_index = int(index)
-            except (TypeError, ValueError):
-                call_index = offset
-            function_payload = self._function_payload(current_call)
-            call_id = payload.get("id")
-            if not call_id and current_call is not None:
-                call_id = getattr(current_call, "id", None)
-            self._tool_calls.close_completed_open_before(call_index)
-            self._tool_calls.open_call(
-                call_index, call_id=call_id, name=function_payload.get("name")
-            )
-            self._tool_calls.append_arguments(
-                call_index, function_payload.get("arguments")
-            )
+            if index is None:
+                index = offset
+            if not isinstance(index, int) or index < 0:
+                self._malformed_tool_call()
+            function = self._to_dict(payload.get("function"))
+            call_id, name = payload.get("id"), function.get("name")
+            if index in indices:
+                prior_id, prior_name = indices[index]
+                if (
+                    not self._tool_calls.is_open(index)
+                    or (call_id and prior_id and call_id != prior_id)
+                    or (name and prior_name and name != prior_name)
+                ):
+                    self._malformed_tool_call()
+                call_id, name = call_id or prior_id, name or prior_name
+            indices[index] = (call_id, name)
+            self._tool_calls.close_completed_open_before(index)
+            self._tool_calls.open_call(index, call_id=call_id, name=name)
+            self._tool_calls.append_arguments(index, function.get("arguments"))
 
-    def _extract_generation_id_from_headers(self, headers: Any) -> Optional[str]:
+    def _settle_tool_calls(self, calls: Any) -> None:
+        """Require one runnable JSON object for every call the provider started."""
+        if calls:
+            self._store_tool_call(calls)
+            expected = len(calls) if isinstance(calls, (list, tuple)) else 1
+        else:
+            expected = len(self._response.provider_data.get("tool_indices", {}))
+            self._tool_calls.close_all()
+        pending = self._tool_calls.snapshot()
+        if not pending or len(pending) != expected:
+            self._malformed_tool_call()
+        for call in pending:
+            try:
+                arguments = json.loads(call["arguments"] or "{}")
+            except (TypeError, ValueError):
+                self._malformed_tool_call()
+            if not isinstance(arguments, dict):
+                self._malformed_tool_call()
+        self._set_last_finish_reason(FinishReason.TOOL_CALLS)
+
+    def _extract_generation_id_from_headers(self, headers: Any) -> str | None:
         """Extract OpenRouter generation id from response headers."""
         if headers is None:
             return None
@@ -786,7 +793,7 @@ class OpenRouterGateway:
                         return raw_value.strip()
         return None
 
-    def _extract_generation_id_from_chunk(self, data: Any) -> Optional[str]:
+    def _extract_generation_id_from_chunk(self, data: Any) -> str | None:
         """Extract OpenRouter generation id from streamed chunk payload."""
         payload = self._to_dict(data)
         if not payload:
@@ -806,7 +813,7 @@ class OpenRouterGateway:
                 return value
         return None
 
-    def _usage_from_generation_payload(self, payload: Any) -> Dict[str, Any]:
+    def _usage_from_generation_payload(self, payload: Any) -> dict[str, Any]:
         """Normalize usage payload from OpenRouter GET /generation response."""
         root = self._to_dict(payload)
         data = self._to_dict(root.get("data"))
@@ -851,8 +858,8 @@ class OpenRouterGateway:
     async def _recover_usage_from_generation(
         self,
         client: httpx.AsyncClient,
-        headers: Dict[str, str],
-        generation_id: Optional[str],
+        headers: dict[str, str],
+        generation_id: str | None,
         phase: str,
     ) -> bool:
         """Recover usage metadata after intentional early stream interruption."""
@@ -863,7 +870,7 @@ class OpenRouterGateway:
         )
         if not generation:
             self.logger.info(
-                "[OpenRouterGateway] Usage recovery skipped (%s): missing generation id",
+                "Usage recovery skipped (%s): missing generation id",
                 phase,
             )
             return False
@@ -871,7 +878,7 @@ class OpenRouterGateway:
         authorization = headers.get("Authorization", "")
         if not isinstance(authorization, str) or not authorization.strip():
             self.logger.info(
-                "[OpenRouterGateway] Usage recovery skipped (%s): missing authorization",
+                "Usage recovery skipped (%s): missing authorization",
                 phase,
             )
             return False
@@ -894,7 +901,7 @@ class OpenRouterGateway:
                 )
             except Exception as exc:
                 self.logger.debug(
-                    "[OpenRouterGateway] Usage recovery request failed (%s attempt=%s generation=%s): %s",
+                    "Usage lookup failed (%s attempt=%s generation=%s): %s",
                     phase,
                     attempt,
                     generation,
@@ -907,7 +914,7 @@ class OpenRouterGateway:
 
             if response.status_code != 200:
                 self.logger.debug(
-                    "[OpenRouterGateway] Usage recovery response not ready (%s attempt=%s generation=%s status=%s)",
+                    "Usage not ready (%s attempt=%s generation=%s status=%s)",
                     phase,
                     attempt,
                     generation,
@@ -921,7 +928,7 @@ class OpenRouterGateway:
                 payload = response.json() if response.content else {}
             except Exception as exc:
                 self.logger.debug(
-                    "[OpenRouterGateway] Usage recovery JSON parse failed (%s attempt=%s generation=%s): %s",
+                    "Invalid usage JSON (%s attempt=%s generation=%s): %s",
                     phase,
                     attempt,
                     generation,
@@ -934,7 +941,7 @@ class OpenRouterGateway:
             usage_payload = self._usage_from_generation_payload(payload)
             if usage_payload:
                 self._set_last_usage(usage_payload)
-                if self._last_usage:
+                if self._response.usage:
                     self._log_last_usage(f"{phase}-recovered")
                     return True
 
@@ -948,108 +955,7 @@ class OpenRouterGateway:
         )
         return False
 
-    def _parse_openrouter_error(
-        self,
-        error_text: str,
-        status_code: int,
-        *,
-        retry_after_seconds: Optional[float] = None,
-    ) -> str:
-        """
-        Parse OpenRouter error response and return a user-friendly message.
-
-        OpenRouter errors typically come as JSON with structure:
-        {"error": {"message": "...", "code": ..., "metadata": {"provider_name": "..."}}}
-        """
-        try:
-            error_data = json.loads(error_text)
-            error_info = error_data.get("error", {})
-
-            # Extract error details
-            error_message = error_info.get("message", "Unknown error")
-            error_code = error_info.get("code", status_code)
-            metadata = error_info.get("metadata", {})
-            provider_name = metadata.get("provider_name", "unknown provider")
-
-            # Build user-friendly message based on error type
-            if status_code == 400:
-                # Bad request - often model/parameter issues
-                if (
-                    "context" in error_message.lower()
-                    or "token" in error_message.lower()
-                ):
-                    message = f"[Error: Context too large for {provider_name}. {error_message}]"
-                elif "model" in error_message.lower():
-                    message = f"[Error: Model issue ({provider_name}). {error_message}]"
-                else:
-                    message = (
-                        f"[Error: Bad request to {provider_name}. {error_message}]"
-                    )
-
-            elif status_code == 401:
-                message = f"[Error: Authentication failed. Check your API key. {error_message}]"
-
-            elif status_code == 402:
-                message = (
-                    f"[Error: Insufficient credits/payment required. {error_message}]"
-                )
-
-            elif status_code == 403:
-                message = f"[Error: Access denied to {provider_name}. {error_message}]"
-
-            elif status_code == 404:
-                message = f"[Error: Model not found. {error_message}]"
-
-            elif status_code == 429:
-                # Rate limit - include retry info if available
-                message = (
-                    f"[Error: Rate limit exceeded ({provider_name}). {error_message}]"
-                )
-
-            elif status_code == 502 or status_code == 503:
-                message = f"[Error: {provider_name} is temporarily unavailable. {error_message}]"
-
-            elif status_code == 504:
-                message = f"[Error: Request to {provider_name} timed out. Try again or use a different model.]"
-
-            else:
-                # Generic error with all available info
-                message = (
-                    f"[Error: {provider_name} returned {error_code}. {error_message}]"
-                )
-
-            self._record_error(
-                message=error_message,
-                status_code=status_code,
-                retry_after_seconds=retry_after_seconds,
-                provider_data={
-                    "provider_name": provider_name,
-                    "error_code": error_code,
-                },
-            )
-            return message
-
-        except json.JSONDecodeError:
-            # Not JSON, return raw text (truncated)
-            truncated = (
-                error_text[:200] + "..." if len(error_text) > 200 else error_text
-            )
-            self._record_error(
-                message=truncated,
-                status_code=status_code,
-                retry_after_seconds=retry_after_seconds,
-            )
-            return f"[Error: API returned status {status_code}. {truncated}]"
-        except Exception as e:
-            self.logger.warning(f"Failed to parse error response: {e}")
-            self._record_error(
-                message=f"API call failed with status {status_code}",
-                status_code=status_code,
-                retry_after_seconds=retry_after_seconds,
-            )
-            return f"[Error: API call failed with status {status_code}]"
-
-    async def _encode_image(self, image_path: str) -> Optional[str]:
+    async def _encode_image(self, image_path: str) -> str | None:
         """Encodes an image file to a base64 data URI."""
         if not os.path.exists(image_path):
             self.logger.error(f"Image path does not exist: {image_path}")
@@ -1083,8 +989,8 @@ class OpenRouterGateway:
             return None
 
     async def _process_messages_for_vision(
-        self, messages: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Processes messages to encode images specified by 'image_path'."""
         processed_messages = []
         for message in messages:
@@ -1110,7 +1016,9 @@ class OpenRouterGateway:
                             new_content.append(
                                 {
                                     "type": "text",
-                                    "text": f"[Error: Could not load image at {image_path}]",
+                                    "text": (
+                                        f"[Error: Could not load image at {image_path}]"
+                                    ),
                                 }
                             )
                         content_changed = True
@@ -1130,18 +1038,19 @@ class OpenRouterGateway:
 
     def _contains_penguin_action_tags(self, content: str) -> bool:
         """
-        Check if content contains any Penguin action tags using the same logic as parser.py
+        Detect complete Penguin action tags using the parser's vocabulary.
         """
         try:
             # Import here to avoid circular imports
-            from penguin.utils.parser import ActionType
             import re
+
+            from penguin.utils.parser import ActionType
 
             # Generate pattern from ActionType enum (exactly like parser.py does)
             action_tag_pattern = "|".join(
                 [action_type.value for action_type in ActionType]
             )
-            # Use same regex pattern as parser: full tag pairs only, case-insensitive but strict
+            # Require a complete tag pair.
             action_tag_regex = f"<({action_tag_pattern})>.*?</\\1>"
 
             return bool(re.search(action_tag_regex, content, re.DOTALL | re.IGNORECASE))
@@ -1153,10 +1062,10 @@ class OpenRouterGateway:
             )
 
     def _clean_conversation_format(
-        self, messages: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """
-        Reformat conversation to be compatible with OpenAI SDK while preserving all content.
+        Prepare the conversation for the OpenAI SDK.
 
         Preserve valid tool continuity for OpenRouter while repairing obviously
         malformed tool context that can trigger SDK validation errors.
@@ -1175,8 +1084,8 @@ class OpenRouterGateway:
             return result_ids
 
         def _tool_call_from_tool_message(
-            tool_message: Dict[str, Any],
-        ) -> Optional[Dict[str, Any]]:
+            tool_message: dict[str, Any],
+        ) -> dict[str, Any] | None:
             tool_call_id = str(tool_message.get("tool_call_id") or "").strip()
             name = str(
                 tool_message.get("name") or tool_message.get("action_type") or ""
@@ -1199,7 +1108,7 @@ class OpenRouterGateway:
             if isinstance(message.get("content"), str):
                 content = message["content"]
 
-                # Clean up orphaned tool call references that could cause validation errors
+                # Remove orphaned references that can trigger validation.
                 if "call_" in content and ("tool_calls" not in message):
                     # Replace call_id references with plain text to avoid SDK validation
                     import re
@@ -1214,17 +1123,13 @@ class OpenRouterGateway:
                     )
                     self.logger.debug("Reformatted tool call references in message")
 
-                # Check for XML action tags - they're Penguin's tool system and should be preserved
-                if self._contains_penguin_action_tags(content):
-                    self.logger.debug(
-                        f"Preserving Penguin XML action tags in message: {content[:100]}..."
-                    )
-
                 reformatted_message["content"] = content
 
             if message.get("role") == "assistant" and "tool_calls" in message:
                 tool_calls = message.get("tool_calls")
-                valid_tool_calls = isinstance(tool_calls, list) and all(
+                if not isinstance(tool_calls, list):
+                    tool_calls = []
+                valid_tool_calls = bool(tool_calls) and all(
                     isinstance(tool_call, dict)
                     and isinstance(tool_call.get("function"), dict)
                     and str(tool_call.get("id") or "").strip()
@@ -1257,7 +1162,7 @@ class OpenRouterGateway:
                     available_tool_call_ids.update(tool_call_ids)
                 else:
                     self.logger.debug(
-                        "Flattening orphaned or malformed assistant tool_calls to plain text"
+                        "Flattening orphaned or malformed assistant tool calls"
                     )
                     reformatted_message = {
                         "role": "assistant",
@@ -1270,9 +1175,7 @@ class OpenRouterGateway:
             elif message.get("role") == "tool":
                 tool_call_id = str(message.get("tool_call_id") or "").strip()
                 if tool_call_id and tool_call_id in available_tool_call_ids:
-                    self.logger.debug(
-                        "Preserving tool message with tool_call_id for OpenRouter continuity"
-                    )
+                    self.logger.debug("Preserving OpenRouter tool message and call ID")
                     reformatted_message = {
                         "role": "tool",
                         "tool_call_id": tool_call_id,
@@ -1286,14 +1189,14 @@ class OpenRouterGateway:
                     )
 
                     if is_late_async_tool_message(message):
-                        reformatted_message = (
-                            format_chat_completions_late_notification(message)
+                        reformatted_message = format_chat_completions_late_notification(
+                            message
                         )
                     else:
                         synthesized_tool_call = _tool_call_from_tool_message(message)
                         if synthesized_tool_call:
                             self.logger.debug(
-                                "Synthesizing assistant tool_call for orphaned OpenRouter tool message"
+                                "Reconstructing an orphaned OpenRouter tool call"
                             )
                             reformatted_messages.append(
                                 {
@@ -1309,7 +1212,7 @@ class OpenRouterGateway:
                             }
                         else:
                             self.logger.debug(
-                                "Flattening orphaned tool message without replay metadata"
+                                "Flattening tool message without replay metadata"
                             )
                             reformatted_message = {
                                 "role": "user",
@@ -1329,735 +1232,74 @@ class OpenRouterGateway:
 
             reformatted_messages.append(reformatted_message)
 
-        self.logger.debug(
-            f"Reformatted conversation: {len(messages)} messages processed for OpenRouter compatibility"
-        )
+        self.logger.debug("Processed %d messages for OpenRouter", len(messages))
         return reformatted_messages
 
+    @scoped_request
     async def get_response(
         self,
-        messages: List[Dict[str, Any]],
-        max_output_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        stream: Optional[bool] = None,
-        stream_callback: Optional[Callable[[str], None]] = None,
-        **kwargs: Any,  # Allow passing other params like tools, tool_choice
+        messages: list[dict[str, Any]],
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        stream: bool | None = None,
+        stream_callback: Callable[..., Any] | None = None,
+        **kwargs: Any,
     ) -> str:
+        """Dispatch one attempt, sharing the wire contract across both transports.
+
+        A provider failure raises LLMProviderError. Cancellation propagates after
+        the HTTP response is closed and all tool fragments have been discarded.
         """
-        Gets a chat completion response from OpenRouter.
-
-        Args:
-            messages: List of message dictionaries (OpenAI format).
-            max_output_tokens: Optional max output tokens for the response.
-            temperature: Optional sampling temperature.
-            stream: Whether to stream the response. If None, uses model_config default.
-            stream_callback: Callback function for handling streaming chunks (required if stream=True).
-            **kwargs: Additional parameters to pass to the OpenAI `create` call (e.g., 'tools', 'tool_choice').
-
-        Returns:
-            The complete response text content.
-            Returns an error string "[Error: ...]" if an API call fails.
-        """
-        # # Initialize debug session
-        # debug_config = {
-        #     'model': self.model_config.model,
-        #     'provider': 'openrouter',
-        #     'streaming': stream if stream is not None else self.model_config.streaming_enabled,
-        #     'reasoning_enabled': bool(self.model_config.get_reasoning_config()),
-        #     'temperature': temperature if temperature is not None else self.model_config.temperature,
-        #     'max_tokens': max_tokens or self.model_config.max_tokens
-        # }
-        # request_id = debug_request(messages, debug_config, "openrouter_completion")
-
-        # self.logger.info(f"[OpenRouterGateway] ENTERING get_response [{request_id}]: stream_arg={stream}, stream_callback_arg={stream_callback}, model_config_streaming={self.model_config.streaming_enabled}")
-        self._last_usage = {}
-        self._last_error = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._tool_calls.discard()
-
-        # Determine if streaming should be used *based on the passed flag first*
-        # If stream is explicitly False, don't stream, even if config says yes.
-        # If stream is explicitly True, try to stream.
-        # If stream is None, fall back to config.
-        use_streaming = (
-            stream if stream is not None else self.model_config.streaming_enabled
-        )
-        self._start_request_lifecycle(stream=bool(use_streaming), messages=messages)
-
-        legacy_max_tokens = kwargs.pop("max_tokens", None)
-        if max_output_tokens is None and legacy_max_tokens is not None:
-            max_output_tokens = legacy_max_tokens
-
-        # If streaming is decided but no callback is provided, log warning and disable
-        if use_streaming and stream_callback is None:
-            self.logger.warning(
-                "Streaming requested/configured but no stream_callback provided. Falling back to non-streaming mode."
-            )
-            use_streaming = False
-
-        # --- Process messages for vision and reformat conversation ---
+        if stream is None:
+            stream = self.model_config.streaming_enabled
+        use_streaming = bool(stream and stream_callback is not None)
+        self._start_request_lifecycle(stream=use_streaming, messages=messages)
         try:
-            processed_messages = await self._process_messages_for_vision(messages)
-            # Reformat conversation to be compatible with OpenAI SDK while preserving content
-            processed_messages = self._clean_conversation_format(processed_messages)
-        except Exception as e:
-            # error_context = {'request_id': request_id, 'phase': 'vision_processing', 'messages_count': len(messages)}
-            # debug_error(e, error_context)
-            self.logger.error(
-                f"Error processing messages for vision and conversation format: {e}",
-                exc_info=True,
+            prepared = await self._prepare_chat_request(
+                messages,
+                max_output_tokens=max_output_tokens,
+                temperature=temperature,
+                stream=use_streaming,
+                **kwargs,
             )
-            self._record_error(
-                message=f"Failed to process message content - {str(e)}",
-            )
-            return f"[Error: Failed to process message content - {str(e)}]"
-        # --- End vision and conversation processing ---
-
-        # --- Reasoning tokens configuration ---
-        reasoning_config = self.model_config.get_reasoning_config()
-
-        request_params = {
-            "model": self.model_config.model,
-            "messages": processed_messages,  # Use processed messages
-            "max_tokens": max_output_tokens or self.model_config.max_output_tokens,
-            "temperature": temperature
-            if temperature is not None
-            else self.model_config.temperature,
-            "stream": use_streaming,
-            "extra_headers": self.extra_headers,
-            **kwargs,  # Pass through other arguments like tools
-        }
-
-        if use_streaming:
-            raw_stream_options = request_params.get("stream_options")
-            stream_options = (
-                dict(raw_stream_options) if isinstance(raw_stream_options, dict) else {}
-            )
-            stream_options["include_usage"] = True
-            request_params["stream_options"] = stream_options
-
-        # Add new unified reasoning parameter if reasoning is enabled
-        if reasoning_config:
-            normalized_reasoning_config = (
-                reasoning_config
-                if isinstance(reasoning_config, dict)
-                else {"enabled": True}
-            )
-            self._apply_reasoning_request_params(
-                request_params,
-                normalized_reasoning_config,
-            )
-            self.logger.info(
-                "[OpenRouterGateway] Using reasoning config: %s",
-                normalized_reasoning_config,
-            )
-
-        use_direct_api = self._uses_direct_reasoning_transport(reasoning_config)
-        if use_direct_api:
-            self.logger.info(
-                "[OpenRouterGateway] Reasoning enabled, will use direct API call to bypass SDK limitations"
-            )
-
-        # Filter out None values for cleaner API calls
-        request_params = {k: v for k, v in request_params.items() if v is not None}
-
-        self.logger.debug(
-            f"Calling OpenRouter chat completion with params: "
-            f"model={request_params.get('model')}, "
-            f"stream={use_streaming}, "
-            f"max_tokens={request_params.get('max_tokens')}, "
-            f"temp={request_params.get('temperature')}, "
-            f"headers={request_params.get('extra_headers')}, "
-            f"reasoning={request_params.get('reasoning')}, "
-            f"other_keys={list(kwargs.keys())}"
-        )
-        reasoning_payload = request_params.get("reasoning")
-        reasoning_log = (
-            "[OpenRouterGateway] Reasoning payload model=%s stream=%s payload=%s "
-            "enabled=%s supports=%s effort=%s max_tokens=%s exclude=%s"
-        )
-        reasoning_args = (
-            request_params.get("model"),
-            use_streaming,
-            reasoning_payload if isinstance(reasoning_payload, dict) else None,
-            bool(getattr(self.model_config, "reasoning_enabled", False)),
-            getattr(self.model_config, "supports_reasoning", None),
-            getattr(self.model_config, "reasoning_effort", None),
-            getattr(self.model_config, "reasoning_max_tokens", None),
-            bool(getattr(self.model_config, "reasoning_exclude", False)),
-        )
-        self.logger.info(reasoning_log, *reasoning_args)
-        uvicorn_logger = logging.getLogger("uvicorn.error")
-        if uvicorn_logger is not self.logger:
-            uvicorn_logger.info(reasoning_log, *reasoning_args)
-
-        full_response_content = ""
-        full_reasoning_content = ""
-
-        # Use direct API call if reasoning is enabled to avoid SDK compatibility issues
-        if use_direct_api:
-            self.logger.debug(
-                "[OpenRouterGateway] Using direct API call for reasoning support"
-            )
-            return await self._direct_api_call_with_reasoning(
-                request_params, reasoning_config, use_streaming, stream_callback
-            )
-
-        # Use OpenAI SDK for non-reasoning requests
-        try:
-            completion = await self.client.chat.completions.create(**request_params)
-        except Exception:
-            raise
-
-        try:
-            if use_streaming:
-                # self.logger.info(f"[OpenRouterGateway] Starting stream processing loop [{request_id}].")
-                # debug_stream_start(request_id, debug_config)
-                chunk_index = 0
-                stream_started_at = asyncio.get_running_loop().time()
-                chunk_timeout_seconds = self._stream_chunk_timeout_seconds()
-                total_timeout_seconds = self._stream_total_timeout_seconds()
-                # Separate accumulators for reasoning and content
-                _gateway_accumulated_reasoning = ""
-                _gateway_accumulated_content = ""
-                reasoning_phase_complete = False
-                # Track finish_reason for error and truncation detection
-                sdk_last_finish_reason: Optional[str] = None
-                sdk_stream_error: Optional[Dict[str, Any]] = None
-                completion_iter = completion.__aiter__()
-
-                while True:
+            lifecycle = self._response.lifecycle
+            if lifecycle is not None:
+                lifecycle.transport = prepared.transport
+                lifecycle.request_payload_hash = prepared.request_payload_hash
+            params = {**prepared.body, "extra_headers": prepared.headers}
+            if prepared.transport in {"http", "http_sse"}:
+                text = await self._direct_api_call_with_reasoning(
+                    params, params["reasoning"], use_streaming, stream_callback
+                )
+            else:
+                completion = await self.client.chat.completions.create(**params)
+                if use_streaming:
                     try:
-                        chunk = await self._next_stream_item(
-                            completion_iter,
-                            wait_timeout=chunk_timeout_seconds,
-                            total_timeout=total_timeout_seconds,
-                            started_at=stream_started_at,
-                            phase="OpenRouter SDK stream",
+                        text = await self._consume_stream(
+                            completion.__aiter__(), stream_callback, direct=False
                         )
-                    except StopAsyncIteration:
-                        break
-                    except (asyncio.TimeoutError, TimeoutError) as exc:
-                        self.logger.warning(
-                            "[OpenRouterGateway] SDK stream stalled model=%s chunk_timeout=%ss total_timeout=%ss detail=%s",
-                            self.model_config.model,
-                            chunk_timeout_seconds,
-                            total_timeout_seconds,
-                            exc,
-                        )
-                        self._raise_stream_timeout(
-                            exc,
-                            phase="OpenRouter SDK stream",
-                            chunk_timeout_seconds=chunk_timeout_seconds,
-                            total_timeout_seconds=total_timeout_seconds,
-                        )
-
-                    self._update_request_lifecycle(
-                        status=ProviderRequestStatus.STREAMING,
-                        event_type="chat.completion.chunk",
-                        provider_response_id=getattr(chunk, "id", None),
-                    )
-                    self._set_last_usage(getattr(chunk, "usage", None))
-                    raw_choices = getattr(chunk, "choices", None)
-                    choice = (
-                        raw_choices[0]
-                        if isinstance(raw_choices, (list, tuple)) and raw_choices
-                        else None
-                    )
-                    if choice is None:
-                        self.logger.debug(
-                            "[OpenRouterGateway] SDK chunk %s had no choices payload",
-                            chunk_index,
-                        )
-                        chunk_index += 1
-                        continue
-
-                    chunk_finish_reason = (
-                        choice.get("finish_reason")
-                        if isinstance(choice, dict)
-                        else getattr(choice, "finish_reason", None)
-                    )
-                    if chunk_finish_reason:
-                        sdk_last_finish_reason = chunk_finish_reason
-                        self._set_last_finish_reason(chunk_finish_reason)
-                        self.logger.debug(
-                            f"[OpenRouterGateway] SDK stream finish_reason: {chunk_finish_reason}"
-                        )
-
-                        # Handle mid-stream errors (finish_reason: 'error')
-                        if chunk_finish_reason == "error":
-                            # Try to extract error info from the chunk
-                            error_info = getattr(chunk, "error", None)
-                            if isinstance(error_info, dict):
-                                error_message = (
-                                    error_info.get("message")
-                                    or "Unknown streaming error"
-                                )
-                                metadata = error_info.get("metadata")
-                                provider_name = (
-                                    metadata.get("provider_name")
-                                    if isinstance(metadata, dict)
-                                    else None
-                                ) or "unknown provider"
-                            elif error_info:
-                                error_message = (
-                                    getattr(error_info, "message", None)
-                                    or "Unknown streaming error"
-                                )
-                                provider_name = (
-                                    getattr(
-                                        getattr(error_info, "metadata", None),
-                                        "provider_name",
-                                        None,
-                                    )
-                                    or "unknown provider"
-                                )
-                            else:
-                                error_message = "Unknown streaming error"
-                                provider_name = "unknown provider"
-                            sdk_stream_error = {
-                                "message": error_message,
-                                "provider": provider_name,
-                            }
-                            self._record_error(
-                                message=error_message,
-                                finish_reason=chunk_finish_reason,
-                                provider_data={"provider_name": provider_name},
-                            )
-                            self.logger.error(
-                                f"[OpenRouterGateway] SDK mid-stream error from {provider_name}: {error_message}"
-                            )
-                            break
-
-                    delta_obj = (
-                        choice.get("delta")
-                        if isinstance(choice, dict)
-                        else getattr(choice, "delta", None)
-                    )
-                    if delta_obj is None:
-                        self.logger.debug(
-                            "[OpenRouterGateway] SDK chunk %s had no delta payload",
-                            chunk_index,
-                        )
-                        chunk_index += 1
-                        continue
-
-                    # ChoiceDelta objects expose attributes but not dict methods; fall back to dict check.
-                    content_delta = getattr(delta_obj, "content", None)
-                    if content_delta is None and isinstance(delta_obj, dict):
-                        content_delta = delta_obj.get("content")
-
-                    reasoning_delta = getattr(delta_obj, "reasoning", None)
-                    if reasoning_delta is None and isinstance(delta_obj, dict):
-                        reasoning_delta = delta_obj.get("reasoning")
-                    if reasoning_delta is None:
-                        reasoning_delta = getattr(
-                            delta_obj, "reasoning_content", None
-                        )
-                    if reasoning_delta is None and isinstance(delta_obj, dict):
-                        reasoning_delta = delta_obj.get("reasoning_content")
-                    tool_calls_delta = (
-                        delta_obj.get("tool_calls")
-                        if isinstance(delta_obj, dict)
-                        else getattr(delta_obj, "tool_calls", None)
-                    )
-
-                    try:
-                        chunk_log = f"[OpenRouterGateway] Raw Chunk {chunk_index}: ID={chunk.id}, Model={chunk.model}, FinishReason={chunk_finish_reason}, DeltaContent='{content_delta}', DeltaReasoning='{reasoning_delta}', DeltaTools='{tool_calls_delta}'"
-                    except Exception:
-                        chunk_log = f"[OpenRouterGateway] Raw Chunk {chunk_index} (Minimal Log): DeltaContent='{content_delta}', DeltaReasoning='{reasoning_delta}'"
-                    self.logger.debug(chunk_log)
-                    chunk_index += 1
-
-                    # Handle reasoning tokens
-                    if reasoning_delta and not reasoning_phase_complete:
-                        new_reasoning_segment = ""
-                        if reasoning_delta.startswith(_gateway_accumulated_reasoning):
-                            new_reasoning_segment = reasoning_delta[
-                                len(_gateway_accumulated_reasoning) :
-                            ]
-                        else:
-                            new_reasoning_segment = reasoning_delta
-
-                        if new_reasoning_segment:
-                            _gateway_accumulated_reasoning += new_reasoning_segment
-                            self._append_reasoning(new_reasoning_segment)
-                            # debug_stream_chunk(request_id, {'chunk': new_reasoning_segment, 'type': 'reasoning'}, "reasoning")
-                            if stream_callback:
-                                try:
-                                    self.logger.debug(
-                                        "[OpenRouterGateway] Calling stream_callback with reasoning segment: %r",
-                                        new_reasoning_segment,
-                                    )
-                                    # Preserve whitespace-only segments to avoid collapsing words.
-                                    await stream_callback(
-                                        new_reasoning_segment, "reasoning"
-                                    )
-                                except Exception as cb_err:
-                                    self.logger.error(
-                                        "[OpenRouterGateway] Error in reasoning stream_callback: %s",
-                                        cb_err,
-                                        exc_info=True,
-                                    )
-
-                        full_reasoning_content = _gateway_accumulated_reasoning
-
-                    # Handle content tokens
-                    # BUGFIX: Changed from 'elif' to 'if' to handle chunks that have BOTH
-                    # reasoning_delta AND content_delta simultaneously (common during transitions).
-                    # With 'elif', content was dropped when both were present in the same chunk.
-                    if content_delta:
-                        # Log transition chunks (debugging abrupt terminations)
-                        if reasoning_delta and content_delta:
-                            self.logger.info(
-                                f"[OpenRouterGateway] TRANSITION CHUNK: Both reasoning ({len(reasoning_delta)} chars) "
-                                f"and content ({len(content_delta)} chars) in same chunk. "
-                                f"Reasoning preview: '{reasoning_delta[:50]}...'"
-                            )
-
-                        # Mark reasoning phase as complete when we start getting content
-                        if (
-                            not reasoning_phase_complete
-                            and _gateway_accumulated_reasoning
-                        ):
-                            reasoning_phase_complete = True
-                            self.logger.debug(
-                                "[OpenRouterGateway] Reasoning phase complete, switching to content phase"
-                            )
-
-                        new_content_segment = ""
-                        if content_delta.startswith(_gateway_accumulated_content):
-                            new_content_segment = content_delta[
-                                len(_gateway_accumulated_content) :
-                            ]
-                        else:
-                            new_content_segment = content_delta
-
-                        if new_content_segment:
-                            _gateway_accumulated_content += new_content_segment
-                            try:
-                                self._telemetry["streamed_bytes"] += len(
-                                    new_content_segment.encode("utf-8")
-                                )
-                            except Exception:
-                                pass
-                            # debug_stream_chunk(request_id, {'chunk': new_content_segment, 'type': 'content'}, "content")
-                            # WALLET_GUARD FIX: Always call stream_callback, even for whitespace
-                            # The downstream handle_streaming_chunk has WALLET_GUARD logic to handle it
-                            # Previously: `if new_content_segment.strip():` skipped whitespace, bypassing fixes
-                            if stream_callback:
-                                try:
-                                    self.logger.debug(
-                                        f"[OpenRouterGateway] Calling stream_callback with content segment: '{new_content_segment}'"
-                                    )
-                                    await stream_callback(
-                                        new_content_segment, "assistant"
-                                    )
-                                except Exception as cb_err:
-                                    self.logger.error(
-                                        f"[OpenRouterGateway] Error in content stream_callback: {cb_err}",
-                                        exc_info=True,
-                                    )
-
-                        full_response_content = _gateway_accumulated_content
-
-                        # Interrupt streaming when a complete Penguin action tag is detected
-                        try:
-                            if getattr(self.model_config, "interrupt_on_action", False):
-                                if self._contains_penguin_action_tags(
-                                    full_response_content
-                                ):
-                                    self.logger.info(
-                                        "[OpenRouterGateway] Interrupting stream on detected Penguin action tag (SDK path)"
-                                    )
-                                    try:
-                                        self._telemetry["interrupts"] += 1
-                                    except Exception:
-                                        pass
-                                    # Strip any incomplete action tags that were buffered after the complete one
-                                    from penguin.utils.parser import (
-                                        strip_incomplete_action_tags,
-                                    )
-
-                                    cleaned = strip_incomplete_action_tags(
-                                        full_response_content
-                                    )
-                                    self.logger.debug(
-                                        f"[OpenRouterGateway] Stripped incomplete tags: {len(full_response_content)} -> {len(cleaned)} chars"
-                                    )
-                                    return cleaned
-                        except Exception as _int_err:
-                            self.logger.debug(
-                                f"[OpenRouterGateway] interrupt_on_action check failed: {_int_err}"
-                            )
-
-                    # Handle tool_calls deltas
-                    # BUGFIX: Changed from 'elif' to 'if' to allow tool_calls with content in same chunk
-                    if tool_calls_delta:
-                        self.logger.debug(
-                            f"[OpenRouterGateway] Received tool_calls delta: {tool_calls_delta}."
-                        )
-                        try:
-                            self._record_tool_call_delta(tool_calls_delta)
-                        except Exception as _acc_err:
-                            self.logger.debug(
-                                f"[OpenRouterGateway] tool_call accumulation failed: {_acc_err}"
-                            )
-
-                    # Log if no delta was found (all three types were empty)
-                    if (
-                        not reasoning_delta
-                        and not content_delta
-                        and not tool_calls_delta
-                    ):
-                        self.logger.debug(
-                            f"[OpenRouterGateway] Chunk {chunk_index - 1} had no text/reasoning/tool delta."
-                        )
-
-                # self.logger.info(f"[OpenRouterGateway] Finished stream [{request_id}]. Accumulated reasoning length: {len(full_reasoning_content)}, content length: {len(full_response_content)}")
-                # debug_stream_complete(request_id, full_response_content)
-
-                self.logger.info(
-                    f"[OpenRouterGateway] SDK streaming completed. Content: {len(full_response_content)} chars, finish_reason: {sdk_last_finish_reason}"
-                )
-                self._log_last_usage("sdk-stream")
-                end = self._settle_stream_end(
-                    saw_error=bool(sdk_stream_error),
-                    saw_terminal=sdk_last_finish_reason is not None,
-                    has_text=bool(full_response_content),
-                )
-
-                # Handle mid-stream error if one occurred
-                if end is StreamEnd.PROVIDER_ERROR and sdk_stream_error:
-                    error_msg = sdk_stream_error.get("message", "Unknown error")
-                    provider = sdk_stream_error.get("provider", "unknown provider")
-                    if full_response_content:
-                        return f"{full_response_content}\n\n[Error: Stream interrupted by {provider}: {error_msg}]"
-                    return f"[Error: {provider} returned mid-stream error: {error_msg}]"
-
-                if end is StreamEnd.INCOMPLETE:
-                    return self._record_stream_incomplete(
-                        self._stream_output_state(bool(full_response_content))
-                    )
-
-                # For streaming responses, we return only the content part
-                # The reasoning was already streamed via callback
-                if not full_response_content:
-                    if self.has_pending_tool_call():
-                        return ""
-                    self.logger.warning(
-                        f"Streaming response completed with no content. Model: {self.model_config.model}"
-                    )
-                    # If we have reasoning but no content, the model may have only produced thinking
-                    if full_reasoning_content:
-                        self._record_error(
-                            message="Model produced reasoning but no final response",
-                            finish_reason=sdk_last_finish_reason,
-                        )
-                        return "[Note: Model produced reasoning tokens but no final response. This may indicate the model is still processing or encountered an issue.]"
-                    self._record_error(
-                        message=(
-                            f"Model {self.model_config.model} returned empty response. "
-                            "The model may not support this request type or encountered an issue."
-                        ),
-                        finish_reason=sdk_last_finish_reason,
-                    )
-                    return f"[Error: Model {self.model_config.model} returned empty response. The model may not support this request type or encountered an issue.]"
-
-                # Check for truncation (finish_reason: 'length')
-                if sdk_last_finish_reason == "length":
-                    self.logger.warning(
-                        f"[OpenRouterGateway] SDK streaming response was truncated (finish_reason='length'). Model: {self.model_config.model}"
-                    )
-                    self._finish_request_lifecycle_from_state()
-                    return f"{full_response_content}\n\n[Note: Response was truncated due to token limits. Consider increasing max_output_tokens or breaking your request into smaller parts.]"
-
-                self._finish_request_lifecycle_from_state()
-                return full_response_content
-
-            else:  # Not streaming
-                # Extract content, reasoning, and finish_reason
-                sdk_finish_reason: Optional[str] = None
-                self._set_last_usage(getattr(completion, "usage", None))
-                self._log_last_usage("sdk-non-stream")
-                if completion.choices and completion.choices[0].message:
-                    response_message = completion.choices[0].message
-                    full_response_content = response_message.content or ""
-                    sdk_finish_reason = completion.choices[0].finish_reason
-                    self._set_last_finish_reason(sdk_finish_reason)
-
-                    # Handle error finish_reason
-                    if sdk_finish_reason == "error":
-                        error_info = getattr(completion, "error", None)
-                        if error_info:
-                            error_message = (
-                                getattr(error_info, "message", None) or "Unknown error"
-                            )
-                            provider_name = (
-                                getattr(
-                                    getattr(error_info, "metadata", None),
-                                    "provider_name",
-                                    None,
-                                )
-                                or "unknown provider"
-                            )
-                        else:
-                            error_message = "Unknown error"
-                            provider_name = "unknown provider"
-                        self._record_error(
-                            message=error_message,
-                            finish_reason=sdk_finish_reason,
-                            provider_data={"provider_name": provider_name},
-                        )
-                        if full_response_content:
-                            return f"{full_response_content}\n\n[Error: {provider_name} returned error: {error_message}]"
-                        return f"[Error: {provider_name} returned: {error_message}]"
-
-                    # Extract reasoning if present
-                    reasoning_content = getattr(response_message, "reasoning", None)
-                    if reasoning_content is None and isinstance(
-                        response_message, dict
-                    ):
-                        reasoning_content = response_message.get("reasoning")
-                    if reasoning_content is None:
-                        reasoning_content = getattr(
-                            response_message, "reasoning_content", None
-                        )
-                    if reasoning_content is None and isinstance(
-                        response_message, dict
-                    ):
-                        reasoning_content = response_message.get(
-                            "reasoning_content"
-                        )
-                    if reasoning_content:
-                        full_reasoning_content = reasoning_content
-                        self._append_reasoning(str(reasoning_content))
-                        self.logger.info(
-                            f"[OpenRouterGateway] Non-streaming response includes reasoning tokens: {len(reasoning_content)} chars"
-                        )
-
-                        # If reasoning is not excluded, we could prepend it to the response
-                        # or handle it separately based on configuration
-                        if (
-                            not self.model_config.reasoning_exclude
-                            and reasoning_content
-                        ):
-                            # For non-streaming, we can emit the reasoning via callback if provided
-                            if stream_callback:
-                                try:
-                                    await stream_callback(
-                                        reasoning_content, "reasoning"
-                                    )
-                                except Exception as cb_err:
-                                    self.logger.error(
-                                        f"[OpenRouterGateway] Error in non-streaming reasoning callback: {cb_err}",
-                                        exc_info=True,
-                                    )
-
-                    # TODO: Handle tool calls in non-streaming response
-                    if response_message.tool_calls:
-                        self.logger.info(
-                            f"Received tool calls: {response_message.tool_calls}"
-                        )
-                        self._store_tool_call(response_message.tool_calls)
-                        # How should this be returned? The current interface expects only a string.
-                        # This needs coordination with api_client and core.
-                        # For now, we prioritize returning the text content if available.
-                        if not full_response_content:
-                            # Maybe return a placeholder or representation of the tool call?
-                            full_response_content = ""
-
-                if not full_response_content:
-                    if self.has_pending_tool_call():
-                        return ""
-                    self.logger.warning(
-                        f"OpenRouter non-streaming response had no text content. Response: {completion}"
-                    )
-                    # Check if there's an error in the response object
-                    error_info = getattr(completion, "error", None)
-                    if error_info:
-                        error_code = error_info.get("code", "unknown")
-                        error_message = error_info.get("message", "Unknown error")
-                        provider_info = error_info.get("metadata", {}).get(
-                            "provider_name", "unknown provider"
-                        )
-                        self._record_error(
-                            message=error_message,
-                            status_code=error_code
-                            if isinstance(error_code, int)
-                            else None,
-                            finish_reason=sdk_finish_reason,
-                            provider_data={"provider_name": provider_info},
-                        )
-
-                        # Handle provider-specific errors
-                        if "quota" in error_message.lower() or error_code == 429:
-                            return f"[Error: Provider quota exceeded ({provider_info}). {error_message}]"
-
-                        return f"[Error: Provider error ({provider_info}, code {error_code}). {error_message}]"
-
-                    # If no error but still empty content (common with some Gemini models)
-                    # Check usage to see if it was actually completed
-                    usage = getattr(completion, "usage", None)
-                    completion_tokens = (
-                        getattr(usage, "completion_tokens", 0) if usage else 0
-                    )
-
-                    if completion_tokens > 0:
-                        # Something was generated but response is empty (happens with some models)
-                        self.logger.info(
-                            f"Model generated {completion_tokens} tokens but returned empty content"
-                        )
-                        self._record_error(
-                            message="Model processed the request but returned empty content",
-                            finish_reason=sdk_finish_reason,
-                        )
-                        return "[Note: Model processed the request but returned empty content. Try rephrasing your query.]"
-
-                    # Check finish reason?
-                    finish_reason = (
-                        completion.choices[0].finish_reason
-                        if completion.choices
-                        else "unknown"
-                    )
-                    provider = getattr(completion, "provider", "Unknown")
-
-                    # Return a placeholder message instead of empty string for debugging
-                    self.logger.warning(
-                        f"Model finished (reason: {finish_reason}) but returned no content and generated 0 completion tokens."
-                    )
-                    self._record_error(
-                        message=f"Model finished with no content from {provider}",
-                        finish_reason=finish_reason,
-                    )
-                    return f"[Model finished with no content from {provider}. Please try again or try with a different model.]"
-
-                self.logger.debug(
-                    f"Non-streaming response received. Content length: {len(full_response_content or '')}, finish_reason: {sdk_finish_reason}"
-                )
-
-                # Check for truncation (finish_reason: 'length')
-                if sdk_finish_reason == "length":
-                    self.logger.warning(
-                        f"[OpenRouterGateway] SDK non-streaming response was truncated (finish_reason='length'). Model: {self.model_config.model}"
-                    )
-                    self._finish_request_lifecycle_from_state()
-                    return f"{full_response_content}\n\n[Note: Response was truncated due to token limits. Consider increasing max_output_tokens or breaking your request into smaller parts.]"
-
-                self._finish_request_lifecycle_from_state()
-                return full_response_content or ""  # Ensure string return
-
+                    finally:
+                        # Early action interruption, watchdogs and cancellation
+                        # can all leave a partially consumed SDK stream.
+                        close = getattr(completion, "close", None)
+                        if callable(close):
+                            await close()
+                else:
+                    text = self._consume_completion(completion)
+            if (
+                not use_streaming
+                and self._response.reasoning
+                and not self.model_config.reasoning_exclude
+            ):
+                callback = adapt_stream_callback(stream_callback)
+                if callback is not None:
+                    await callback(self._response.reasoning, "reasoning")
         except asyncio.CancelledError:
-            error = build_llm_error(
-                message="OpenRouter request was cancelled",
-                provider="openrouter",
-                model=getattr(self.model_config, "model", None),
-                category=ErrorCategory.RUNTIME,
-                retryable=False,
-                finish_reason=FinishReason.ERROR,
+            error = self._error(
+                "Provider request cancelled", category=ErrorCategory.RUNTIME
             )
             self._set_last_error(error)
+            self._set_last_finish_reason(FinishReason.ERROR)
             self._update_request_lifecycle(
                 status=ProviderRequestStatus.CANCELLED,
                 finish_reason=FinishReason.ERROR,
@@ -2066,574 +1308,339 @@ class OpenRouterGateway:
             raise
         except LLMProviderError:
             raise
-        except APIError as e:
-            self.logger.error(f"OpenRouter API error: {e}", exc_info=True)
-            # Safely extract attributes - OpenAI SDK APIError may have different structure
-            status_code = getattr(e, "status_code", None) or getattr(e, "code", 500)
-            message = getattr(e, "message", None) or str(e)
-            # Try to extract detailed error from the response body
-            error_body = getattr(e, "body", None)
-            if error_body and isinstance(error_body, (str, dict)):
-                error_text = (
-                    error_body
-                    if isinstance(error_body, str)
-                    else json.dumps(error_body)
+        except (APIConnectionError, APITimeoutError) as exc:
+            detail, _ = self._describe_unexpected_error(exc.__cause__ or exc)
+            category = (
+                ErrorCategory.TIMEOUT
+                if isinstance(exc, APITimeoutError)
+                else ErrorCategory.NETWORK
+            )
+            self._fail(self._error(detail, category=category))
+        except APIError as exc:
+            self._provider_error(
+                exc.body,
+                status=getattr(exc, "status_code", None),
+                headers=getattr(getattr(exc, "response", None), "headers", None),
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._fail(
+                self._error(
+                    "Malformed provider response",
+                    category=ErrorCategory.NETWORK,
                 )
-                return self._parse_openrouter_error(error_text, status_code)
-            # Fallback to basic error info - include full error message
-            self._record_error(
-                message=str(message),
-                status_code=status_code if isinstance(status_code, int) else None,
             )
-            return f"[Error: {message}]"
-        except Exception as e:
-            self.logger.error(
-                f"Unexpected error during OpenRouter API call: {e}", exc_info=True
-            )
-            # Check if it's an httpx error with response details
-            if hasattr(e, "response") and e.response is not None:
-                try:
-                    return self._parse_openrouter_error(
-                        e.response.text, e.response.status_code
-                    )
-                except Exception:
-                    pass
-            message, category = self._describe_unexpected_error(e)
-            self._record_error(message=message, category=category)
-            return f"[Error: {message}]"
+        except Exception as exc:
+            message, category = self._describe_unexpected_error(exc)
+            self._fail(self._error(message, category=category))
+        self._finish_request_lifecycle_from_state()
+        return text
 
     async def _direct_api_call_with_reasoning(
         self,
-        request_params: Dict[str, Any],
-        reasoning_config: Dict[str, Any],
+        request_params: dict[str, Any],
+        reasoning_config: dict[str, Any],
         use_streaming: bool,
-        stream_callback: Optional[Callable[[str, str], None]],
+        stream_callback: Callable[..., Any] | None,
     ) -> str:
-        """
-        Make a direct HTTP call to OpenRouter API with reasoning support.
-
-        This bypasses the OpenAI SDK when it doesn't support the reasoning parameter.
-        """
-        # Remove parameters that are SDK-specific
-        direct_params = request_params.copy()
-        extra_headers = direct_params.pop("extra_headers", {})
-
-        # Add reasoning configuration using new unified format
-        direct_params["reasoning"] = reasoning_config
-        # Remove include_reasoning - now using unified reasoning parameter
-
-        # Prepare headers
+        """Send OpenRouter-specific reasoning fields without SDK translation."""
+        params = {**request_params, "reasoning": reasoning_config}
         headers = {
             "Authorization": f"Bearer {self.client.api_key}",
             "Content-Type": "application/json",
-            **extra_headers,
+            **params.pop("extra_headers", {}),
         }
-
-        url = f"{self.base_url}/chat/completions"
-
-        try:
-            # Use connection pool for efficient parallel LLM calls
-            # Read timeouts are opt-in through ConnectionPoolConfig.
-            pool = ConnectionPoolManager.get_instance()
-            async with pool.client_context(self.base_url) as client:
-                if use_streaming:
-                    return await self._handle_streaming_response(
-                        client, url, headers, direct_params, stream_callback
-                    )
-                else:
-                    return await self._handle_non_streaming_response(
-                        client, url, headers, direct_params, stream_callback
-                    )
-
-        except LLMProviderError:
-            raise
-        except httpx.ReadTimeout:
-            self.logger.error(f"Request timed out for model {self.model_config.model}")
-            self._record_error(
-                message=f"Request timed out for {self.model_config.model}",
-            )
-            return f"[Error: Request timed out. Model {self.model_config.model} may be cold-starting or experiencing high load. Try again in a moment.]"
-        except httpx.ConnectTimeout:
-            self.logger.error(
-                f"Connection timed out for model {self.model_config.model}"
-            )
-            self._record_error(
-                message="Connection timed out communicating with OpenRouter",
-            )
-            return "[Error: Connection timed out. OpenRouter may be experiencing issues. Try again later.]"
-        except Exception as e:
-            self.logger.error(f"Direct API call failed: {e}", exc_info=True)
-            # Check for timeout-related errors in the exception
-            if "timeout" in str(e).lower():
-                self._record_error(
-                    message=f"Request timed out for {self.model_config.model}",
+        url = f"{self.base_url.rstrip('/')}/chat/completions"
+        client_context = (
+            nullcontext(self._http_client)
+            if self._http_client is not None
+            else ConnectionPoolManager.get_instance().client_context(self.base_url)
+        )
+        async with client_context as client:
+            if use_streaming:
+                return await self._handle_streaming_response(
+                    client, url, headers, params, stream_callback
                 )
-                return f"[Error: Request timed out for {self.model_config.model}. The model may need time to warm up. Try again.]"
-            self._record_error(
-                message=f"Direct API call failed - {str(e)}",
-            )
-            return f"[Error: Direct API call failed - {str(e)}]"
+            response = await client.post(url, headers=headers, json=params)
+            if response.status_code != 200:
+                self._provider_error(
+                    response.content,
+                    status=response.status_code,
+                    headers=response.headers,
+                )
+            return self._consume_completion(response.json())
 
     async def _handle_streaming_response(
         self,
         client: httpx.AsyncClient,
         url: str,
-        headers: Dict[str, str],
-        params: Dict[str, Any],
-        stream_callback: Optional[Callable[[str, str], None]],
+        headers: dict[str, str],
+        params: dict[str, Any],
+        stream_callback: Callable[..., Any] | None,
     ) -> str:
-        """Handle streaming response from direct API call."""
-        params["stream"] = True
-
-        # Add debug mode if enabled (development only - echoes upstream request)
-        if getattr(self.model_config, "debug_upstream", False):
-            params["debug"] = {"echo_upstream_body": True}
-            self.logger.info(
-                "[OpenRouterGateway] Debug mode enabled - will echo upstream request body"
-            )
-
-        full_content = ""
-        full_reasoning = ""
-        reasoning_phase_complete = False
-        last_finish_reason: Optional[str] = None
-        stream_error: Optional[Dict[str, Any]] = None
-        interrupted_reason: Optional[str] = None
-        generation_id: Optional[str] = None
-        saw_done_marker = False
-        stream_started_at = asyncio.get_running_loop().time()
-        chunk_timeout_seconds = self._stream_chunk_timeout_seconds()
-        total_timeout_seconds = self._stream_total_timeout_seconds()
-
-        async with client.stream("POST", url, headers=headers, json=params) as response:
+        """Close the direct response before optional interrupted usage lookup."""
+        async with client.stream(
+            "POST", url, headers=headers, json={**params, "stream": True}
+        ) as response:
             if response.status_code != 200:
-                error_text = (await response.aread()).decode()
-                self.logger.error(
-                    f"Direct API call failed with status {response.status_code}: {error_text}"
+                self._provider_error(
+                    await response.aread(),
+                    status=response.status_code,
+                    headers=response.headers,
                 )
-                return self._parse_openrouter_error(
-                    error_text,
-                    response.status_code,
-                    retry_after_seconds=extract_retry_after_seconds(response.headers),
-                )
-
             generation_id = self._extract_generation_id_from_headers(response.headers)
-            line_iter = response.aiter_lines().__aiter__()
-
-            while True:
-                try:
-                    line = await self._next_stream_item(
-                        line_iter,
-                        wait_timeout=chunk_timeout_seconds,
-                        total_timeout=total_timeout_seconds,
-                        started_at=stream_started_at,
-                        phase="OpenRouter direct stream",
-                    )
-                except StopAsyncIteration:
-                    break
-                except (asyncio.TimeoutError, TimeoutError) as exc:
-                    self.logger.warning(
-                        "[OpenRouterGateway] Direct stream stalled model=%s chunk_timeout=%ss total_timeout=%ss detail=%s",
-                        self.model_config.model,
-                        chunk_timeout_seconds,
-                        total_timeout_seconds,
-                        exc,
-                    )
-                    self._raise_stream_timeout(
-                        exc,
-                        phase="OpenRouter direct stream",
-                        chunk_timeout_seconds=chunk_timeout_seconds,
-                        total_timeout_seconds=total_timeout_seconds,
-                    )
-
-                if not line.strip():
-                    continue
-
-                # Handle OpenRouter SSE keep-alive comments (e.g., ": OPENROUTER PROCESSING")
-                # These are sent to prevent connection timeouts during model cold-start/warmup
-                if line.startswith(":"):
-                    self.logger.debug(f"OpenRouter keep-alive: {line}")
-                    continue
-
-                if line.startswith("data: "):
-                    data_str = line[6:]  # Remove "data: " prefix
-
-                    if data_str.strip() == "[DONE]":
-                        saw_done_marker = True
-                        break
-
-                    try:
-                        data = json.loads(data_str)
-                        if not generation_id:
-                            generation_id = self._extract_generation_id_from_chunk(data)
-
-                        # Handle debug chunks (first chunk with empty choices when debug mode is on)
-                        # Debug chunks contain the transformed upstream request body
-                        choices = data.get("choices", [])
-                        if not choices and getattr(
-                            self.model_config, "debug_upstream", False
-                        ):
-                            debug_body = data.get("debug", {}).get("upstream_body")
-                            if debug_body:
-                                self.logger.info(
-                                    f"[OpenRouterGateway] Debug - Upstream request body: {json.dumps(debug_body, indent=2)[:2000]}"
-                                )
-                            continue
-
-                        self._set_last_usage(data.get("usage"))
-
-                        choice = choices[0] if choices else {}
-                        delta = choice.get("delta", {})
-
-                        # Track finish_reason for error and truncation detection
-                        finish_reason = choice.get("finish_reason")
-                        if finish_reason:
-                            last_finish_reason = finish_reason
-                            self._set_last_finish_reason(finish_reason)
-                            self.logger.debug(
-                                f"[OpenRouterGateway] Received finish_reason: {finish_reason}"
-                            )
-
-                            # Handle mid-stream errors (finish_reason: 'error')
-                            # Per OpenRouter docs: errors during streaming come with finish_reason='error'
-                            if finish_reason == "error":
-                                error_info = data.get("error", {})
-                                error_message = error_info.get(
-                                    "message", "Unknown streaming error"
-                                )
-                                provider_name = error_info.get("metadata", {}).get(
-                                    "provider_name", "unknown provider"
-                                )
-                                stream_error = {
-                                    "message": error_message,
-                                    "provider": provider_name,
-                                    "code": error_info.get("code"),
-                                }
-                                self._record_error(
-                                    message=error_message,
-                                    finish_reason=finish_reason,
-                                    provider_data={"provider_name": provider_name},
-                                )
-                                self.logger.error(
-                                    f"[OpenRouterGateway] Mid-stream error from {provider_name}: {error_message}"
-                                )
-                                break
-
-                        # Handle reasoning content
-                        reasoning_delta = (
-                            getattr(delta, "reasoning", None)
-                            if hasattr(delta, "reasoning")
-                            else delta.get("reasoning")
-                        )
-                        if reasoning_delta is None:
-                            reasoning_delta = (
-                                getattr(delta, "reasoning_content", None)
-                                if hasattr(delta, "reasoning_content")
-                                else delta.get("reasoning_content")
-                            )
-                        if reasoning_delta and not reasoning_phase_complete:
-                            full_reasoning += reasoning_delta
-                            self._append_reasoning(reasoning_delta)
-                            if stream_callback:
-                                try:
-                                    await stream_callback(reasoning_delta, "reasoning")
-                                except Exception as cb_err:
-                                    self.logger.error(
-                                        f"Error in reasoning callback: {cb_err}"
-                                    )
-
-                        # Handle regular content
-                        content_delta = (
-                            getattr(delta, "content", None)
-                            if hasattr(delta, "content")
-                            else delta.get("content")
-                        )
-                        if content_delta:
-                            if not reasoning_phase_complete and full_reasoning:
-                                reasoning_phase_complete = True
-                                self.logger.debug(
-                                    "Reasoning phase complete, switching to content"
-                                )
-
-                            full_content += content_delta
-                            try:
-                                self._telemetry["streamed_bytes"] += len(
-                                    content_delta.encode("utf-8")
-                                )
-                            except Exception:
-                                pass
-                            if stream_callback:
-                                try:
-                                    await stream_callback(content_delta, "assistant")
-                                except Exception as cb_err:
-                                    self.logger.error(
-                                        f"Error in content callback: {cb_err}"
-                                    )
-                            # Interrupt streaming when a complete Penguin action tag is detected
-                            try:
-                                if getattr(
-                                    self.model_config, "interrupt_on_action", False
-                                ):
-                                    if self._contains_penguin_action_tags(full_content):
-                                        self.logger.info(
-                                            "[OpenRouterGateway] Interrupting stream on detected Penguin action tag (Direct API path)"
-                                        )
-                                        try:
-                                            self._telemetry["interrupts"] += 1
-                                        except Exception:
-                                            pass
-                                        # Strip any incomplete action tags that were buffered after the complete one
-                                        from penguin.utils.parser import (
-                                            strip_incomplete_action_tags,
-                                        )
-
-                                        full_content = strip_incomplete_action_tags(
-                                            full_content
-                                        )
-                                        self.logger.debug(
-                                            "[OpenRouterGateway] Stripped incomplete tags from direct API response"
-                                        )
-                                        interrupted_reason = "action"
-                                        break
-                            except Exception as _int_err:
-                                self.logger.debug(
-                                    f"[OpenRouterGateway] interrupt_on_action check failed: {_int_err}"
-                                )
-                        # Handle tool_calls in direct SSE (Responses/OpenAI compatible)
-                        try:
-                            tool_calls_delta = (
-                                getattr(delta, "tool_calls", None)
-                                if hasattr(delta, "tool_calls")
-                                else delta.get("tool_calls")
-                            )
-                            if tool_calls_delta:
-                                try:
-                                    self._record_tool_call_delta(tool_calls_delta)
-                                except Exception as _acc_err2:
-                                    self.logger.debug(
-                                        f"[OpenRouterGateway] tool_call accumulation failed: {_acc_err2}"
-                                    )
-                        except Exception as _tool_int_err2:
-                            self.logger.debug(
-                                f"[OpenRouterGateway] interrupt_on_tool_call check failed: {_tool_int_err2}"
-                            )
-
-                    except json.JSONDecodeError as e:
-                        self.logger.warning(
-                            f"Failed to parse SSE data: {data_str[:100]}... Error: {e}"
-                        )
-                        continue
-
-        self.logger.info(
-            f"Direct streaming call completed. Reasoning: {len(full_reasoning)} chars, Content: {len(full_content)} chars, finish_reason: {last_finish_reason}"
-        )
-        end = self._settle_stream_end(
-            saw_error=bool(stream_error),
-            saw_terminal=bool(interrupted_reason)
-            or (saw_done_marker and last_finish_reason is not None),
-            has_text=bool(full_content),
-        )
-        if interrupted_reason and (
-            not isinstance(self._last_usage, dict) or not self._last_usage
+            text = await self._consume_stream(
+                self._direct_chunks(response), stream_callback, direct=True
+            )
+        if (
+            self._response.provider_data.get("action_interrupt")
+            and not self._response.usage
         ):
+            generation_id = (
+                self._response.provider_data.get("generation_id") or generation_id
+            )
             await self._recover_usage_from_generation(
-                client,
-                headers,
-                generation_id,
-                f"direct-stream-{interrupted_reason}",
+                client, headers, generation_id, "direct-stream-action"
             )
-        self._log_last_usage("direct-stream")
+        return text
 
-        # Handle mid-stream error if one occurred
-        if end is StreamEnd.PROVIDER_ERROR and stream_error:
-            error_msg = stream_error.get("message", "Unknown error")
-            provider = stream_error.get("provider", "unknown provider")
-            # If we have partial content, include it with the error
-            if full_content:
-                return f"{full_content}\n\n[Error: Stream interrupted by {provider}: {error_msg}]"
-            return f"[Error: {provider} returned mid-stream error: {error_msg}]"
+    @staticmethod
+    async def _direct_chunks(response: httpx.Response) -> AsyncIterator[Any]:
+        """Only data events advance the idle watchdog. Comments are keepalives."""
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                yield _DONE
+                return
+            if payload:
+                yield json.loads(payload)
 
-        if end is StreamEnd.INCOMPLETE:
-            return self._record_stream_incomplete(
-                self._stream_output_state(bool(full_content))
-            )
-
-        # Check for empty content and provide helpful message
-        if not full_content:
-            if self.has_pending_tool_call():
-                return ""
-            self.logger.debug(
-                f"Direct streaming response completed with no content. Model: {self.model_config.model}"
-            )
-            if full_reasoning:
-                self._record_error(
-                    message="Model produced reasoning but no final response",
-                    finish_reason=last_finish_reason,
+    def _read_choice(self, data: dict[str, Any], *, stream: bool) -> dict[str, Any]:
+        """Normalize SDK or raw JSON metadata, including usage-only chunks."""
+        self._set_last_usage(data.get("usage"))
+        self._update_request_lifecycle(
+            status=ProviderRequestStatus.STREAMING
+            if stream
+            else ProviderRequestStatus.RUNNING,
+            event_type="chunk" if stream else "completion",
+            provider_response_id=data.get("id"),
+        )
+        if data.get("error") is not None:
+            self._provider_error(data)
+        choices = data.get("choices")
+        if not choices:
+            if stream and data.get("usage") is not None:
+                return {}
+            self._fail(
+                self._error(
+                    "Provider response missing choices", category=ErrorCategory.NETWORK
                 )
-                return "[Note: Model produced reasoning tokens but no final response. This may indicate the model is still processing or encountered an issue.]"
-            self._record_error(
-                message=(
-                    f"Model {self.model_config.model} returned empty response. "
-                    "The model may not support this request type or encountered an issue."
-                ),
-                finish_reason=last_finish_reason,
             )
-            return f"[Error: Model {self.model_config.model} returned empty response. The model may not support this request type or encountered an issue.]"
+        choice = self._to_dict(choices[0])
+        if choice.get("error") is not None:
+            self._provider_error(choice)
+        if normalize_finish_reason(choice.get("finish_reason")) is FinishReason.ERROR:
+            self._provider_error({"message": "Provider reported a failed completion"})
+        return choice
 
-        # Check for truncation (finish_reason: 'length')
-        # Per OpenRouter docs: token limit errors become successful responses with finish_reason='length'
-        if last_finish_reason == "length":
-            self.logger.warning(
-                f"[OpenRouterGateway] Response was truncated (finish_reason='length'). Model: {self.model_config.model}"
+    def _end_response(
+        self,
+        text: str,
+        *,
+        saw_terminal: bool,
+        details: ReasoningDetails,
+        calls: Any = None,
+    ) -> str:
+        """Never release partial tools, including at a token limit or filter."""
+        pending = (
+            bool(calls) or self._tool_calls.has_open() or self._tool_calls.has_pending()
+        )
+        reason = self.get_last_finish_reason()
+        end = classify_stream_end(
+            saw_terminal=saw_terminal,
+            pending_tool=pending,
+            has_text=bool(text.strip()),
+            stopped_early=reason,
+        )
+        if end is StreamEnd.INCOMPLETE:
+            state = stream_output_state(pending_tool=pending, has_text=bool(text))
+            self._fail(
+                self._error(
+                    "OpenRouter stream ended before finish_reason or [DONE] "
+                    f"(output_state={state})",
+                    category=ErrorCategory.NETWORK,
+                )
             )
-            return f"{full_content}\n\n[Note: Response was truncated due to token limits. Consider increasing max_output_tokens or breaking your request into smaller parts.]"
+        if end in {StreamEnd.TRUNCATED, StreamEnd.FILTERED}:
+            if pending or not text.strip():
+                message = (
+                    "Response truncated at the output token limit"
+                    if end is StreamEnd.TRUNCATED
+                    else "Response stopped by the provider's content filter"
+                )
+                self._fail(
+                    self._error(
+                        message,
+                        category=ErrorCategory.BAD_REQUEST,
+                        finish_reason=reason,
+                        provider_data={"tool_call_started": pending},
+                    )
+                )
+        elif end is StreamEnd.TOOL_CALLS:
+            self._settle_tool_calls(calls)
+        elif reason is FinishReason.TOOL_CALLS:
+            self._fail(self._error("Provider omitted the requested tool calls"))
+        blocks = details.ordered()
+        if blocks:
+            self._response.provider_data["reasoning_details"] = blocks
+        return text
 
-        return full_content
+    def _consume_completion(self, completion: Any) -> str:
+        """Normalize an OpenAI-compatible non-streaming response."""
+        choice = self._read_choice(self._to_dict(completion), stream=False)
+        message = self._to_dict(choice.get("message"))
+        if not message:
+            self._fail(
+                self._error(
+                    "Provider response missing message", category=ErrorCategory.NETWORK
+                )
+            )
+        self._set_last_finish_reason(choice.get("finish_reason") or FinishReason.STOP)
+        if self._response.lifecycle is not None:
+            self._response.lifecycle.terminal_event = "completion"
+        self._append_reasoning(
+            message.get("reasoning") or message.get("reasoning_content")
+        )
+        details = ReasoningDetails()
+        details.add(message.get("reasoning_details"))
+        return self._end_response(
+            message.get("content") or "",
+            saw_terminal=True,
+            details=details,
+            calls=message.get("tool_calls"),
+        )
 
-    def get_telemetry(self) -> Dict[str, Any]:
+    async def _consume_stream(
+        self,
+        iterator: AsyncIterator[Any],
+        stream_callback: Callable[..., Any] | None,
+        *,
+        direct: bool,
+    ) -> str:
+        """Consume SDK objects and direct SSE with identical finish semantics."""
+        callback = adapt_stream_callback(stream_callback)
+        phase = "OpenRouter direct stream" if direct else "OpenRouter SDK stream"
+        chunk_timeout = self._stream_chunk_timeout_seconds()
+        total_timeout = self._stream_total_timeout_seconds()
+        started = asyncio.get_running_loop().time()
+        details = ReasoningDetails()
+        text = ""
+        finished = False
+        done = False
+        while True:
+            try:
+                raw = await self._next_stream_item(
+                    iterator,
+                    wait_timeout=chunk_timeout,
+                    total_timeout=total_timeout,
+                    started_at=started,
+                    phase=phase,
+                )
+            except StopAsyncIteration:
+                break
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                self._raise_stream_timeout(
+                    exc,
+                    phase=phase,
+                    chunk_timeout_seconds=chunk_timeout,
+                    total_timeout_seconds=total_timeout,
+                )
+            if raw is _DONE:
+                done = True
+                break
+            data = self._to_dict(raw)
+            if direct:
+                generation_id = self._extract_generation_id_from_chunk(data)
+                if generation_id:
+                    self._response.provider_data["generation_id"] = generation_id
+            choice = self._read_choice(data, stream=True)
+            if finished:
+                # OpenRouter's usage event can repeat the previous finish reason.
+                continue
+            delta = self._to_dict(choice.get("delta"))
+            reason = choice.get("finish_reason")
+            if reason:
+                self._set_last_finish_reason(reason)
+                finished = True
+                if self._response.lifecycle is not None:
+                    self._response.lifecycle.terminal_event = "finish_reason"
+            reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            content = delta.get("content")
+            fragments = delta.get("reasoning_details")
+            if reasoning or content or fragments or delta.get("tool_calls"):
+                self._response.provider_data["generation_started"] = True
+            details.add(fragments)
+            self._record_tool_call_delta(delta.get("tool_calls"))
+            if isinstance(reasoning, str) and reasoning:
+                self._append_reasoning(reasoning)
+                if callback is not None:
+                    await callback(reasoning, "reasoning")
+            if isinstance(content, str) and content:
+                text += content
+                self._telemetry["streamed_bytes"] += len(content.encode("utf-8"))
+                if callback is not None:
+                    await callback(content, "assistant")
+                if (
+                    not finished
+                    and not self._response.tools_enabled
+                    and getattr(self.model_config, "interrupt_on_action", False)
+                    and self._contains_penguin_action_tags(text)
+                ):
+                    from penguin.utils.parser import strip_incomplete_action_tags
+
+                    self._telemetry["interrupts"] += 1
+                    self._response.provider_data["action_interrupt"] = True
+                    self._set_last_finish_reason(FinishReason.STOP)
+                    text = strip_incomplete_action_tags(text)
+                    if self._response.lifecycle is not None:
+                        self._response.lifecycle.terminal_event = "action_interrupt"
+                    finished = done = True
+                    break
+        # The SDK consumes [DONE] internally. Direct SSE must see both markers.
+        return self._end_response(
+            text,
+            saw_terminal=finished and (not direct or done),
+            details=details,
+        )
+
+    def get_telemetry(self) -> dict[str, Any]:
         """Return simple telemetry counters for diagnostics."""
         try:
             return dict(self._telemetry)
         except Exception:
             return {"interrupts": 0, "streamed_bytes": 0}
 
-    def get_last_usage(self) -> Dict[str, Any]:
+    def get_last_usage(self) -> dict[str, Any]:
         """Return normalized usage/cost from the latest request."""
-        if not isinstance(self._last_usage, dict):
+        if not isinstance(self._response.usage, dict):
             return {}
-        return dict(self._last_usage)
+        return dict(self._response.usage)
 
     def has_pending_tool_call(self) -> bool:
         """Return whether a complete tool call is waiting to execute."""
         return self._tool_calls.has_pending()
 
-    def get_and_clear_last_tool_call(self) -> Optional[Dict[str, Any]]:
+    def get_and_clear_last_tool_call(self) -> dict[str, Any] | None:
         """Return the last complete tool call and clear tool-call state."""
         pending = self.get_and_clear_pending_tool_calls()
         return pending[-1] if pending else None
 
-    def get_and_clear_pending_tool_calls(self) -> List[Dict[str, Any]]:
+    def get_and_clear_pending_tool_calls(self) -> list[dict[str, Any]]:
         """Return all complete tool calls and clear tool-call state."""
         return self._tool_calls.drain()
 
-    async def _handle_non_streaming_response(
-        self,
-        client: httpx.AsyncClient,
-        url: str,
-        headers: Dict[str, str],
-        params: Dict[str, Any],
-        stream_callback: Optional[Callable[[str, str], None]],
-    ) -> str:
-        """Handle non-streaming response from direct API call."""
-        params["stream"] = False
-
-        response = await client.post(url, headers=headers, json=params)
-
-        if response.status_code != 200:
-            error_text = response.text
-            self.logger.error(
-                f"Direct API call failed with status {response.status_code}: {error_text}"
-            )
-            return self._parse_openrouter_error(
-                error_text,
-                response.status_code,
-                retry_after_seconds=extract_retry_after_seconds(response.headers),
-            )
-
-        try:
-            data = response.json()
-            self._set_last_usage(data.get("usage"))
-            self._log_last_usage("direct-non-stream")
-            choice = data.get("choices", [{}])[0]
-            message = choice.get("message", {})
-            finish_reason = choice.get("finish_reason")
-            self._set_last_finish_reason(finish_reason)
-
-            # Some providers include keys with explicit None values; coalesce to empty strings
-            content = message.get("content") or ""
-            reasoning = message.get("reasoning") or ""
-            tool_calls = message.get("tool_calls") or []
-            if reasoning:
-                self._append_reasoning(reasoning)
-            if tool_calls:
-                self._store_tool_call(tool_calls)
-
-            # If we have reasoning and a callback, emit it
-            if reasoning and stream_callback:
-                try:
-                    await stream_callback(reasoning, "reasoning")
-                except Exception as cb_err:
-                    self.logger.error(f"Error in reasoning callback: {cb_err}")
-
-            self.logger.info(
-                f"Direct non-streaming call completed. Reasoning: {len(reasoning)} chars, Content: {len(content)} chars, finish_reason: {finish_reason}"
-            )
-
-            # Handle error finish_reason (rare in non-streaming but possible)
-            if finish_reason == "error":
-                error_info = data.get("error", {})
-                error_message = error_info.get("message", "Unknown error")
-                provider_name = error_info.get("metadata", {}).get(
-                    "provider_name", "unknown provider"
-                )
-                self._record_error(
-                    message=error_message,
-                    finish_reason=finish_reason,
-                    provider_data={"provider_name": provider_name},
-                )
-                if content:
-                    return f"{content}\n\n[Error: {provider_name} returned error: {error_message}]"
-                return f"[Error: {provider_name} returned: {error_message}]"
-
-            # Check for empty content and provide helpful message
-            if not content:
-                if self.has_pending_tool_call():
-                    return ""
-                self.logger.warning(
-                    f"Direct non-streaming response had no content. Model: {self.model_config.model}"
-                )
-                # Check if there's an error embedded in the response
-                error_info = data.get("error", {})
-                if error_info:
-                    error_message = error_info.get("message", "Unknown error")
-                    provider_name = error_info.get("metadata", {}).get(
-                        "provider_name", "unknown provider"
-                    )
-                    self._record_error(
-                        message=error_message,
-                        finish_reason=finish_reason,
-                        provider_data={"provider_name": provider_name},
-                    )
-                    return f"[Error: {provider_name} returned: {error_message}]"
-                if reasoning:
-                    self._record_error(
-                        message="Model produced reasoning but no final response",
-                        finish_reason=finish_reason,
-                    )
-                    return "[Note: Model produced reasoning tokens but no final response. This may indicate the model is still processing or encountered an issue.]"
-                self._record_error(
-                    message=(
-                        f"Model {self.model_config.model} returned empty response. "
-                        "The model may not support this request type or encountered an issue."
-                    ),
-                    finish_reason=finish_reason,
-                )
-                return f"[Error: Model {self.model_config.model} returned empty response. The model may not support this request type or encountered an issue.]"
-
-            # Check for truncation (finish_reason: 'length')
-            if finish_reason == "length":
-                self.logger.warning(
-                    f"[OpenRouterGateway] Non-streaming response was truncated (finish_reason='length'). Model: {self.model_config.model}"
-                )
-                return f"{content}\n\n[Note: Response was truncated due to token limits. Consider increasing max_output_tokens or breaking your request into smaller parts.]"
-
-            return content
-
-        except json.JSONDecodeError as e:
-            self.logger.error(f"Failed to parse response JSON: {e}")
-            self._record_error(message=f"Failed to parse response - {str(e)}")
-            return f"[Error: Failed to parse response - {str(e)}]"
-
-    def count_tokens(self, content: Union[str, List, Dict]) -> int:
+    def count_tokens(self, content: str | list | dict) -> int:
         """
         Counts tokens using tiktoken, assuming GPT-4o encoding as per OpenRouter's norm.
 
@@ -2654,13 +1661,13 @@ class OpenRouterGateway:
             encoding = tiktoken.encoding_for_model(model_for_counting)
         except Exception as e:
             self.logger.warning(
-                f"Failed to get tiktoken encoding for '{model_for_counting}', falling back to cl100k_base: {e}"
+                "Falling back to cl100k_base for %s: %s", model_for_counting, e
             )
             try:
                 encoding = tiktoken.get_encoding("cl100k_base")
             except Exception as fallback_e:
                 self.logger.error(
-                    f"Failed to get cl100k_base encoding: {fallback_e}. Falling back to rough estimate."
+                    "Using token estimate because cl100k_base failed: %s", fallback_e
                 )
                 return len(str(content)) // 4  # Very rough estimate
 
@@ -2687,9 +1694,7 @@ class OpenRouterGateway:
                         for item in value_str:
                             if isinstance(item, dict) and item.get("type") == "text":
                                 num_tokens += len(encoding.encode(item.get("text", "")))
-                            # Vision tokens are harder to count accurately here, skip for now
-                            # elif isinstance(item, dict) and item.get('type') == 'image_url':
-                            #      pass # Placeholder for vision token counting logic if needed
+                            # Skip images until vision token counts are available.
 
                     if key == "name":  # If there's a name associated with the message
                         num_tokens += tokens_per_name
@@ -2703,7 +1708,7 @@ class OpenRouterGateway:
             )  # Rough estimate for single dict
         else:
             self.logger.warning(
-                f"Unsupported type for token counting: {type(content)}. Using rough estimate."
+                "Using a token estimate for unsupported type %s", type(content)
             )
             num_tokens = len(encoding.encode(str(content)))
 
@@ -2719,7 +1724,7 @@ class OpenRouterGateway:
         return bool(self.model_config.vision_enabled)
 
     # --- Optional: Method to list models ---
-    async def get_available_models(self) -> List[str]:
+    async def get_available_models(self) -> list[str]:
         """
         Fetches the list of available models from OpenRouter.
 

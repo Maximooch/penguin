@@ -69,6 +69,16 @@ after cleanup. Each log retains up to 32 million characters, after which
 files are created with private permissions. Explicit replay reads are independent
 of automatic consumer cursors. A zero-size read does not advance a cursor.
 
+When output is truncated, pass the returned `ref_id` to `read_ref` to retrieve
+more text without rerunning the command. For example,
+`read_ref(handle="process_…", offset=0, limit=4000, grep="ERROR")` returns
+matching lines. The handle belongs to the launching session and agent and can
+expire when the registry fills or the backend restarts. Poll the process
+again to obtain a fresh registration while its output is retained.
+
+**Migration** — `read_ref` accepts registered handles only. For an actual
+file or log path, use `read_file`, which checks the active file permissions.
+
 An exited shell can leave descendants holding its pipes. Penguin drains final
 output for a bounded grace period and reports `streams_closed: false` if those
 pipes did not reach EOF. Stop/cleanup still target the owned process group.

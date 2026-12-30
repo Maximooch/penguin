@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from penguin.cli.events import EventBus
 from penguin.system.execution_context import ExecutionContext
 from penguin.web import routes
+from tests.api.test_sse_and_status_scoping import _EventBus
 
 
 class _Core:
@@ -137,6 +138,77 @@ def test_a_late_chunk_from_one_reply_does_not_reach_the_next(connect) -> None:
         second, _tools = _reply(socket)
 
     assert second == "fresh"
+
+
+def test_provider_failure_is_terminal_and_the_next_reply_is_clean(
+    connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed stream cannot be committed or leak errors into the next reply."""
+    bus = _EventBus()
+    monkeypatch.setattr(_Core, "event_bus", bus, raising=False)
+    finalized = []
+    monkeypatch.setattr(
+        _Core,
+        "finalize_streaming_message",
+        lambda _self, **kwargs: finalized.append(kwargs),
+    )
+
+    async def process(stream_callback: Any, input_data: dict, **_kw: Any) -> dict:
+        if input_data["text"] == "next":
+            await stream_callback("fresh", "assistant")
+            return {"assistant_response": "fresh"}
+        for session, request in (
+            ("other", "request"),
+            ("A", "other"),
+            ("A", "request"),
+        ):
+            await bus.emit(
+                "opencode_event",
+                {
+                    "type": "provider.retry",
+                    "properties": {
+                        "sessionID": session,
+                        "requestID": request,
+                        "category": "network",
+                        "attempt": 2,
+                        "max_attempts": 2,
+                        "retry_after_seconds": 1.25,
+                        "provider_data": "private",
+                    },
+                },
+            )
+        return {
+            "assistant_response": "private",
+            "status": "provider_recoverable_error",
+            "error": {
+                "message": "private",
+                "category": "network",
+                "diagnostic_id": "llm_12345678",
+                "provider_data": {"raw": "private"},
+            },
+        }
+
+    with connect(process) as socket:
+        socket.send_json({"text": "first", "session_id": "A"})
+        assert socket.receive_json()["event"] == "start"
+        notice = socket.receive_json()
+        assert notice["event"] == "provider.retry"
+        assert notice["data"]["attempt"] == 2
+        assert notice["data"]["retry_after_seconds"] == 1.25
+        failure = socket.receive_json()
+        assert failure["event"] == "error"
+        assert failure["data"]["code"] == "provider_recoverable_error"
+        assert failure["data"]["error"]["diagnostic_id"] == "llm_12345678"
+        assert failure["data"]["response"] == ""
+        assert failure["data"]["recoverable"] is True
+        assert "private" not in repr((notice, failure))
+        assert not finalized
+        socket.send_json({"text": "next", "session_id": "A"})
+        assert socket.receive_json()["event"] == "start"
+        assert _reply(socket)[0] == "fresh"
+    # The engine closed its own turn before returning to this socket.
+    assert not finalized
+    assert not bus._handlers.get("opencode_event")
 
 
 _DISCONNECT = object()

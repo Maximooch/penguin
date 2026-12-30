@@ -80,6 +80,30 @@ Some routes remain public by design, including:
 
 Additional public routes can be exposed explicitly with `PENGUIN_PUBLIC_ENDPOINTS`.
 
+### Provider retries and errors
+
+Chat clients should inspect `status`. A failed provider turn returns
+`provider_recoverable_error`, `provider_error`, or `llm_empty_response_error`.
+The REST response has empty `response` text, a `recoverable` flag and an
+`error` object. The object includes a safe `message`, `category`,
+`diagnostic_id` and `partial_output`. Attach the diagnostic ID to a bug
+report. Raw upstream errors and failed reasoning stay out of chat responses.
+
+The chat WebSocket sends `provider.retry` before an automatic retry. A
+failed turn ends with `error` and the same structured fields. The socket
+remains available for the next user message. A successful turn ends with
+`complete`.
+
+Session SSE subscribers receive `provider.retry` and `provider.error`.
+Correlate events with `sessionID`, `requestID` and `attempt_group_id`.
+The retry event reports the next one-based `attempt`, `max_attempts`
+and `retry_after_seconds`. A recoverable terminal error means the user
+can try again. It does not schedule more work.
+
+Stream deltas marked `transient` are live previews. Apply final part updates
+by part ID. Honor `message.part.removed` and `message.removed` when an
+attempt is discarded. Previously completed tool results remain in place.
+
 ### Standard A2A v1
 
 Set `PENGUIN_A2A_API_KEY` and `PENGUIN_A2A_BASE_URL` to enable Penguin's

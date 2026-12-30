@@ -1,9 +1,26 @@
 # OpenRouter Wire-Level Testing
 
-Status: proposal (2026-10-21)
+Status: deterministic transport matrix and prefix regressions implemented.
 Related: `testing-pyramid.md` (Phase 3 "provider fake-contract suite", unchecked), `llm-provider-contract.md`, `llm-testing-suite-overhaul.md`
 
-## Why
+## Current evidence
+
+`uv run python -m pytest -q tests/llm/openrouter_wire` exercises the real
+SDK and direct HTTP encoders with an injected `httpx.MockTransport`.
+An unexpected request fails the test. No live account is required.
+
+| Original matrix rows | Evidence |
+| --- | --- |
+| 1, 3, 5–7, 10–12, 14–15 | `test_wire.py` records request limits, HTTP and in-stream errors, retry hints, terminal events, watchdogs and missing images. |
+| 2, 4–6, 8–9 | `test_retry.py` checks the single affordable-reservation retry, bounded waiting, attempt grouping, cancellation and suppression after output or tools. |
+| 8–9 and typed outcomes | `test_attempt.py` and `test_engine_recovery.py` verify that failed partial answers stay transient. The long-run test runs 24 turns per transport. |
+| 13 | `test_replay.py` checks interleaved reasoning fragments, split arguments and exact adjacent native replay. |
+| Context cost and caching | `test_context_packet.py`, `test_context_prefix.py` and `test_tool_output_budget.py` verify schema reservation, prefix order and a bounded multi-tool request. |
+
+The fixture directory is `tests/llm/openrouter_wire/`. Recorded live
+cassettes and live cost comparisons remain optional follow-ups.
+
+## Original failure report
 
 Three production failures with open-weight models on OpenRouter (DeepSeek V4.1 Flash) in one day, none caught by tests:
 
@@ -108,4 +125,14 @@ The same session showed repeated `engine.context.prefix reason=source_changed co
 - `_handle_image_trimming` replacing old images with placeholders after `read_image` (`context_window.py:692`). The churn lines up with `read_image` calls in the log.
 - SYSTEM/CONTEXT messages being sorted ahead of dialog (`conversation.py:510-535`), so a new one lands at index 2–4.
 
-This needs its own investigation.
+The captured-request regression confirmed that sorting newly added
+context ahead of dialogue changes the prefix. It also reproduced a false
+rebase when only a timestamp or diagnostic annotation changed. New notes
+now append in source order during an active epoch. Only model-visible
+fields contribute to message signatures.
+
+Image replacement happens on a detached request packet. Crossing the
+configured image limit intentionally changes old image parts and records
+`image_limit`. That rebase keeps later notes in their original positions.
+An explicit system-instruction change still rebuilds the prefix. The
+historical billing observations above have not been remeasured.

@@ -407,6 +407,93 @@ cli:
 > code (see `penguin/memory/providers/factory.py`). Treat any such YAML from
 > older setups as inert.
 
+## Context budgets
+
+Penguin trims the model-facing history by message category and recency. The
+default `balanced` strategy caps estimated input at the smaller of 70% of the
+model window and 48,000 tokens. A smaller provider window or history limit
+still applies. This setting leaves `diagnostics.max_context_tokens` and the
+model's output limit unchanged.
+
+| Strategy | Input ceiling | Absolute target | Tool output share |
+| --- | ---: | ---: | ---: |
+| `speed` | 45% | 24,000 | 5% |
+| `balanced` | 70% | 48,000 | 5% |
+| `coherence` | 85% | 96,000 | 5% |
+| `archival` | 85% | None | 20% |
+
+Set `context.strategy: archival` to use the earlier category shares and
+fraction. Settings in the same section override individual preset values.
+For example, this configuration limits history to half of the model window
+and disables the absolute target.
+
+```yaml
+context:
+  strategy: balanced
+  ceiling: 0.50
+  target_prompt_tokens: null
+  budgets:
+    system: 0.10
+    project_context: 0.25
+    dialog_recent: 0.60
+    tool_outputs: 0.05
+```
+
+The four shares must total at most 1. System instructions stay in the
+request. If they alone exceed the budget, Penguin stops before submission.
+Model-specific `context_window` and `max_history_tokens` values take
+precedence over the corresponding settings under `model`.
+
+Penguin reserves room for the system prompt, mode instructions and tool
+schemas before selecting history. The latest user request stays in the
+packet. If those fixed costs and the request cannot fit, reduce the input
+or select a larger budget. The estimate includes replayed OpenRouter
+reasoning blocks and tool arguments. Provider billing counts can differ
+from this local estimate.
+
+### Tool output limits
+
+The following settings show the `balanced` defaults.
+
+```yaml
+context:
+  tool_outputs:
+    old_result_policy: digest
+    protect_recent_tokens: 8000
+    max_old_result_chars: 1000
+    max_turn_chars: 32000
+```
+
+* `max_turn_chars` limits the combined text of a batch of tool replies.
+  Short replies keep their text and larger replies share the remaining
+  characters. Set it to `null` to disable the batch cap. Separate per-tool
+  limits still apply.
+* `protect_recent_tokens` keeps the newest complete batches within this
+  token allowance outside the historical tool-output share. The overall
+  input limit still applies. Set it to zero to disable this exception.
+* `old_result_policy` accepts `keep`, `digest`, `artifact_only`, or
+  `placeholder`. A digest keeps bounded excerpts, selected diagnostic
+  lines and a recovery handle. The two reference-only options omit the
+  old result text. `max_old_result_chars` bounds each historical preview.
+  Both character limits accept integers of at least 128.
+* `speed` protects 4,000 recent tokens, caps historical previews at 512
+  characters and allows 16,000 characters per batch. `coherence` protects
+  16,000 recent tokens. `archival` keeps historical results and disables
+  the batch cap by default.
+
+These previews are deterministic and require no extra model call. A
+shortened result carries a `read_ref` handle for that session and agent.
+A very small budget can produce one ordered reference for the whole
+batch. The original conversation and tool records are preserved. When
+an existing per-tool limit has already written a full artifact, Penguin
+checks its content hash before restoring a handle after a restart. Use
+`read_file` for a file path, subject to the session's file permissions.
+
+Within a user turn, new notes and tool replies follow the existing
+prefix. New system instructions, edits, model changes, and token or
+image limits can cause a fresh selection. The `cwm.packet` log records
+the input estimate, schema cost, category costs and shortened reply count.
+
 ## Output Formatting
 
 Penguin’s assistant reply style is configurable and separate from the CLI’s program output format. Use this to choose how the assistant structures its messages in the TUI and interactive sessions.

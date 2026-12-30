@@ -103,8 +103,7 @@ class PartEventAdapter:
         self._current_text_part_id: Optional[str] = None
         self._last_user_message_id: Optional[str] = None
         self._stream_active: bool = False
-        self._active_tool_parts: set[str] = set()
-        self._active_tool_counts_by_message: Dict[str, int] = {}
+        self._stream_has_tools = False
         self._messages_with_content_parts: set[str] = set()
         self._session_status: str = "idle"
         self._default_directory: Optional[str] = None
@@ -201,10 +200,22 @@ class PartEventAdapter:
             },
         )
 
+    def _has_tools(self, message_id: str | None = None) -> bool:
+        """Derive pending work directly from the owned part records."""
+        return any(
+            part.type == PartType.TOOL
+            and (message_id is None or part.message_id == message_id)
+            for part in self._active_parts.values()
+        )
+
+    def _stream_owner(self) -> str | None:
+        part = self._active_parts.get(self._current_text_part_id or "")
+        return part.message_id if part is not None else None
+
     async def _sync_session_status(self) -> None:
         """Emit session status only when state changes."""
         next_status = (
-            "busy" if self._stream_active or bool(self._active_tool_parts) else "idle"
+            "busy" if self._stream_active or self._has_tools() else "idle"
         )
         if next_status == self._session_status:
             return
@@ -287,6 +298,7 @@ class PartEventAdapter:
         Returns:
             Tuple of (message_id, part_id)
         """
+        await self._finish_active_stream(commit=False)
         self._reset_tag_filters()
 
         message: Optional[Message] = None
@@ -306,6 +318,8 @@ class PartEventAdapter:
         reasoning_id = self._next_id("part")
         part_id = self._next_id("part")
 
+        # An existing tool-only message may already contain durable results.
+        self._stream_has_tools = message is not None
         if message is None:
             message = Message(
                 id=message_id,
@@ -357,10 +371,14 @@ class PartEventAdapter:
         self._stream_active = True
         self._messages_with_content_parts.add(message_id)
         await self._sync_session_status()
-        # Emit message.updated
-        await self._emit("message.updated", self._message_to_dict(message))
+        # The live TUI needs IDs immediately. Only an accepted stream end
+        # commits text and reasoning to the transcript.
         await self._emit(
-            "message.part.updated", {"part": self._part_to_dict(reasoning_part)}
+            "message.updated", self._message_to_dict(message), persist=False
+        )
+        await self._emit(
+            "message.part.updated", {"part": self._part_to_dict(reasoning_part)},
+            persist=False,
         )
         return message_id, part_id
 
@@ -368,6 +386,12 @@ class PartEventAdapter:
         self, message_id: str, part_id: str, chunk: str, message_type: str = "assistant"
     ):
         """Called for each chunk - emits message.part.updated with delta."""
+        if (
+            not self._stream_active
+            or self._current_text_part_id != part_id
+            or self._stream_owner() != message_id
+        ):
+            return
         current_id = (
             self._current_text_part_id
             if message_type != "reasoning"
@@ -396,7 +420,8 @@ class PartEventAdapter:
                 self._active_parts[part_id] = part
                 self._current_reasoning_part_id = part_id
                 await self._emit(
-                    "message.part.updated", {"part": self._part_to_dict(part)}
+                    "message.part.updated", {"part": self._part_to_dict(part)},
+                    persist=False,
                 )
             part = self._active_parts.get(self._current_reasoning_part_id)
             if not part:
@@ -407,49 +432,96 @@ class PartEventAdapter:
 
         # Emit with delta for streaming
         await self._emit(
-            "message.part.updated", {"part": self._part_to_dict(part), "delta": chunk}
+            "message.part.updated",
+            {"part": self._part_to_dict(part), "delta": chunk, "transient": True},
+            persist=False,
         )
 
         part.delta = None  # Reset after emit
 
-    async def on_stream_end(self, message_id: str, part_id: str):
-        """Called when streaming ends - finalize message and part."""
-        # Text held back after a tag that never closed is shown, not lost.
-        for channel, held_part_id in (
-            ("assistant", self._current_text_part_id or part_id),
+    async def on_stream_end(self, message_id: str, part_id: str) -> None:
+        """Only the matching stream can end its own generation."""
+        if part_id != self._current_text_part_id or self._stream_owner() != message_id:
+            return
+        await self._finish_active_stream()
+
+    async def on_stream_abort(self, message_id: str, part_id: str) -> None:
+        """Withdraw uncommitted text without interrupting independent tools."""
+        if part_id != self._current_text_part_id or self._stream_owner() != message_id:
+            return
+        await self._finish_active_stream(commit=False)
+
+    async def _finish_active_stream(
+        self, *, sync_status: bool = True, commit: bool = True
+    ) -> None:
+        """Detach active state before delivery so late callbacks cannot reuse it."""
+        if not self._stream_active:
+            return
+        message_id = self._stream_owner()
+        snapshots = []
+        trailing_deltas = []
+        removals = []
+        keep_message = commit or self._stream_has_tools
+        for channel, part_id in (
             ("reasoning", self._current_reasoning_part_id),
+            ("assistant", self._current_text_part_id),
         ):
             held = self._filter_re.sub("", self._tag_filters[channel].flush())
-            held_part = self._active_parts.get(held_part_id) if held_part_id else None
-            if held and held_part is not None:
-                held_part.content["text"] = (
-                    f"{held_part.content.get('text', '')}{held}"
+            part = self._active_parts.pop(part_id, None) if part_id else None
+            if part is None:
+                continue
+            if not commit:
+                removals.append({
+                    "sessionID": part.session_id,
+                    "messageID": part.message_id,
+                    "partID": part.id,
+                })
+                continue
+            if held:
+                part.content["text"] = f"{part.content.get('text', '')}{held}"
+                # Delta-only clients need the buffered tail too. Keep delivery
+                # outside the state transition and persist just the snapshot.
+                trailing_deltas.append(
+                    {"part": self._part_to_dict(part), "delta": held, "transient": True}
                 )
-                held_part.delta = held
-                await self._emit(
-                    "message.part.updated",
-                    {"part": self._part_to_dict(held_part), "delta": held},
-                )
-                held_part.delta = None
-        message = self._active_messages.get(message_id)
-
-        if message:
-            message.time_completed = time.time()
-            await self._emit("message.updated", self._message_to_dict(message))
-
+            if part.content.get("text"):
+                snapshots.append({"part": self._part_to_dict(part)})
         self._stream_active = False
-
-        # Clean up
-        self._active_parts.pop(part_id, None)
-        if self._current_reasoning_part_id:
-            self._active_parts.pop(self._current_reasoning_part_id, None)
-        # Keep the current message so post-stream tool events can attach to
-        # the same assistant response.
-        self._current_message_id = message_id
+        self._stream_has_tools = False
         self._current_reasoning_part_id = None
         self._current_text_part_id = None
         self._reset_tag_filters()
-        await self._sync_session_status()
+        message = self._active_messages.get(message_id) if message_id else None
+        if not commit and message_id:
+            self._messages_with_content_parts.discard(message_id)
+            if not keep_message:
+                self._active_messages.pop(message_id, None)
+                if self._current_message_id == message_id:
+                    self._current_message_id = None
+            elif message:
+                message.finish = "tool-calls"
+        completed = None
+        if message and not self._has_tools(message_id):
+            message.time_completed = time.time()
+            completed = self._message_to_dict(message)
+        try:
+            for properties in removals:
+                await self._emit("message.part.removed", properties, persist=False)
+            for properties in trailing_deltas:
+                await self._emit("message.part.updated", properties, persist=False)
+            for properties in snapshots:
+                await self._emit("message.part.updated", properties)
+            if completed:
+                await self._emit("message.updated", completed, persist=keep_message)
+            if not keep_message and message_id:
+                await self._emit(
+                    "message.removed",
+                    {"sessionID": self._session_id or "unknown", "messageID": message_id},
+                    persist=False,
+                )
+        finally:
+            if sync_status:
+                await self._sync_session_status()
 
     async def on_assistant_error(
         self,
@@ -474,6 +546,7 @@ class PartEventAdapter:
             key: str(value)
             for key, value in {
                 "category": (error or {}).get("category"),
+                "diagnostic_id": (error or {}).get("diagnostic_id"),
                 "provider": (error or {}).get("provider"),
                 "model": (error or {}).get("model"),
             }.items()
@@ -499,7 +572,11 @@ class PartEventAdapter:
             error={"name": "APIError", "data": error_data},
         )
         self._active_messages[message_id] = assistant_message
-        await self._emit("message.updated", self._message_to_dict(assistant_message))
+        try:
+            await self._finish_active_stream(sync_status=False, commit=False)
+            await self._emit("message.updated", self._message_to_dict(assistant_message))
+        finally:
+            await self._sync_session_status()
         return message_id
 
     async def on_tool_start(
@@ -528,6 +605,8 @@ class PartEventAdapter:
         )
         self._current_message_id = msg_id
         target_message_id = msg_id or "unknown"
+        if self._stream_owner() == target_message_id:
+            self._stream_has_tools = True
         message = self._active_messages.get(target_message_id)
         if message:
             message_updated = False
@@ -564,10 +643,6 @@ class PartEventAdapter:
             },
         )
         self._active_parts[part_id] = tool_part
-        self._active_tool_parts.add(part_id)
-        self._active_tool_counts_by_message[target_message_id] = (
-            self._active_tool_counts_by_message.get(target_message_id, 0) + 1
-        )
         await self._sync_session_status()
 
         await self._emit(
@@ -584,7 +659,7 @@ class PartEventAdapter:
     ):
         """Called when a tool finishes executing."""
         part = self._active_parts.get(part_id)
-        if not part:
+        if not part or part.type != PartType.TOOL:
             return
 
         now = int(time.time() * 1000)
@@ -621,54 +696,24 @@ class PartEventAdapter:
 
         part.content["state"] = new_state
 
-        await self._emit("message.part.updated", {"part": self._part_to_dict(part)})
-
         message_id = part.message_id
-        self._active_tool_parts.discard(part_id)
-        remaining_for_message = max(
-            self._active_tool_counts_by_message.get(message_id, 1) - 1,
-            0,
-        )
-        if remaining_for_message == 0:
-            self._active_tool_counts_by_message.pop(message_id, None)
-            if not self._stream_active:
+        self._active_parts.pop(part_id, None)
+        try:
+            await self._emit("message.part.updated", {"part": self._part_to_dict(part)})
+            if not self._has_tools(message_id) and self._stream_owner() != message_id:
                 message = self._active_messages.get(message_id)
                 if message and message.time_completed is None:
                     message.time_completed = time.time()
                     await self._emit("message.updated", self._message_to_dict(message))
-        else:
-            self._active_tool_counts_by_message[message_id] = remaining_for_message
-
-        self._active_parts.pop(part_id, None)
-        await self._sync_session_status()
+        finally:
+            await self._sync_session_status()
 
     async def abort(self, reason: str = "Tool execution was interrupted") -> bool:
         """Abort active stream/tool parts and force session idle state."""
-        changed = False
-
-        message_id = self._current_message_id
-        text_part_id = self._current_text_part_id
-        if self._stream_active:
-            if isinstance(message_id, str) and isinstance(text_part_id, str):
-                await self.on_stream_end(message_id, text_part_id)
-                changed = True
-            else:
-                if isinstance(message_id, str):
-                    message = self._active_messages.get(message_id)
-                    if message and message.time_completed is None:
-                        message.time_completed = time.time()
-                        await self._emit(
-                            "message.updated", self._message_to_dict(message)
-                        )
-                        changed = True
-                self._stream_active = False
-                self._current_reasoning_part_id = None
-                self._current_text_part_id = None
-
-        for tool_part_id in list(self._active_tool_parts):
-            part = self._active_parts.get(tool_part_id)
-            if part is None:
-                self._active_tool_parts.discard(tool_part_id)
+        changed = self._stream_active
+        await self._finish_active_stream(commit=False)
+        for tool_part_id, part in list(self._active_parts.items()):
+            if part.type != PartType.TOOL:
                 continue
             await self.on_tool_end(
                 tool_part_id,
@@ -699,6 +744,7 @@ class PartEventAdapter:
         persist: bool = True,
     ) -> str:
         """Called when user sends a message with optional OpenCode metadata."""
+        await self._finish_active_stream(commit=False)
         # A new user turn should not let future tool-only assistant work attach
         # to the previously completed assistant message.
         self._current_message_id = None

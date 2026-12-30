@@ -1176,7 +1176,8 @@ async def test_oauth_request_refreshes_before_codex_call(
     assert seen["stream"] is True
     assert os.environ["OPENAI_OAUTH_ACCESS_TOKEN"] == "oauth-fresh"
     assert os.environ["OPENAI_ACCOUNT_ID"] == "acct-after"
-    assert adapter.model_config.api_key == "oauth-fresh"
+    # OAuth credentials belong to the OAuth request, never the API-key config.
+    assert adapter.model_config.api_key == model_config.api_key == "sk-test"
 
 
 @pytest.mark.asyncio

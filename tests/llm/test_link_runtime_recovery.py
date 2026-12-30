@@ -1,7 +1,9 @@
-"""A broker disconnect retries inference, not the surrounding tool execution."""
+"""Recover before dispatch without replaying an accepted Link invocation."""
 
 import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,11 +15,12 @@ from penguin.llm.providers.link import (
     LinkProvider,
     LinkProviderConfig,
 )
+from penguin.llm.runtime import call_with_retry
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["partial", "unavailable", "connection"])
-async def test_runtime_recovery_discards_partial_attempt(
+@pytest.mark.parametrize("fault", ["unavailable", "connection"])
+async def test_runtime_recovery_handles_predispatch_failures(
     monkeypatch: pytest.MonkeyPatch,
     fault: str,
 ) -> None:
@@ -43,29 +46,11 @@ async def test_runtime_recovery_discards_partial_attempt(
         if len(requests) == 1:
             if fault == "unavailable":
                 return httpx.Response(
-                    503, json={"error": {"message": "broker restarting"}}
+                    503,
+                    json={"error": {"message": "broker restarting"}},
+                    headers={"x-link-dispatch-state": "not_started"},
                 )
-            if fault == "connection":
-                raise httpx.ConnectError("broker restarting")
-            event = {
-                "choices": [
-                    {
-                        "delta": {
-                            "content": "discard me",
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "bad",
-                                    "function": {
-                                        "name": "execute_command",
-                                        "arguments": "{}",
-                                    },
-                                }
-                            ],
-                        }
-                    }
-                ]
-            }
+            raise httpx.ConnectError("broker restarting")
         else:
             event = {
                 "choices": [
@@ -90,6 +75,18 @@ async def test_runtime_recovery_discards_partial_attempt(
         assert emitted == ["complete"]
         assert provider.get_and_clear_pending_tool_calls() == []
         assert len(requests) == 2
+        lifecycle = provider.get_last_request_lifecycle()
+        assert lifecycle.attempt == 2
+        assert lifecycle.attempt_group_id
+        assert (
+            lifecycle.previous_request_id
+            == requests[0].headers["x-link-inference-request-id"]
+        )
+        assert (
+            lifecycle.request_id == requests[1].headers["x-link-inference-request-id"]
+        )
+        assert lifecycle.terminal_event == "finish_reason"
+        assert lifecycle.request_payload_hash
         assert (
             requests[0].headers["x-link-inference-request-id"]
             != requests[1].headers["x-link-inference-request-id"]
@@ -118,9 +115,11 @@ def make_provider(client: httpx.AsyncClient) -> LinkProvider:
 async def test_runtime_recovery_is_cancellable(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unavailable broker must not defeat user Stop."""
     waiting = asyncio.Event()
+    lifecycles = []
 
     async def backoff(seconds: float) -> None:
         """Hold the connection retry until cancellation."""
+        lifecycles.append(provider.get_last_request_lifecycle())
         waiting.set()
         await asyncio.Event().wait()
 
@@ -139,10 +138,8 @@ async def test_runtime_recovery_is_cancellable(monkeypatch: pytest.MonkeyPatch) 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert (
-            provider.get_last_request_lifecycle().status
-            == ProviderRequestStatus.CANCELLED
-        )
+        assert lifecycles[0].status is ProviderRequestStatus.CANCELLED
+        assert provider.get_last_request_lifecycle() is None
 
 
 @pytest.mark.asyncio
@@ -184,3 +181,157 @@ async def test_runtime_recovery_does_not_retry_stream_error() -> None:
                 [{"role": "user", "content": "hi"}], stream=True
             )
     assert count == 1
+
+
+async def _runtime_call(
+    provider: LinkProvider, emitted: list[str], delay: AsyncMock
+) -> str:
+    client = SimpleNamespace(
+        client_handler=provider,
+        get_response=provider.get_response,
+        get_last_error=provider.get_last_error,
+        model_config=provider.model_config,
+    )
+    return await call_with_retry(
+        api_client=client,
+        messages=[{"role": "user", "content": "hi"}],
+        streaming=True,
+        stream_callback=emitted.append,
+        extra_kwargs={"invocation_id": "billing-key"},
+        sleep=delay,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize(
+    "fault", ["partial", "read", "accepted", "ambiguous", "rate_limit"]
+)
+async def test_uncertain_acceptance_never_creates_another_invocation(
+    fault: str, managed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate a broker recording or charging an invocation before failure."""
+    accepted: list[str] = []
+    emitted: list[str] = []
+    delay = AsyncMock()
+    monkeypatch.setattr("penguin.llm.providers.link.provider.asyncio.sleep", delay)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        accepted.append(request.headers["x-link-inference-request-id"])
+        if len(accepted) > 1:
+            pytest.fail("Possible duplicate billing after acceptance")
+        if fault == "read":
+            raise httpx.ReadError("lost after the broker accepted work")
+        if fault in {"accepted", "ambiguous", "rate_limit"}:
+            return httpx.Response(
+                429 if fault == "rate_limit" else 503,
+                headers={}
+                if fault == "ambiguous"
+                else {"x-link-dispatch-state": "accepted"},
+                json={"error": {"message": "lost"}},
+            )
+        event = {
+            "choices": [
+                {
+                    "delta": {
+                        "content": "discard me",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "bad",
+                                "function": {
+                                    "name": "execute_command",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        return httpx.Response(200, text="data: " + json.dumps(event) + "\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = make_provider(client)
+        with pytest.raises(LLMProviderError) as exc:
+            if managed:
+                await _runtime_call(provider, emitted, delay)
+            else:
+                await provider.get_response(
+                    [{"role": "user", "content": "hi"}],
+                    stream=True,
+                    stream_callback=emitted.append,
+                    invocation_id="billing-key",
+                )
+        assert not exc.value.retryable
+        assert provider.get_and_clear_pending_tool_calls() == []
+    assert accepted == ["billing-key"]
+    assert emitted == []
+    delay.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_link_reconnect_budget_is_bounded_once(
+    managed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delay = AsyncMock()
+    monkeypatch.setattr("penguin.llm.providers.link.provider.asyncio.sleep", delay)
+    attempts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.headers["x-link-inference-request-id"])
+        if len(attempts) > 3:
+            pytest.fail("Unexpected nested retries")
+        raise httpx.ConnectError("broker down")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = make_provider(client)
+        with pytest.raises(LLMProviderError):
+            if managed:
+                await _runtime_call(provider, [], delay)
+            else:
+                await provider.get_response(
+                    [{"role": "user", "content": "hi"}], invocation_id="billing-key"
+                )
+        assert attempts[0] == "billing-key"
+        assert len(set(attempts)) == len(attempts) == 3
+        assert provider.get_last_request_lifecycle().attempt == 3
+        assert delay.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish", ["length", "content_filter", "error"])
+async def test_link_never_releases_tools_from_truncated_results(
+    stream: bool, finish: str
+) -> None:
+    """A valid-looking JSON object can still belong to an interrupted batch."""
+    count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal count
+        count += 1
+        call = {
+            "index": 0,
+            "id": "t",
+            "function": {"name": "write_file", "arguments": "{}"},
+        }
+        choice = {
+            "delta" if stream else "message": {"tool_calls": [call]},
+            "finish_reason": finish,
+        }
+        event = {"choices": [choice]}
+        if stream:
+            return httpx.Response(200, text="data: " + json.dumps(event) + "\n\n")
+        return httpx.Response(200, json=event)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = make_provider(client)
+        with pytest.raises(LLMProviderError) as exc:
+            await provider.get_response(
+                [{"role": "user", "content": "hi"}], stream=stream
+            )
+        assert not exc.value.retryable
+        assert provider.get_and_clear_pending_tool_calls() == []
+        assert count == 1
