@@ -92,6 +92,12 @@ class ToolGrant:
             self._used = True
 
         call = self.call
+        agent_id = call.context.get("agent_id") or "default"
+        if owner.agent_policies.revision(agent_id) != call.context.get(
+            "agent_policy_revision"
+        ):
+            yield call.denied("Agent policy changed before dispatch.")
+            return
         if call.context.get("_session_access_override"):
             from penguin.security.session_access import get_session_access
 
@@ -126,8 +132,11 @@ class ToolGrant:
             result, reason = owner.check_tool_permission(
                 call.name, call.arguments, call.context
             )
-            if result == PermissionResult.DENY:
-                yield call.denied(reason)
+            if owner._permission_enabled and result not in (
+                PermissionResult.ALLOW,
+                PermissionResult.ASK,
+            ):
+                yield call.denied(reason or "Permission service returned no decision.")
                 return
 
         scope = _PathScope(call.paths)

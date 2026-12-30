@@ -439,7 +439,8 @@ class ApprovalManager:
                 {
                     key: copy.deepcopy(request.context.get(key))
                     for key in (
-                        "agent_id", "agent_mode", "approval_policy", "permission_mode"
+                        "agent_id", "agent_policy_revision", "agent_mode",
+                        "approval_policy", "permission_mode",
                     )
                 }
                 if request else None

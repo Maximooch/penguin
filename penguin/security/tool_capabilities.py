@@ -20,6 +20,14 @@ class ToolCapabilityPolicy:
     """Construction-time tool allowlist captured from the process environment."""
 
     allowed_names: frozenset[str] | None
+    denial_reason: str = _DENIAL_REASON
+
+    def restrict(self, names: frozenset[str] | None) -> ToolCapabilityPolicy:
+        """Intersect an agent's exact tool names with this runtime boundary."""
+        if names is None:
+            return self
+        allowed = names if self.allowed_names is None else self.allowed_names & names
+        return ToolCapabilityPolicy(allowed, "Tool is not enabled for this agent.")
 
     @classmethod
     def from_environment(
@@ -58,7 +66,7 @@ class ToolCapabilityPolicy:
         return {
             "error": _DENIAL_ERROR,
             "tool": requested_name,
-            "reason": _DENIAL_REASON,
+            "reason": self.denial_reason,
         }
 
     def denial_json(self, requested_name: str) -> str:

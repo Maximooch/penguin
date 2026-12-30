@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    from penguin.security.agent_registry import AgentPolicyRegistry
     from penguin.security.permission_engine import PermissionEnforcer
 
 from penguin.security.permission_engine import Operation, PermissionResult
@@ -70,6 +71,23 @@ TOOL_OPERATION_MAP: dict[str, list[Operation]] = {
     # Control / lifecycle signals (safe in read_only and build modes)
     "finish_task": [Operation.MEMORY_READ],
     "finish_response": [Operation.MEMORY_READ],
+    "task_completed": [Operation.MEMORY_READ],
+    # Batches authorize each element again under the same agent's policy.
+    "ordered_tool_batch": [Operation.MEMORY_READ],
+    "list_skills": [Operation.FILESYSTEM_LIST],
+    "activate_skill": [Operation.FILESYSTEM_READ],
+    "todoread": [Operation.MEMORY_READ],
+    "todowrite": [Operation.MEMORY_WRITE],
+    "get_agent_status": [Operation.MEMORY_READ],
+    "get_context_info": [Operation.MEMORY_READ],
+    "wait_for_agents": [Operation.MEMORY_READ],
+    "send_message": [Operation.MEMORY_WRITE],
+    "sync_context": [Operation.MEMORY_WRITE],
+    "spawn_sub_agent": [Operation.MEMORY_WRITE],
+    "resume_sub_agent": [Operation.MEMORY_WRITE],
+    "stop_sub_agent": [Operation.MEMORY_WRITE],
+    "delegate": [Operation.MEMORY_WRITE],
+    "delegate_explore_task": [Operation.MEMORY_WRITE],
     # Search operations (generally safe)
     "grep_search": [Operation.FILESYSTEM_READ],
     "memory_search": [Operation.MEMORY_READ],
@@ -82,6 +100,7 @@ TOOL_OPERATION_MAP: dict[str, list[Operation]] = {
     # Browser operations
     "pydoll_browser_navigate": [Operation.NETWORK_FETCH],
     "pydoll_browser_interact": [Operation.NETWORK_FETCH],
+    "pydoll_browser_scroll": [Operation.NETWORK_POST],
     "pydoll_browser_screenshot": [Operation.FILESYSTEM_WRITE],
     "browser_status": [Operation.NETWORK_FETCH],
     "browser_cleanup": [Operation.NETWORK_POST],
@@ -102,6 +121,24 @@ TOOL_OPERATION_MAP: dict[str, list[Operation]] = {
     "git_log": [Operation.GIT_READ],
     "git_commit": [Operation.GIT_WRITE],
     "git_push": [Operation.GIT_PUSH],
+    "get_repository_status": [Operation.GIT_READ],
+    "create_and_switch_branch": [Operation.GIT_WRITE],
+    "commit_and_push_changes": [Operation.GIT_WRITE, Operation.GIT_PUSH],
+    "create_feature_pr": [
+        Operation.GIT_WRITE,
+        Operation.GIT_PUSH,
+        Operation.NETWORK_POST,
+    ],
+    "create_bugfix_pr": [
+        Operation.GIT_WRITE,
+        Operation.GIT_PUSH,
+        Operation.NETWORK_POST,
+    ],
+    "create_improvement_pr": [
+        Operation.GIT_WRITE,
+        Operation.GIT_PUSH,
+        Operation.NETWORK_POST,
+    ],
     # Indexing (requires filesystem access)
     "reindex_workspace": [Operation.FILESYSTEM_READ],
     # Image encoding
@@ -119,7 +156,7 @@ def get_tool_operations(tool_name: str) -> list[Operation]:
 
     Returns:
         List of Operation enums required by the tool.
-        Returns empty list if tool is unknown (allows by default).
+        Returns an empty list for unknown tools, which must be denied.
     """
     if str(tool_name or "").startswith("mcp__"):
         return [Operation.NETWORK_POST]
@@ -286,7 +323,12 @@ def extract_resource_from_input(
     if tool_name in ("memory_search", "perplexity_search"):
         return tool_input.get("query")
 
-    if tool_name in ("process_poll", "process_status", "process_write_stdin", "process_stop"):
+    if tool_name in (
+        "process_poll",
+        "process_status",
+        "process_write_stdin",
+        "process_stop",
+    ):
         return tool_input.get("process_id")
 
     if tool_name == "git_push":
@@ -487,6 +529,9 @@ def check_tool_permission(
     tool_input: dict[str, Any],
     enforcer: PermissionEnforcer,
     context: dict[str, Any] | None = None,
+    *,
+    agent_registry: AgentPolicyRegistry | None = None,
+    mcp_tool: bool = False,
 ) -> tuple[PermissionResult, str]:
     """Check if a tool execution is allowed.
 
@@ -499,11 +544,17 @@ def check_tool_permission(
         tool_input: Input parameters for the tool
         enforcer: PermissionEnforcer instance
         context: Additional context (agent_id, etc.)
+        agent_registry: The owning runtime's registered agent policies.
+        mcp_tool: Whether the active MCP provider owns this tool.
 
     Returns:
         Tuple of (PermissionResult, reason_string)
     """
-    operations = _get_tool_operations_for_input(tool_name, tool_input)
+    operations = (
+        [Operation.NETWORK_POST]
+        if mcp_tool
+        else _get_tool_operations_for_input(tool_name, tool_input)
+    )
 
     if not operations:
         permission_mode = (context or {}).get("permission_mode")
@@ -511,12 +562,9 @@ def check_tool_permission(
             return PermissionResult.DENY, "Unknown tools are denied in read-only mode"
         if isinstance((context or {}).get("approval_policy"), dict):
             return PermissionResult.DENY, "Unknown tools are denied by request policy"
-        # Legacy callers without a request policy retain the existing behavior.
-        logger.debug(f"Tool '{tool_name}' not in permission map, allowing by default")
-        return PermissionResult.ALLOW, "Unknown tool - allowed by default"
+        return PermissionResult.DENY, "Unknown tool has no permission classification"
 
     resources = extract_resources_from_input(tool_name, tool_input, context)
-    resource = resources[0] if resources else None
     ctx = dict(context or {})
     ctx["tool_name"] = tool_name
 
@@ -544,23 +592,19 @@ def check_tool_permission(
         else:
             request_policy_allows = True
 
-    # Check agent-specific policy first (if agent_id in context)
-    agent_id = ctx.get("agent_id")
-    if agent_id:
+    # Check every target. An allowed first patch cannot authorize a second one.
+    agent_id = ctx.get("agent_id") or "default"
+    agent_ask = None
+    results = []
+    target_resources = resources or [tool_name]
+    for resource_candidate in target_resources:
         agent_result, agent_reason = _check_agent_permission(
-            agent_id, operations, resource or tool_name, ctx
+            agent_id, operations, resource_candidate, ctx, agent_registry
         )
         if agent_result == PermissionResult.DENY:
             return agent_result, agent_reason
         if agent_result == PermissionResult.ASK:
-            # Agent policy requires approval - don't short-circuit,
-            # but remember to return ASK if global also allows
-            ctx["_agent_ask"] = agent_reason
-
-    # Check each required operation against global policy
-    results = []
-    target_resources = resources or [tool_name]
-    for resource_candidate in target_resources:
+            agent_ask = agent_reason
         for operation in operations:
             result = enforcer.check(operation, resource_candidate, ctx)
             results.append((result, operation, resource_candidate))
@@ -588,9 +632,8 @@ def check_tool_permission(
                 message,
             )
 
-    # Check if agent policy said ASK
-    if "_agent_ask" in ctx and not request_policy_allows:
-        return PermissionResult.ASK, ctx["_agent_ask"]
+    if agent_ask:
+        return PermissionResult.ASK, agent_ask
 
     return PermissionResult.ALLOW, "All operations allowed"
 
@@ -934,6 +977,7 @@ def _check_agent_permission(
     operations: list[Operation],
     resource: str,
     context: dict[str, Any],
+    registry: AgentPolicyRegistry | None = None,
 ) -> tuple[PermissionResult, str]:
     """Check agent-specific permission policy.
 
@@ -949,10 +993,13 @@ def _check_agent_permission(
     try:
         from penguin.security.agent_permissions import get_agent_policy
 
-        policy = get_agent_policy(agent_id)
+        policy = (
+            registry.get(agent_id)
+            if registry is not None
+            else get_agent_policy(agent_id)
+        )
         if policy is None:
-            # No agent-specific policy, defer to global
-            return PermissionResult.ALLOW, "No agent-specific policy"
+            return PermissionResult.DENY, f"Agent '{agent_id}' has no registered policy"
 
         # Check all operations first, accumulate results
         # DENY takes precedence over ASK, ASK takes precedence over ALLOW

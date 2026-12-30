@@ -109,6 +109,9 @@ class MultiAgentCoordinator:
             parent_agent_id: Parent agent for permission inheritance
             **kwargs: Legacy parameters (persona, model_config, etc.) - accepted but no longer stored
         """
+        self._register_agent_permissions(
+            agent_id, permissions, parent_agent_id, default_tools=kwargs.get("default_tools")
+        )
         self.core.ensure_agent_conversation(agent_id, system_prompt=system_prompt)
         if activate:
             self.core.set_active_agent(agent_id)
@@ -123,36 +126,36 @@ class MultiAgentCoordinator:
         self.agents_by_role.setdefault(role, []).append(info)
         self._rr_index.setdefault(role, 0)
 
-        # Register agent permission policy if permissions specified
-        if permissions:
-            self._register_agent_permissions(agent_id, permissions, parent_agent_id)
-
         logger.info("Spawned agent '%s' with role '%s'", agent_id, role)
     
     def _register_agent_permissions(
         self,
         agent_id: str,
-        permissions: Dict[str, Any],
+        permissions: Optional[Dict[str, Any]],
         parent_agent_id: Optional[str] = None,
+        *,
+        default_tools: Optional[Sequence[str]] = None,
     ) -> None:
-        """Register permission policy for an agent.
-        
-        Lazily imports security module to avoid circular imports.
-        """
-        try:
+        """Install restrictions before publishing an agent to the coordinator."""
+        from penguin.security.agent_registry import agent_registry_for
+
+        registry = agent_registry_for(self.core)
+        if registry is not None:
+            registry.register(
+                agent_id, permissions,
+                parent_agent_id=parent_agent_id, default_tools=default_tools,
+            )
+            return
+
+        # Compatibility with coordinators that own no Penguin ToolManager.
+        if permissions:
             from penguin.security.agent_permissions import (
                 AgentPermissionConfig,
                 register_agent_policy,
             )
-            
+
             config = AgentPermissionConfig.from_dict(permissions)
             register_agent_policy(agent_id, config, parent_agent_id)
-            logger.debug(f"Registered permission policy for agent '{agent_id}'")
-            
-        except ImportError:
-            logger.debug("Security module not available, skipping permission registration")
-        except Exception as e:
-            logger.warning(f"Failed to register agent permissions: {e}")
 
     def register_existing(
         self,
@@ -170,6 +173,7 @@ class MultiAgentCoordinator:
             permissions: Optional permission config dict
             parent_agent_id: Parent agent for permission inheritance
         """
+        self._register_agent_permissions(agent_id, permissions, parent_agent_id)
         info = AgentInfo(
             agent_id=agent_id,
             role=role,
@@ -179,8 +183,6 @@ class MultiAgentCoordinator:
         self.agents_by_role.setdefault(role, []).append(info)
         self._rr_index.setdefault(role, 0)
         
-        if permissions:
-            self._register_agent_permissions(agent_id, permissions, parent_agent_id)
 
     async def destroy_agent(self, agent_id: str) -> None:
         """Destroy an agent and clean up its permission policy."""
@@ -196,13 +198,14 @@ class MultiAgentCoordinator:
     
     def _unregister_agent_permissions(self, agent_id: str) -> None:
         """Unregister permission policy for an agent."""
-        try:
-            from penguin.security.agent_permissions import unregister_agent_policy
+        from penguin.security.agent_permissions import unregister_agent_policy
+        from penguin.security.agent_registry import agent_registry_for
+
+        registry = agent_registry_for(self.core)
+        if registry is not None:
+            registry.unregister(agent_id)
+        else:
             unregister_agent_policy(agent_id)
-        except ImportError:
-            pass
-        except Exception as e:
-            logger.debug(f"Failed to unregister agent permissions: {e}")
 
     # ------------------------------------------------------------------
     # Lite agents
@@ -239,12 +242,9 @@ class MultiAgentCoordinator:
             description=description,
             permissions=dict(permissions) if permissions else None,
         )
+        self._register_agent_permissions(lite_id, permissions)
         self.lite_agents_by_role.setdefault(role, []).append(info)
-        
-        # Register permission policy for lite agent
-        if permissions:
-            self._register_agent_permissions(lite_id, permissions, parent_agent_id=None)
-        
+
         logger.info("Registered lite agent '%s' for role '%s'", lite_id, role)
         return lite_id
 
