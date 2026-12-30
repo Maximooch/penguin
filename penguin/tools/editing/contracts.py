@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .metadata import EditMetadata
+
+__all__ = ["EditOpType", "EditOperation", "FileEditResult"]
 
 EditOpType = Literal[
     "write",
@@ -23,9 +28,9 @@ class EditOperation:
 
     type: EditOpType
     path: str = ""
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
     backup: bool = True
-    warnings: List[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -33,18 +38,19 @@ class FileEditResult:
     """Canonical normalized result for file edit operations."""
 
     ok: bool
-    files: List[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
     message: str = ""
-    diagnostics: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
-    backup_paths: List[str] = field(default_factory=list)
-    warnings: List[str] = field(default_factory=list)
-    error: Optional[str] = None
-    data: Dict[str, Any] = field(default_factory=dict)
+    diagnostics: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    backup_paths: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+    edit: EditMetadata | None = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Return a serializable representation of the edit result."""
 
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "files": list(self.files),
             "message": self.message,
@@ -53,6 +59,8 @@ class FileEditResult:
             "warnings": list(self.warnings),
             "error": self.error,
         }
+        if self.edit is not None:
+            payload.update(self.edit.to_dict())
         if self.data:
             payload["data"] = dict(self.data)
         return payload

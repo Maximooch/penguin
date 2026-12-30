@@ -76,6 +76,30 @@ files, including at most 2,000 Python files. Narrow the directory if a count
 limit is exceeded. The JSON report includes `skipped` counts and up to 30
 sample directories, plus `diagnostic_count` and up to 30 `diagnostics`.
 
+## Inspect an edit result
+
+`edit_file`, `apply_patch` and `write_file` still return their JSON result to
+direct callers. Successful results include the unified diff. In the runtime,
+`ToolResult.edit` holds a typed summary before the output is trimmed for
+replay. The same fields appear in `structured_output` and the saved tool result.
+
+| Field | Meaning |
+| --- | --- |
+| `changed_files` | Paths with committed content or existence changes, in plan order. |
+| `diff_hashes` | SHA-256 of each file's UTF-8 unified diff, keyed by display path. |
+| `diff_summary` | Counts of changed files, added lines and deleted lines. |
+| `failure_reason` | A machine-readable failure code, or `null` on success. |
+
+A failed attempt reports no confirmed changes. Check `rollback_incomplete`
+before retrying because some paths may have changed. A timeout also leaves
+the final state uncertain. Re-read affected paths before deciding how to proceed.
+
+Missing or ambiguous text, mismatched patch context, Markdown validation
+failures and stale file snapshots let the assistant correct an edit without
+triggering the stale-loop guard. This applies only to turns made up entirely
+of these failures. Normal run limits, cancellation and permission checks remain
+in force. Penguin never replays a failed mutation automatically.
+
 ## Lazy Loading Design
 
 `ToolManager` avoids importing heavy dependencies until they are actually needed. Properties such as `notebook_executor`, `perplexity_provider`, or the browser tools are initialized on first access. Each property checks an internal flag and constructs the component only once, keeping startup time and memory usage low.
