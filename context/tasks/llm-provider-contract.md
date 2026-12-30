@@ -451,6 +451,11 @@ Phase 3 follow-up items that are useful but not required to consider the validat
       timeout/stall policy: bounded connect/write/pool timeouts, long or
       disabled read timeout for active streams, and Penguin-owned cancellation
       watchdogs
+  Native Anthropic now has bounded setup, an idle watchdog and release tests
+  in `tests/llm/test_anthropic_transport.py`. OpenRouter keeps its opt-in
+  idle and total watchdogs. The Codex OAuth path uses bounded setup and
+  disables a fixed streaming read timeout. Native and compatible OpenAI
+  stream watchdogs still need independent verification.
 - [x] Normalize incomplete stream handling so a transport close without a
       provider completion event is retryable/disconnected rather than a
       successful empty response
@@ -458,12 +463,15 @@ Phase 3 follow-up items that are useful but not required to consider the validat
       OpenCode's `LLMClient.prepare`, that returns provider-native body,
       protocol id, route/provider id, transport metadata, request payload hash,
       and validation diagnostics without sending network traffic.
-- [ ] Use prepared-request capture as the default contract test boundary for
-      replay repair, CWM-truncated history, provider-native tool adjacency, and
-      TUI/debug inspection.
-  Initial provider-body capture exists for native OpenAI/OpenAI-compatible,
-  Anthropic, OpenRouter, and `APIClient`; the remaining work is to move the
-  replay/adjacency regression matrix onto this boundary.
+- [x] Use prepared-request capture as the default contract test boundary for
+      replay repair, CWM-truncated history and provider-native tool adjacency.
+  `tests/llm/test_prepared_tool_replay.py` inspects request bodies for native
+  and compatible OpenAI Responses, subscription OAuth, Anthropic and
+  OpenRouter. The matrix covers CWM category-priority trimming, parallel
+  pairs, empty outputs and legacy results. Missing calls require an exact ID,
+  tool name and arguments. Unidentified results and conflicting call IDs
+  never become user turns. These offline tests verify wire data only.
+- [ ] Verify prepared-request inspection in the TUI and debug views.
 
 ### 2. Finish tool-call and reasoning normalization
 

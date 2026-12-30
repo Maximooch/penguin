@@ -22,6 +22,7 @@ from penguin.tools.anthropic_async_tools import (
     supports_anthropic_async_tools,
 )
 
+from .. import anthropic_transport
 from ..contracts import (
     ErrorCategory,
     FinishReason,
@@ -45,6 +46,11 @@ from ..request_state import RequestStateOwner, scoped_request
 from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
 from ..tool_replay import repair_tool_replay
 from .base import BaseAdapter
+
+try:
+    import httpx2 as sdk_httpx
+except ImportError:
+    import httpx as sdk_httpx
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +90,18 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             raise ValueError("ANTHROPIC_API_KEY environment variable is required")
 
         # Initialize synchronous client for token counting
-        self.sync_client = anthropic.Anthropic(api_key=self.api_key)
+        self.sync_client = anthropic.Anthropic(
+            api_key=self.api_key,
+            timeout=anthropic_transport.sdk_timeout(stream=False),
+            max_retries=0,
+        )
 
         # Initialize async client for message creation
-        self.async_client = AsyncAnthropic(api_key=self.api_key, max_retries=0)
+        self.async_client = AsyncAnthropic(
+            api_key=self.api_key,
+            timeout=anthropic_transport.sdk_timeout(stream=False),
+            max_retries=0,
+        )
 
         # Add a logger for the adapter
         self.logger = logging.getLogger(__name__)
@@ -307,8 +321,12 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
     async def _create_messages(self, params: Dict[str, Any]) -> Any:
         """Send a Messages request, ignoring parameters this SDK cannot accept."""
 
+        options = dict(params)
+        if params.get("stream"):
+            # SDK options stay outside the provider body and payload hash.
+            options["timeout"] = anthropic_transport.sdk_timeout(stream=True)
         return await self.async_client.messages.create(
-            **self._filter_messages_create_params(params)
+            **self._filter_messages_create_params(options)
         )
 
     def _merge_usage(self, accumulator: Dict[str, Any], usage: Any) -> None:
@@ -610,10 +628,22 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             category = None
             if isinstance(
                 exc,
-                (asyncio.TimeoutError, httpx.TimeoutException, anthropic.APITimeoutError),
+                (
+                    asyncio.TimeoutError,
+                    httpx.TimeoutException,
+                    sdk_httpx.TimeoutException,
+                    anthropic.APITimeoutError,
+                ),
             ):
                 category = ErrorCategory.TIMEOUT
-            elif isinstance(exc, (httpx.TransportError, anthropic.APIConnectionError)):
+            elif isinstance(
+                exc,
+                (
+                    httpx.TransportError,
+                    sdk_httpx.TransportError,
+                    anthropic.APIConnectionError,
+                ),
+            ):
                 category = ErrorCategory.NETWORK
             response = getattr(exc, "response", None)
             error = build_llm_error(
@@ -725,9 +755,21 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
         stop_reason = None
         saw_stop = False
         stream = None
+        idle = anthropic_transport.stream_idle_seconds()
+        model = params.get("model")
         try:
-            stream = await self._create_messages(params)
-            async for event in stream:
+            async with anthropic_transport.watch_stream(
+                "response_headers", seconds=idle, model=model
+            ):
+                stream = await self._create_messages(params)
+            iterator = aiter(stream)
+            while True:
+                async with anthropic_transport.watch_stream(
+                    "next_event", seconds=idle, model=model
+                ):
+                    event = await anthropic_transport.next_stream_event(iterator)
+                if event is None:
+                    break
                 kind = event.type
                 self._update_request_lifecycle(
                     status=ProviderRequestStatus.STREAMING, event_type=kind
@@ -790,7 +832,10 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
                 raise LLMProviderError(self._record_anthropic_stream_incomplete(state))
             final_getter = getattr(stream, "get_final_message", None)
             if callable(final_getter):
-                final = await final_getter()
+                async with anthropic_transport.watch_stream(
+                    "final_message", seconds=idle, model=model
+                ):
+                    final = await final_getter()
                 self._merge_usage(usage, getattr(final, "usage", None))
                 stop_reason = stop_reason or getattr(final, "stop_reason", None)
                 self._update_request_lifecycle(
@@ -808,12 +853,7 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             raise self._failure(exc) from exc
         finally:
             self._set_last_usage(usage)
-            close = getattr(stream, "close", None)
-            if callable(close):
-                try:
-                    await close()
-                except Exception:
-                    self.logger.warning("Failed to close Anthropic stream", exc_info=True)
+            await anthropic_transport.close_stream(stream)
 
     async def _safe_invoke_callback(
         self,
