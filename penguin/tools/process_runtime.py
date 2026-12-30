@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from penguin.tools.windows_process_tree import WindowsJob
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_WAIT_MS = 5_000
@@ -82,6 +84,7 @@ class ManagedProcess:
     completion_observed: bool = False
     retired: bool = False
     expected_long_running: bool = False
+    windows_job: WindowsJob | None = None
 
     def claim_completion_reason(self, reason: str) -> bool:
         """Record why a running process is being ended; the first claim wins."""
@@ -250,20 +253,24 @@ class ProcessRuntime:
                             effective_env[SANDBOX_ACTIVE_ENV_VAR] = "1"
                     else:
                         popen_cmd = base_argv
-                process = subprocess.Popen(
-                    popen_cmd,
-                    cwd=resolved_cwd,
-                    env=effective_env,
-                    stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=os.name == "posix",
-                    creationflags=(
-                        subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-                    ),
-                )
+                options = {
+                    "cwd": resolved_cwd,
+                    "env": effective_env,
+                    "stdin": subprocess.PIPE if stdin else subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "bufsize": 1,
+                }
+                windows_job = None
+                if os.name == "nt":
+                    from penguin.tools.windows_process_tree import start_in_job
+
+                    process, windows_job = start_in_job(popen_cmd, **options)
+                else:
+                    process = subprocess.Popen(
+                        popen_cmd, start_new_session=os.name == "posix", **options
+                    )
             except OSError as exc:
                 if log_path:
                     Path(log_path).unlink(missing_ok=True)
@@ -275,6 +282,7 @@ class ProcessRuntime:
                 process,
                 env_overrides={key: str(value) for key, value in (env or {}).items()},
                 owns_group=os.name == "posix",
+                windows_job=windows_job,
                 log_path=log_path,
                 owner=owner,
                 on_event=on_event,
@@ -366,6 +374,8 @@ class ProcessRuntime:
             with record.write_lock:
                 if record.process.stdin is not None:
                     record.process.stdin.close()
+            if record.windows_job is not None:
+                record.windows_job.close()
             del self._processes[record.process_id]
             # A poll waiting on this record now answers from the receipt.
             record.retired = True
@@ -489,7 +499,8 @@ class ProcessRuntime:
                     snapshot["ref_id"] = record.log_path
                     snapshot["result"] += (
                         "\nOutput truncated; use "
-                        f"read_ref(handle='{record.log_path}', offset=0, limit=4000, grep=...) "
+                        f"read_ref(handle='{record.log_path}', "
+                        "offset=0, limit=4000, grep=...) "
                         "or inspect log_path for retained output."
                     )
                 else:
@@ -611,41 +622,17 @@ class ProcessRuntime:
         return result
 
     def _signal(self, record: ManagedProcess, mode: str) -> None:
-        from penguin.system.tool_environment import build_tool_environment
-
         try:
-            if os.name == "nt" and record.process.poll() is None:
-                if mode == "interrupt":
+            if record.windows_job is not None:
+                record.windows_job.observe_children(record.process)
+                if mode == "interrupt" and record.process.poll() is None:
                     try:
                         record.process.send_signal(signal.CTRL_BREAK_EVENT)
                         return
                     except OSError:
-                        # Services/headless hosts may have no console. Use the
-                        # same bounded tree termination as other stop modes.
-                        if record.process.poll() is not None:
-                            return
-                # Killing only cmd.exe leaves its Python/build children alive.
-                result = subprocess.run(
-                    [
-                        str(
-                            Path(os.environ.get("SystemRoot", "C:\\Windows"))
-                            / "System32"
-                            / "taskkill.exe"
-                        ),
-                        "/PID",
-                        str(record.process.pid),
-                        "/T",
-                        "/F",
-                    ],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                    env=build_tool_environment(),
-                )
-                if result.returncode and record.process.poll() is None:
-                    from penguin.tools.windows_process_tree import terminate_owned_tree
-                    logger.warning("taskkill failed; using native owned-tree cleanup")
-                    terminate_owned_tree(record.process)
+                        # A headless host may not have a shared console.
+                        logger.debug("No Windows console for Ctrl+Break", exc_info=True)
+                record.windows_job.terminate()
             elif record.owns_group:
                 if record.process.returncode is not None and _pid_in_use(
                     record.process.pid
@@ -938,7 +925,7 @@ class ProcessRuntime:
     def get_process_info(
         self, process_id: str, *, max_output_chars: int = 2000
     ) -> dict[str, Any] | None:
-        """Read-only peek at a running or recently exited process for E-core inspection."""
+        """Inspect a running or recently exited process without consuming output."""
         with self._lock:
             record = self._processes.get(process_id)
         if record is None:

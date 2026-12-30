@@ -270,8 +270,8 @@ def test_interrupt_without_console_falls_back_to_tree_stop(
     assert runtime.stop(pid, mode="interrupt")["process_status"] == "exited"
 
 
-def test_hosted_cleanup_filters_helper_environment(runtime, command, monkeypatch):
-    """The actual Windows helper works with the restricted environment."""
+def test_hosted_cleanup_uses_no_helper_environment(runtime, command, monkeypatch):
+    """Job cleanup requires no extra shell that might inherit a secret."""
     monkeypatch.setenv("PENGUIN_TOOL_ENVIRONMENT", "hosted")
     monkeypatch.setenv("SYNTHETIC_CLEANUP_SECRET", "synthetic-secret")
     real_run = subprocess.run
@@ -282,14 +282,15 @@ def test_hosted_cleanup_filters_helper_environment(runtime, command, monkeypatch
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", capture_run)
-    pid = runtime.start(command("import time; print('started'); time.sleep(30)"))[
-        "process_id"
-    ]
+    pid = runtime.start(
+        command(
+            "import os,time; assert 'SYNTHETIC_CLEANUP_SECRET' not in os.environ; "
+            "print('started'); time.sleep(30)"
+        )
+    )["process_id"]
     assert "started" in runtime.poll(pid, wait_ms=2000)["output"]
     assert runtime.stop(pid)["process_status"] == "exited"
-    assert environments
-    assert all(isinstance(environment, dict) for environment in environments)
-    assert all("SYNTHETIC_CLEANUP_SECRET" not in env for env in environments)
+    assert environments == []
 
 
 def test_timeout_stops_child_tree(runtime, command, tmp_path):
@@ -410,20 +411,97 @@ async def test_bound_process_events_arrive_after_start_returns(runtime, command)
         service.cleanup()
 
 
-def test_native_fallback_stops_tree_when_taskkill_fails(runtime, command, monkeypatch):
+def test_native_job_stops_tree_without_taskkill(runtime, command, monkeypatch):
     import psutil
 
     real_run = subprocess.run
 
     def unavailable(argv, **kwargs):
         if str(argv[0]).lower().endswith("taskkill.exe"):
-            return subprocess.CompletedProcess(argv, 1, b"", b"ERROR: Quota violation")
+            pytest.fail("Job termination must not invoke taskkill")
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", unavailable)
-    source = "import subprocess,sys,time; child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print(child.pid,flush=True); time.sleep(30)"
+    source = (
+        "import subprocess,sys,time; "
+        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
+        "print(child.pid,flush=True); time.sleep(30)"
+    )
     pid = runtime.start(command(source))["process_id"]
     output = runtime.poll(pid, wait_ms=2000)["output"]
     child = psutil.Process(int(output.split()[-1]))
     assert runtime.stop(pid)["process_status"] == "exited"
+    child.wait(timeout=3)
     assert not child.is_running()
+
+
+@pytest.mark.parametrize("operation", ["stop", "cleanup", "retire"])
+def test_job_owns_grandchild_after_both_ancestors_exit(runtime, operation):
+    import psutil
+
+    # Use ordinary native Windows descendants. Microsoft Store Python runs
+    # via a separate OS activation broker, covered by the live-root tests.
+    source = (
+        "$info = New-Object System.Diagnostics.ProcessStartInfo; "
+        "$info.FileName = 'powershell.exe'; "
+        "$info.Arguments = '-NoProfile -NonInteractive "
+        "-Command Start-Sleep -Seconds 60'; "
+        "$info.UseShellExecute = $false; $info.CreateNoWindow = $true; "
+        "$child = [System.Diagnostics.Process]::Start($info); "
+        "[Console]::WriteLine($child.Id)"
+    )
+    command = subprocess.list2cmdline(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", source]
+    )
+    runtime._max_processes = 1
+    process_id = runtime.start(command)["process_id"]
+    finished = finish(runtime, process_id)
+    assert finished["returncode"] == 0
+    child = psutil.Process(int(finished["output"].split()[-1]))
+    try:
+        assert child.is_running()
+        if operation == "stop":
+            assert runtime.stop(process_id)["process_status"] == "exited"
+            assert runtime.stop(process_id)["returncode"] == 0
+        elif operation == "cleanup":
+            assert runtime.cleanup()["status"] == "completed"
+        else:
+            assert runtime.start("echo next")["status"] == "completed"
+            assert process_id not in runtime._processes
+        child.wait(timeout=3)
+        assert not child.is_running()
+    finally:
+        if child.is_running():
+            child.kill()
+            child.wait(timeout=3)
+
+
+@pytest.mark.parametrize("failure", ["assign", "resume"])
+def test_job_setup_failure_reaps_suspended_shell_before_it_can_run(
+    runtime, command, tmp_path, monkeypatch, failure
+):
+    from penguin.tools import windows_process_tree as tree
+
+    launched = []
+    marker = tmp_path / "must-not-run.txt"
+
+    def fail_assignment(job, process):
+        launched.append(process)
+        raise OSError("host disallows nested jobs")
+
+    def fail_resume(process):
+        launched.append(process)
+        raise OSError("cannot resume shell")
+
+    if failure == "assign":
+        monkeypatch.setattr(tree.WindowsJob, "assign", fail_assignment)
+    else:
+        monkeypatch.setattr(tree, "_resume_primary_thread", fail_resume)
+    result = runtime.start(
+        command(f"from pathlib import Path; Path({str(marker)!r}).touch()")
+    )
+    assert result["error"].startswith("start_failed:")
+    assert not marker.exists()
+    assert not runtime._processes
+    assert len(launched) == 1 and launched[0].poll() is not None
+    assert launched[0].stdout.closed and launched[0].stderr.closed
