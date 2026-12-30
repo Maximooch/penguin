@@ -1012,8 +1012,9 @@ no `web:` YAML section. Key settings:
 - `PENGUIN_ALLOW_INSECURE_NO_AUTH=true` — bypasses the startup block on non-local bind without auth
 - `PENGUIN_CORS_ORIGINS` — explicit CORS allowlist (a small dev allowlist is used when unset, not `*`)
 - `PENGUIN_MAX_UPLOAD_BYTES` — server-side upload cap
-- `PENGUIN_GITHUB_WEBHOOK_DELIVERY_TTL_SECONDS` — in-memory replay-defense TTL
-- `GITHUB_WEBHOOK_SECRET` — GitHub webhook signing secret
+- `PENGUIN_GITHUB_WEBHOOK_DELIVERY_TTL_SECONDS` sets ignored delivery retention in seconds. Actionable receipts do not expire automatically.
+- `GITHUB_WEBHOOK_SECRET` and `GITHUB_REPOSITORY` configure the signed GitHub webhook in the server process.
+- `PENGUIN_WEB_REDIS_URL` and `PENGUIN_WEB_REDIS_SCOPE` enable optional [shared replay protection](usage/github_contributions.md#shared-replay-protection). Set `PENGUIN_WEB_REDIS_USERNAME` and `PENGUIN_WEB_REDIS_PASSWORD_FILE` for an authenticated connection.
 
 ### Recommended deployment defaults
 

@@ -163,5 +163,55 @@ owner must be confirmed dead to classify a running job as interrupted. A lost
 publication acknowledgement remains unknown until a matching provider comment
 can be confirmed. On restart the worker checks up to 32 recent unknown replies
 and at most 500 comments per issue. Inspect unresolved writes before issuing a
-new command. Multi-host deployments must coordinate admission in the host
-control plane.
+new command.
+
+### Shared replay protection
+
+One local queue can serve several workers. For independent hosts, install
+the optional `redis` extra and configure one protected Redis service with
+durable persistence, no eviction and a separate scope for each deployment.
+For example, set these values through the service manager before startup.
+
+```sh
+PENGUIN_WEB_REDIS_URL=rediss://queue.example.org:6379/0
+PENGUIN_WEB_REDIS_SCOPE=deployment-east
+PENGUIN_WEB_REDIS_USERNAME=penguin
+PENGUIN_WEB_REDIS_PASSWORD_FILE=/home/penguin/.config/penguin/private/redis.secret
+```
+
+Use the same scope, database, authorization configuration and operator
+credentials on each host. Scopes accept 1 to 128 letters, digits, periods,
+underscores or hyphens. Keep the password outside the project in a private,
+single-link file, at most 4 KiB. On POSIX use mode `0600`. An account name
+requires a password file. The URL accepts a host, optional port and optional
+numeric database. Credential fields and URL options are rejected. TLS with
+certificate and hostname verification is required outside loopback. Use
+`redis://127.0.0.1:6379/0` only for a local instance. Connect and socket
+timeouts are 750 ms each. Configure network and DNS limits at the gateway.
+
+The worker admits a signed, authorized delivery only after checking queue
+capacity. A Redis script reserves the delivery ID and action together before
+the local transaction commits. Redis receives only hashed identifiers and a
+queue-specific receipt. Allow script execution and the `GET`, `SET` and
+`MSET` commands on the deployment's keys. An invalid or unavailable shared
+store returns HTTP 503. No request can silently fall back to local admission.
+Existing queued work stays on its original host. A duplicate returns HTTP
+409. After an ambiguous timeout, redeliver the original event with its
+original ID to the same queue on the same host and path. Inspect the
+existing durable state before any manual recovery. Losing a queue or moving
+its database can require operator review.
+
+Redis retains both identifiers for actionable jobs indefinitely. Ignored
+delivery IDs expire after `PENGUIN_GITHUB_WEBHOOK_DELIVERY_TTL_SECONDS`
+(600 seconds by default, capped at 86,400). Protect and back up the Redis
+state. A flush, eviction, scope change or failover that loses acknowledged
+writes can allow replay.
+
+**Cutover for existing installations.** Pause ingress, drain existing jobs
+and reconcile uncertain publications. Existing SQLite history is not copied
+to Redis. Keep old deliveries routed to the original queue throughout the
+operator's redelivery window, including the ignored-delivery TTL. Reject
+or reconcile historical redeliveries at the gateway after cutover. No
+finite wait can import permanent action receipts. Configure every worker
+before re-opening ingress. This coordinates admission only, without
+moving pending jobs between hosts.
