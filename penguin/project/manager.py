@@ -30,6 +30,7 @@ def _nx():
     return nx
 
 from .artifacts import prepare_artifact
+from .clarification_policy import blueprint_wait_policy, wait_seconds
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -356,7 +357,8 @@ class ProjectManager:
             acceptance_criteria=acceptance_criteria or []
         )
         
-        # Save to storage
+        # Validate the waiting policy before creating an executable task.
+        wait_seconds(task)
         self.storage.create_task(task)
         
         # Publish event
@@ -474,6 +476,7 @@ class ProjectManager:
         *,
         failed: bool = False,
         reason: str | None = None,
+        expected_resume_generation: int = 0,
     ) -> bool:
         """Settle exactly this worker's claim, without disturbing a newer run."""
         task = self.storage.get_task(task_id)
@@ -486,11 +489,14 @@ class ProjectManager:
         with self.storage._get_connection() as db:
             run = claim_attempt(db, self.storage, task.id)
         if run and run.claim_id == owner:
-            if run.status == "waiting_input":
+            if (
+                run.status == "waiting_input"
+                or run.resume_generation != expected_resume_generation
+            ):
                 return False
             if run.status in {"timed_out", "stale"}:
                 target = TaskStatus.FAILED
-            elif run.cancel_requested:
+            elif run.cancel_requested or run.status == "cancelled":
                 target = TaskStatus.CANCELLED
         if not task.transition_to(target, reason, owner):
             return False
@@ -1697,6 +1703,7 @@ class ProjectManager:
             acceptance_criteria=item.acceptance_criteria,
             blueprint_id=item.id,
             blueprint_source=item.source_file,
+            metadata=blueprint_wait_policy(item, blueprint),
             phase=TaskPhase.PENDING,
             effort=item.effort,
             value=item.value,
@@ -1734,6 +1741,8 @@ class ProjectManager:
         task.batch = item.batch
         task.recipe = item.recipe
         task.assignees = item.assignees
+        task.metadata.pop("blueprint_clarification_timeout_seconds", None)
+        task.metadata.update(blueprint_wait_policy(item, blueprint))
         task.updated_at = datetime.utcnow().isoformat()
         
         # Convert priority string to int

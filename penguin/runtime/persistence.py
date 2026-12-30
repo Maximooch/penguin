@@ -25,6 +25,8 @@ _COLUMNS = {
     "status_reason": "TEXT",
     "cancel_requested_at": "TEXT",
     "timeout_seconds": "INTEGER",
+    "waiting_seconds": "REAL NOT NULL DEFAULT 0",
+    "resume_generation": "INTEGER NOT NULL DEFAULT 0",
     "process_owner": "TEXT",
     "claim_id": "TEXT",
     "claim_started_at": "TEXT",

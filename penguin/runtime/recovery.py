@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from penguin.system.process_owner import owner_has_exited
 
 from .attempts import claim_attempt, settle_attempt
+from .clarifications import escalate_overdue
 from .evidence import list_evidence
 from .lifecycle import (
     Evidence,
@@ -57,6 +58,7 @@ class RecoveryResult:
     repaired: int = 0
     deferred: int = 0
     unreadable: int = 0
+    escalated: int = 0
 
 
 def _defer(
@@ -222,7 +224,7 @@ def recovery_sweep(
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    result = RecoveryResult()
+    result = RecoveryResult(escalated=escalate_overdue(storage, now))
     cursor = 0
     while True:
         with storage._get_connection() as db:

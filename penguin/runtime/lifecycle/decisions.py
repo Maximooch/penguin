@@ -12,6 +12,7 @@ from .review import evaluate_review_readiness
 __all__ = [
     "Decision",
     "LifecyclePolicy",
+    "active_seconds",
     "evaluate_cancel_request",
     "evaluate_review_readiness",
     "evaluate_run_staleness",
@@ -26,6 +27,7 @@ class _State(Protocol):
     updated_at: str
     heartbeat_at: str | None
     timeout_seconds: int | None
+    waiting_seconds: float
     cancel_requested: bool
     cancel_requested_at: str | None
 
@@ -82,16 +84,27 @@ def evaluate_run_timeout(
     limit = run.timeout_seconds or policy.timeout_seconds
     if not limit or run.status not in _ACTIVE:
         return None
-    age = _elapsed(run.started_at, now)
+    age = active_seconds(run, now)
     if age is not None and age >= limit:
         return Decision("timed_out", "execution_deadline")
     return None
 
 
+def active_seconds(run: _State, now: datetime) -> float | None:
+    """Exclude persisted waits while preserving time spent executing earlier turns."""
+    elapsed = _elapsed(run.started_at, now)
+    if elapsed is None:
+        return None
+    waited = getattr(run, "waiting_seconds", 0.0)
+    if type(waited) not in (float, int) or not isfinite(waited) or waited < 0:
+        waited = 0.0
+    return max(0.0, elapsed - waited)
+
+
 def next_heartbeat(run: _State, policy: LifecyclePolicy, now: datetime) -> float:
-    """Bound polling by the unspent portion of the task's wall-clock budget."""
+    """Bound polling by the unspent portion of the task's active budget."""
     limit = run.timeout_seconds or policy.timeout_seconds
-    age = _elapsed(run.started_at, now)
+    age = active_seconds(run, now)
     if not limit or age is None:
         return policy.heartbeat_seconds
     return min(policy.heartbeat_seconds, max(0.0, limit - age))

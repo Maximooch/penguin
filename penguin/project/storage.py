@@ -113,6 +113,20 @@ class ProjectStorage:
             self._ensure_column(conn, "tasks", "blueprint_source", "TEXT")
             self._ensure_column(conn, "tasks", "dependency_specs", "TEXT")
             self._ensure_column(conn, "tasks", "recipe", "TEXT")
+            if "clarification_due_at" not in {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+            }:
+                conn.execute("ALTER TABLE tasks ADD COLUMN clarification_due_at TEXT")
+                # Examine existing requests once, then use the partial index.
+                conn.execute(
+                    "UPDATE tasks SET clarification_due_at='' "
+                    "WHERE metadata LIKE '%clarification_requests%'"
+                )
+            self._ensure_column(conn, "tasks", "clarification_scope", "TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_clarifications_due "
+                "ON tasks(clarification_due_at) WHERE clarification_due_at IS NOT NULL"
+            )
             # Execution records table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS execution_records (
@@ -338,6 +352,11 @@ class ProjectStorage:
                 json.dumps([spec.to_dict() for spec in task.dependency_specs]) if task.dependency_specs else None,
                 task.recipe
             ))
+
+            if (task.metadata or {}).get("clarification_requests"):
+                conn.execute(
+                    "UPDATE tasks SET clarification_due_at='' WHERE id=?", (task.id,)
+                )
 
             for record in task.execution_history:
                 self._insert_execution_record(conn, record)
@@ -800,6 +819,8 @@ class ProjectStorage:
             status_reason=row["status_reason"],
             cancel_requested_at=row["cancel_requested_at"],
             timeout_seconds=row["timeout_seconds"],
+            waiting_seconds=row["waiting_seconds"],
+            resume_generation=row["resume_generation"],
             process_owner=json.loads(row["process_owner"]) if row["process_owner"] else None,
             claim_id=row["claim_id"],
             claim_started_at=row["claim_started_at"],

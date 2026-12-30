@@ -18,9 +18,9 @@ from penguin.config import (
     NEED_USER_CLARIFICATION_PHRASE,
 )
 from penguin.project.claims import scheduled_task
-from penguin.runtime.attempts import active_run
+from penguin.runtime.clarifications import record_question
 from penguin.runtime.evidence import observed_changes
-from penguin.runtime.execution import execute_attempt, execute_claim
+from penguin.runtime.execution import execute_attempt, execute_claim, ready_for_review
 from penguin.system.state import MessageCategory
 
 logger = logging.getLogger(__name__)
@@ -546,48 +546,34 @@ class RunMode:
         if not task_id or task_id == "user_specified":
             return None
 
-        task = await project_manager.get_task_async(task_id)
-        if not task:
-            return None
-
-        clarification = {
-            "task_id": task.id,
-            "run_id": active_run(),
-            "task_status": task.status.value
-            if hasattr(task.status, "value")
-            else str(task.status),
-            "task_phase": task.phase.value
-            if hasattr(task.phase, "value")
-            else str(task.phase),
-            "prompt": prompt,
-            "status": "open",
-            "requested_at": datetime.utcnow().isoformat(),
-        }
-
-        metadata = dict(task.metadata or {})
-        clarification_requests = list(metadata.get("clarification_requests", []))
-        clarification_requests.append(clarification)
-        metadata["clarification_requests"] = clarification_requests
-
-        version = task.updated_at
-        task.metadata = metadata
-        task.updated_at = datetime.utcnow().isoformat()
-        if not await asyncio.to_thread(
-            project_manager.storage.update_task,
-            task,
-            expected_status=task.status,
-            expected_updated_at=version,
-        ):
-            raise RuntimeError("Task changed before clarification was recorded")
-        return clarification
+        remaining_seconds = None
+        if self.continuous_mode and self.time_limit is not None:
+            remaining_seconds = (
+                self.time_limit - (datetime.now() - self.start_time)
+            ).total_seconds()
+        return await asyncio.to_thread(
+            record_question,
+            project_manager.storage,
+            task_id,
+            prompt,
+            remaining_seconds=remaining_seconds,
+        )
 
     async def resume_with_clarification(
         self,
         task_id: str,
         answer: str,
         answered_by: Optional[str] = None,
+        *,
+        question_id: str | None = None,
     ) -> Dict[str, Any]:
         """Resume a task by answering its latest open clarification request."""
+        if not isinstance(answer, str) or not answer.strip() or len(answer) > 16_384:
+            return {
+                "status": "error",
+                "message": "Expected a nonempty answer up to 16,384 characters",
+                "completion_type": "error",
+            }
         project_manager = getattr(self.core, "project_manager", None)
         if not project_manager:
             return {
@@ -605,7 +591,18 @@ class RunMode:
             }
 
         metadata = dict(task.metadata or {})
-        clarification_requests = list(metadata.get("clarification_requests", []))
+        history = metadata.get("clarification_requests", [])
+        if (
+            not isinstance(history, list)
+            or any(not isinstance(item, dict) for item in history)
+            or sum(item.get("status") == "open" for item in history) > 1
+        ):
+            return {
+                "status": "error",
+                "message": "Invalid clarification history",
+                "completion_type": "error",
+            }
+        clarification_requests = list(history)
         open_index = None
         for idx in range(len(clarification_requests) - 1, -1, -1):
             if clarification_requests[idx].get("status") == "open":
@@ -620,6 +617,12 @@ class RunMode:
             }
 
         clarification = dict(clarification_requests[open_index])
+        if question_id is not None and question_id != clarification.get("question_id"):
+            return {
+                "status": "error",
+                "message": "The selected clarification is no longer open",
+                "completion_type": "error",
+            }
         clarification["answer"] = answer
         clarification["answered_by"] = answered_by
         clarification["answered_at"] = datetime.utcnow().isoformat()
@@ -640,6 +643,10 @@ class RunMode:
         }
 
         async def resume_task() -> Dict[str, Any]:
+            resumed_context.update(
+                phase=task.phase, phase_value=task.phase.value,
+                status=task.status.value, metadata=task.metadata,
+            )
             await self._emit_event(
                 {
                     "type": "status",
@@ -1548,7 +1555,10 @@ class RunMode:
             completion_type = self._determine_completion_type(name, context, result)
 
             if completion_type == "clarification_needed":
-                prompt = result.get("assistant_response", "")
+                prompt = (
+                    result.get("question") or result.get("assistant_response")
+                    or result.get("message") or ""
+                )
                 clarification = await self._persist_clarification_request(
                     context, prompt
                 )
@@ -1645,15 +1655,7 @@ class RunMode:
 
             return {"status": "error", "message": error_msg, "completion_type": "error"}
 
-    @staticmethod
-    def _ready_for_review(result: dict[str, Any]) -> bool:
-        """An incomplete or contradictory finish cannot enter the review bridge."""
-        return (
-            result.get("status") == "pending_review"
-            and result.get("finish_status") == "done"
-            and not result.get("error")
-            and result.get("completion_type") not in {"clarification_needed", "emergency_stop"}
-        )
+    _ready_for_review = staticmethod(ready_for_review)
 
     def _determine_completion_type(
         self, name: str, context: Optional[Dict[str, Any]], result: Dict[str, Any]

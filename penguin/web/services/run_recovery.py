@@ -41,6 +41,8 @@ class RunRecovery:
                 result.settled,
                 result.repaired,
             )
+        if result.escalated:
+            logger.info("Blocked %d tasks awaiting clarification", result.escalated)
 
     async def start(self) -> None:
         """Publish readiness only after inspecting any interrupted local work."""

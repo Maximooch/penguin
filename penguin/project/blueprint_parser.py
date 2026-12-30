@@ -413,6 +413,7 @@ class BlueprintParser:
             created=fm.get("created"),
             updated=fm.get("updated"),
             ituv_enabled=ituv.get("enabled", True),
+            clarification_timeout_seconds=ituv.get("clarification_timeout_seconds"),
             phase_timebox_sec=ituv.get("phase_timebox_sec", {
                 "implement": 600,
                 "test": 300,
@@ -470,6 +471,7 @@ class BlueprintParser:
             created=data.get("created"),
             updated=data.get("updated"),
             ituv_enabled=ituv.get("enabled", True),
+            clarification_timeout_seconds=ituv.get("clarification_timeout_seconds"),
             phase_timebox_sec=ituv.get("phase_timebox_sec", {
                 "implement": 600,
                 "test": 300,
@@ -511,6 +513,7 @@ class BlueprintParser:
             depends_on=data.get("depends_on", data.get("dependencies", [])),
             dependency_specs=data.get("dependency_specs", []),
             recipe=data.get("recipe"),
+            clarification_timeout_seconds=data.get("clarification_timeout_seconds"),
             estimate=data.get("estimate"),
             priority=data.get("priority", "medium"),
             labels=data.get("labels", []),

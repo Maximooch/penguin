@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from dataclasses import replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from penguin.system.process_owner import local_process_owner
+from penguin.project.exceptions import TaskError, ValidationError
 
 from .attempts import (
     active_run,
@@ -17,9 +16,9 @@ from .attempts import (
     claim_attempt,
     settle_attempt,
 )
+from .clarifications import ClarificationConflict, resume_question
 from .lifecycle import Decision, LifecyclePolicy, evaluate_run_timeout
 from .lifecycle.decisions import next_heartbeat
-from .persistence import write_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -29,7 +28,13 @@ if TYPE_CHECKING:
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
-__all__ = ["RunStopped", "execute_attempt", "execute_claim", "observe_attempt"]
+__all__ = [
+    "RunStopped",
+    "execute_attempt",
+    "execute_claim",
+    "observe_attempt",
+    "ready_for_review",
+]
 
 _T = TypeVar("_T")
 
@@ -69,47 +74,38 @@ def _begin(
             ):
                 raise RunStopped(Decision("failed", "task_unavailable"))
         if answer_version is not None:
-            changed = db.execute(
-                "UPDATE tasks SET metadata=?, updated_at=? WHERE id=? AND updated_at=? "
-                "AND status IN ('active', 'running')",
-                (json.dumps(task.metadata), task.updated_at, task.id, answer_version),
-            )
-            if changed.rowcount != 1:
-                raise RunStopped(Decision("failed", "clarification_already_settled"))
-        if resume:
-            now = datetime.now(timezone.utc).isoformat()
-            row = db.execute(
-                "SELECT * FROM runtime_jobs WHERE job_id=? AND task_id=? "
-                "AND status='waiting_input' AND cancel_requested=0",
-                (resume, task.id),
-            ).fetchone()
-            if row is None or answer_version is None:
-                raise RunStopped(Decision("failed", "clarification_already_settled"))
-            if row["claim_started_at"]:
-                owned = claim_attempt(db, storage, task.id)
-                if not owned or owned.job_id != resume:
-                    raise RunStopped(Decision("failed", "claim_lost"))
-            run = replace(
-                storage._row_to_runtime_job(row),
-                status="running",
-                status_reason="clarification_answered",
-                heartbeat_at=now,
-                updated_at=now,
-                process_owner=local_process_owner(),
-            )
-            db.execute(
-                "UPDATE runtime_jobs SET process_owner=? WHERE job_id=?",
-                (json.dumps(run.process_owner), resume),
-            )
-            write_job(db, run)
+            try:
+                run = resume_question(db, storage, task, resume, answer_version)
+            except ClarificationConflict as exc:
+                raise RunStopped(Decision("failed", str(exc))) from exc
+            except (
+                TaskError,
+                ValidationError,
+                ValueError,
+                TypeError,
+                OverflowError,
+            ) as exc:
+                raise RunStopped(Decision("failed", "invalid_clarification")) from exc
+        elif resume:
+            raise RunStopped(Decision("failed", "clarification_already_settled"))
         else:
             run = begin_attempt(db, task, claimed=False, kind="runmode_task")
         db.commit()
         return run
 
 
+@dataclass
+class _Observation:
+    """A late question callback must never finish a newly resumed attempt."""
+
+    generation: int | None = None
+
+
 def _checkpoint(
-    storage: ProjectStorage, run_id: str, policy: LifecyclePolicy
+    storage: ProjectStorage,
+    run_id: str,
+    policy: LifecyclePolicy,
+    observed: _Observation,
 ) -> Decision | float:
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -119,6 +115,13 @@ def _checkpoint(
         if not row:
             return Decision("failed", "lost_run")
         run = storage._row_to_runtime_job(row)
+        first = observed.generation is None
+        if first:
+            observed.generation = run.resume_generation
+        elif observed.generation != run.resume_generation:
+            return Decision("waiting_input", "clarification_already_answered")
+        if not first and run.status == "waiting_input":
+            return policy.heartbeat_seconds
         if run.terminal or run.status == "waiting_input":
             return Decision(run.status, "lost_run")
         if run.cancel_requested:
@@ -135,7 +138,12 @@ def _checkpoint(
     return next_heartbeat(run, policy, now)
 
 
-def _finish(storage: ProjectStorage, run_id: str, outcome: Decision) -> None:
+def _finish(
+    storage: ProjectStorage,
+    run_id: str,
+    outcome: Decision,
+    observed: _Observation | None = None,
+) -> None:
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
@@ -144,10 +152,25 @@ def _finish(storage: ProjectStorage, run_id: str, outcome: Decision) -> None:
         if row is None:
             return
         run = storage._row_to_runtime_job(row)
-        if run.status == "waiting_input":
+        if run.status == "waiting_input" or (
+            observed is not None
+            and observed.generation is not None
+            and observed.generation != run.resume_generation
+        ):
             return
         settle_attempt(db, run, outcome.status, outcome.reason)
         db.commit()
+
+
+def ready_for_review(result: dict[str, Any]) -> bool:
+    """Only accept an explicit, successful finish with no conflicting outcome."""
+    return (
+        result.get("status") == "pending_review"
+        and result.get("finish_status") == "done"
+        and not result.get("error")
+        and result.get("completion_type")
+        not in ("clarification_needed", "emergency_stop")
+    )
 
 
 def _result(value: Any) -> Decision:
@@ -184,11 +207,12 @@ async def observe_attempt(
 ) -> _T:
     """Keep a heartbeat while the owning operation executes, draining on exit."""
     worker: asyncio.Task[_T] | None = None
+    observed = _Observation()
     try:
         with bind_attempt(run_id):
             while True:
                 checkpoint = await asyncio.to_thread(
-                    _checkpoint, storage, run_id, policy
+                    _checkpoint, storage, run_id, policy, observed
                 )
                 if isinstance(checkpoint, Decision):
                     raise RunStopped(checkpoint)
@@ -209,7 +233,7 @@ async def observe_attempt(
         else:
             outcome = Decision("failed", "execution_failed")
         if complete or isinstance(exc, RunStopped):
-            await asyncio.to_thread(_finish, storage, run_id, outcome)
+            await asyncio.to_thread(_finish, storage, run_id, outcome, observed)
         raise
     outcome = _result(result)
     if (
@@ -221,7 +245,7 @@ async def observe_attempt(
             and outcome.status in {"failed", "timed_out", "cancelled"}
         )
     ):
-        await asyncio.to_thread(_finish, storage, run_id, outcome)
+        await asyncio.to_thread(_finish, storage, run_id, outcome, observed)
     return result
 
 
@@ -261,12 +285,56 @@ async def execute_attempt(
             manager.storage,
             opened.job_id,
             Decision("cancelled", "executor_stopped"),
+            _Observation(opened.resume_generation),
         )
+        if opened.claim_id:
+            await asyncio.to_thread(
+                manager.release_task_claim,
+                task.id,
+                opened.claim_id,
+                failed=True,
+                expected_resume_generation=opened.resume_generation,
+            )
         raise
+    resumed_claim = bool(answer_version and run.claim_id)
     try:
         result = await observe_attempt(
-            manager.storage, run.job_id, operation, policy=policy, complete=True
+            manager.storage,
+            run.job_id,
+            operation,
+            policy=policy,
+            complete=not resumed_claim,
         )
+        if resumed_claim and ready_for_review(result):
+            from .evidence import observed_changes
+
+            try:
+                await manager.mark_task_execution_ready_for_review_async(
+                    task.id,
+                    executor_id="runmode",
+                    response=result.get("message") or "",
+                    context=observed_changes(result),
+                    claim_id=run.claim_id,
+                )
+            except (TaskError, ValidationError) as exc:
+                raise RunStopped(Decision("failed", "review_rejected")) from exc
+        elif resumed_claim and result.get("status") in (
+            "pending_review",
+            "completed",
+            "success",
+            "succeeded",
+        ):
+            raise RunStopped(Decision("failed", "unfinished_execution"))
+    except asyncio.CancelledError:
+        if resumed_claim:
+            await asyncio.to_thread(
+                _finish,
+                manager.storage,
+                run.job_id,
+                Decision("cancelled", "executor_stopped"),
+                _Observation(run.resume_generation),
+            )
+        raise
     except RunStopped as exc:
         return {
             "status": exc.decision.status,
@@ -274,6 +342,17 @@ async def execute_attempt(
             "message": exc.decision.reason,
             "run_id": run.job_id,
         }
+    finally:
+        if resumed_claim:
+            # A new question or a submitted review has already settled the
+            # worker's ownership. Interrupted attempts must not silently retry.
+            await asyncio.to_thread(
+                manager.release_task_claim,
+                task.id,
+                run.claim_id,
+                failed=True,
+                expected_resume_generation=run.resume_generation,
+            )
     return {**result, "run_id": run.job_id}
 
 

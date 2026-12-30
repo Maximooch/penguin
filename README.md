@@ -112,6 +112,7 @@ Penguin exposes the same runtime through several surfaces:
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
 - Inspect durable [Run history](docs/docs/usage/task_management.md#run-history) at `GET /api/v1/runs` or through `ProjectManager.runs`.
+- [Answer a suspended task](docs/docs/usage/task_management.md#answering-a-question) with `penguin project task answer TASK_ID` to resume its original Run.
 - Use [local automations](docs/docs/usage/task_management.md#local-automations) to deduplicate task deliveries and limit concurrent Runs and spending.
   - Task payloads include `status`, `phase`, `dependencies`, `dependency_specs`, `artifact_evidence`, `recipe`, `metadata`, and `clarification_requests` where relevant.
 - `POST /api/v1/tasks/{task_id}/execute` now routes through `RunMode`, so non-terminal outcomes like `waiting_input` and clarification-needed results are preserved instead of being flattened into fake completion/failure states.
