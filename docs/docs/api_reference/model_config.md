@@ -1,6 +1,8 @@
 # ModelConfig
 
-The `ModelConfig` class provides configuration for AI model interactions, including provider selection, parameters, and feature flags.
+`ModelConfig` selects the provider, adapter and request settings for a model.
+See [recommended models](../recommended-models.md) for complete routes and
+examples for multiple agents.
 
 ## Overview
 
@@ -36,7 +38,7 @@ classDiagram
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `model` | `str` | Required | The model identifier (e.g., "claude-sonnet-4.5") |
+| `model` | `str` | Required | The provider's model identifier, such as `claude-sonnet-5-6` |
 | `provider` | `str` | Required | The provider name (e.g., "anthropic", "openai") |
 | `client_preference` | `str` | `"openrouter"` | Adapter preference: `native` \| `litellm` \| `openrouter` \| `link` |
 | `api_base` | `Optional[str]` | `None` | Custom API base URL |
@@ -115,10 +117,9 @@ Creates a ModelConfig instance from environment variables:
 
 ### Vision Capabilities
 
-The `vision_enabled` property is auto-detected if not explicitly set:
-- For Anthropic: True if model name contains "claude-3"
-- For OpenAI: True if model name contains "gpt-4" and "vision"
-- Default: False for other models
+Model-name heuristics cover only some model families. For image input,
+check the selected provider and adapter, then set `vision_enabled=True`
+explicitly when supported.
 
 ## Usage Examples
 
@@ -129,9 +130,10 @@ from penguin.llm.model_config import ModelConfig
 
 # Create basic config
 config = ModelConfig(
-    model="claude-3-5-sonnet",
+    model="claude-sonnet-5-6",
     provider="anthropic",
-    temperature=0.7
+    client_preference="native",
+    max_output_tokens=8192,
 )
 ```
 
@@ -140,10 +142,9 @@ config = ModelConfig(
 ```python
 # Create config with advanced options
 config = ModelConfig(
-    model="claude-sonnet-4.5",
+    model="claude-sonnet-5-6",
     provider="anthropic",
     max_output_tokens=4096,
-    temperature=0.5,
     client_preference="native",
     streaming_enabled=True,
     vision_enabled=True,
@@ -155,10 +156,13 @@ config = ModelConfig(
 ### Loading from Environment
 
 ```python
-# Set environment variables
-os.environ["PENGUIN_MODEL"] = "gpt-4-turbo"
+import os
+
+from penguin.llm.model_config import ModelConfig
+
+os.environ["PENGUIN_MODEL"] = "gpt-5.5"
 os.environ["PENGUIN_PROVIDER"] = "openai"
-os.environ["PENGUIN_TEMPERATURE"] = "0.8"
+os.environ["PENGUIN_CLIENT_PREFERENCE"] = "native"
 
 # Load from environment
 config = ModelConfig.from_env()
@@ -168,14 +172,11 @@ config = ModelConfig.from_env()
 
 ### Anthropic Models
 
-For Anthropic Claude models:
-- Vision automatically enabled for Claude 3+ models
-- `client_preference="native"` uses Anthropic's Python SDK directly
-- Direct token counting for accurate token usage tracking
+With `client_preference="native"`, Penguin uses Anthropic's Python SDK.
+Input estimates for planning are local. The provider supplies actual usage
+after the request.
 
 ### OpenAI Models
 
-For OpenAI GPT models:
-- Vision automatically enabled for GPT-4 Vision models
-- Assistants API optionally available through `use_assistants_api=True`
-- Responses API available through `use_responses_api=True` 
+With `provider="openai"` and `client_preference="native"`, Penguin uses
+the Responses tool contract. Use a provider-local ID for this route.

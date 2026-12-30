@@ -1,0 +1,67 @@
+# Optional examples. Nothing in this file activates a provider or starts an agent.
+# From the repository root, use uv run scripts/recommended_models.py --check.
+schema_version: 1
+reviewed_on: 2026-12-30  # UTC, when the source pages were checked
+models:
+  router-sonnet:
+    provider: openrouter
+    client_preference: openrouter
+    model: anthropic/claude-sonnet-5.6
+    purpose: development
+    max_output_tokens: 8192
+    source: https://openrouter.ai/anthropic/claude-sonnet-5.6
+  router-haiku:
+    provider: openrouter
+    client_preference: openrouter
+    model: anthropic/claude-haiku-5.5
+    purpose: focused
+    max_output_tokens: 4096
+    source: https://openrouter.ai/anthropic/claude-haiku-5.5
+  router-gpt:
+    provider: openrouter
+    client_preference: openrouter
+    model: openai/gpt-5.5
+    purpose: development
+    max_output_tokens: 8192
+    source: https://openrouter.ai/openai/gpt-5.5
+  anthropic-sonnet:
+    provider: anthropic
+    client_preference: native
+    model: claude-sonnet-5-6
+    purpose: development
+    max_output_tokens: 8192
+    source: https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+  anthropic-haiku:
+    provider: anthropic
+    client_preference: native
+    model: claude-haiku-5-5
+    purpose: focused
+    max_output_tokens: 4096
+    source: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+  openai-gpt:
+    provider: openai
+    client_preference: native
+    model: gpt-5.5
+    purpose: development
+    max_output_tokens: 8192
+    source: https://developers.openai.com/api/docs/models/gpt-5.5
+  openai-mini:
+    provider: openai
+    client_preference: native
+    model: gpt-5.4-mini
+    purpose: focused
+    max_output_tokens: 4096
+    source: https://developers.openai.com/api/docs/models/gpt-5.4-mini
+teams:
+  router-team:
+    main: router-sonnet
+    researcher: router-haiku
+    reviewer: router-sonnet
+  anthropic-team:
+    main: anthropic-sonnet
+    researcher: anthropic-haiku
+    reviewer: anthropic-sonnet
+  openai-team:
+    main: openai-gpt
+    researcher: openai-mini
+    reviewer: openai-gpt

@@ -197,16 +197,17 @@ supported set.
 **Model selection and behavior:**
 
 ```bash
-PENGUIN_DEFAULT_MODEL=openai/gpt-5          # Default model id
+PENGUIN_DEFAULT_MODEL=openai/gpt-5.5        # Default model id
 PENGUIN_DEFAULT_PROVIDER=openrouter          # Default provider
 PENGUIN_CLIENT_PREFERENCE=openrouter         # native | litellm | openrouter | link
-PENGUIN_MODEL=openai/gpt-5                   # Legacy fallback model id
+PENGUIN_MODEL=openai/gpt-5.5                 # Legacy fallback model id
 PENGUIN_PROVIDER=openrouter                  # Legacy fallback provider
 PENGUIN_TEMPERATURE=0.7
 PENGUIN_MAX_OUTPUT_TOKENS=4000
-PENGUIN_MAX_TOKENS=4000                      # Accepted alias for max output tokens
+PENGUIN_MAX_TOKENS=4000                      # Deprecated alias for PENGUIN_MAX_OUTPUT_TOKENS
 PENGUIN_MAX_HISTORY_TOKENS=200000
 PENGUIN_MAX_CONTEXT_WINDOW_TOKENS=200000
+PENGUIN_CONTEXT_WINDOW=200000                # Deprecated alias for PENGUIN_MAX_CONTEXT_WINDOW_TOKENS
 PENGUIN_CONTEXT_SAFETY_FRACTION=0.85
 PENGUIN_STREAMING_ENABLED=true
 PENGUIN_USE_RESPONSES_API=true
@@ -271,33 +272,26 @@ GITHUB_WEBHOOK_SECRET=replace-me
 
 ### 2. YAML Configuration File
 
-Create a `config.yml` for advanced configuration. The full schema below
-matches what `penguin/config.py` and the package default
-(`penguin/config.yml`) actually read.
+Create a `config.yml` for advanced configuration. The following example
+shows the main settings. For smaller, tested fragments, see the
+[recommended models](./recommended-models.md).
 
 ```yaml
 # --- Model ---
 model:
-  default: openai/gpt-5          # Default model id
+  default: openai/gpt-5.5        # Default model id
   provider: openrouter           # openai | anthropic | openrouter | google | ...
   client_preference: openrouter  # native | litellm | openrouter | link
-  temperature: 0.3
-  max_output_tokens: 50000
-  context_window: 170000
+  max_output_tokens: 8192
   streaming_enabled: true
   vision_enabled: true
-  service_tier: auto             # OpenAI only: auto | default | flex | priority | ultrafast
 
 # --- Per-model overrides (resolved by LLMModelConfig.for_model) ---
 model_configs:
-  openai/gpt-5:
-    context_window: 390000
-    max_output_tokens: 120000
+  openai/gpt-5.5:
+    max_output_tokens: 8192
     provider: openrouter
-    temperature: 0.5
-    reasoning:
-      enabled: true
-      effort: high
+    client_preference: openrouter
 
 # --- Provider base URL ---
 api:
@@ -371,9 +365,10 @@ agents:
     description: Code reviewer - read-only quality and security analysis
     system_prompt: '...'
     model:
-      model: anthropic/claude-haiku-4.5
+      model: anthropic/claude-haiku-5.5
       provider: openrouter
-      max_output_tokens: 100000
+      client_preference: openrouter
+      max_output_tokens: 4096
     permissions:
       mode: read_only
     default_tools:
@@ -388,9 +383,10 @@ output:
   show_tool_results: true
 
 # --- Diagnostics ---
+# Set these in user configuration. Project YAML can only disable diagnostics.
 diagnostics:
-  enabled: true
-  verbose_logging: true
+  enabled: false
+  # A diagnostic value only. Request limits come from the selected model.
   max_context_tokens: 400000
   log_to_file: false
   log_path: null
@@ -668,29 +664,114 @@ penguin -p "…" --output-format text|json|stream-json
 
 ## Model Provider Configuration
 
-Model providers are configured with the `model:` block plus per-model
-overrides in `model_configs:`. Provider credentials always come from
-environment variables (`<PROVIDER>_API_KEY`); the wizard (`penguin config
-setup`) writes them to the user-level `.env`.
+Select a startup route with `model.default`, `model.provider` and
+`model.client_preference`. A named `model_configs` entry can supply limits
+for that model or serve as a persona's `model.id`. Set up credentials
+separately. The [model catalog](./recommended-models.md) includes complete
+single-model and team fragments.
 
 ```yaml
 model:
-  default: openai/gpt-5
+  default: openai/gpt-5.5
   provider: openrouter
   client_preference: openrouter
 
 model_configs:
-  anthropic/claude-sonnet-4.5:
+  anthropic/claude-sonnet-5.6:
     provider: openrouter
-    context_window: 990000
-    max_output_tokens: 63000
-    temperature: 0.5
+    client_preference: openrouter
+    max_output_tokens: 8192
 ```
 
 The resolved model config is produced by
 `penguin.llm.model_config.ModelConfig.for_model()`, which consults the
 environment variables listed above, the `model:` block, and `model_configs:`.
 Use `penguin config test-routing` to debug provider/model routing.
+
+### Local inference
+
+Run setup on the machine hosting Penguin. A loopback address points to that
+machine. In Docker, WSL, Codespaces or remote SSH it may point to a different
+environment from the terminal displaying Penguin.
+
+From a source checkout, list the models installed on the local Ollama server.
+Choose an exact tag returned by discovery, preserving capitalization and any
+namespace. A local connection requires no API key.
+
+```bash
+uv run python -m penguin.llm.local_setup ollama --discover
+uv run python -m penguin.llm.local_setup ollama --model "<exact-tag>"
+uv run penguin-cli --model "ollama/<exact-tag>" --prompt "Hello"
+```
+
+The saved endpoint takes precedence over `OLLAMA_HOST`, then
+`http://localhost:11434`. The server must answer the
+[version probe](https://docs.ollama.com/api-reference/get-version) and
+[model listing](https://docs.ollama.com/api/tags). Chat uses the native
+[Ollama HTTP protocol](https://docs.ollama.com/api/chat). The local path skips
+cloud-tagged models. Penguin cannot control forwarding inside a server you
+choose, so verify its configuration if all inference must remain on device.
+
+For an OpenAI-compatible server such as LM Studio, llama.cpp, vLLM or MLX,
+use `local` and specify the API root that serves `GET /models` and
+`POST /chat/completions`. The default is `http://localhost:1234/v1` and
+`PENGUIN_LOCAL_ENDPOINT` supplies a fallback when no endpoint has been saved.
+The server must support ordinary Chat Completions JSON or streaming SSE with
+usage enabled. Both local paths currently support text and omit native tool
+schemas, vision and reasoning controls.
+
+```bash
+uv run python -m penguin.llm.local_setup local --endpoint http://localhost:1234/v1 --discover
+uv run penguin-cli --model "local/<exact-id>" --prompt "Hello"
+```
+
+The user-owned file `~/.config/penguin/providers/local.json` stores endpoints
+and selected model tags. Selecting a tag there sets the provider's preferred
+model without changing the active provider for other sessions. To set a
+startup default, configure `model.provider` and `model.default` in your user
+config. A local selection never inherits cloud API keys or a generic API base.
+
+#### Trusted remote servers
+
+**Remote servers receive your prompts and workspace context.** Review the
+address before approving it. Non-loopback targets require `--trust-remote`.
+Unencrypted remote HTTP additionally requires `--trust-plaintext` and cannot
+use a bearer credential. Prefer HTTPS. Redirects and ambient HTTP proxies are
+disabled. Re-select the model after changing servers.
+
+```bash
+uv run python -m penguin.llm.local_setup ollama --endpoint https://models.example.org --trust-remote --discover
+uv run python -m penguin.llm.local_setup ollama --token --discover
+uv run python -m penguin.llm.local_setup ollama --remove-token
+```
+
+The optional `--token` prompt saves a bearer token through Penguin's provider
+credential store, bound to that specific endpoint. Protect the credential file
+as a secret. Removing a token preserves the endpoint and model selection.
+For [hosted Ollama](https://docs.ollama.com/quickstart), explicitly choose
+`ollama_cloud`, which uses a separate bearer token and the fixed
+`https://ollama.com` server.
+
+```bash
+uv run python -m penguin.llm.local_setup ollama_cloud --trust-remote --token --discover
+```
+
+#### Discovery API
+
+Clients can open `GET /provider/{providerID}/local` to probe a saved target
+or request `POST /provider/{providerID}/local/refresh` to bypass the cache.
+These routes accept only a provider ID. Endpoint setup stays on the backend
+host. Successful discovery is cached for 30 seconds and failures for three
+seconds. No background polling is required.
+
+`GET /provider` and `GET /config/providers` expose the cached model list and
+the `local` object. It reports the destination, warnings, and independent
+`configured`, `detected`, `authorized`, `ready` and `selected` flags. An empty
+server is connected and needs a model installed. An unreachable server needs
+an address check or restart. A model limit of zero means the server did not
+advertise that limit. Send `PATCH /config` with a provider-qualified model ID
+to switch the active runtime. A freshly discovered tag is saved with its
+endpoint. If the server stops or changes, refresh before selecting again.
 
 ### OpenAI Responses options
 
@@ -707,7 +788,7 @@ these flags for subscription models.
 
 ```yaml
 model_configs:
-  gpt-5.2:
+  gpt-5.5:
     provider: openai
     client_preference: native
     verbosity: medium
