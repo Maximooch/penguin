@@ -11,6 +11,40 @@ when starting work. A call with no root session uses the core's unscoped
 tree. The no-argument `get_executor()` lookup is available only for services
 explicitly injected into an isolated runtime.
 
+## Spawning a child
+
+HTTP, native tools, ActionXML and the Python facade all reserve an agent ID
+before creating its runtime. The initial task stays blocked until the session,
+policy and runtime record are ready. A setup failure releases the ID and
+removes only the newly allocated child session. Existing history is preserved.
+
+```json
+{
+  "id": "review-48",
+  "display_name": "Audit",
+  "request_id": "change-48",
+  "context_policy": "task",
+  "default_tools": ["read_file", "grep_search"],
+  "initial_prompt": "Check the tests for the change in src/api.py",
+  "background": true
+}
+```
+
+For HTTP, include `"parent": "default"` in the example. Agent IDs use
+letters, digits, underscores or hyphens and must be unique in the live
+runtime. Several children can use the same `display_name`. Retrying the same
+`request_id` from one parent execution returns the current child and task
+identity. Reusing that ID with a different assignment fails. Agent ownership
+and configuration are recorded in `agent-runtime.sqlite3` in the workspace.
+
+Isolated `audit`, `auditor` and `reviewer` personas default to `task` context.
+They receive system instructions and the assignment. Set `context_policy` to
+`inherit` to include the parent's context messages. Select a configured
+endpoint using `model_config_id`. Inline model overrides support generation
+settings and reject endpoint URLs and unknown keys.
+
+## Messaging and observation
+
 `send_message` queues messages for registered agents in the current runtime.
 Its `message_ids` receipt means the message was accepted, not that the model has
 read it. At the next model step, the child saves the message in its own session

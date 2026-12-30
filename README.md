@@ -85,8 +85,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   reporting to keep histories within model limits. This supports theoretically infinite sessions.
 - Persistent memory and file-backed context: declarative notes, summary notes, `context/`
   artifacts, docs cache, and daily journal continuity.
-- Multi-agent execution: isolated or shared-context subagents, delegation, planner/
-  implementer/QA patterns, and background task execution.
+- Multi-agent execution supports isolated or shared-context subagents, delegation,
+  background tasks, and [replay-safe child creation](docs/docs/tools/subagent-reliability.md).
 - Browser and research support: web search plus browser automation for documentation,
   web workflows, and UI testing.
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running

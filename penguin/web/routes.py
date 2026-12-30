@@ -64,6 +64,10 @@ from penguin import __version__
 from penguin.utils.events import EventBus as UtilsEventBus
 from penguin.cli.events import EventBus as CLIEventBus, EventType
 from penguin.web.health import get_health_monitor
+from penguin.web.services.agent_admission import (
+    AgentSpawnRequest,
+    create_agent as create_agent_service,
+)
 from penguin.web.services.configuration import (
     runtime_config_payload,
     settings_locations_payload,
@@ -2075,22 +2079,6 @@ def _validate_agent_id(agent_id: str) -> None:
         raise HTTPException(status_code=400, detail="agent_id must match ^[a-z0-9_-]+$")
 
 
-class AgentSpawnRequest(BaseModel):
-    id: str
-    parent: Optional[str] = None
-    model_config_id: Optional[str] = None
-    persona: Optional[str] = None
-    system_prompt: Optional[str] = None
-    share_session: bool = False
-    share_context_window: bool = False
-    shared_cw_max_tokens: Optional[int] = None
-    model_overrides: Optional[Dict[str, Any]] = None
-    model_output_max_tokens: Optional[int] = None
-    default_tools: Optional[List[str]] = None
-    activate: bool = False
-    initial_prompt: Optional[str] = None
-
-
 class AgentRegister(BaseModel):
     role: str
 
@@ -2451,9 +2439,14 @@ async def list_agents(
     """
     try:
         if simple:
+            from penguin.multi.controller import pending_agents
+
             cm = core.conversation_manager
             agents = []
+            pending = pending_agents(core)
             for aid, conv in (getattr(cm, "agent_sessions", {}) or {}).items():
+                if aid in pending:
+                    continue
                 try:
                     agents.append(
                         {
@@ -2474,70 +2467,14 @@ async def list_agents(
 async def create_agent(req: AgentSpawnRequest, core: PenguinCore = Depends(get_core)):
     _validate_agent_id(req.id)
     try:
-        parent = (req.parent or "").strip() or None
-        if parent:
-            core.create_sub_agent(
-                req.id,
-                parent_agent_id=parent,
-                persona=req.persona,
-                system_prompt=req.system_prompt,
-                share_session=bool(req.share_session),
-                share_context_window=bool(req.share_context_window),
-                shared_context_window_max_tokens=req.shared_cw_max_tokens,
-                model_config_id=req.model_config_id,
-                model_overrides=req.model_overrides,
-                model_output_max_tokens=req.model_output_max_tokens,
-                default_tools=req.default_tools,
-            )
-        else:
-            core.ensure_agent_conversation(req.id, system_prompt=req.system_prompt)
-
-        if parent:
-            try:
-                await core.publish_sub_agent_session_created(
-                    req.id,
-                    parent_agent_id=parent,
-                    share_session=bool(req.share_session),
-                )
-            except Exception:
-                logger.debug(
-                    "Failed to emit session.created for agent '%s'",
-                    req.id,
-                    exc_info=True,
-                )
-
-        if req.activate:
-            core.set_active_agent(req.id)
-
-        # TODO: where the hell is register agent?
-
-        if req.initial_prompt:
-            await core.send_to_agent(req.id, req.initial_prompt)
-
-        if not parent:
-            try:
-                conversation = core.conversation_manager.get_agent_conversation(req.id)
-                session = getattr(conversation, "session", None)
-                session_id = getattr(session, "id", None)
-                if isinstance(session_id, str) and session_id:
-                    info = get_session_info(core, session_id)
-                    if isinstance(info, dict):
-                        await _emit_session_created_event(core, info)
-            except Exception:
-                logger.debug(
-                    "Failed to emit session.created for agent '%s'",
-                    req.id,
-                    exc_info=True,
-                )
-
-        return core.get_agent_profile(req.id) or {"id": req.id}
+        return await create_agent_service(core, req)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     except HTTPException:
         raise
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.error(f"create_agent error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to create agent")
+    except Exception as error:
+        logger.exception("Agent admission failed")
+        raise HTTPException(status_code=500, detail="Failed to create agent") from error
 
 
 @router.delete("/api/v1/agents/{agent_id}")

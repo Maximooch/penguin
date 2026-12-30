@@ -1,0 +1,40 @@
+"""Serializable records for admitted agent runtimes, independent of event loops."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+__all__ = ["AgentRuntimeSpec"]
+
+
+@dataclass(frozen=True)
+class AgentRuntimeSpec:
+    """Stable ownership, admission identity and resolved runtime configuration."""
+
+    runtime_id: str
+    root_session_id: str
+    agent_id: str
+    display_name: str
+    parent_agent_id: str
+    parent_execution_id: str
+    session_id: str | None
+    request_id: str | None
+    request_digest: str
+    depth: int
+    created_at: float
+    options: dict[str, Any]
+    model: dict[str, Any]
+    tool_policy: tuple[str, ...] | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Copy the record without exposing mutable runtime state."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> AgentRuntimeSpec:
+        """Decode a stored spec, preserving inherit versus an empty tool set."""
+        options = dict(value)
+        if options["tool_policy"] is not None:
+            options["tool_policy"] = tuple(options["tool_policy"])
+        return cls(**options)

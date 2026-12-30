@@ -332,22 +332,28 @@ List all registered agents with their configurations.
 
 #### POST `/api/v1/agents`
 
-Create a new agent with optional model config and persona.
+Supply `parent` to admit a child with a persona, model selection, tool policy
+and optional initial task. For a primary agent, omit `parent` and use only
+`id`, `system_prompt`, `initial_prompt` and `activate`. Unknown fields fail
+validation. The [subagent guide](../tools/subagent-reliability.md) describes
+retries and context sharing.
 
 **Request Body:**
 ```json
 {
   "id": "code-reviewer",
+  "parent": "default",
+  "request_id": "review-change-48",
   "model_config_id": "claude-opus",
   "persona": "code-review-expert",
   "system_prompt": "You are a code review expert...",
   "activate": true,
-  "default_tools": ["file_read", "grep"],
+  "default_tools": ["read_file", "grep_search"],
   "initial_prompt": "Ready to review code"
 }
 ```
 
-**Response:**
+**Response excerpt**
 ```json
 {
   "id": "code-reviewer",
@@ -356,7 +362,13 @@ Create a new agent with optional model config and persona.
     "model": "anthropic/claude-opus-20240229",
     "provider": "anthropic"
   },
-  "active": true
+  "active": true,
+  "admission": {
+    "agent_id": "code-reviewer",
+    "status": "ok",
+    "state": "completed",
+    "replayed": false
+  }
 }
 ```
 
