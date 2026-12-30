@@ -12,7 +12,6 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime
-from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -40,11 +39,62 @@ from .models import (
 from .storage import ProjectStorage
 from .runtime_jobs import RuntimeJobRecord
 from .exceptions import (
-    ProjectError, ValidationError, ProjectNotFoundError, 
+    ProjectError, ValidationError, ProjectNotFoundError,
     TaskNotFoundError, StateTransitionError, DependencyError
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _find_dependency_cycles(
+    nodes: list[str],
+    edges: list[tuple[str, str]],
+    max_cycles: int = 3,
+) -> list[list[str]]:
+    """Find up to ``max_cycles`` directed cycles via iterative 3-color DFS."""
+    adjacency: dict[str, list[str]] = {}
+    for node in nodes:
+        adjacency.setdefault(node, [])
+    for src, dst in edges:
+        neighbors = adjacency.setdefault(src, [])
+        adjacency.setdefault(dst, [])
+        if dst not in neighbors:
+            neighbors.append(dst)
+
+    state: dict[str, int] = {}
+    cycles: list[list[str]] = []
+
+    for start in adjacency:
+        if state.get(start, 0) != 0:
+            continue
+        state[start] = 1
+        path: list[str] = [start]
+        path_index: dict[str, int] = {start: 0}
+        stack: list[tuple[str, int]] = [(start, 0)]
+
+        while stack:
+            node, next_idx = stack[-1]
+            neighbors = adjacency[node]
+            if next_idx < len(neighbors):
+                stack[-1] = (node, next_idx + 1)
+                neighbor = neighbors[next_idx]
+                neighbor_state = state.get(neighbor, 0)
+                if neighbor_state == 0:
+                    state[neighbor] = 1
+                    path_index[neighbor] = len(path)
+                    path.append(neighbor)
+                    stack.append((neighbor, 0))
+                elif neighbor_state == 1:
+                    cycles.append(path[path_index[neighbor] :])
+                    if len(cycles) >= max_cycles:
+                        return cycles
+            else:
+                stack.pop()
+                popped = path.pop()
+                del path_index[popped]
+                state[popped] = 2
+
+    return cycles
 
 
 class ProjectManager:
@@ -821,14 +871,20 @@ class ProjectManager:
         self._check_dependency_cycles(graph)
 
     @staticmethod
-    def _check_dependency_cycles(graph: dict[str, list[str]]) -> None:
-        """Check a scheduling snapshot without loading optional DAG export tools."""
-        try:
-            TopologicalSorter(graph).prepare()
-        except CycleError as exc:
-            cycle = " -> ".join(exc.args[1])
-            raise DependencyError(f"Dependency cycle detected: {cycle}") from exc
-    
+    def _check_dependency_cycles(
+        graph: dict[str, list[str]], *, project_id: str | None = None
+    ) -> None:
+        """Validate the current scheduling snapshot without optional graph tools."""
+        edges = [
+            (dependency, task_id)
+            for task_id, dependencies in graph.items()
+            for dependency in dependencies
+        ]
+        cycles = _find_dependency_cycles(list(graph), edges)
+        if cycles:
+            scope = f" in project {project_id}" if project_id else ""
+            raise DependencyError(f"Dependency cycle detected{scope}: {cycles}")
+
     def _is_dependency_satisfied(
         self,
         dependency: TaskDependency,
@@ -991,7 +1047,9 @@ class ProjectManager:
             List of ready tasks, sorted by tie-breakers.
         """
         tasks = self.list_tasks(project_id)
-        self._check_dependency_cycles({task.id: task.dependencies for task in tasks})
+        self._check_dependency_cycles(
+            {task.id: task.dependencies for task in tasks}, project_id=project_id
+        )
         task_map = {t.id: t for t in tasks}
         
         ready = []
