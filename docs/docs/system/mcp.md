@@ -20,19 +20,28 @@ Penguin can consume local STDIO MCP servers and expose their tools through Pengu
 Put server definitions in your user configuration. By default, Penguin
 ignores all MCP servers and overrides in `.penguin/config.yml` and
 `.penguin/settings.local.yml`, including the `mcpServers` and `mcp_servers`
-aliases. To allow project-supplied server commands and remote endpoints
-across repositories, set the following flag in your **user** configuration
+aliases. To allow project-supplied servers across repositories, set the
+appropriate flags in your **user** configuration
 (`~/.config/penguin/config.yml`, or `%APPDATA%\penguin\config.yml` on Windows).
 
 ```yaml
 mcp:
   trust_project_mcp: true
+  trust_project_remote_mcp: false
 ```
 
 Use this opt-in only when all repositories you open are trusted. Server
 discovery may start a project command before any tool is called. A project
 cannot opt itself in. An explicitly selected configuration file can still
 define its own servers without authorizing discovery from project files.
+
+Local project commands require `trust_project_mcp: true`. After upgrading,
+project HTTP and SSE servers also require `trust_project_remote_mcp: true`.
+Both flags must be literal booleans. Use HTTPS or a loopback HTTP address.
+Define authenticated servers in the user file or an explicitly selected
+configuration file. Project endpoints cannot provide authentication, custom
+headers, query parameters or fragments. They cannot replace an operator's
+server by reusing its key or declared name.
 
 Example config shape:
 
