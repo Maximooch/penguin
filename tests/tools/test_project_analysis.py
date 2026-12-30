@@ -16,6 +16,7 @@ from penguin.security.tool_permissions import extract_resources_from_input
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 from penguin.tools.builtin_schemas import build_builtin_tool_schemas
 from penguin.tools.core import project_analysis, support
+from penguin.tools.runtime import ToolCall, execute_tool_calls_serially
 from penguin.tools.tool_manager import ToolManager
 
 
@@ -291,6 +292,17 @@ def test_timeout_signals_worker_and_stops_subsequent_reads(
     assert json.loads(manager.execute_tool("analyze_project", {}))["error"] == "timeout"
     released.set()
     assert observed.wait(2)
+
+
+@pytest.mark.asyncio
+async def test_native_runtime_replays_requested_json(manager: ToolManager) -> None:
+    _source(Path(manager.project_root), "main.go", "package main")
+    call = ToolCall("project", "analyze_project", {"format": "json"}, "responses")
+    [result] = await execute_tool_calls_serially(
+        [call], lambda tool: manager.execute_tool_async(tool.name, tool.arguments)
+    )
+    assert result.status == "completed"
+    assert json.loads(result.output)["inventory"]["by_language"]["Go"]["files"] == 1
 
 
 def test_schema_and_plugin_describe_both_output_formats(tmp_path: Path) -> None:
