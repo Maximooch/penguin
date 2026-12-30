@@ -19,7 +19,7 @@ from penguin.system.execution_context import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
-__all__ = ["ProjectTurnError", "project_scope", "project_turn"]
+__all__ = ["ProjectTurnError", "in_project_scope", "project_scope", "project_turn"]
 
 
 class ProjectTurnError(RuntimeError):
@@ -34,6 +34,11 @@ class _Binding:
 
 _SCOPE: ContextVar[_Binding | None] = ContextVar("project_scope", default=None)
 _log = logging.getLogger(__name__)
+
+
+def in_project_scope() -> bool:
+    """Whether the caller uses the isolated Engine conversation for this run."""
+    return _SCOPE.get() is not None
 
 
 @contextmanager

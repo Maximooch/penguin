@@ -174,7 +174,12 @@ from penguin.web.services.system_status import (
 )
 from penguin.web.services.project_payloads import serialize_task_payload
 from penguin.web.services.project_execution import bound_task
-from penguin.web.services.task_execution import execute_task_sync as run_sync_task
+from penguin.web.schemas.task_execution import TaskRequest
+from penguin.web.services.task_execution import (
+    execute_task_sync as run_sync_task,
+    queue_task,
+)
+from penguin.web.services.task_stream import stream_task as stream_runmode_task
 from penguin.web.services.projects import (
     delete_project_with_tasks,
     initialize_project_from_blueprint,
@@ -1602,13 +1607,6 @@ class StreamResponse(BaseModel):
 class ProjectRequest(BaseModel):
     name: str
     description: Optional[str] = None
-
-
-class TaskRequest(BaseModel):
-    name: str = Field(min_length=1)
-    description: Optional[str] = None
-    continuous: bool = Field(False, strict=True)
-    time_limit: Optional[int] = Field(None, strict=True, ge=1, le=MAX_MINUTES)
 
 
 class ContextFileRequest(BaseModel):
@@ -5326,7 +5324,7 @@ async def resume_task_clarification(
 # Task Status Management
 @router.post("/api/v1/tasks/{task_id}/start")
 async def start_task(task_id: str, core: PenguinCore = Depends(get_core)):
-    """Start a task (set status to running)."""
+    """Return a task to active status without claiming it for execution."""
     try:
         from penguin.project.models import TaskStatus
 
@@ -5456,16 +5454,8 @@ async def execute_task(
     background_tasks: BackgroundTasks,
     core: PenguinCore = Depends(get_core),
 ):
-    """Execute a task in the background."""
-    # Use background tasks to execute long-running tasks
-    background_tasks.add_task(
-        core.start_run_mode,
-        name=request.name,
-        description=request.description,
-        continuous=request.continuous,
-        time_limit=request.time_limit,
-    )
-    return {"status": "started"}
+    """Validate and accept one background RunMode request."""
+    return await queue_task(core, request, background_tasks)
 
 
 # Enhanced task execution with Engine support
@@ -5474,7 +5464,7 @@ async def execute_task_sync(
     request: TaskRequest, core: PenguinCore = Depends(get_core)
 ):
     """Await a bounded Engine task or continuous RunMode execution."""
-    return await run_sync_task(core, **request.model_dump())
+    return await run_sync_task(core, request)
 
 
 @router.get("/api/v1/token-usage")
@@ -6561,212 +6551,11 @@ async def get_capabilities(core: PenguinCore = Depends(get_core)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# --- New WebSocket Endpoint for Run Mode Streaming ---
 @router.websocket("/api/v1/tasks/stream")
 async def stream_task(websocket: WebSocket, core: PenguinCore = Depends(get_core)):
-    """Stream run mode task execution events in real-time."""
-    await require_websocket_auth(websocket)
-    await websocket.accept()
-    task_execution = None
-    run_mode_callback_task = None
+    """Stream one authenticated RunMode execution and its actual outcome."""
+    await stream_runmode_task(websocket, core)
 
-    # Define the callback function to send events over WebSocket
-    async def run_mode_event_callback(event_type: str, data: Dict[str, Any]):
-        nonlocal run_mode_callback_task
-        # Ensure this runs as a task to avoid blocking RunMode
-        run_mode_callback_task = asyncio.create_task(
-            websocket.send_json({"event": event_type, "data": data})
-        )
-        try:
-            await run_mode_callback_task
-        except asyncio.CancelledError:
-            logger.debug(
-                f"Run mode callback send task cancelled for event: {event_type}"
-            )
-        except Exception as e:
-            logger.error(
-                f"Error sending run mode event '{event_type}' via WebSocket: {e}"
-            )
-            # Optionally try to close WebSocket on send error
-            # await websocket.close(code=1011) # Internal error
-
-    try:
-        while True:  # Keep connection open to handle potential multiple task requests?
-            # Or expect one task request per connection?
-            # Let's assume one task per connection for simplicity now.
-            data = await websocket.receive_json()
-            logger.info("Received RunMode request")
-
-            # Extract task parameters from the received data
-            try:
-                launch = TaskRequest.model_validate(data)
-            except ValidationError:
-                await websocket.send_json(
-                    {"event": "error", "data": {"message": "Invalid RunMode request."}}
-                )
-                await websocket.close(code=1008)
-                return
-            name = launch.name
-            description = launch.description
-            continuous = launch.continuous
-            time_limit = launch.time_limit
-            context = data.get("context")  # Allow passing context
-            conversation_id = data.get(
-                "conversation_id"
-            )  # Get conversation ID from client
-
-            # Load or create the session if conversation_id is provided
-            if conversation_id and hasattr(core, "conversation_manager"):
-                logger.info(f"Loading/creating session for RunMode: {conversation_id}")
-                session = core.conversation_manager.session_manager.load_session(
-                    conversation_id
-                )
-                if session:
-                    logger.info(f"Loaded existing session: {conversation_id}")
-                    core.conversation_manager.conversation.session = session
-                else:
-                    logger.info(f"Creating new session: {conversation_id}")
-                    # Create a new session with the specified ID
-                    from penguin.system.state import Session
-
-                    new_session = Session(id=conversation_id)
-                    core.conversation_manager.session_manager.sessions[
-                        conversation_id
-                    ] = (new_session, True)
-                    core.conversation_manager.session_manager.current_session = (
-                        new_session
-                    )
-                    core.conversation_manager.conversation.session = new_session
-
-            # Start the run mode task in the background using core.start_run_mode
-            logger.info(f"Starting streaming run mode for task: {name}")
-
-            # Create callback to send events to WebSocket
-            async def send_event_to_websocket(event: Dict[str, Any]):
-                try:
-                    from penguin.system.state import MessageCategory
-
-                    # Serialize event data, converting enums to strings
-                    def serialize_value(val):
-                        if isinstance(val, MessageCategory):
-                            return val.name
-                        elif isinstance(val, dict):
-                            return {k: serialize_value(v) for k, v in val.items()}
-                        elif isinstance(val, list):
-                            return [serialize_value(item) for item in val]
-                        return val
-
-                    event_type = event.get("type", "unknown")
-
-                    # For message events, send the whole event with serialization
-                    if event_type == "message":
-                        serialized_event = serialize_value(event)
-                        await websocket.send_json(
-                            {
-                                "event": "message",
-                                "data": {
-                                    "content": serialized_event.get("content", ""),
-                                    "role": serialized_event.get("role", "system"),
-                                    "category": serialized_event.get(
-                                        "category", "SYSTEM"
-                                    ),
-                                },
-                            }
-                        )
-                    # For status events, use status_type
-                    else:
-                        status_type = event.get("status_type", event_type)
-                        serialized_data = serialize_value(event.get("data", event))
-                        await websocket.send_json(
-                            {"event": status_type, "data": serialized_data}
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"Error sending event to WebSocket: {e}", exc_info=True
-                    )
-
-            # RunMode installs this callback for its run and removes it when
-            # the run ends; a second socket cannot take over a running task.
-            task_execution = asyncio.create_task(
-                core.start_run_mode(
-                    name=name,
-                    description=description,
-                    continuous=continuous,
-                    time_limit=time_limit,
-                    context=context,
-                    websocket_event_callback=send_event_to_websocket,
-                )
-            )
-
-            # Wait for the task execution to complete or error out
-            try:
-                await task_execution
-                logger.info(f"Run mode task '{name}' execution finished.")
-                # The 'complete' or 'error' event should be sent by RunMode itself
-                # via the callback before the task finishes.
-            except Exception as task_err:
-                logger.error(
-                    f"Error during run mode task '{name}' execution: {task_err}",
-                    exc_info=True,
-                )
-                # Send error via websocket if possible
-                if websocket.client_state == websocket.client_state.CONNECTED:
-                    await websocket.send_json(
-                        {
-                            "event": "error",
-                            "data": {"message": f"Task execution failed: {task_err}"},
-                        }
-                    )
-
-            # Once the task is done (completed, errored, interrupted), we can break the loop
-            # Assuming one task per connection.
-            break
-
-    except WebSocketDisconnect:
-        logger.info("Run mode WebSocket client disconnected")
-        # If client disconnects, we should try to interrupt the running task
-        if task_execution and not task_execution.done():
-            logger.warning(
-                f"Client disconnected, attempting to interrupt task execution..."
-            )
-            # Need a way to signal interruption to RunMode/Core gracefully.
-            # For now, just cancel the asyncio task.
-            task_execution.cancel()
-    except RuntimeError as e:
-        if "Cannot call" in str(e) and "close" in str(e):
-            logger.info("Run mode WebSocket closed, cannot receive more messages.")
-        else:
-            logger.error(f"RuntimeError in stream_task handler: {e}", exc_info=True)
-    except Exception as e:
-        logger.error(f"Unhandled error in stream_task handler: {e}", exc_info=True)
-        # Try to send error to client if connection is still open
-        if websocket.client_state == websocket.client_state.CONNECTED:
-            try:
-                await websocket.send_json(
-                    {"event": "error", "data": {"message": f"Server error: {e}"}}
-                )
-            except Exception as send_err:
-                logger.error(f"Failed to send final error to client: {send_err}")
-    finally:
-        logger.info("Cleaning up stream_task handler.")
-        # Ensure the task is cancelled if the handler exits unexpectedly
-        if task_execution and not task_execution.done():
-            logger.info("Cancelling run mode task due to handler exit.")
-            task_execution.cancel()
-            try:
-                await task_execution  # Allow cancellation to propagate
-            except asyncio.CancelledError:
-                logger.debug("Run mode task cancellation confirmed.")
-            except Exception as final_cancel_err:
-                logger.error(
-                    f"Error during final task cancellation: {final_cancel_err}"
-                )
-        # Close WebSocket connection if it's still open
-        if websocket.client_state == websocket.client_state.CONNECTED:
-            await websocket.close()
-
-
-# --- End New WebSocket Endpoint ---
 
 # --- Checkpoint Management Endpoints ---
 

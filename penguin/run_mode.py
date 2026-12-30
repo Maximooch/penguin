@@ -17,7 +17,7 @@ from penguin.config import (
     TASK_COMPLETION_PHRASE,
     NEED_USER_CLARIFICATION_PHRASE,
 )
-from penguin.project.claims import scheduled_task
+from penguin.project.claims import FirstTask, scheduled_task
 from penguin.project.exceptions import StateTransitionError
 from penguin.project.turns import ProjectTurnError, project_turn
 from penguin.runtime.clarification_view import shared_status, turn_metadata
@@ -349,6 +349,8 @@ class RunMode:
         name: str,
         description: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
+        *,
+        first_task: FirstTask | None = None,
     ) -> Dict[str, Any]:
         """
         Start autonomous execution mode with specified task details.
@@ -366,7 +368,7 @@ class RunMode:
             async with invocation(
                 getattr(self.core, "project_manager", None), project_id, self.time_limit
             ) as limit:
-                return await self._start_one(name, description, context, limit)
+                return await self._start_one(name, description, context, limit, first_task)
         except InvocationExpired as exc:
             outcome = RunModeOutcome(
                 project_id, reason=str(exc), task_id=(context or {}).get("task_id")
@@ -394,6 +396,7 @@ class RunMode:
         description: str | None,
         context: dict[str, Any] | None,
         limit: InvocationLimit,
+        first_task: FirstTask | None,
     ) -> dict[str, Any]:
         self.current_task_name = name
         try:
@@ -460,6 +463,11 @@ class RunMode:
                         "message": error_msg,
                         "completion_type": "error",
                     }
+
+            if first_task and not first_task.matches(task):
+                return RunModeOutcome(
+                    project_id, reason="task_unavailable", task_id=first_task.task_id
+                ).view()
 
             # If task still not found and no description given, it's an error
             if not task and not description:
@@ -729,6 +737,7 @@ class RunMode:
         use_dag: bool = True,
         *,
         single_selection: bool = False,
+        first_task: FirstTask | None = None,
     ) -> dict[str, Any]:
         """
         Start continuous operation mode.
@@ -739,9 +748,17 @@ class RunMode:
             project_id: Optional project ID to scope task selection (enables DAG scheduling)
             use_dag: If True and project_id is set, use DAG-based task selection
             single_selection: Stop after one project claim without scheduling another
+            first_task: A stored, pre-authorized selection to claim before the DAG
         """
         if single_selection and not project_id:
             raise ValueError("Single project selection requires a project ID")
+        if first_task:
+            if not first_task.task_id or (
+                project_id is not None and project_id != first_task.project_id
+            ):
+                raise ValueError("Invalid initial task selection")
+            project_id = first_task.project_id
+            single_selection = single_selection or not project_id
         outcome = RunModeOutcome(project_id)
         try:
             async with invocation(
@@ -749,7 +766,7 @@ class RunMode:
             ) as limit:
                 await self._select_tasks(
                     specified_task_name, task_description, project_id, use_dag,
-                    single_selection, outcome, limit,
+                    single_selection, outcome, limit, first_task,
                 )
         except InvocationExpired as exc:
             outcome.reason = str(exc)
@@ -768,6 +785,7 @@ class RunMode:
         single_selection: bool,
         outcome: RunModeOutcome,
         limit: InvocationLimit,
+        first_task: FirstTask | None,
     ) -> None:
         try:
             self._setup_event_handlers()
@@ -804,7 +822,7 @@ class RunMode:
             self.start_time = datetime.now()
 
             # If user specified a task name but no specific description, try to find its description
-            if specified_task_name and not task_description:
+            if not first_task and specified_task_name and not task_description:
                 try:
                     task = await asyncio.to_thread(
                         self.core.project_manager.get_task_by_title,
@@ -820,7 +838,7 @@ class RunMode:
                 except Exception as e:
                     logger.debug(f"Could not find task '{specified_task_name}': {e}")
 
-            if project_id and specified_task_name:
+            if not first_task and project_id and specified_task_name:
                 await limit.include_project(self.core.project_manager, project_id)
 
             # If user specified a description but no task name, create a temporary task
@@ -846,13 +864,20 @@ class RunMode:
                     await asyncio.sleep(0.1)
                     continue
 
-                # Get next task using DAG scheduler if project is active
-                task_data = await self._get_next_task_data(
-                    specified_task_name,
-                    task_description,
-                    project_id=project_id,
-                    use_dag=use_dag,
-                )
+                if first_task:
+                    item = await self.core.project_manager.get_task_async(first_task.task_id)
+                    if not first_task.matches(item):
+                        outcome.reason = "task_unavailable"
+                        outcome.task_id = first_task.task_id
+                        break
+                    task_data = self._task_to_data(item)
+                else:
+                    task_data = await self._get_next_task_data(
+                        specified_task_name,
+                        task_description,
+                        project_id=project_id,
+                        use_dag=use_dag,
+                    )
                 if not task_data:
                     if project_id:
                         logger.debug(
@@ -914,16 +939,23 @@ class RunMode:
 
                 task_id = (task_data.get("context") or {}).get("id")
                 project_manager = getattr(self.core, "project_manager", None)
-                async with scheduled_task(project_manager, task_id) as claim:
+                async with scheduled_task(
+                    project_manager, task_id,
+                    expected_updated_at=first_task.updated_at if first_task else None,
+                ) as claim:
                     if not claim.acquired:
                         # A stale selection must never enter the Engine. Re-select
                         # the frontier without racing the successful claimant.
-                        if specified_task_name or single_selection:
+                        if first_task or specified_task_name or single_selection:
                             outcome.reason = "task_unavailable"
                             self._shutdown_requested = True
                             break
                         await asyncio.sleep(0.1)
                         continue
+                    # The first claim advances the version. From now on select
+                    # only the current project's ready DAG, never the global title.
+                    if first_task:
+                        first_task = specified_task_name = task_description = None
                     outcome.task_id = task_id
                     task_result = await execute_claim(
                         project_manager,

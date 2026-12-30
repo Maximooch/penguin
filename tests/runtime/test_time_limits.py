@@ -217,6 +217,7 @@ async def test_http_sync_is_bounded_and_continuous_delegates_to_runmode(
     from fastapi import HTTPException
     from pydantic import ValidationError as SchemaError
 
+    from penguin.project.claims import FirstTask
     from penguin.web.routes import TaskRequest, execute_task_sync
     from penguin.web.services import task_execution
 
@@ -237,7 +238,14 @@ async def test_http_sync_is_bounded_and_continuous_delegates_to_runmode(
             stopped.set()
 
     core = SimpleNamespace(
-        engine=SimpleNamespace(run_task=AsyncMock(side_effect=blocked)),
+        engine=SimpleNamespace(
+            run_task=AsyncMock(side_effect=blocked),
+            default_agent_id="default",
+            get_conversation_manager=lambda actor: SimpleNamespace(
+                conversation=SimpleNamespace(session=SimpleNamespace(id="scratch"))
+            ),
+            prime_scoped_conversation_manager=Mock(),
+        ),
         start_run_mode=AsyncMock(return_value={"status": "idle"}),
     )
     monkeypatch.setattr(
@@ -248,7 +256,11 @@ async def test_http_sync_is_bounded_and_continuous_delegates_to_runmode(
     repeat = request.model_copy(update={"continuous": True})
     assert (await execute_task_sync(repeat, core=core))["status"] == "idle"
     core.start_run_mode.assert_awaited_once_with(
-        name="Plan", description=None, continuous=True, time_limit=1
+        name="Plan",
+        description=None,
+        continuous=True,
+        time_limit=1,
+        first_task=FirstTask(None, None, None),
     )
     core.engine.run_task.assert_awaited_once()
 
