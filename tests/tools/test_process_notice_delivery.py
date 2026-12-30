@@ -24,6 +24,7 @@ from penguin.core_runtime.process_notifications import (
 from penguin.system.execution_context import ExecutionContext
 from penguin.tools.process_runtime import ProcessRuntime
 from penguin.tools.tool_manager import ToolManager
+from tests.tools.process_commands import WAIT_FOR_INPUT
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -142,7 +143,7 @@ async def test_a_listener_outlives_its_step_only_until_the_process_ends(
         started.update(
             manager.execute_tool(
                 "process_start",
-                {"command": "read go", "stdin": True},
+                {"command": WAIT_FOR_INPUT, "stdin": True},
                 {"session_id": OWNER[0], "agent_id": OWNER[1]},
             )
         )
