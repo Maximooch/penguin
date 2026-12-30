@@ -387,7 +387,7 @@ def test_l1_selective_test_picker_maps_changed_module_to_impacted_tests() -> Non
     from penguin.tools.test_selector import select_impacted_tests
 
     res = select_impacted_tests(
-        Path.cwd(),
+        Path(__file__).resolve().parents[2],
         changed_files=["penguin/security/kernel_sandbox.py"],
         max_tests=10,
     )

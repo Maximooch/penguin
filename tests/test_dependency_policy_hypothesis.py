@@ -1,4 +1,5 @@
 from datetime import datetime
+from string import ascii_uppercase, digits
 from tempfile import TemporaryDirectory
 
 from hypothesis import given, settings, strategies as st
@@ -14,7 +15,13 @@ from penguin.project.models import (
 )
 
 dependency_ids = st.lists(
-    st.from_regex(r"[A-Z][A-Z0-9_-]{0,7}", fullmatch=True),
+    st.builds(
+        str.__add__,
+        st.sampled_from(ascii_uppercase),
+        st.lists(
+            st.sampled_from(ascii_uppercase + digits + "_-"), max_size=7
+        ).map("".join),
+    ),
     min_size=0,
     max_size=5,
     unique=True,
