@@ -51,6 +51,11 @@ penguin
 Python environment management simpler, and supports this repo's `exclude-newer` safety rail
 for dependency resolution in development workflows.
 
+To use a local model without a provider key, run
+`uv run python -m penguin.llm.local_setup ollama --discover` in this checkout.
+The [local inference guide](docs/docs/configuration.md#local-inference) also
+covers other Chat Completions servers and remote endpoints.
+
 Other entrypoints:
 
 - `penguin` - interactive Penguin TUI launcher

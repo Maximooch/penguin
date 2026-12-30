@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
+from penguin.web.services.oauth_listener import ensure_callback_listener
 from penguin.web.services.provider_credentials import (
     apply_credentials_to_environment,
     get_provider_credential,
@@ -40,9 +41,6 @@ _AUTH_LOCK = RLock()
 _PENDING_OAUTH: dict[str, dict[str, Any]] = {}
 _CALLBACK_LOCKS_GUARD = RLock()
 _CALLBACK_LOCKS: dict[str, asyncio.Lock] = {}
-_BROWSER_CALLBACK_SERVER_GUARD = RLock()
-_BROWSER_CALLBACK_SERVER: asyncio.AbstractServer | None = None
-_BROWSER_CALLBACK_SERVER_PORT: int | None = None
 _RECENT_OAUTH_COMPLETIONS: dict[str, float] = {}
 
 logger = logging.getLogger(__name__)
@@ -298,7 +296,7 @@ async def _handle_openai_browser_callback_connection(
     writer: asyncio.StreamWriter,
 ) -> None:
     try:
-        raw = await reader.readuntil(b"\r\n\r\n")
+        raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
     except Exception:
         writer.close()
         await writer.wait_closed()
@@ -415,46 +413,10 @@ async def _handle_openai_browser_callback_connection(
 
 
 async def _ensure_openai_browser_callback_server(redirect_uri: str) -> bool:
-    global _BROWSER_CALLBACK_SERVER, _BROWSER_CALLBACK_SERVER_PORT
-
-    parsed = urlparse(redirect_uri)
-    if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1"}:
-        return False
-    if parsed.path != "/auth/callback" or parsed.port is None:
-        return False
-
-    with _BROWSER_CALLBACK_SERVER_GUARD:
-        if (
-            _BROWSER_CALLBACK_SERVER is not None
-            and _BROWSER_CALLBACK_SERVER_PORT == parsed.port
-        ):
-            return True
-
-    try:
-        # TODO: Follow-up PR should bind to the redirect URI hostname and track
-        # host+port, so localhost redirects cannot miss a 127.0.0.1 listener.
-        server = await asyncio.start_server(
-            _handle_openai_browser_callback_connection,
-            host="127.0.0.1",
-            port=parsed.port,
-        )
-    except OSError as exc:
-        logger.warning(
-            "openai.oauth.callback_server unavailable port=%s error=%s",
-            parsed.port,
-            exc,
-        )
-        return False
-
-    with _BROWSER_CALLBACK_SERVER_GUARD:
-        if _BROWSER_CALLBACK_SERVER is not None:
-            server.close()
-            return _BROWSER_CALLBACK_SERVER_PORT == parsed.port
-        _BROWSER_CALLBACK_SERVER = server
-        _BROWSER_CALLBACK_SERVER_PORT = parsed.port
-
-    logger.info("openai.oauth.callback_server started port=%s", parsed.port)
-    return True
+    """Match the listener to the complete configured loopback endpoint."""
+    return await ensure_callback_listener(
+        redirect_uri, _handle_openai_browser_callback_connection
+    )
 
 
 def _base64url_decode(data: str) -> bytes:
@@ -535,6 +497,15 @@ def provider_auth_methods(
                 {"type": "oauth", "label": "ChatGPT Pro/Plus (browser)"},
                 {"type": "oauth", "label": "ChatGPT Pro/Plus (headless)"},
                 {"type": "api", "label": "Manually enter API key"},
+            ]
+        elif provider_id in {"ollama", "local"}:
+            methods[provider_id] = [
+                {"type": "local", "label": "Discover installed models"},
+                {"type": "remote", "label": "Connect a trusted server"},
+            ]
+        elif provider_id == "ollama_cloud":
+            methods[provider_id] = [
+                {"type": "api", "label": "Ollama Cloud API key"}
             ]
         elif provider_id == "modal":
             methods[provider_id] = [

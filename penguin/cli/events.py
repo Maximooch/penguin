@@ -11,21 +11,32 @@ Key Features:
 - Deduplication of events within time windows
 """
 
-import asyncio
 import hashlib
+import inspect
 import json
-import time
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
-from datetime import datetime
 import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from threading import RLock
+from typing import Any, Optional
+
+__all__ = [
+    "AsyncEventHandler",
+    "EventBus",
+    "EventHandler",
+    "EventType",
+    "StreamingState",
+    "get_event_bus",
+]
 
 logger = logging.getLogger(__name__)
 
 # Type alias for event handlers
-EventHandler = Callable[[str, Dict[str, Any]], Union[asyncio.Task, None]]
-AsyncEventHandler = Callable[[str, Dict[str, Any]], asyncio.Task]
+EventHandler = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+AsyncEventHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
 class EventType(Enum):
@@ -68,18 +79,18 @@ class StreamingState:
     """Centralized streaming state management"""
 
     active: bool = False
-    stream_id: Optional[str] = None
+    stream_id: str | None = None
     content: str = ""
     reasoning_content: str = ""
-    message_type: Optional[str] = None
-    role: Optional[str] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    started_at: Optional[datetime] = None
-    last_update: Optional[datetime] = None
+    message_type: str | None = None
+    role: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    started_at: datetime | None = None
+    last_update: datetime | None = None
     chunks_received: int = 0
-    error: Optional[str] = None
+    error: str | None = None
 
-    def reset(self):
+    def reset(self) -> None:
         """Reset streaming state for new stream"""
         self.active = False
         self.stream_id = None
@@ -106,107 +117,69 @@ class EventBus:
     """
 
     _instance: Optional["EventBus"] = None
-    _lock = asyncio.Lock()
+    _instance_lock = RLock()
 
-    def __init__(self):
-        self.subscribers: Dict[str, List[EventHandler]] = {}
-        self.event_types: Set[str] = {e.value for e in EventType}
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self.subscribers: dict[str, list[EventHandler]] = {}
+        self.event_types: set[str] = {e.value for e in EventType}
 
         # Event deduplication
         self._dedup_window = 0.05  # 50ms window
-        self._recent_events: List[Tuple[str, str, float]] = []
+        self._recent_events: list[tuple[str, str, float]] = []
         self._max_recent = 50
 
         logger.debug("EventBus initialized")
 
     @classmethod
     async def get_instance(cls) -> "EventBus":
-        """Get or create singleton instance (async-safe)"""
-        from penguin.core_runtime.isolation import scoped_service
-        scoped = scoped_service("cli_event_bus", cls)
-        if scoped is not None:
-            return scoped
-        if cls._instance is None:
-            async with cls._lock:
-                if cls._instance is None:
-                    cls._instance = cls()
-        return cls._instance
+        """Get the same instance as synchronous setup, without loop-bound locks."""
+        return cls.get_sync()
 
     @classmethod
     def get_sync(cls) -> "EventBus":
-        """Get instance synchronously (for initialization)"""
+        """Get the runtime's CLI bus or the process-wide default."""
         from penguin.core_runtime.isolation import scoped_service
+
         scoped = scoped_service("cli_event_bus", cls)
         if scoped is not None:
             return scoped
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
 
     def subscribe(self, event_type: str, handler: EventHandler) -> None:
-        """Subscribe to an event type"""
-        if event_type not in self.event_types:
+        """Register a handler once for subsequent publications."""
+        with self._lock:
             self.event_types.add(event_type)
-
-        if event_type not in self.subscribers:
-            self.subscribers[event_type] = []
-
-        if handler not in self.subscribers[event_type]:
-            self.subscribers[event_type].append(handler)
-            logger.debug(f"Subscribed handler to {event_type}")
+            handlers = self.subscribers.setdefault(event_type, [])
+            if handler not in handlers:
+                handlers.append(handler)
 
     def unsubscribe(self, event_type: str, handler: EventHandler) -> None:
-        """Unsubscribe from an event type"""
-        if event_type in self.subscribers and handler in self.subscribers[event_type]:
-            self.subscribers[event_type].remove(handler)
-            logger.debug(f"Unsubscribed handler from {event_type}")
+        """Remove a handler without changing an in-flight snapshot."""
+        with self._lock:
+            handlers = self.subscribers.get(event_type)
+            if handlers and handler in handlers:
+                handlers.remove(handler)
 
-    async def emit(self, event_type: str, data: Dict[str, Any]) -> None:
-        """
-        Emit an event to all subscribers.
-
-        Handles deduplication automatically. Streaming events are passed through
-        directly since core.py's StreamingStateManager handles coalescing.
-        """
-        logger.debug("EventBus emit called: %s bus=%s", event_type, id(self))
-
-        # Validate event type - add unknown types dynamically
-        if event_type not in self.event_types:
+    async def emit(self, event_type: str, data: dict[str, Any]) -> None:
+        """Snapshot handlers before delivery and keep UI callbacks on the loop."""
+        with self._lock:
             self.event_types.add(event_type)
-            logger.debug(f"Added dynamic event type: {event_type}")
-
-        # Check for duplicate events (skip dedup for streaming/token events)
-        if self._is_duplicate(event_type, data):
-            logger.debug("EventBus duplicate detected: %s", event_type)
-            return
-
-        # Emit directly to all subscribers - core.py handles streaming state
-        await self._emit_to_subscribers(event_type, data)
-
-    async def _emit_to_subscribers(self, event_type: str, data: Dict[str, Any]) -> None:
-        """Internal method to emit events to subscribers"""
-        if event_type not in self.subscribers:
-            logger.debug("EventBus no subscribers for %s", event_type)
-            return
-
-        handlers = self.subscribers[event_type]
-        logger.debug("EventBus emitting %s to %s handlers", event_type, len(handlers))
-
-        for i, handler in enumerate(handlers):
+            if self._is_duplicate(event_type, data):
+                return
+            handlers = tuple(self.subscribers.get(event_type, ()))
+        for handler in handlers:
             try:
-                # Support both sync and async handlers
-                if asyncio.iscoroutinefunction(handler):
-                    await handler(event_type, data)
-                else:
-                    # Run sync handler in thread pool
-                    loop = asyncio.get_event_loop()
-                    await loop.run_in_executor(None, handler, event_type, data)
-            except Exception as e:
-                logger.error(
-                    f"Error in event handler for {event_type}: {e}", exc_info=True
-                )
+                result = handler(event_type, data)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("Error in event handler for %s", event_type)
 
-    def _is_duplicate(self, event_type: str, data: Dict[str, Any]) -> bool:
+    def _is_duplicate(self, event_type: str, data: dict[str, Any]) -> bool:
         """Check if event is duplicate within dedup window"""
         # Don't deduplicate streaming or token events
         if event_type in [
@@ -228,7 +201,7 @@ class EventBus:
         else:
             content = json.dumps(data, sort_keys=True, default=str)
         event_hash = hashlib.md5(f"{event_type}:{content}".encode()).hexdigest()
-        current_time = time.time()
+        current_time = time.monotonic()
 
         # Clean old events
         self._recent_events = [
@@ -253,8 +226,8 @@ class EventBus:
         self,
         role: str,
         content: str,
-        category: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
+        category: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         """Convenience method for emitting message events"""
         await self.emit(
@@ -268,11 +241,11 @@ class EventBus:
             },
         )
 
-    async def emit_token_update(self, usage_data: Dict[str, Any]) -> None:
+    async def emit_token_update(self, usage_data: dict[str, Any]) -> None:
         """Convenience method for token updates"""
         await self.emit(EventType.TOKEN_UPDATE.value, usage_data)
 
-    async def emit_error(self, error: str, details: Optional[str] = None) -> None:
+    async def emit_error(self, error: str, details: str | None = None) -> None:
         """Convenience method for error events"""
         await self.emit(
             EventType.ERROR.value,
@@ -284,7 +257,7 @@ class EventBus:
         )
 
     async def emit_status(
-        self, status: str, metadata: Optional[Dict[str, Any]] = None
+        self, status: str, metadata: dict[str, Any] | None = None
     ) -> None:
         """Convenience method for status updates"""
         await self.emit(
@@ -298,7 +271,8 @@ class EventBus:
 
     def reset(self) -> None:
         """Reset all state (useful for tests)"""
-        self._recent_events.clear()
+        with self._lock:
+            self._recent_events.clear()
 
 
 # Singleton instance getter for backward compatibility
