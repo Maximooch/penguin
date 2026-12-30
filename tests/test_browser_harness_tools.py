@@ -22,6 +22,20 @@ from penguin.tools.tool_manager import ToolManager
 from penguin.utils.parser import ActionExecutor, ActionType, CodeActAction, parse_action
 
 
+@pytest.fixture(autouse=True)
+def _fake_backend_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The in-memory harness doubles are usable even on Python 3.10."""
+    monkeypatch.setattr("penguin.tools.browser_backend.supports_harness", lambda: True)
+    monkeypatch.setattr(
+        "penguin.tools.browser_backend._package_path",
+        lambda name: (
+            "<test harness>"
+            if name == "browser_harness" and "browser_harness.helpers" in sys.modules
+            else None
+        ),
+    )
+
+
 def _dummy_log_error(exc: Exception, context: str = "") -> None:
     del exc, context
 

@@ -15,6 +15,8 @@ from penguin.config_schema import (
     AgentModelSettings,
     AgentPersonaConfig,
     AuditConfig,
+    BrowserConfig,
+    BrowserHarnessConfig,
     Config,
     DiagnosticsConfig,
     OutputConfig,
@@ -32,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "APIConfig", "AgentModelSettings", "AgentPersonaConfig", "AuditConfig",
+    "BrowserConfig", "BrowserHarnessConfig",
     "Config", "DiagnosticsConfig", "OutputConfig", "SecurityConfig",
     "RuntimeConfig", "Colors", "FeatureFlags", "ContextPolicy",
     "get_api_key", "get_config_value", "get_project_config_paths",
@@ -1123,6 +1126,7 @@ def _load_typed_config(cls: type[Config], config_path: Path | None) -> Config:
         model_configs=model_configs_section,
         agent_personas=agent_personas,
         mcp=mcp_config,
+        browser=BrowserConfig.from_config(config_data),
         elastic=elastic_config,
         context=ContextPolicy.from_config(config_data),
         memory=memory_settings(config_data),

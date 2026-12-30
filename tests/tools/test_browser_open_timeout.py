@@ -25,6 +25,7 @@ _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "browser_open_work
 
 @pytest.fixture
 def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BrowserHarnessAdapter:
+    monkeypatch.setattr("penguin.tools.browser_backend.supports_harness", lambda: True)
     original = browser_open._worker_command()
 
     def fixture_command() -> list[str]:
@@ -41,7 +42,7 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BrowserHarnessAdapt
         {
             "name": "controlled",
             "behavior": "ok",
-            "cdp_ws": "wss://private.test/secret",
+            "cdp_ws": "ws://127.0.0.1:9222/devtools/browser/secret",
             "ownership_path": str(tmp_path / "owned.json"),
         }
     )
@@ -159,7 +160,13 @@ async def test_async_abort_cancels_process_and_allows_next_real_dispatch(
     fake: BrowserHarnessAdapter, tmp_path: Path
 ) -> None:
     manager = ToolManager(
-        {"browser": {"harness": fake.config}}, lambda *_args: None, fast_startup=True
+        {
+            "browser": {
+                "harness": {"name": fake.name, "ownership_path": fake.ownership_path}
+            }
+        },
+        lambda *_args: None,
+        fast_startup=True,
     )
     fake.config["behavior"] = "hang_load"
     call = asyncio.create_task(
@@ -209,7 +216,13 @@ async def test_structured_browser_error_survives_native_replay(
 ) -> None:
     fake.config["behavior"] = "loading"
     manager = ToolManager(
-        {"browser": {"harness": fake.config}}, lambda *_args: None, fast_startup=True
+        {
+            "browser": {
+                "harness": {"name": fake.name, "ownership_path": fake.ownership_path}
+            }
+        },
+        lambda *_args: None,
+        fast_startup=True,
     )
     call = ToolCall("tab", "browser_open_tab", {"url": _URL, "timeout": 8}, "responses")
     [result] = await execute_tool_calls_serially(

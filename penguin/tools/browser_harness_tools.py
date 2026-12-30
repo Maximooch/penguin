@@ -9,7 +9,6 @@ from __future__ import annotations
 import datetime
 import importlib
 import importlib.metadata
-import importlib.util
 import logging
 import os
 import re
@@ -22,6 +21,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from penguin.system.execution_context import get_current_execution_context_dict
+from penguin.tools import browser_backend
 from penguin.tools.browser_open import open_tab_bounded
 from penguin.tools.browser_harness_ownership import BrowserHarnessOwnershipStore
 
@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 class BrowserHarnessUnavailableError(RuntimeError):
     """Raised when the optional browser-harness backend cannot be used."""
+
+    def __init__(self, message: str, *, reason: str = "daemon_unavailable"):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _slug(value: str) -> str:
@@ -138,25 +142,25 @@ class BrowserHarnessAdapter:
                 continue
         return None
 
-    @staticmethod
-    def _find_package_path(package_name: str) -> Optional[str]:
-        try:
-            spec = importlib.util.find_spec(package_name)
-        except (ModuleNotFoundError, ValueError):
-            spec = None
-        if spec is None:
-            return None
-        if spec.submodule_search_locations:
-            return str(next(iter(spec.submodule_search_locations)))
-        return str(spec.origin) if spec.origin else None
+    @property
+    def _harness_enabled(self) -> bool:
+        return bool(
+            self.config.get("backend", "auto") in {"auto", "harness"}
+            and self.config.get("enabled", True)
+            and self.config.get("use_real_chrome", True)
+        )
 
     def backend_diagnostics(self) -> Dict[str, Any]:
-        harness_path = self._find_package_path("browser_harness")
-        pydoll_path = self._find_package_path("pydoll")
+        selection = browser_backend.select_browser(
+            self.config.get("backend", "auto"),
+            harness_enabled=self._harness_enabled,
+            warn=True,
+        )
+        harness_path = selection.harness_path
+        pydoll_path = selection.pydoll_path
         return {
             "contract": "penguin-browser-tools-v1",
-            "selected_backend": "browser-harness",
-            "selected_backend_importable": harness_path is not None,
+            **selection.public(),
             "browser_harness": {
                 "importable": harness_path is not None,
                 "package_path": harness_path,
@@ -288,6 +292,17 @@ class BrowserHarnessAdapter:
         return payload
 
     def _load_modules(self, env: Optional[Dict[str, str]] = None):
+        if not self._harness_enabled or not browser_backend.supports_harness():
+            raise BrowserHarnessUnavailableError(
+                "Chrome attachment is disabled in user settings."
+                if not self._harness_enabled
+                else browser_backend.HARNESS_UNSUPPORTED,
+                reason=(
+                    "harness_disabled"
+                    if not self._harness_enabled
+                    else "unsupported_python"
+                ),
+            )
         for key, value in (env or {}).items():
             os.environ[key] = value
         try:
@@ -304,14 +319,19 @@ class BrowserHarnessAdapter:
                 and getattr(helpers, "NAME", expected_name) != expected_name
             ):
                 helpers = importlib.reload(helpers)
-        except ModuleNotFoundError as exc:
+            if expected_name and any(
+                getattr(module, "NAME", expected_name) != expected_name
+                for module in (admin, helpers)
+            ):
+                raise BrowserHarnessUnavailableError(
+                    "The browser daemon identity does not match. Check BU_NAME "
+                    "and retry from the original Penguin session and agent.",
+                    reason="identity_mismatch",
+                )
+        except ImportError as exc:
             raise BrowserHarnessUnavailableError(
-                "browser-harness is not installed. It is not published on PyPI; "
-                "install `penguin-ai[browser]` for the PyDoll fallback, then "
-                "install browser-harness from a local checkout/source tree into "
-                "the same environment."
+                browser_backend.HARNESS_INSTALL, reason="harness_missing"
             ) from exc
-
         return admin, helpers
 
     def _ensure_ready_unlocked(self):
@@ -320,11 +340,16 @@ class BrowserHarnessAdapter:
         try:
             admin.ensure_daemon(name=self.name, env=env)
         except Exception as exc:
+            if isinstance(exc, PermissionError):
+                raise BrowserHarnessUnavailableError(
+                    "Chrome denied remote debugging. Review the permission in "
+                    "chrome://inspect/#remote-debugging for the local connection.",
+                    reason="debugging_denied",
+                ) from exc
             raise BrowserHarnessUnavailableError(
-                "browser-harness could not connect to Chrome. Start Chrome with "
-                "remote debugging enabled and allow remote debugging at "
-                "chrome://inspect/#remote-debugging, then retry. "
-                f"Original error: {exc}"
+                "Browser daemon unavailable. Check that Chrome is running and "
+                "allows remote debugging at chrome://inspect/#remote-debugging.",
+                reason="daemon_unavailable",
             ) from exc
         if self.started_by_penguin:
             self.ownership_store.record_started(self.identity())
@@ -334,8 +359,21 @@ class BrowserHarnessAdapter:
     def _helper_scope(self) -> Iterator[None]:
         """Keep legacy helper reloads bound to one identity and restore its env."""
         with _HELPERS_LOCK:
-            before = {key: os.environ.get(key) for key in self._base_env()}
+            environment = self._base_env()
+            keys = set(environment) | {
+                "BROWSER_USE_API_KEY",
+                "BU_CDP_URL",
+                "BU_CDP_WS",
+                "BH_AGENT_WORKSPACE",
+                "BH_DOMAIN_SKILLS",
+                "BH_TMP_DIR",
+                "PENGUIN_SESSION_ID",
+                "PENGUIN_AGENT_ID",
+            }
+            before = {key: os.environ.get(key) for key in keys}
             try:
+                for key in keys - environment.keys():
+                    os.environ.pop(key, None)
                 yield
             finally:
                 for key, value in before.items():
@@ -366,6 +404,22 @@ class BrowserHarnessAdapter:
         }
 
     def status(self, include_page: bool = True) -> Dict[str, Any]:
+        diagnostics = self.backend_diagnostics()
+        if diagnostics["selected_backend"] != "browser-harness":
+            response: dict[str, Any] = {
+                "result": diagnostics["hint"],
+                "backend": diagnostics,
+                "connected": None,
+                "connection_state": "not_checked",
+            }
+            if self._harness_enabled:
+                response.update(
+                    identity=self.identity(),
+                    connected=False,
+                    connection_state="unavailable",
+                    error=diagnostics["hint"],
+                )
+            return response
         ownership_record = self.ownership_store.get(self.name)
         payload: Dict[str, Any] = {
             "result": "Browser harness status",
@@ -379,18 +433,24 @@ class BrowserHarnessAdapter:
             },
             "python": {"executable": os.sys.executable},
             "host": {"hostname": socket.gethostname()},
-            "backend": self.backend_diagnostics(),
+            "backend": diagnostics,
         }
         try:
             with self._helper_scope():
                 helpers = self._ensure_ready_unlocked()
                 info = helpers.page_info() if include_page else None
         except BrowserHarnessUnavailableError as exc:
-            payload["connected"] = False
-            payload["error"] = str(exc)
+            payload.update(connected=False, error=str(exc), connection_state=exc.reason)
+            return payload
+        except (OSError, RuntimeError, ValueError):
+            payload.update(
+                connected=False,
+                connection_state="daemon_unavailable",
+                error="Chrome page unavailable. Recheck the daemon connection.",
+            )
             return payload
 
-        payload["connected"] = True
+        payload.update(connected=True, connection_state="connected")
         if include_page:
             payload["page_info"] = info
             if isinstance(info, dict):
@@ -493,6 +553,8 @@ class BrowserHarnessAdapter:
         operation_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Open one tab under a wall-clock deadline, including helper startup."""
+        if not self._harness_enabled or not browser_backend.supports_harness():
+            return {"status": "error", "error": self.backend_diagnostics()["hint"]}
         return open_tab_bounded(
             self, url, wait, timeout, operation_timeout, _HELPERS_LOCK
         )

@@ -18,6 +18,7 @@ from collections import defaultdict
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import config, WORKSPACE_PATH
+from penguin.config_browser import BrowserConfig
 from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import resolve_tool_roots
@@ -191,6 +192,7 @@ class ToolManager:
             self.log_error = log_error_func
             self.fast_startup = fast_startup
             self.tool_capability_policy = ToolCapabilityPolicy.from_environment()
+            self.browser_config = BrowserConfig.from_config(config)
             roots = resolve_tool_roots(config)
             self.project_root = str(roots.project)
             self.workspace_root = str(roots.workspace)
@@ -359,6 +361,13 @@ class ToolManager:
             # Tool definitions (lightweight schema only)
             with profile_operation("ToolManager.define_tool_schemas"):
                 self.tools = self._define_tool_schemas()
+                self.tool_capability_policy = self.tool_capability_policy.exclude(
+                    frozenset(
+                        name
+                        for name in self._tool_registry
+                        if not self.browser_config.allows_tool(name)
+                    )
+                )
                 from penguin.tools.spec_registry import ToolSpecRegistry
 
                 self.spec_registry = ToolSpecRegistry.from_legacy_schemas(
@@ -935,15 +944,10 @@ class ToolManager:
         )
 
     def _browser_harness_config(self) -> Dict[str, Any]:
-        browser_config = (
-            self.config.get("browser", {}) if isinstance(self.config, dict) else {}
-        )
-        harness_config = (
-            browser_config.get("harness", {})
-            if isinstance(browser_config, dict)
-            else {}
-        )
-        return harness_config if isinstance(harness_config, dict) else {}
+        return {
+            **self.browser_config.harness.model_dump(exclude_none=True),
+            "backend": self.browser_config.backend,
+        }
 
     def _browser_harness_config_for_context(
         self,
@@ -1491,6 +1495,14 @@ class ToolManager:
             # Research
             "perplexity_search",
         ]
+        if self.browser_config.backend == "pydoll":
+            default_allowed.extend(
+                [
+                    "pydoll_browser_navigate",
+                    "pydoll_browser_interact",
+                    "pydoll_browser_screenshot",
+                ]
+            )
         from penguin.tools.tool_profile import (
             CORE_TOOL_PROFILE_NAMES,
             active_tool_profile,

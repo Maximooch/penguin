@@ -100,6 +100,43 @@ triggering the stale-loop guard. This applies only to turns made up entirely
 of these failures. Normal run limits, cancellation and permission checks remain
 in force. Penguin never replays a failed mutation automatically.
 
+## Browser settings
+
+Set these options in your user configuration. A project can disable browser
+tools. It cannot opt into a browser, redirect its connection or change the
+ownership file. Move any existing project-local setup to your user settings.
+
+```yaml
+browser:
+  backend: auto
+  harness:
+    enabled: true
+    use_real_chrome: true
+    domain_skills: false
+    screenshot_max_dim: 1800
+```
+
+- `auto` prefers browser-harness on Python 3.11+ when installed. Install the
+  local source checkout into the environment running Penguin. PyDoll is in
+  the `penguin-ai[browser]` extra and works on Python 3.10.
+- `harness` selects only the local Chrome tools. `pydoll` selects the separate
+  PyDoll tools. A failed action never switches browsers. PyDoll shares one
+  browser in a process, so use a separate local process for each user.
+- `disabled` hides actions and blocks direct dispatch. `browser_status` can
+  still explain the setting without attaching. Either `enabled: false` or
+  `use_real_chrome: false` under `harness` also prevents a Chrome attachment.
+
+The `browser_status` tool can start a local daemon and read the current tab.
+Only use it with permission to attach to that Chrome profile. Set
+`include_page: false` to omit page details. If debugging is denied, review
+Chrome's local connection prompt at `chrome://inspect/#remote-debugging`.
+For an identity mismatch, return to the original session and agent and check
+`BU_NAME`. Never enter credentials or perform a sensitive action without
+explicit approval. Domain skills require `domain_skills: true`.
+Overrides `cdp_url` and `cdp_ws` accept credential-free loopback endpoints
+with a port. Cloud daemons, raw CDP and arbitrary harness scripts are
+unsupported. Real Chrome permission prompts require manual verification.
+
 ## Bound browser navigation
 
 `browser_open_tab` accepts a load timeout and a total wall-clock deadline in
