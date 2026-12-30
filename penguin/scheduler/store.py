@@ -15,7 +15,7 @@ from penguin.system.process_owner import local_process_owner, owner_has_exited
 from .models import ScheduledAttempt, ScheduledJob, ScheduleState, validate_id
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from penguin.daemon.state import Layout
 
@@ -80,7 +80,14 @@ class SchedulerStore:
         finally:
             db.close()
 
-    def add(self, job: ScheduledJob, automation_id: str, now: int) -> None:
+    def add(
+        self,
+        job: ScheduledJob,
+        automation_id: str,
+        now: int,
+        *,
+        configure: Callable[[], None] | None = None,
+    ) -> None:
         """Enroll a new immutable definition. Replacing one requires removal."""
         validate_id(automation_id)
         with self._connection(create=True) as db:
@@ -92,6 +99,8 @@ class SchedulerStore:
                 (job.id, job.id),
             ).fetchone():
                 raise ValueError("Job already exists or is draining")
+            if configure is not None:
+                configure()
             db.execute(
                 "INSERT INTO schedules(id,automation_id,spec,next_due,remaining_runs) "
                 "VALUES(?,?,?,?,?)",
