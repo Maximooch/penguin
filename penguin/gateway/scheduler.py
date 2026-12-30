@@ -13,10 +13,10 @@ from filelock import FileLock, Timeout
 from penguin.gateway.channels import (
     GatewayError,
     InboundContext,
-    ScheduledResult,
     WebhookAdapter,
 )
 from penguin.gateway.jobs import Claim, JobStore, ScheduledJob
+from penguin.gateway.outbox import DeliveryTicket
 from penguin.gateway.run_journal import utc_time
 from penguin.runtime.execution import RunStopped, monitor_attempt
 from penguin.runtime.lifecycle import LifecyclePolicy
@@ -133,11 +133,17 @@ class SchedulerService:
             capacity = self.concurrency - len(self._tasks)
             if capacity <= 0 or self._closing.is_set() or self.paused:
                 return []
-            claims = await asyncio.to_thread(self.store.claim, self.clock(), capacity)
+            claims: list[DeliveryTicket] | list[Claim] = await asyncio.to_thread(
+                self.store.claim_deliveries, capacity
+            )
+            if not claims:
+                claims = await asyncio.to_thread(
+                    self.store.claim, self.clock(), capacity
+                )
             started = []
             for claim in claims:
                 task = asyncio.create_task(
-                    self._execute(claim), name=f"job:{claim.job.id}"
+                    self._execute(claim), name=f"job:{claim.run_id}"
                 )
                 self._tasks.add(task)
                 task.add_done_callback(self._finished)
@@ -164,46 +170,55 @@ class SchedulerService:
             except TimeoutError:
                 continue
 
-    async def _execute(self, claim: Claim) -> None:
-        """Run in a new session. A delivery failure never retries the prompt."""
-        job = claim.job
-        request = InboundContext(agent_id=job.agent_id, text=job.prompt)
+    async def _execute(self, claim: Claim | DeliveryTicket) -> None:
+        """Resume only unsent envelopes. A delivery never starts another turn."""
         session = claim.session_id
+        job_id = claim.job.id if isinstance(claim, Claim) else claim.job_id
+        agent = claim.job.agent_id if isinstance(claim, Claim) else claim.agent_id
+        ticket = claim if isinstance(claim, DeliveryTicket) else None
         status = "failed"
         error = None
         try:
             if self._closing.is_set():
                 raise asyncio.CancelledError
-            remaining = job.timeout_seconds - max(0, self.clock() - claim.started)
+            remaining = (
+                claim.job.timeout_seconds - max(0, self.clock() - claim.started)
+                if isinstance(claim, Claim)
+                else claim.timeout_seconds
+            )
             async with asyncio.timeout(remaining):
-                result = await monitor_attempt(
-                    self.store.storage,
-                    claim.run_id,
-                    lambda: self.dispatcher.run("job", request, session),
-                    policy=self.policy,
-                    clock=lambda: utc_time(self.clock()),
-                )
-                committing = asyncio.create_task(
-                    asyncio.to_thread(
-                        self.store.begin_delivery,
-                        claim,
-                        self.clock(),
-                        isinstance(result, ScheduledResult) and result.review_required,
+                if isinstance(claim, Claim):
+                    request = InboundContext(agent_id=agent, text=claim.job.prompt)
+                    result = await monitor_attempt(
+                        self.store.storage,
+                        claim.run_id,
+                        lambda: self.dispatcher.run("job", request, session),
+                        policy=self.policy,
+                        clock=lambda: utc_time(self.clock()),
                     )
-                )
-                try:
-                    allowed = await asyncio.shield(committing)
-                except asyncio.CancelledError:
-                    # Never race settlement against an outstanding SQLite write.
-                    await committing
-                    raise
-                if not allowed:
-                    status = "cancelled"
-                    return
+                    committing = asyncio.create_task(
+                        asyncio.to_thread(
+                            self.store.queue_result, claim, self.clock(), result
+                        )
+                    )
+                    try:
+                        ticket = await asyncio.shield(committing)
+                    except asyncio.CancelledError:
+                        # Release the committed, still-unsent lease on shutdown.
+                        ticket = await committing
+                        raise
+                    if not ticket:
+                        status = "cancelled"
+                        return
+                assert ticket is not None
                 status = "delivery_failed"
-                await self.dispatcher.deliver(
-                    result.model_copy(update={"job_id": job.id}), job.delivery
+                envelope = await asyncio.to_thread(
+                    self.store.before_send, ticket, self.clock()
                 )
+                if envelope is None:
+                    status = "lost_delivery"
+                    return
+                await self.dispatcher.deliver(*envelope)
                 status = "completed"
         except asyncio.CancelledError:
             status = "cancelled"
@@ -217,16 +232,18 @@ class SchedulerService:
             error = exc.code
             if status == "delivery_failed" and error == "DELIVERY_UNKNOWN":
                 status = "delivery_unknown"
-            logger.warning("Job %s failed (%s)", job.id, error)
+            logger.warning("Job %s failed (%s)", job_id, error)
         except Exception as exc:
             # Providers and third-party adapters may raise arbitrary exceptions.
             error = type(exc).__name__
             if status == "delivery_failed":
                 status, error = "delivery_unknown", "DELIVERY_UNKNOWN"
-            logger.error("Job %s failed (%s)", job.id, error)
+            logger.error("Job %s failed (%s)", job_id, error)
         finally:
             finalizer = asyncio.create_task(
-                asyncio.to_thread(self.store.finish, claim, self.clock(), status, error)
+                asyncio.to_thread(
+                    self.store.finish, ticket or claim, self.clock(), status, error
+                )
             )
             try:
                 outcome = await asyncio.shield(finalizer)
@@ -236,14 +253,14 @@ class SchedulerService:
             if outcome is not None:
                 await self.dispatcher.bus.publish(
                     ProtocolMessage(
-                        sender=job.agent_id,
+                        sender=agent,
                         recipient=None,
                         channel="job",
                         content=None,
                         message_type=f"gateway.job.{outcome}",
                         session_id=session,
                         metadata={
-                            "job_id": job.id,
+                            "job_id": job_id,
                             "run_id": claim.run_id,
                             "error": error,
                         },

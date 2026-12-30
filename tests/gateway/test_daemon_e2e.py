@@ -253,6 +253,7 @@ def test_detached_heartbeat_uses_token_cache_and_private_delivery(
                 "action.acknowledged",
                 "run.pending_review",
                 "delivery.pending",
+                "delivery.dispatching",
                 "delivery.delivered",
             ]
             assert http.get(status["links"]["evidence"]).json() == {"evidence": []}

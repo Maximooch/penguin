@@ -16,11 +16,12 @@ from uuid import uuid4
 from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from penguin.gateway import run_journal
+from penguin.gateway import outbox, run_journal
 from penguin.gateway.channels import (
     AgentId,
     DeliveryConfig,
     GatewayError,
+    ScheduledResult,
     Text,
     session_prefix,
 )
@@ -31,6 +32,8 @@ from penguin.system.atomic_storage import atomic_write_text
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+    from penguin.gateway.channels import OutboundMessage
 
 __all__ = ["Claim", "JobStore", "ScheduledJob"]
 
@@ -127,6 +130,7 @@ class JobStore:
                     ON gateway_runs(scope, job_id) WHERE finished IS NULL;
             """)
             run_journal.import_history(db)
+            outbox.ensure_outbox(db)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -205,6 +209,8 @@ class JobStore:
                 (self.scope,),
             ).fetchall()
             for row in rows:
+                if outbox.recover_delivery(db, self.scope, row["run_id"]):
+                    continue
                 outcome = run_journal.close_occurrence(
                     db,
                     self.storage,
@@ -280,26 +286,73 @@ class JobStore:
                 review_required=review_required,
             )
 
+    def queue_result(
+        self, claim: Claim, now: float, result: OutboundMessage
+    ) -> outbox.DeliveryTicket | None:
+        """Atomically settle the Run and preserve its unsent private envelope."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not run_journal.begin_delivery(
+                db,
+                self.storage,
+                self.scope,
+                claim,
+                now,
+                review_required=isinstance(result, ScheduledResult)
+                and result.review_required,
+            ):
+                return None
+            return outbox.enqueue(db, self.scope, claim, result)
+
+    def claim_deliveries(self, limit: int) -> list[outbox.DeliveryTicket]:
+        """Reclaim unsent notifications without consuming a cadence slot."""
+        with self._connection() as db:
+            return outbox.claim_queued(db, self.scope, limit)
+
+    def before_send(
+        self, ticket: outbox.DeliveryTicket, now: float
+    ) -> tuple[ScheduledResult, DeliveryConfig] | None:
+        """Return an envelope only once for the current send reservation."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return outbox.before_send(db, self.scope, ticket, now)
+
     def finish(
-        self, claim: Claim, now: float, status: str, error: str | None
+        self,
+        claim: Claim | outbox.DeliveryTicket,
+        now: float,
+        status: str,
+        error: str | None,
     ) -> str | None:
         """Record terminal state once and keep a bounded metadata-only history."""
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if isinstance(claim, outbox.DeliveryTicket):
+                if not outbox.finish_send(db, self.scope, claim, status):
+                    return None
+                job_id = claim.job_id
+            else:
+                if db.execute(
+                    "SELECT 1 FROM gateway_outbox WHERE run_id=?", (claim.run_id,)
+                ).fetchone():
+                    return None
+                job_id = claim.job.id
             outcome = run_journal.close_occurrence(
                 db,
                 self.storage,
                 self.scope,
-                claim.job.id,
+                job_id,
                 claim.run_id,
                 now,
                 status,
                 error,
             )
             if outcome is None:
+                if isinstance(claim, outbox.DeliveryTicket):
+                    raise ValueError("Delivery has no matching open reservation")
                 return None
-            self._prune(db, claim.job.id)
-        self._export(claim.job.id)
+            self._prune(db, job_id)
+        self._export(job_id)
         return outcome
 
     def _prune(self, db: sqlite3.Connection, job_id: str) -> None:
