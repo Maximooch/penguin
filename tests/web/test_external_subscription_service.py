@@ -277,7 +277,9 @@ async def test_resolve_capabilities_refreshes_expired_oauth_token(monkeypatch) -
         lambda: {"openai": expired_record},
     )
 
-    async def fake_refresh(provider_id: str, *, credential_record=None, method_index=None):
+    async def fake_refresh(
+        provider_id: str, *, credential_record=None, method_index=None
+    ):
         refresh_calls.append((provider_id, dict(credential_record or {})))
         return refreshed_record
 
@@ -326,7 +328,9 @@ async def test_resolve_capabilities_falls_back_when_refresh_fails(monkeypatch) -
         lambda: {"openai": expired_record},
     )
 
-    async def failing_refresh(provider_id: str, *, credential_record=None, method_index=None):
+    async def failing_refresh(
+        provider_id: str, *, credential_record=None, method_index=None
+    ):
         raise RuntimeError("refresh token revoked")
 
     monkeypatch.setattr(service, "refresh_provider_oauth", failing_refresh)
@@ -341,7 +345,9 @@ async def test_resolve_capabilities_falls_back_when_refresh_fails(monkeypatch) -
 
 
 @pytest.mark.asyncio
-async def test_resolve_capabilities_skips_refresh_when_token_is_fresh(monkeypatch) -> None:
+async def test_resolve_capabilities_skips_refresh_when_token_is_fresh(
+    monkeypatch,
+) -> None:
     fresh_record = {
         "type": "oauth",
         "access": "fresh-access",
@@ -355,7 +361,9 @@ async def test_resolve_capabilities_skips_refresh_when_token_is_fresh(monkeypatc
     )
 
     async def unexpected_refresh(*_args, **_kwargs):
-        raise AssertionError("refresh_provider_oauth should not be called for fresh tokens")
+        raise AssertionError(
+            "refresh_provider_oauth should not be called for fresh tokens"
+        )
 
     monkeypatch.setattr(service, "refresh_provider_oauth", unexpected_refresh)
     monkeypatch.setattr(
