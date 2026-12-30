@@ -24,7 +24,6 @@ from pathlib import Path
 import re
 from contextlib import nullcontext, suppress
 import tempfile
-import time
 import uuid
 from websockets.exceptions import ConnectionClosed
 import httpx
@@ -479,13 +478,6 @@ def _ensure_session_directory_map(core: PenguinCore) -> dict[str, str]:
         session_dirs = {}
         setattr(core, "_opencode_session_directories", session_dirs)
     return session_dirs
-
-
-def _get_session_request_gate(
-    core: PenguinCore, session_id: Optional[str]
-) -> asyncio.Lock:
-    """Return a REST request gate scoped to one session."""
-    return process_lifecycle.get_session_request_gate(core, session_id)
 
 
 def _bind_session_directory(
@@ -4039,68 +4031,21 @@ async def _process_chat_message(
         with execution_context_scope(execution_context), local_workspace_session(
             http_request, message=request
         ):
-            request_gate = _get_session_request_gate(core, request_session_id)
-            gate_locked_before = request_gate.locked()
-            gate_wait_started = time.perf_counter()
-            active_request_count = process_lifecycle.active_request_count(
-                core, request_session_id
+            process_result = await process_chat_turn(
+                core,
+                execution_context,
+                reasoning_buffer=reasoning_buf if include_reasoning else None,
+                input_data=input_data,
+                context=request.context,
+                max_iterations=request.max_iterations,
+                context_files=context_files,
+                streaming=effective_streaming,
+                stream_callback=stream_cb,
+                api_client_override=request_api_client,
+                model_config_override=request_model_config,
             )
-            _request_log_debug(
-                "chat.trace.before_process request=%s session=%s gate=%s gate_locked=%s active=%s cm=%s tracked=%s ctx=%s",
-                execution_context.request_id or "unknown",
-                request_session_id or "unknown",
-                hex(id(request_gate)),
-                gate_locked_before,
-                active_request_count,
-                hex(id(getattr(core, "conversation_manager", None)))
-                if getattr(core, "conversation_manager", None) is not None
-                else "none",
-                bool(request_tracked),
-                execution_context.as_dict(),
-            )
-            async with request_gate:
-                gate_wait_ms = (time.perf_counter() - gate_wait_started) * 1000
-                _request_log_debug(
-                    "chat.trace.gate_acquired request=%s session=%s gate=%s wait_ms=%.2f tracked=%s",
-                    execution_context.request_id or "unknown",
-                    request_session_id or "unknown",
-                    hex(id(request_gate)),
-                    gate_wait_ms,
-                    bool(request_tracked),
-                )
-                process_started = time.perf_counter()
-                process_result = await process_chat_turn(
-                    core,
-                    execution_context,
-                    reasoning_buffer=reasoning_buf if include_reasoning else None,
-                    input_data=input_data,
-                    context=request.context,
-                    conversation_id=effective_session_id,
-                    agent_id=request.agent_id,
-                    max_iterations=request.max_iterations,
-                    context_files=context_files,
-                    streaming=effective_streaming,
-                    stream_callback=stream_cb,
-                    api_client_override=request_api_client,
-                    model_config_override=request_model_config,
-                )
-                process_ms = (time.perf_counter() - process_started) * 1000
-                if process_result.get("status") == "session_not_found":
-                    raise session_admission.SessionAdmissionError(
-                        404, "session_not_found"
-                    )
-            _request_log_debug(
-                "chat.trace.after_process request=%s session=%s status=%s iterations=%s response_len=%s actions=%s usage=%s process_ms=%.2f preview=%r",
-                execution_context.request_id or "unknown",
-                request_session_id or "unknown",
-                process_result.get("status"),
-                process_result.get("iterations"),
-                len(process_result.get("assistant_response", "") or ""),
-                len(process_result.get("action_results", []) or []),
-                process_result.get("usage") or {},
-                process_ms,
-                _preview_text(process_result.get("assistant_response", "")),
-            )
+            if process_result.get("status") == "session_not_found":
+                raise session_admission.SessionAdmissionError(404, "session_not_found")
 
         link_turn = (
             request.link_execution is not None
@@ -4676,8 +4621,6 @@ async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) ->
                                 execution_context,
                                 stream_queue=response_queue,
                                 input_data=input_data,
-                                conversation_id=effective_session_id,
-                                agent_id=agent_id,
                                 max_iterations=max_iterations,
                                 context_files=context_files,
                                 context=context,

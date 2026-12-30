@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
-from penguin.llm.contracts import LLMProviderError
-from penguin.llm.provider_events import failure_result, public_provider_error
-from penguin.utils.errors import LLMEmptyResponseError
+from penguin.channels.service import ChatService, ChatTurn
+from penguin.llm.provider_events import public_provider_error
 
 if TYPE_CHECKING:
     from asyncio import Queue
+    from collections.abc import Awaitable, Callable
 
     from penguin.system.execution_context import ExecutionContext
 
 __all__ = ["chat_failure", "process_chat_turn"]
-
-logger = logging.getLogger(__name__)
 
 
 def chat_failure(
@@ -60,69 +57,44 @@ async def process_chat_turn(
     core: Any,
     scope: ExecutionContext,
     *,
+    input_data: dict[str, Any],
+    context: dict[str, Any] | None,
+    context_files: list[str] | None,
+    max_iterations: int | None,
+    streaming: bool,
+    stream_callback: Callable[[str, str], Awaitable[None]] | None,
+    api_client_override: Any,
+    model_config_override: Any,
     reasoning_buffer: list[str] | None = None,
     stream_queue: Queue[Any] | None = None,
-    **kwargs: Any,
 ) -> dict[str, Any]:
-    """Observe only retries belonging to this session and this request."""
-    sid = scope.session_id or scope.conversation_id
-    request_id = scope.request_id
-    bus = getattr(core, "event_bus", None)
-    observe = bool(
-        sid
-        and request_id
-        and (reasoning_buffer is not None or stream_queue is not None)
-        and callable(getattr(bus, "subscribe", None))
-        and callable(getattr(bus, "unsubscribe", None))
-    )
+    """Bridge prepared UI input and retry notices to the shared ChatService."""
 
-    async def retry(name: str, event: Any) -> None:
-        if name != "opencode_event" or not isinstance(event, dict):
-            return
-        data = event.get("properties")
-        if (
-            event.get("type") != "provider.retry"
-            or not isinstance(data, dict)
-            or data.get("sessionID") != sid
-            or data.get("requestID") != request_id
-        ):
-            return
+    async def on_retry(notice: dict[str, Any]) -> None:
         if reasoning_buffer is not None:
             reasoning_buffer.clear()
         if stream_queue is not None:
-            safe = public_provider_error(
-                {
-                    "status": "provider_recoverable_error",
-                    "error": data,
-                }
-            )
-            if safe is None:
-                return
-            if data.get("category") in ("reservation", "empty_response"):
-                safe["category"] = data["category"]
-            safe.pop("message", None)
-            safe.pop("partial_output", None)
-            safe.pop("retryable", None)
-            safe.update(sessionID=sid, requestID=request_id, recoverable=True)
-            await stream_queue.put({"event": "provider.retry", "data": safe})
+            await stream_queue.put({"event": "provider.retry", "data": notice})
 
-    if observe:
-        try:
-            bus.subscribe("opencode_event", retry)
-        except Exception:
-            logger.warning("Could not listen for provider retries", exc_info=True)
-            observe = False
-    try:
-        return await core.process(**kwargs)
-    except (LLMProviderError, LLMEmptyResponseError) as exc:
-        # A custom core may propagate a typed failure instead of returning
-        # the standard Engine result. Keep the same transport contract.
-        return failure_result(exc)
-    finally:
-        if observe:
-            try:
-                bus.unsubscribe("opencode_event", retry)
-            except Exception:
-                logger.warning(
-                    "Could not release provider retry listener", exc_info=True
-                )
+    turn = ChatTurn(
+        text=input_data["text"],
+        scope=scope,
+        client_message_id=input_data.get("client_message_id"),
+        context=context,
+        image_paths=tuple(input_data.get("image_paths") or ()),
+        context_files=tuple(context_files or ()),
+        max_iterations=max_iterations,
+        streaming=streaming,
+        model_config=model_config_override,
+        api_client=api_client_override,
+        tools_enabled=not (
+            isinstance(context, dict) and context.get("tools_enabled") is False
+        ),
+    )
+    return await ChatService(core).process_admitted(
+        turn,
+        on_fragment=stream_callback,
+        on_retry=on_retry
+        if reasoning_buffer is not None or stream_queue is not None
+        else None,
+    )
