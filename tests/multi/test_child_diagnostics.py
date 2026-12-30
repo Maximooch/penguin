@@ -52,7 +52,7 @@ async def test_dispatch_omits_private_previews_indexes_and_raw_exceptions(
     dispatch = AsyncMock(return_value="secret child answer")
     index = Mock()
     monkeypatch.setattr(manager, "_execute_spawn_sub_agent", dispatch)
-    monkeypatch.setattr(manager, "schedule_search_indexing", index)
+    monkeypatch.setattr(manager, "add_message_to_search", index)
     request = {
         "id": "reviewer",
         "initial_prompt": "secret task",
@@ -78,6 +78,7 @@ async def test_dispatch_omits_private_previews_indexes_and_raw_exceptions(
     assert "secret" not in caplog.text
     assert "RuntimeError" in caplog.text
     index.assert_not_called()
+    assert "_search_index_executor" not in vars(manager)
 
 
 @pytest.mark.asyncio

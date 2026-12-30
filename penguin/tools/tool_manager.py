@@ -311,7 +311,7 @@ class ToolManager:
                 "patch_file": "self._execute_patch_file",
                 "patch_files": "self._execute_patch_files",
                 "add_declarative_note": "self.declarative_memory_tool.add_note",
-                "grep_search": "self.grep_search.search",
+                "grep_search": "self._grep_tool",
                 "memory_search": "self.perform_memory_search",
                 "code_execution": "self.notebook_executor.execute_code",
                 "get_file_map": "self.file_map.get_formatted_file_map",
@@ -517,15 +517,13 @@ class ToolManager:
         return self._declarative_memory_tool
 
     @property
-    def grep_search(self):
+    def grep_search(self) -> GrepSearch:
         if not self._lazy_initialized["grep_search"]:
             with self._lazy_lock:
                 if not self._lazy_initialized["grep_search"]:
                     with profile_operation("ToolManager.lazy_load_grep_search"):
                         logger.debug("Lazy-loading grep search")
-                        self._grep_search = GrepSearch(
-                            root_dir=os.path.join(WORKSPACE_PATH, "logs")
-                        )
+                        self._grep_search = GrepSearch(root_dir=self._file_root)
                         self._lazy_initialized["grep_search"] = True
         return self._grep_search
 
@@ -2746,6 +2744,8 @@ class ToolManager:
 
         if tool_name in {"conversation_search", "conversation_open"}:
             return {"archive": "<private>"}
+        if tool_name == "grep_search":
+            return {"grep": "<private>"}
 
         sensitive_keys = {
             "content",
@@ -3030,7 +3030,9 @@ class ToolManager:
                     tool_input["pattern"],
                     tool_input.get("k", 5),
                     tool_input.get("case_sensitive", False),
-                    tool_input.get("search_files", True),
+                    tool_input.get("search_files"),
+                    scope=tool_input.get("scope"),
+                    context=effective_context,
                 ),
                 "conversation_search": lambda: self._search_conversations(tool_input),
                 "conversation_open": lambda: self._open_conversation(tool_input),
@@ -3345,8 +3347,11 @@ class ToolManager:
                 if private:
                     logger.info("Child tool %s completed (content omitted)", tool_name)
                     return result
-                if tool_name not in {"conversation_search", "conversation_open"}:
-                    self.schedule_search_indexing(tool_name, result)
+                if tool_name not in {
+                    "conversation_search",
+                    "conversation_open",
+                    "grep_search",
+                }:
                     result_text = str(result if result is not None else "")
                     preview = (
                         result_text
@@ -3360,7 +3365,7 @@ class ToolManager:
                     )
                     logging.debug("Tool %s full result: %s", tool_name, result_text)
                 else:
-                    logging.info("Archive tool %s completed (content omitted)", tool_name)
+                    logger.info("Search tool %s completed (content omitted)", tool_name)
 
                 return result
             except Exception as e:
@@ -3441,31 +3446,38 @@ class ToolManager:
             limit=params.get("limit", 10),
         )
 
-    def perform_grep_search(self, query, k=5, case_sensitive=False, search_files=True):
-        patterns = query.split("|")  # Allow multiple patterns separated by |
-        logging.info(f"Performing grep search with patterns: {patterns}")
-        results = self.grep_search.search(patterns, k, case_sensitive, search_files)
-        logging.info(f"Grep search returned {len(results)} results")
-        formatted_results = []
-        for result in results:
-            if result["type"] == "file":
-                formatted_results.append(
-                    {
-                        "type": "text",
-                        "text": f"File: {result['path']}\nContent: {result['content']}\nMatch: {result['match']}",
-                    }
-                )
-            else:
-                formatted_results.append(
-                    {
-                        "type": "text",
-                        "text": f"Message content: {result['content']}\nMatch: {result['match']}",
-                    }
-                )
-        logging.info(f"Formatted {len(formatted_results)} results for output")
-        return formatted_results
+    def _grep_tool(self, pattern: str, **options: Any) -> Any:
+        """Route registry calls through normal dispatch and permission checks."""
+        return self.execute_tool("grep_search", {"pattern": pattern, **options})
 
-    def add_message_to_search(self, message):
+    def perform_grep_search(
+        self,
+        query: str,
+        k: int = 5,
+        case_sensitive: bool = False,
+        search_files: bool | None = None,
+        *,
+        scope: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search source files, visible dialogue, or both in the active view."""
+        from penguin.tools.core.grep_runtime import run_grep
+
+        if context is None:
+            context = self._merged_execution_context()
+            self._bind_file_roots(context, "grep_search")
+        return run_grep(
+            self,
+            query,
+            k=k,
+            case_sensitive=case_sensitive,
+            search_files=search_files,
+            scope=scope,
+            context=context,
+        )
+
+    def add_message_to_search(self, message: dict[str, Any]) -> None:
+        """Register explicit dialogue for a standalone tool manager."""
         self.grep_search.add_message(message)
 
     def _execute_read_ref(
@@ -3509,34 +3521,6 @@ class ToolManager:
             "matches": matches,
             "activated": activated_names,
         }
-
-    def schedule_search_indexing(self, tool_name: str, result: Any) -> None:
-        """Index tool invocation/result in the background off the tool hot path."""
-        from concurrent.futures import ThreadPoolExecutor
-
-        if not hasattr(self, "_search_index_executor"):
-            self._search_index_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="penguin-search-idx"
-            )
-
-        def _index() -> None:
-            try:
-                self.add_message_to_search(
-                    {"role": "assistant", "content": f"Tool use: {tool_name}"}
-                )
-                self.add_message_to_search(
-                    {"role": "user", "content": f"Tool result: {result}"}
-                )
-            except Exception as exc:
-                logger.debug(
-                    "Background search indexing skipped for %s: %s", tool_name, exc
-                )
-
-        try:
-            self._search_index_executor.submit(_index)
-        except RuntimeError:
-            # Executor shut down during interpreter exit; ignore cleanly.
-            pass
 
     def execute_code(self, code: str, cwd: Optional[str] = None) -> str:
         from penguin.system.tool_environment import hosted_tools_enabled

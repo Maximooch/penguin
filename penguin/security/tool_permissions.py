@@ -299,6 +299,9 @@ def extract_resource_from_input(
 
     if tool_name in ("conversation_search", "conversation_open"):
         return tool_input.get("_archive_root")
+    if tool_name == "grep_search":
+        # Neither a regex nor an unadvertised "path" argument is a file target.
+        return None
 
     # File path extraction for common patterns
     path_keys = ["path", "file_path", "filepath", "file", "target", "directory", "dir"]
@@ -320,9 +323,6 @@ def extract_resource_from_input(
 
     if tool_name in ("browser_switch_tab",):
         return tool_input.get("target_id")
-
-    if tool_name in ("grep_search",):
-        return tool_input.get("pattern")
 
     if tool_name in ("memory_search", "perplexity_search"):
         return tool_input.get("query")
@@ -415,6 +415,9 @@ def extract_resources_from_input(
     context: dict[str, Any] | None = None,
 ) -> list[str]:
     """Extract primary tool resources normalized for permission checks."""
+    if tool_name == "grep_search":
+        root = (context or {}).get("directory") or (context or {}).get("project_root")
+        return [str(root)] if root else []
     resources: list[str] = []
 
     if tool_name == "patch_files":

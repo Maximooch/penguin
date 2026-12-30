@@ -260,16 +260,6 @@ class AsyncToolDispatcher:
                         "Child tool %s completed (content omitted)", canonical_name
                     )
                     return result
-                schedule_idx = getattr(manager, "schedule_search_indexing", None)
-                if callable(schedule_idx):
-                    schedule_idx(canonical_name, result)
-                else:
-                    manager.add_message_to_search(
-                        {"role": "assistant", "content": f"Tool use: {canonical_name}"}
-                    )
-                    manager.add_message_to_search(
-                        {"role": "user", "content": f"Tool result: {result}"}
-                    )
                 logger.info(
                     "Tool %s executed successfully (preview=%s)",
                     canonical_name,
