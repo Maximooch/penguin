@@ -114,7 +114,7 @@ def _load_store() -> dict[str, Any]:
 
     providers = primary.get("providers")
     if isinstance(providers, dict) and providers:
-        if os.getenv(_LEGACY_STORE_ENV) or path == _legacy_default_store_path():
+        if path in {_legacy_store_path(), _legacy_default_store_path()}:
             _warn_legacy_store_usage(path)
         return primary
 
