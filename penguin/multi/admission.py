@@ -17,6 +17,7 @@ _ALLOWED_FIELDS = {
     "context_policy",
     "default_tools",
     "display_name",
+    "execution_timeout",
     "request_id",
     "id",
     "initial_prompt",
@@ -128,6 +129,16 @@ def validate_spawn_request(payload: Mapping[str, Any]) -> None:
 
     if payload.get("context_policy", "inherit") not in ("inherit", "task"):
         raise ValueError("context_policy must be 'inherit' or 'task'")
+    if "execution_timeout" in payload:
+        timeout = payload["execution_timeout"]
+        if (
+            type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("execution_timeout must be a positive finite number")
+        if not payload.get("initial_prompt"):
+            raise ValueError("execution_timeout requires an initial prompt")
     if payload.get("context_policy") == "task" and (
         payload.get("share_session") or payload.get("share_context_window")
     ):

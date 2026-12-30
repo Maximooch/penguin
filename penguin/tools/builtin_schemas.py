@@ -1518,6 +1518,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Replay key scoped to this parent execution.",
                     },
+                    "execution_timeout": {
+                        "type": "number",
+                        "description": "Optional positive execution deadline in seconds after admission. Omit for no deadline.",
+                    },
                     "parent": {
                         "type": "string",
                         "description": "Parent agent ID (default: current agent)",
@@ -1614,6 +1618,14 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Specific agent ID to query (optional, returns all if omitted)",
                     },
+                    "task_id": {
+                        "type": "string",
+                        "description": "Select one immutable attempt instead of the latest turn for an agent.",
+                    },
+                    "result_offset": {
+                        "type": "integer",
+                        "description": "Read the next page of a selected attempt's response when include_result is true.",
+                    },
                     "include_result": {
                         "type": "boolean",
                         "description": "Include result content in response (default: false)",
@@ -1632,6 +1644,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "List of agent IDs to wait for (waits for all if omitted)",
+                    },
+                    "task_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Wait for these exact attempts. Omit ids when supplying task_ids.",
                     },
                     "timeout": {
                         "type": "number",

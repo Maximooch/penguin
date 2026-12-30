@@ -270,7 +270,7 @@ class TestAgentState:
             ),
             (
                 {"status": "ok", "aborted": True},
-                AgentState.CANCELLED,
+                AgentState.ABORTED,
                 "Child execution was aborted",
             ),
         ],

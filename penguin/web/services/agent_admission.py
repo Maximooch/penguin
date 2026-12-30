@@ -39,6 +39,7 @@ class AgentSpawnRequest(BaseModel):
     activate: bool = False
     initial_prompt: str | None = None
     background: bool = False
+    execution_timeout: float | None = None
 
 
 async def create_agent(core: Any, request: AgentSpawnRequest) -> dict[str, Any]:

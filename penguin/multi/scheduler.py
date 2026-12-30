@@ -144,6 +144,7 @@ class ChildSlot:
 
     async def __aexit__(self, *_exc: object) -> None:
         self._closed = True
+        self.owner = None
         self._stop_waiting()
         if self._held:
             self._held = False

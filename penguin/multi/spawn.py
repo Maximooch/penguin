@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,7 @@ from uuid import uuid4
 from penguin.multi.admission import validate_spawn_request
 from penguin.multi.controller import agent_tree_for, agent_trees_for
 from penguin.multi.executor import AgentState, current_agent_task
+from penguin.multi.outcomes import ChildExecutionOutcome
 from penguin.multi.records import AgentRuntimeSpec
 from penguin.multi.rollback import AdmissionSnapshot
 from penguin.security.agent_registry import agent_registry_for
@@ -58,17 +60,21 @@ class SpawnReceipt:
         if (
             task
             and not self.background
-            and not self.replayed
+            and task.state.terminal
             and (task.state != AgentState.COMPLETED)
         ):
-            aborted = task.state == AgentState.CANCELLED
+            aborted = task.state == AgentState.ABORTED
             failure = {
-                "error": "child_execution_aborted"
-                if aborted
-                else "child_execution_failed",
+                "error": f"child_execution_{task.state.value}",
                 "agent_id": spec.agent_id,
+                "task_id": task.task_id,
+                "state": task.state.value,
                 "session_id": session_id,
-                "details": task.error or "Child execution failed",
+                "details": (
+                    task.error
+                    if task.raw_result is not None or aborted
+                    else "Child execution failed"
+                ),
             }
             if aborted:
                 failure["aborted"] = True
@@ -90,7 +96,13 @@ class SpawnReceipt:
             result["task_id"] = task.task_id
             result["state"] = task.state.value
             if not self.background:
-                result["result"] = task.raw_result
+                outcome = ChildExecutionOutcome.observe(task)
+                result["outcome"] = outcome.to_dict()
+                result["result"] = {
+                    "assistant_response": outcome.summary,
+                    "usage": outcome.usage,
+                    "evidence_ref": outcome.evidence_ref,
+                }
         return result
 
 
@@ -213,7 +225,15 @@ class AgentAdmissionService:
         display_name = payload.get("display_name") or agent_id
         digest = hashlib.sha256(
             json.dumps(
-                [agent_id, display_name, parent, options, prompt, background],
+                [
+                    agent_id,
+                    display_name,
+                    parent,
+                    options,
+                    prompt,
+                    background,
+                    payload.get("execution_timeout"),
+                ],
                 sort_keys=True,
                 allow_nan=False,
             ).encode()
@@ -253,6 +273,7 @@ class AgentAdmissionService:
                     tool_policy=_effective_tools(self.core, agent_id),
                 )
                 if task is not None:
+                    task.execution_timeout = payload.get("execution_timeout")
                     task.metadata.update(
                         parent=parent,
                         parent_execution_id=parent_execution,
@@ -261,9 +282,11 @@ class AgentAdmissionService:
                         share_session=options["share_session"],
                         share_context_window=options["share_context_window"],
                     )
-                self.tree.publish(spec)
-                if task is not None:
-                    self.tree.executor.register(task)
+                store = self.tree.store
+                with store.transaction() if store is not None else nullcontext():
+                    self.tree.publish(spec)
+                    if task is not None:
+                        self.tree.executor.register(task)
             except BaseException:
                 if task is not None:
                     self.tree.executor.discard(task)

@@ -282,8 +282,11 @@ async def test_foreground_child_failure_is_returned_as_a_tool_error() -> None:
         },
     )
 
-    assert json.loads(raw_result) == {
+    result = json.loads(raw_result)
+    assert result.pop("task_id") != "failed-child"
+    assert result == {
         "error": "child_execution_failed",
+        "state": "failed",
         "agent_id": "failed-child",
         "session_id": "session_failed_child",
         "details": "provider failed before output",
