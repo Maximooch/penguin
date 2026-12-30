@@ -59,6 +59,7 @@ class ModalAdapter(OpenRouterGateway):
             base_url=self.base_url,
             api_key=f"{token_id.strip()}.{token_secret.strip()}",
             timeout=None,
+            max_retries=0,
         )
 
     @staticmethod

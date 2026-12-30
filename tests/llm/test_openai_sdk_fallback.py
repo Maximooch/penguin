@@ -79,6 +79,13 @@ def _adapter(
     return adapter, http_requests
 
 
+def test_sdk_does_not_repeat_runtime_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter, _ = _adapter(monkeypatch, _Stream([], httpx.ReadError("offline")))
+    adapter.client = None
+    monkeypatch.setattr("penguin.llm.adapters.openai.AsyncOpenAI", SimpleNamespace)
+    assert adapter.client.max_retries == 0
+
+
 def _delta(text: str) -> Any:
     return SimpleNamespace(type="response.output_text.delta", delta=text)
 

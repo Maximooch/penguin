@@ -65,6 +65,7 @@ class RunInfraAdapter(OpenRouterGateway):
             base_url=self.base_url,
             api_key=resolved_key.strip(),
             timeout=None,
+            max_retries=0,
         )
 
     @staticmethod

@@ -553,9 +553,17 @@ class LLMError:
 class LLMProviderError(RuntimeError):
     """Structured provider/runtime failure that carries canonical error metadata."""
 
-    def __init__(self, error: LLMError):
+    def __init__(
+        self,
+        error: LLMError,
+        *,
+        diagnostic_id: str | None = None,
+        partial_output: bool = False,
+    ) -> None:
         super().__init__(error.message)
         self.error = error
+        self.diagnostic_id = diagnostic_id
+        self.partial_output = partial_output
 
     @property
     def category(self) -> ErrorCategory:

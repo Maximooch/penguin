@@ -891,7 +891,13 @@ class APIClient(RequestStateOwner):
                 if error is None and not stream:
                     fallback.terminal_event = "completion"
                 fallback.finish(error=error, finish_reason=finish_reason)
-            result = self._build_response_result(text=text, error=error)
+            result = self._build_response_result(
+                text=text,
+                error=error,
+                provider_data={"max_output_tokens": allowance}
+                if isinstance(allowance, int)
+                else None,
+            )
             result.streamed_assistant_chunks = visible
             if result.error is not None:
                 result.diagnostic_id = (

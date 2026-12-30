@@ -182,6 +182,32 @@ attempts from failures before output. Cancellation raises `CancelledError`
 after the provider releases its stream. The cancelled result remains available
 to cleanup code on that task.
 
+### Retry policy
+
+`penguin.llm.runtime.call_with_retry` groups attempts made for a single
+sampling step. Each lifecycle has its own `request_id`, a shared
+`attempt_group_id`, a one-based `attempt`, and links to the previous
+request and failure category. The runtime reports usage after each attempt.
+
+OpenRouter, Anthropic, and run-scoped Link chat calls allow up to two
+additional requests. Other providers allow one. A smaller
+`EngineSettings.retry_attempts` lowers that limit, including zero.
+Transient failures use exponential backoff starting at
+`EngineSettings.backoff_seconds`. A valid server delay takes precedence.
+Delays are capped at 60 seconds. Cancellation interrupts the wait.
+
+The same limit covers all recovery paths. Retries use a buffered response.
+Assistant output or the start of a tool call prevents replay, even if a
+stream breaks before the tool arguments are complete. Link requires
+evidence that a request failed before dispatch or was explicitly rejected.
+An ambiguous disconnect never triggers another billed invocation.
+
+A successful but empty response without tools can trigger one recovery
+request. That request limits tool text to 2,048 characters per result
+and 8,192 total, favoring recent results and preserving call IDs.
+The stored conversation stays intact. A second empty response raises
+`LLMEmptyResponseError` with a diagnostic ID and attempt count.
+
 ### OpenRouter requests
 
 `OpenRouterGateway` accepts an optional caller-owned `httpx.AsyncClient`
@@ -190,7 +216,11 @@ Each `get_response` call on the gateway sends one generation request and
 raises `LLMProviderError` on provider failure. Inspect `error.category`,
 `error.status_code`, `error.retryable` and `error.retry_after_seconds` for
 structured diagnostics. A credit or quota error is classified as `billing`.
-The engine controls retries.
+Only a pre-generation reservation error reporting affordable tokens can
+reduce this request's allowance. The engine tries that adjustment once,
+reserving 64 tokens of headroom with a floor of 512 tokens when affordable.
+A temporary in-flight budget limit with a valid retry delay uses backoff.
+Other billing errors stop the step.
 
 The gateway closes interrupted streams and drops their incomplete tool calls.
 Connection, pool, and write waits default to ten seconds. Optional positive
@@ -244,7 +274,7 @@ Unified interface for both streaming and non-streaming responses with enhanced c
 **Features:**
 - Automatic callback wrapping for async/sync compatibility
 - Enhanced logging with request IDs and token counting
-- Fallback retry logic for empty responses
+- Typed outcome and usage reporting for the engine retry loop
 - Comprehensive error handling and recovery
 
 ### Token Counting with Fallback Strategy
@@ -495,7 +525,7 @@ response = await api_client.get_response(vision_messages)
 - Performance metrics and timing data
 
 ### Error Recovery
-- Automatic retry logic for empty responses
+- Bounded recovery for empty responses in the engine
 - Graceful fallback between streaming and non-streaming modes
 - Comprehensive error reporting with context
 
