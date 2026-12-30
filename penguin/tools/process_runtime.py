@@ -129,8 +129,10 @@ class ProcessRuntime:
         max_events_per_process: int = 10_000,
         log_dir: str | Path | None = None,
         max_processes: int = 128,
+        manager: Any | None = None,
     ) -> None:
         self.supervisor_id = uuid.uuid4().hex
+        self._manager = manager
         self._processes: dict[str, ManagedProcess] = {}
         self._max_events_per_process = max(1, max_events_per_process)
         self._max_processes = max_processes
@@ -167,15 +169,25 @@ class ProcessRuntime:
             return self._error(
                 process_id or "", "timeout_seconds must be finite and nonnegative"
             )
-        from penguin.system.tool_environment import (
-            build_tool_environment,
-            resolve_tool_cwd,
+        from penguin.security.process_launch import (
+            CommandDenied,
+            prepare_process_launch,
         )
+        from penguin.system.tool_environment import resolve_tool_cwd
 
         try:
             resolved_cwd = resolve_tool_cwd(cwd)
-            effective_env = build_tool_environment(env)
-        except ValueError as exc:
+            launch = prepare_process_launch(
+                self._manager,
+                command,
+                Path(resolved_cwd),
+                self._log_dir,
+                env,
+                owner,
+                agent_task_id,
+            )
+            effective_env = launch.environment
+        except (CommandDenied, ValueError) as exc:
             return self._error(process_id or "", str(exc))
         for key, value in (
             ("TERM", "dumb"),
@@ -243,31 +255,6 @@ class ProcessRuntime:
                     log_identity = (info.st_dev, info.st_ino)
                 finally:
                     os.close(fd)
-                if os.name == "nt":
-                    popen_cmd: Any = (
-                        f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c "{command}"'
-                    )
-                else:
-                    from penguin.security.kernel_sandbox import (
-                        SANDBOX_ACTIVE_ENV_VAR,
-                        KernelSandboxConfig,
-                        active_kernel_sandbox_mode,
-                        wrap_shell_argv,
-                    )
-
-                    base_argv = ["bash", "-c", command]
-                    if active_kernel_sandbox_mode() != "off":
-                        sandbox_cfg = KernelSandboxConfig.from_env(
-                            resolved_cwd,
-                            extra_writable_paths=[self._log_dir],
-                        )
-                        popen_cmd, _sandbox_backend = wrap_shell_argv(
-                            base_argv, sandbox_cfg
-                        )
-                        if _sandbox_backend != "none":
-                            effective_env[SANDBOX_ACTIVE_ENV_VAR] = "1"
-                    else:
-                        popen_cmd = base_argv
                 options = {
                     "cwd": resolved_cwd,
                     "stdin": subprocess.PIPE if stdin else subprocess.DEVNULL,
@@ -277,22 +264,30 @@ class ProcessRuntime:
                     "bufsize": 1,
                 }
                 windows_job = None
-                if os.name == "nt":
-                    from penguin.tools.windows_process_tree import start_in_job
+                with launch.arguments() as (popen_cmd, descriptors):
+                    if os.name == "nt":
+                        from penguin.tools.windows_process_tree import start_in_job
 
-                    process, windows_job = start_in_job(
-                        popen_cmd, env=effective_env, **options
-                    )
-                else:
-                    process = subprocess.Popen(
-                        popen_cmd,
-                        env=effective_env,
-                        start_new_session=os.name == "posix",
-                        **options,
-                    )
+                        process, windows_job = start_in_job(
+                            popen_cmd, env=effective_env, **options
+                        )
+                    else:
+                        if descriptors:
+                            options["pass_fds"] = descriptors
+                        process = subprocess.Popen(
+                            popen_cmd,
+                            env=effective_env,
+                            start_new_session=os.name == "posix",
+                            **options,
+                        )
             except OSError as exc:
                 if log_path:
                     Path(log_path).unlink(missing_ok=True)
+                if launch.backend:
+                    return self._error(
+                        resolved_id,
+                        "Protected shell failed to start. Use scoped file tools.",
+                    )
                 return self._error(resolved_id, f"start_failed: {exc}")
             record = ManagedProcess(
                 resolved_id,

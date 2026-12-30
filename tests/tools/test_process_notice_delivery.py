@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-OWNER = ("one", "agent")
+OWNER = ("one", "default")
 
 
 @pytest.fixture

@@ -231,11 +231,26 @@ async def test_tool_xml_and_http_share_lifecycle_and_scope(core):
 
 
 @pytest.mark.asyncio
+async def test_detached_child_cannot_launch_parent_shell(core):
+    service = AgentAdmissionService(core)
+    receipt = await service.spawn({"id": "isolated", "share_session": False})
+    tools = core.tool_manager.process_tools
+    owner = {"agent_id": "isolated", "session_id": receipt.spec.session_id}
+    try:
+        result = tools.execute("process_start", {"command": "denied"}, owner)
+        assert result["status"] == "error"
+        assert "isolated agents" in result["error"]
+        assert not tools.runtime.list_processes()
+    finally:
+        await shutdown_agent_trees(core)
+
+
+@pytest.mark.asyncio
 async def test_process_cleanup_is_attempt_scoped_and_shutdown_releases_other_owners(
     core,
 ):
     service = AgentAdmissionService(core)
-    receipt = await service.spawn({"id": "child"})
+    receipt = await service.spawn({"id": "child", "share_session": True})
     spec = receipt.spec
     tools = core.tool_manager.process_tools
     owner = {"agent_id": "child", "session_id": spec.session_id}

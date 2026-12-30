@@ -254,7 +254,7 @@ async def test_native_scheduler_quiet_waits_then_delivers_final_output(
         )
 
     with execution_context_scope(
-        ExecutionContext(session_id="native", agent_id="agent")
+        ExecutionContext(session_id="native", agent_id="default")
     ):
         started = await call(
             "execute_command",

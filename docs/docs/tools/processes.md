@@ -6,6 +6,47 @@ For a redelivered tool call or an interrupted mutation, see
 `process_start` launches a command and returns a `process_id`. Penguin captures
 stdout and stderr continuously, even when no client polls the process.
 
+## Protecting conversation archives
+
+Ordinary local shell and Python permissions allow code to use the host's
+filesystem. Restricting a file tool or authenticating a web session does
+not isolate those commands. Detached child agents cannot start a host shell
+or a local Python notebook. A standalone executor without a registry cannot
+verify a named agent's relationship to its parent, so use the default local
+actor there. An agent explicitly sharing the parent's session is still
+subject to the parent's command permissions.
+
+To protect local transcripts, start Penguin with the process environment
+variable `PENGUIN_ARCHIVE_PROTECT_COMMANDS=true`. A project `.env` file and
+tool arguments cannot select or disable this policy. Restart after changing
+it. The check applies to new managed processes, including named processes
+and `execute_command`. It cannot revoke an existing process or contain a
+different program launched outside Penguin.
+
+On Linux the protected shell needs a current, system-installed
+[bubblewrap with descriptor mounts](https://github.com/containers/bubblewrap/releases/tag/v0.10.0)
+and enabled user namespaces. The requested directory must be inside an
+authorized project checkout separate from the data workspace. The child
+sees the directory read-only at `/project`, system programs and libraries,
+and temporary storage. It receives a minimal environment, no host network,
+no data workspace, and no transcript mount. Every file already present in
+the checkout can be read, so keep credentials and private data outside it.
+Use [the scoped archive tools](../system/memory-system.md) for transcript
+lookups. Local notebooks and protected shell launches on unsupported hosts,
+including Windows and macOS, are refused.
+
+The separate `PENGUIN_KERNEL_SANDBOX=workspace` and `strict` modes limit
+host writes to the permitted working directory and require Linux bubblewrap
+or macOS Seatbelt. These modes still allow host reads. The strict mode
+additionally restricts outbound network traffic. Archive protection takes
+precedence if both settings are present. A missing wrapper, an unverified
+nested sandbox or a rejected mount never retries the command outside the
+sandbox. Remove tool environment overrides before launching a protected
+command. On a shared server, provide tenant isolation around the entire
+runtime, including any independently configured tools or services.
+
+## Process lifecycle
+
 `process_status` accepts a `process_id` and returns lifecycle, exit code,
 completion reason, and capture errors immediately. It does not consume output,
 advance a cursor, or stop the process. Like polling, it is restricted to the

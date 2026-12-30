@@ -102,7 +102,9 @@ conversation write occurs during either lookup.
 The tools require read access to the workspace's `conversations/` directory.
 Detached child sessions and authenticated callers cannot use this local
 archive because older transcripts have no verifiable per-user owner. Shell
-and Python commands have their own execution permissions.
+and Python commands have their own execution permissions. See
+[protecting conversation archives](../tools/processes.md#protecting-conversation-archives)
+for the optional process boundary and operating system requirements.
 
 ### Optional local archive index
 

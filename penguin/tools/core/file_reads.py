@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 __all__ = [
     "find_visible_paths",
     "open_no_follow",
+    "pin_posix_directory",
     "pin_source_directory",
     "read_source_text",
 ]
@@ -40,17 +41,10 @@ def find_visible_paths(
 
 
 @contextmanager
-def pin_source_directory(path: Path) -> Iterator[FileOpener]:
-    """Reuse checked parent handles for sibling files during one directory scan."""
+def pin_posix_directory(path: Path) -> Iterator[int]:
+    """Hold a directory descriptor while rejecting indirect path components."""
     if not path.is_absolute() or ".." in path.parts:
         raise OSError("Expected an absolute path without traversal")
-    if os.name == "nt":
-        from penguin.tools.core.windows_archive import pin_directory
-
-        with pin_directory(path) as opener:
-            yield opener
-        return
-
     nofollow = getattr(os, "O_NOFOLLOW", None)
     directory_flag = getattr(os, "O_DIRECTORY", None)
     if nofollow is None or directory_flag is None:
@@ -62,6 +56,22 @@ def pin_source_directory(path: Path) -> Iterator[FileOpener]:
         for component in path.parts[1:]:
             directory = os.open(component, flags, dir_fd=directory)
             stack.callback(os.close, directory)
+        yield directory
+
+
+@contextmanager
+def pin_source_directory(path: Path) -> Iterator[FileOpener]:
+    """Reuse checked parent handles for sibling files during one directory scan."""
+    if os.name == "nt":
+        if not path.is_absolute() or ".." in path.parts:
+            raise OSError("Expected an absolute path without traversal")
+        from penguin.tools.core.windows_archive import pin_directory
+
+        with pin_directory(path) as opener:
+            yield opener
+        return
+
+    with pin_posix_directory(path) as directory:
         active = True
 
         @contextmanager
@@ -70,7 +80,9 @@ def pin_source_directory(path: Path) -> Iterator[FileOpener]:
                 raise OSError("Expected a direct file of the active directory")
             # A replaced FIFO must not block before fstat can reject it.
             descriptor = os.open(
-                child.name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=directory
+                child.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
             )
             try:
                 yield descriptor
