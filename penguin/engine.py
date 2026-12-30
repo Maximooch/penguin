@@ -17,7 +17,7 @@ import os
 import uuid
 import asyncio
 import copy
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar, Token
 from pathlib import Path
 from penguin.constants import UI_ASYNC_SLEEP_SECONDS
@@ -47,7 +47,8 @@ from penguin.utils.parser import (  # type: ignore
 )
 from penguin.system.state import MessageCategory  # type: ignore
 from penguin.llm.api_client import APIClient  # type: ignore
-from penguin.llm.contracts import FinishReason, LLMProviderError
+from penguin.llm.background_task import new_background_task
+from penguin.llm.contracts import FinishReason, LLMProviderError, stable_payload_hash
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_packet import build_context_packet
 from penguin.tools.output_artifacts import artifact_directory
@@ -393,7 +394,9 @@ class LoopState:
 
         Returns True if this response has been seen >= 2 times consecutively.
         """
-        response_signature = hash((response or "", tool_fingerprint))
+        response_signature = int(
+            stable_payload_hash([response or "", tool_fingerprint])[:16], 16
+        )
         if response_signature == self.last_response_hash:
             self.repeat_count += 1
             if self.repeat_count >= 2:
@@ -1053,9 +1056,9 @@ class Engine:
             if agent_id and (not context or not context.agent_id):
                 scoped = replace(context or ExecutionContext(), agent_id=agent_id)
                 with execution_context_scope(scoped):
-                    yield
+                    yield _CURRENT_ENGINE_RUN_STATE.get()
             else:
-                yield
+                yield _CURRENT_ENGINE_RUN_STATE.get()
         finally:
             _CURRENT_ENGINE_RUN_STATE.reset(token)
 
@@ -1854,6 +1857,12 @@ class Engine:
 
         # Reset loop state for this run
         self._get_loop_state().reset()
+        run_state = _CURRENT_ENGINE_RUN_STATE.get()
+        recovery = run_state.provider_state.recovery if run_state else None
+        if recovery is not None:
+            cumulative_usage, all_action_results = recovery.restore_loop(
+                self._get_loop_state()
+            )
 
         # Publish task start event if enabled
         if config.enable_events and config.task_metadata:
@@ -1895,6 +1904,13 @@ class Engine:
                     break
 
                 # Execute LLM step
+                if recovery is not None:
+                    recovery.before_step(
+                        self.current_iteration,
+                        cumulative_usage,
+                        all_action_results,
+                        self._get_loop_state(),
+                    )
                 response_data = await self._llm_step(
                     tools_enabled=True,
                     streaming=config.streaming,
@@ -2633,10 +2649,25 @@ class Engine:
 
         with self._run_state_scope(
             selected, api_client_override, model_config_override
-        ):
+        ) as run, ExitStack() as lifetime:
             self.current_iteration = 0
             self.start_time = task_start_time
             cm, _api, _tm, _ae = self._resolve_components(self.current_agent_id)
+            all_completion_phrases = [TASK_COMPLETION_PHRASE]
+            if completion_phrases:
+                all_completion_phrases.extend(completion_phrases)
+            recovery = lifetime.enter_context(
+                new_background_task(
+                    cm,
+                    _api,
+                    agent_id=selected,
+                    settings=self.settings,
+                    metadata=task_metadata,
+                    phrases=all_completion_phrases,
+                    token_budget=token_budget,
+                )
+            )
+            run.provider_state.recovery = recovery
             internal_prompt = bool(
                 task_context and task_context.get("internal_prompt") is True
             )
@@ -2652,14 +2683,13 @@ class Engine:
                     }
                 )
             cm.conversation.prepare_conversation(task_prompt, **prepare_kwargs)
+            if recovery is not None:
+                recovery.state.prompt_id = recovery.checked_session().messages[-1].id
 
             telemetry = getattr(self, "telemetry", None)
             if telemetry is not None:
                 await telemetry.record_task(self.current_agent_id, task_name)
 
-            all_completion_phrases = [TASK_COMPLETION_PHRASE]
-            if completion_phrases:
-                all_completion_phrases.extend(completion_phrases)
             task_streaming = self.settings.streaming_default
             override_streaming = getattr(
                 model_config_override,
@@ -2708,6 +2738,8 @@ class Engine:
             async with child_turn(getattr(_tm, "_core", None)):
                 result = aggregate_result(await self._iteration_loop(cm, config, max_iters))
             result["task"] = task_metadata
+            if recovery is not None:
+                recovery.finish(result)
 
             if on_completion:
                 try:
@@ -2717,6 +2749,36 @@ class Engine:
                     raise
 
             return result
+
+    async def resume_background_task(
+        self,
+        task_id: str,
+        *,
+        session_id: str,
+        agent_id: str | None = None,
+        response_id: str | None = None,
+        task_context: dict[str, Any] | None = None,
+        resolutions: dict[str, dict[str, Any]] | None = None,
+        api_client_override: Any = None,
+    ) -> dict[str, Any]:
+        """Resume a claimed task on its original session after process loss.
+
+        Uncertain submissions or effects return ``reconciliation_required``.
+        Supply only independently verified response IDs or terminal outcomes.
+        A previously admitted tool batch is never dispatched a second time.
+        """
+        from penguin.llm.background_resume import resume_background_task
+
+        return await resume_background_task(
+            self,
+            task_id=task_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            response_id=response_id,
+            task_context=task_context,
+            resolutions=resolutions,
+            api_client=api_client_override,
+        )
 
     async def _execute_lite_agent(
         self,
@@ -3282,15 +3344,21 @@ class Engine:
             emit_elastic_event=emit_elastic_event,
         )
 
+    def _tool_journal(self, cm: ConversationManager) -> ToolJournal:
+        state = _CURRENT_ENGINE_RUN_STATE.get()
+        return ToolJournal(
+            getattr(cm, "conversation", None),
+            self._conversation_session(cm),
+            recovery=state.provider_state.recovery if state else None,
+        )
+
     def _persist_tool_call_record(
         self,
         cm: ConversationManager,
         tool_call: ToolCall,
     ) -> None:
         """Record a tool intent before dispatch."""
-        ToolJournal(
-            getattr(cm, "conversation", None), self._conversation_session(cm)
-        ).record_call(tool_call)
+        self._tool_journal(cm).record_call(tool_call)
 
     def _persist_tool_result_record(
         self,
@@ -3299,9 +3367,7 @@ class Engine:
         tool_result: ToolResult,
     ) -> None:
         """Record a tool outcome before the next provider step."""
-        ToolJournal(
-            getattr(cm, "conversation", None), self._conversation_session(cm)
-        ).record_result(tool_call, tool_result)
+        self._tool_journal(cm).record_result(tool_call, tool_result)
 
     def _persist_tool_image_artifacts(
         self, cm: ConversationManager, action_result: Dict[str, Any]
@@ -4004,13 +4070,14 @@ class Engine:
         # preamble text is attached to the current assistant turn before the
         # tool result is persisted against it.
         finalize_started = time.perf_counter()
-        assistant_response = await self._finalize_streaming_response(
-            cm,
-            assistant_response,
-            streaming,
-            agent_id=agent_id or self.current_agent_id,
-            api_client=api_client,
-        )
+        if not turn.already_finalized:
+            assistant_response = await self._finalize_streaming_response(
+                cm,
+                assistant_response,
+                streaming,
+                agent_id=agent_id or self.current_agent_id,
+                api_client=api_client,
+            )
         # Stream live per-step usage/cost to the TUI header on every turn so
         # multi-turn runs don't stay stuck at $0.00 until the final message.
         if step_usage_dict and (
@@ -4054,16 +4121,15 @@ class Engine:
 
         # Step 4: Handle Responses API tool_calls if they were triggered
         responses_tools_started = time.perf_counter()
-        responses_action_results = (
-            await self._handle_responses_tool_calls(
+        responses_action_results = await turn.recovered_results(cm, api_client)
+        if responses_action_results is None and tools_enabled:
+            responses_action_results = await self._handle_responses_tool_calls(
                 api_client,
                 tool_manager,
                 cm,
                 eager_dispatcher=eager_dispatcher,
             )
-            if tools_enabled
-            else []
-        )
+        responses_action_results = responses_action_results or []
         _trace_log_info(
             "engine.llm_step.responses_tools_done request=%s session=%s agent=%s "
             "duration_ms=%.2f actions=%s names=%s",

@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .background_effects import restore_results
+from .background_task import bind_background_task
 from .codex_routing import CURRENT_CODEX_ROUTING, CodexRouting
 from .openai_continuation import Continuation
 from .openai_spending import Spending
@@ -17,6 +19,8 @@ from .tool_journal import ToolJournal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from .background_task import BackgroundTask
 
 __all__ = [
     "ProviderRunState",
@@ -56,15 +60,30 @@ class ProviderTurn:
 
     replay: OpenRouterReplay | None = None
     routing: CodexRouting | None = None
+    recovery: BackgroundTask | None = None
 
     @contextmanager
     def activate(self) -> Iterator[None]:
         """Mask inherited routing for unrelated clients, including child tasks."""
         token = CURRENT_CODEX_ROUTING.set(self.routing)
         try:
-            yield
+            with bind_background_task(self.recovery):
+                yield
         finally:
             CURRENT_CODEX_ROUTING.reset(token)
+
+    @property
+    def already_finalized(self) -> bool:
+        """The accepted assistant message is already in the claimed session."""
+        return bool(self.recovery and self.recovery.existing_assistant)
+
+    async def recovered_results(
+        self, manager: Any, api_client: Any
+    ) -> list[dict[str, Any]] | None:
+        """Return reconciled outcomes, or None when a fresh dispatch is allowed."""
+        if self.recovery and self.recovery.restore_effects:
+            return await restore_results(self.recovery.state, manager, api_client)
+        return None
 
     def accept(self) -> None:
         """Record replay details only after the engine accepts this response."""
@@ -79,6 +98,7 @@ class ProviderTurn:
 class ProviderRunState:
     """Keep provider state local to a single run and separate per agent and model."""
 
+    recovery: BackgroundTask | None = None
     _spending: Spending | None = None
     _routes: dict[tuple[int, str, str], CodexRouting] = field(default_factory=dict)
     _replays: dict[tuple[int, str, str, str], OpenRouterReplay] = field(
@@ -119,13 +139,21 @@ class ProviderRunState:
             if hasattr(owner, "__dict__"):
                 states = vars(owner).setdefault("_openai_replay", {})
                 scope = (session_id, agent_id)
-                if scope not in states:
+                if scope not in states or (self.recovery and self.recovery.resuming):
                     states.clear()
                     states[scope] = Continuation()
-                routing.continuation = states[scope]
+                # A restored assistant/tool tail is already in this packet.
+                # Do not publish it again as a pending continuation prefix.
+                routing.continuation = (
+                    Continuation()
+                    if self.recovery and self.recovery.existing_assistant
+                    else states[scope]
+                )
             routing.socket_key = _socket_key(engine_id, agent_id, session_id)
             if self._spending is None:
                 self._spending = Spending()
+            if self.recovery:
+                self.recovery.restore_spending(self._spending)
             routing.spending = self._spending
             routing.checkpoint = ToolJournal(conversation, session).checkpoint
-        return ProviderTurn(routing=routing)
+        return ProviderTurn(routing=routing, recovery=self.recovery)

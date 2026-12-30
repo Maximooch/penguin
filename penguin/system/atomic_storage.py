@@ -40,12 +40,13 @@ def store_lock(directory: Path) -> RLock:
 
 
 @contextmanager
-def interprocess_lock(path: Path) -> Iterator[None]:
+def interprocess_lock(path: Path, *, blocking: bool = True) -> Iterator[None]:
     """Hold an exclusive lock on ``path`` shared with other processes.
 
     ``store_lock`` serializes managers inside one process; this covers a
     read-merge-write that another process (web server and CLI on one
     workspace) may run at the same time. The lock file is left in place.
+    Pass ``blocking=False`` to fail immediately if a live owner holds it.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     if is_indirect_path(path):
@@ -56,7 +57,8 @@ def interprocess_lock(path: Path) -> Iterator[None]:
             import msvcrt
 
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+            msvcrt.locking(handle.fileno(), mode, 1)
             try:
                 yield
             finally:
@@ -65,7 +67,8 @@ def interprocess_lock(path: Path) -> Iterator[None]:
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(handle.fileno(), flags)
             try:
                 yield
             finally:

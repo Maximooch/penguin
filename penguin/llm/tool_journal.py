@@ -14,6 +14,8 @@ from penguin.tools.runtime import (
 if TYPE_CHECKING:
     from penguin.tools.runtime import ToolCall, ToolResult
 
+    from .background_task import BackgroundTask
+
 __all__ = ["ToolJournal"]
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,7 @@ class ToolJournal:
 
     conversation: Any
     session: Any
+    recovery: BackgroundTask | None = None
 
     def checkpoint(self, response_id: str) -> None:
         """Save the retrieval handle before the first background poll."""
@@ -48,6 +51,8 @@ class ToolJournal:
         durable = isinstance(
             getattr(self.conversation, "_openai_background_id", None), str
         )
+        if self.recovery is not None:
+            self.recovery.journal(self.session, call, result)
         try:
             if result is None:
                 if durable and any(
