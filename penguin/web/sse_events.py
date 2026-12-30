@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 
 from penguin.security.approval import get_approval_manager
 from penguin.security.approval_owner import approval_owner, approval_owner_scope
+from penguin.security.question import get_question_manager
 from penguin.system.runtime_events import opencode_payload_from_runtime_event
 from penguin.web.services.mcp_events import MCP_EVENTS, CatalogSubscription, caller_feed
 from penguin.web.schemas.operations import SERVER_EVENTS
@@ -192,14 +193,24 @@ async def events_sse(
             # Only the caller's authenticated provider can issue invalidations.
             if event_name in MCP_EVENTS:
                 return False
-            if event_name in {"permission.asked", "permission.replied"}:
-                key = "id" if event_name == "permission.asked" else "requestID"
+            if isinstance(event_name, str) and event_name.startswith(
+                ("permission.", "question.")
+            ):
+                key = "id" if event_name.endswith(".asked") else "requestID"
                 request_id = props.get(key)
                 if not isinstance(request_id, str):
                     return False
                 with approval_owner_scope(subscriber):
-                    request = get_approval_manager().get_request(request_id)
-                if request is None:
+                    manager = (
+                        get_question_manager()
+                        if event_name.startswith("question.")
+                        else get_approval_manager()
+                    )
+                    request = manager.get_request(request_id)
+                if request is None or (
+                    request.session_id
+                    and request.session_id != extract_event_session(props)
+                ):
                     return False
             event_session = extract_event_session(props)
             event_directory = normalize_directory(extract_event_directory(props))
