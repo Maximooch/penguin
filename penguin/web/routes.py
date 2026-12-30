@@ -3214,10 +3214,12 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
 
     authenticate_link_service_request(http_request)
     from penguin.system.tool_environment import tool_environment_capabilities
+    from penguin.web.services import session_transfer
     from penguin.web.services.chat_requests import runtime_instance_id
 
     return {
         "runtime_instance_id": runtime_instance_id(),
+        "session_transfer": session_transfer.capabilities(),
         "tool_environment": tool_environment_capabilities(),
         **(await resolve_external_subscription_capabilities()),
         "durable_chat_requests": {
@@ -3238,6 +3240,34 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
             "supports_deadline_renewal": True,
         },
     }
+
+
+@router.get("/api/v1/link/session/{session_id}/export")
+async def export_link_session(
+    session_id: str, http_request: Request, core: PenguinCore = Depends(get_core)
+) -> Response:
+    """Export native history for an authenticated Link service."""
+    authenticate_link_service_request(http_request)
+    from penguin.web.services import session_transfer
+
+    return await session_transfer.export_session(core, session_id)
+
+
+@router.put("/api/v1/link/session/{session_id}/import")
+async def import_link_session(
+    session_id: str,
+    http_request: Request,
+    core: PenguinCore = Depends(get_core),
+    replace: bool = False,
+    directory: Optional[str] = None,
+) -> Response:
+    """Restore native history for an authenticated Link service."""
+    authenticate_link_service_request(http_request)
+    from penguin.web.services import session_transfer
+
+    return await session_transfer.import_session(
+        core, session_id, http_request, replace=replace, directory=directory
+    )
 
 
 @router.get("/api/v1/provider")

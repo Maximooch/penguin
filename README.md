@@ -107,6 +107,7 @@ Penguin exposes the same runtime through several surfaces:
 ### Web/API Surface Notes
 
 - Trusted Link callers can opt into [durable chat requests](docs/docs/api/durable-chat-requests.md) for deduplicated execution and persisted result lookup.
+- Link can [export and restore native sessions](docs/docs/api/session-transfer.md) when a runtime is replaced. Named Link chat requests require an existing session by default.
 - Isolated runtimes can use [run-scoped Link inference](docs/docs/api/link-runtime-inference.md) without a server-wide service secret.
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
