@@ -120,6 +120,7 @@ class ModelConfig:
     supported_reasoning_levels: Optional[list[str]] = None
     _reasoning_enabled_explicit: bool = field(init=False, repr=False, default=False)
     _reasoning_effort_explicit: bool = field(init=False, repr=False, default=False)
+    _reasoning_max_tokens_explicit: bool = field(init=False, repr=False, default=False)
 
     # OpenRouter debug mode - echoes upstream request body (development only)
     debug_upstream: bool = False
@@ -134,6 +135,7 @@ class ModelConfig:
     def __post_init__(self):
         self._reasoning_enabled_explicit = self.reasoning_enabled is not None
         self._reasoning_effort_explicit = self.reasoning_effort is not None
+        self._reasoning_max_tokens_explicit = self.reasoning_max_tokens is not None
         if self.reasoning_enabled is None:
             self.reasoning_enabled = (
                 self.provider == "openai"
@@ -222,12 +224,14 @@ class ModelConfig:
             and not self.reasoning_enabled
             and not self._reasoning_enabled_explicit
         ):
-            # Only auto-enable if user hasn't explicitly configured reasoning
+            # An explicit effort or token budget also requests reasoning. Keep
+            # enabled implicit so selecting another model can infer it afresh.
             if (
-                self.reasoning_effort is None
-                and self.reasoning_max_tokens is None
-                and not self.reasoning_exclude
+                self.reasoning_effort is not None
+                or self.reasoning_max_tokens is not None
             ):
+                self.reasoning_enabled = True
+            elif not self.reasoning_exclude:
                 self.reasoning_enabled = True
                 # Set default reasoning effort based on model type
                 if self._uses_effort_style():
@@ -553,7 +557,7 @@ class ModelConfig:
             provider, model_name, model_specific.get("supported_reasoning_levels")
         )
         configured_reasoning_effort = reasoning_effort_from_metadata(
-            reasoning_config.get("effort")
+            reasoning_config.get("effort", model_specific.get("reasoning_effort"))
         )
         default_reasoning_effort = reasoning_effort_from_metadata(
             model_specific.get("default_reasoning_level")
@@ -593,10 +597,10 @@ class ModelConfig:
                 )
                 default_reasoning_effort = None
 
-        if "reasoning_enabled" in model_specific:
-            reasoning_enabled = bool(model_specific.get("reasoning_enabled"))
-        elif "enabled" in reasoning_config:
+        if reasoning_config.get("enabled") is not None:
             reasoning_enabled = bool(reasoning_config.get("enabled"))
+        elif model_specific.get("reasoning_enabled") is not None:
+            reasoning_enabled = bool(model_specific.get("reasoning_enabled"))
         elif supported_reasoning_levels:
             reasoning_enabled = True
         else:
@@ -637,11 +641,22 @@ class ModelConfig:
                 or default_reasoning_effort
                 or fallback_reasoning_effort
             ),
-            reasoning_max_tokens=reasoning_config.get("max_tokens"),
-            reasoning_exclude=bool(reasoning_config.get("exclude", False)),
-            supports_reasoning=True if supported_reasoning_levels else None,
+            reasoning_max_tokens=reasoning_config.get(
+                "max_tokens", model_specific.get("reasoning_max_tokens")
+            ),
+            reasoning_exclude=bool(
+                reasoning_config.get("exclude", model_specific.get("reasoning_exclude"))
+            ),
+            supports_reasoning=(
+                True
+                if supported_reasoning_levels
+                else model_specific.get("supports_reasoning")
+            ),
             supported_reasoning_levels=list(supported_reasoning_levels) or None,
             native_tools=model_specific.get("native_tools"),
+            use_responses_api=bool(model_specific.get("use_responses_api", False)),
+            use_assistants_api=bool(model_specific.get("use_assistants_api", False))
+            and not local,
             verbosity=normalize_verbosity(model_specific.get("verbosity")),
             **(responses_capabilities(model_specific) if provider == "openai" else {}),
             service_tier=normalize_openai_service_tier(

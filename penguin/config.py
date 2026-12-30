@@ -1043,13 +1043,26 @@ def _load_typed_config(cls: type[Config], config_path: Path | None) -> Config:
     limits.setdefault(
         "max_history_tokens", default_model_settings.get("max_history_tokens")
     )
-    for key in ("max_output_tokens", "temperature", "streaming_enabled", "api_base"):
+    for key in (
+        "max_output_tokens", "temperature", "streaming_enabled", "api_base",
+        "native_tools", "use_responses_api", "use_assistants_api", "verbosity",
+        "supports_reasoning", "supported_reasoning_levels",
+    ):
         if key in default_model_settings and default_model_settings[key] is not None:
             if key == "max_output_tokens" and "max_tokens" in limits:
                 continue
             limits.setdefault(key, default_model_settings[key])
     if "max_output_tokens" not in limits and "max_tokens" in default_model_settings:
         limits.setdefault("max_tokens", default_model_settings.get("max_tokens"))
+    if "reasoning" not in limits and not any(
+        key.startswith("reasoning_") for key in limits if isinstance(key, str)
+    ):
+        for name in (
+            "reasoning", "reasoning_enabled", "reasoning_effort",
+            "reasoning_exclude", "reasoning_max_tokens",
+        ):
+            if name in default_model_settings:
+                limits[name] = default_model_settings[name]
     llm_model_config = LLMModelConfig.for_model(
         model_name=default_model_id,
         provider=default_provider,
