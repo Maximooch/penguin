@@ -32,4 +32,6 @@ def test_conversation_manager_injects_compact_skill_catalog(tmp_path: Path) -> N
     messages = [msg for msg in manager.conversation.session.messages if msg.metadata.get("source") == "skills_catalog"]
     assert len(messages) == 1
     assert messages[0].category == MessageCategory.CONTEXT
+    assert messages[0].role == "user"
+    assert messages[0].metadata["visibility"] == "internal"
     assert "demo-skill" in messages[0].content

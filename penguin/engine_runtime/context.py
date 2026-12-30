@@ -29,9 +29,33 @@ if TYPE_CHECKING:
 
     from penguin.system.conversation_manager import ConversationManager
 
-__all__ = ["ContextEngineFacade"]
+__all__ = ["ContextEngineFacade", "selected_conversation"]
 
 logger = logging.getLogger("penguin.engine")
+
+
+def selected_conversation(manager: Any) -> Any:
+    """Find an existing request view without loading or selecting another agent."""
+    state = _CURRENT_ENGINE_RUN_STATE.get()
+    context = get_current_execution_context()
+    agent = context.agent_id if context is not None else None
+    if state is not None:
+        if state.closed or (agent and agent != state.current_agent_id):
+            raise ConversationScopeError()
+        agent = state.current_agent_id
+        if agent:
+            view = state.scoped_conversation_managers.get((id(manager), agent))
+            if view is None:
+                raise ConversationScopeError()
+            if isinstance(view, _ScopedConversationManager):
+                view._require_writable()
+            return view.conversation
+    sessions = getattr(manager, "agent_sessions", None)
+    if agent and isinstance(sessions, dict):
+        if agent not in sessions:
+            raise ConversationScopeError()
+        return sessions[agent]
+    return getattr(manager, "conversation", None)
 
 
 def _empty_truncations() -> dict[str, Any]:
@@ -566,13 +590,12 @@ class ContextEngineFacade:
         model_config: Any | None = None,
     ) -> Any:
         """Keep the run and its tool authority scoped to the current request."""
-        token: Token[EngineRunState | None] = _CURRENT_ENGINE_RUN_STATE.set(
-            EngineRunState(
-                current_agent_id=agent_id,
-                api_client=api_client,
-                model_config=model_config,
-            )
+        state = EngineRunState(
+            current_agent_id=agent_id,
+            api_client=api_client,
+            model_config=model_config,
         )
+        token: Token[EngineRunState | None] = _CURRENT_ENGINE_RUN_STATE.set(state)
         try:
             context = get_current_execution_context()
             if agent_id and (not context or not context.agent_id):
@@ -582,6 +605,9 @@ class ContextEngineFacade:
             else:
                 yield _CURRENT_ENGINE_RUN_STATE.get()
         finally:
+            # Child tasks inherit a reference to the run. Resetting only the
+            # parent ContextVar cannot revoke a late task's access to its view.
+            state.closed = True
             _CURRENT_ENGINE_RUN_STATE.reset(token)
 
     def _get_scoped_conversation_manager(
