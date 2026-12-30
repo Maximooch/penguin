@@ -4185,11 +4185,16 @@ async def _process_chat_message(
                 _preview_text(process_result.get("assistant_response", "")),
             )
 
+        link_turn = (
+            request.link_execution is not None
+            or request.external_subscription_execution is not None
+            or request.approval_policy is not None
+        )
         failure = chat_failure(process_result, request_session_id)
         if failure is not None:
             if request.external_subscription_execution is not None:
                 failure["execution"] = request.external_subscription_execution.public_result()
-            return failure
+            return project_child_result(failure, process_result, link=link_turn)
 
         # Build response
         if (
@@ -4279,15 +4284,7 @@ async def _process_chat_message(
             bool(resp.get("aborted")),
             _preview_text(resp.get("response", "")),
         )
-        return project_child_result(
-            resp,
-            process_result,
-            link=(
-                request.link_execution is not None
-                or request.external_subscription_execution is not None
-                or request.approval_policy is not None
-            ),
-        )
+        return project_child_result(resp, process_result, link=link_turn)
     except asyncio.CancelledError:
         _request_log_info(
             "chat.trace.cancelled request=%s session=%s",
@@ -4810,6 +4807,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                         sender_task.cancel()
 
                 if failure is not None:
+                    project_child_result(failure, process_result)
                     await websocket.send_json({
                         "event": "error",
                         "data": {

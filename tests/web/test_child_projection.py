@@ -74,12 +74,28 @@ def _result() -> dict[str, Any]:
     }
 
 
-def _check(response: dict[str, Any]) -> None:
+def _turn(failed: bool) -> dict[str, Any]:
+    result = _result()
+    if failed:
+        result.pop("partial")
+        result.pop("finish_status")
+        result.update(
+            status="provider_error",
+            assistant_response="private failed continuation",
+            error={"category": "network", "message": "private provider error"},
+        )
+        result["child_aggregation"]["children"].append(
+            {"agent_id": "reader", "task_id": "4" * 32, "state": "completed"}
+        )
+    return result
+
+
+def _check(response: dict[str, Any], failed: bool) -> None:
     snapshot = response["child_aggregation"]
     assert not snapshot["complete"] and snapshot["settled"]
     assert snapshot["unavailable"] == [_TASK]
-    assert not snapshot["successful"]
-    (item,) = snapshot["children"]
+    assert snapshot["successful"] == (["4" * 32] if failed else [])
+    item = snapshot["children"][0]
     assert item["terminal_outcome"] == "unknown"
     assert item["parent_task_id"] == _PARENT
     assert item["error"] == {
@@ -91,15 +107,22 @@ def _check(response: dict[str, Any]) -> None:
     assert item["usage"] == {"total_tokens": 100}
     assert "private" not in repr(snapshot)
     assert response["partial"] is True
-    assert response["finish_status"] == "partial"
-    assert response["status"] == "partial"
+    if failed:
+        assert response["status"] == "provider_error"
+        assert response["response"] == ""
+        assert "private" not in repr(response["error"])
+        assert snapshot["children"][1]["evidence_ref"] == "agent-task:" + "4" * 32
+    else:
+        assert response["finish_status"] == "partial"
+        assert response["status"] == "partial"
 
 
+@pytest.mark.parametrize("failed", [False, True])
 def test_link_durable_reply_projects_once_and_replays_only_public_evidence(
-    link_runtime: Any, monkeypatch: pytest.MonkeyPatch
+    link_runtime: Any, monkeypatch: pytest.MonkeyPatch, failed: bool
 ) -> None:
     core = link_runtime.core
-    core.process = AsyncMock(return_value=_result())
+    core.process = AsyncMock(return_value=_turn(failed))
     assert link_runtime.store.save_session(Session(id="chat"))
     monkeypatch.setattr(
         routes, "resolve_link_inference_runtime", lambda *_: (None, None)
@@ -113,8 +136,8 @@ def test_link_durable_reply_projects_once_and_replays_only_public_evidence(
         assert "private" not in response.text
         assert "reasoning" not in body
         assert body["action_results"] == []
-        assert body["response"] == "review incomplete"
-        _check(body)
+        assert body["response"] == ("" if failed else "review incomplete")
+        _check(body, failed)
     assert core.process.await_count == 1
 
 
@@ -142,8 +165,9 @@ def test_malformed_fields_do_not_create_evidence_or_copy_arbitrary_data() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
 async def test_local_http_and_websocket_preserve_local_tool_details(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
 ) -> None:
     core = SimpleNamespace(
         runtime_config=SimpleNamespace(
@@ -152,7 +176,7 @@ async def test_local_http_and_websocket_preserve_local_tool_details(
             active_root=str(tmp_path),
         ),
         _opencode_session_directories={},
-        process=AsyncMock(return_value=_result()),
+        process=AsyncMock(return_value=_turn(failed)),
     )
     monkeypatch.setattr(routes, "_queue_session_title_refresh", MagicMock())
     monkeypatch.setattr(routes, "_setup_approval_websocket_callbacks", MagicMock())
@@ -186,7 +210,7 @@ async def test_local_http_and_websocket_preserve_local_tool_details(
     await asyncio.wait_for(
         routes.stream_chat(cast("Any", ws), core=cast("Any", core)), 5
     )
-    assert sent[-1]["event"] == "complete", sent
+    assert sent[-1]["event"] == ("error" if failed else "complete"), sent
     for response in [http, sent[-1]["data"]]:
-        _check(response)
+        _check(response, failed)
         assert response["action_results"] == _result()["action_results"]
