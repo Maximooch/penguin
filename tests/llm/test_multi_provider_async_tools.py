@@ -270,9 +270,20 @@ async def test_shared_async_tool_bridge_produces_deferred_outputs_for_all_provid
         assert running["status"] == "running"
         assert format_openai_responses_deferred_outputs([running]) == []
 
-        await asyncio.sleep(0.25)
+        # Wait for the process without consuming the bridge's output cursor.
+        final = await asyncio.to_thread(
+            runtime.poll,
+            running["metadata"]["process_id"],
+            wait_for_exit=True,
+            wait_ms=5000,
+            since_sequence=0,
+            max_chars=0,
+        )
+        assert final["process_status"] == "exited"
         late = await bridge.drain_completed_results()
         assert len(late) == 1
+        assert await bridge.drain_completed_results() == []
+        assert not bridge.has_open_processes()
 
         openai_items = format_openai_responses_deferred_outputs(late)
         assert len(openai_items) == 1
