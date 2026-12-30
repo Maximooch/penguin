@@ -1369,6 +1369,13 @@ With dependency graph + estimates:
 
 ### **Spec Parser Endpoint:**
 
+Penguin provides the authenticated, read-only `POST /api/v1/specs/parse`
+endpoint. Discover version 1 and its limits through
+`GET /api/v1/link/capabilities` under `specification_preview`. The Link
+backend still needs to call it and decide how to present and store the
+result. Keep credentials on the server. The response contains source
+checkboxes and proposed tasks with no durable IDs or completion authority.
+
 ```typescript
 // Backend endpoint to call Penguin
 specRouter.parseSpec = protectedProcedure
@@ -1381,8 +1388,12 @@ specRouter.parseSpec = protectedProcedure
     const spec = await getSpec(input.specId);
 
     // Call Penguin SpecificationParser
+    const key = process.env.LINK_API_KEY;
+    if (!key) throw new Error("Link service credential is missing");
     const response = await fetch(`${PENGUIN_URL}/api/v1/specs/parse`, {
       method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-Key": key },
+      redirect: "error",
       body: JSON.stringify({
         content: spec.content,
         project_context: {
@@ -1392,6 +1403,7 @@ specRouter.parseSpec = protectedProcedure
       }),
     });
 
+    if (!response.ok) throw new Error(`Preview failed (${response.status})`);
     const parsed = await response.json();
 
     // Save parsed results

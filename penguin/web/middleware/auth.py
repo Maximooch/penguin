@@ -51,6 +51,7 @@ _SEEN_AUTH_FAILURES: "OrderedDict[tuple[str, str], None]" = OrderedDict()
 LINK_SERVICE_HTTP_SCOPE = frozenset(
     {
         ("GET", "/api/v1/link/capabilities"),
+        ("POST", "/api/v1/specs/parse"),
         ("GET", "/api/v1/link/chat-request"),
         ("POST", "/api/v1/link/child-events"),
         ("POST", "/api/v1/link/chat-request/cancel"),
