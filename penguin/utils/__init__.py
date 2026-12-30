@@ -3,7 +3,7 @@ from .errors import error_handler, setup_global_error_handling
 from .file_map import FileMap
 from .logs import log_event, setup_logger
 from .path_utils import normalize_path
-from .process_manager import ProcessManager
+from .named_processes import ProcessManager
 from .timing import track_startup_time
 from .events import EventBus, TaskEvent, EventPriority
 

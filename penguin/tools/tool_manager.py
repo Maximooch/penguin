@@ -3564,82 +3564,10 @@ class ToolManager:
         }
 
     def execute_code(self, code: str, cwd: Optional[str] = None) -> str:
-        from penguin.system.tool_environment import hosted_tools_enabled
+        """Execute a local cell under the current request's notebook policy."""
+        from penguin.tools.notebook_execution import execute_cell
 
-        if hosted_tools_enabled():
-            return "Error: In-process Python is disabled in hosted mode. Use execute_command with a Python subprocess."
-        import threading, json
-
-        effective_cwd = cwd or self._file_root
-
-        # Allow a separate timeout for code execution; fall back to general tool timeout
-        try:
-            default_timeout = int(
-                os.environ.get(
-                    "PENGUIN_TOOL_TIMEOUT_CODE",
-                    os.environ.get("PENGUIN_TOOL_TIMEOUT", "300"),
-                )
-            )
-        except Exception:
-            default_timeout = 300
-
-        abandoned = self._abandoned_code_thread
-        if abandoned is not None:
-            if abandoned.is_alive():
-                # Waiting would only time out again behind the same lock.
-                return json.dumps(
-                    {
-                        "error": "code_execution_busy",
-                        "tool": "code_execution",
-                        "reason": (
-                            "An earlier execution timed out and is still "
-                            "running; in-process Python cannot be stopped."
-                        ),
-                    }
-                )
-            self._abandoned_code_thread = None
-
-        result_container = {"done": False, "result": None, "error": None}
-
-        def _runner():
-            try:
-                executor = self.notebook_executor
-                with self._code_execution_lock:
-                    previous = getattr(executor, "active_directory", None)
-                    executor.active_directory = effective_cwd
-                    try:
-                        result_container["result"] = executor.execute_code(code)
-                    finally:
-                        if previous:
-                            executor.active_directory = previous
-            except Exception as e:
-                result_container["error"] = str(e)
-            finally:
-                result_container["done"] = True
-
-        from contextvars import copy_context
-        worker_context = copy_context()
-        t = threading.Thread(target=lambda: worker_context.run(_runner), daemon=True)
-        t.start()
-        t.join(timeout=default_timeout)
-
-        if not result_container["done"]:
-            self._abandoned_code_thread = t
-            return json.dumps(
-                {
-                    "error": "timeout",
-                    "tool": "code_execution",
-                    "timeout_seconds": default_timeout,
-                }
-            )
-        if result_container["error"] is not None:
-            return json.dumps(
-                {
-                    "error": f"Error executing code: {result_container['error']}",
-                    "tool": "code_execution",
-                }
-            )
-        return result_container["result"] or ""
+        return execute_cell(self, code, cwd)
 
     def execute_command(self, command: str, cwd: Optional[str] = None) -> str:
         """Compatibility wrapper returning text for short successful commands."""

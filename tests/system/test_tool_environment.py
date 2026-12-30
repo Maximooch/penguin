@@ -211,7 +211,7 @@ def test_tool_subprocess_sites_pass_explicit_environment() -> None:
         root / "penguin" / path
         for path in (
             "utils/notebook.py",
-            "utils/process_manager.py",
+            "utils/named_processes.py",
             "utils/parser.py",
             "project/validation_manager.py",
             "system/conversation.py",
