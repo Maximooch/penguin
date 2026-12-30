@@ -14,6 +14,7 @@ from penguin.system.state import MessageCategory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from penguin.llm.openrouter_reasoning import OpenRouterReplay
 
@@ -39,6 +40,7 @@ def build_context_packet(
     apply_notice: Callable[[Messages], Messages],
     epoch: ContextEpoch | None = None,
     replay: OpenRouterReplay | None = None,
+    artifact_dir: Path | None = None,
 ) -> ContextPacket:
     """Reserve fixed overhead once, then select messages by category and recency."""
     window = getattr(conversation, "context_window", None)
@@ -55,6 +57,7 @@ def build_context_packet(
         return ContextPacket(replay.prepare(messages) if replay else messages)
 
     manager = window.for_request(api_client=api_client, model_config=model_config)
+    manager.artifact_dir = artifact_dir
     session = conversation.session
     latest_user = next(
         (
@@ -109,7 +112,7 @@ def build_context_packet(
     logger.info(
         "cwm.packet strategy=%s model_window=%d input_limit=%d input_estimate=%d "
         "tool_schema_tokens=%d fixed_prompt_tokens=%d selected=%d skipped=%d "
-        "categories=%s",
+        "shortened_outputs=%d categories=%s",
         manager.policy.strategy,
         manager.model_context_window_tokens,
         manager.input_ceiling,
@@ -118,6 +121,7 @@ def build_context_packet(
         prompt_tokens,
         len(selection.selected_messages),
         len(session.messages) - len(selection.selected_messages),
+        selection.shortened_outputs,
         {category.name: manager.get_usage(category) for category in MessageCategory},
     )
     return ContextPacket(messages, manager)

@@ -6,6 +6,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from penguin.config_context import ContextPolicy, ContextProviderCapabilities
@@ -164,8 +165,10 @@ class ContextWindowManager:
         self._explicit_counter = token_counter
         self.include_message_framing = False
         self.protected_ids: frozenset[str] = frozenset()
+        self.recent_output_ids: frozenset[str] = frozenset()
         self.extra_message_tokens: Callable[[Message], int] | None = None
         self.reserved_tokens = 0
+        self.artifact_dir: Path | None = None
         self.max_context_images = max(
             0,
             DEFAULT_MAX_CONTEXT_IMAGES
@@ -503,6 +506,14 @@ class ContextWindowManager:
         }
         per_category = stats["per_category"]
         total = stats["total_tokens"]
+        # The historical output allocation is separate from the protected
+        # recent tail. Both still count against the hard input limit.
+        recent_output_tokens = sum(
+            message.tokens
+            for message in session.messages
+            if message.category is MessageCategory.SYSTEM_OUTPUT
+            and message.id in self.recent_output_ids
+        )
         removed: set[str] = set()
         for category in reversed(list(MessageCategory)):
             if category is MessageCategory.SYSTEM:
@@ -518,7 +529,10 @@ class ContextWindowManager:
                     or message.id in self.protected_ids
                 ):
                     continue
-                category_over = per_category[category] > budget.max_category_tokens
+                category_used = per_category[category]
+                if category is MessageCategory.SYSTEM_OUTPUT:
+                    category_used -= recent_output_tokens
+                category_over = category_used > budget.max_category_tokens
                 total_over = (
                     total > self.max_context_window_tokens
                     and per_category[category] > budget.min_tokens
@@ -529,6 +543,8 @@ class ContextWindowManager:
                     removed.add(member.id)
                     total -= member.tokens
                     per_category[member.category] -= member.tokens
+                    if member.id in self.recent_output_ids:
+                        recent_output_tokens -= member.tokens
 
         result_session.messages = [
             message for message in session.messages if message.id not in removed

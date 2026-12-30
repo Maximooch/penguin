@@ -15,6 +15,7 @@ from penguin.system.context_messages import (
     render_message,
 )
 from penguin.system.state import MessageCategory, Session
+from penguin.system.tool_result_compactor import ToolResultCompactor
 from penguin.utils.errors import ContextWindowExceededError
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ class ContextEpoch:
     source_signatures: list[str] = field(default_factory=list)
     selected_messages: list[Message] = field(default_factory=list, repr=False)
     prefix_ids: frozenset[str] = frozenset()
+    shortened_outputs: int = 0
     generation: int = 0
     reason: str = "initial"
     limits: str | None = None
@@ -110,9 +112,20 @@ class ContextEpoch:
             created_at=source.created_at,
             last_active=source.last_active,
         )
+        compactor = (
+            ToolResultCompactor(
+                source,
+                manager.policy.tool_outputs,
+                manager.estimate_tokens,
+                artifact_dir=manager.artifact_dir,
+            )
+            if manager
+            else None
+        )
         if reason == "append":
             additions = copy.deepcopy(projected[previous:])
-            if manager:
+            if manager and compactor:
+                compactor.apply(additions, historical=False)
                 self._size(additions, manager)
             packet.messages = [*copy.deepcopy(self.selected_messages), *additions]
             if manager:
@@ -124,7 +137,7 @@ class ContextEpoch:
 
         if reason != "append":
             packet.messages = copy.deepcopy(projected)
-            if manager:
+            if manager and compactor:
                 if (
                     sum(
                         manager._image_part_count(message.content)
@@ -133,6 +146,9 @@ class ContextEpoch:
                     > manager.max_context_images
                 ):
                     packet = manager._handle_image_trimming(packet)
+                manager.recent_output_ids = compactor.apply(
+                    packet.messages, historical=True
+                )
                 self._size(packet.messages, manager)
                 packet = manager.process_session(packet)
                 if packet.total_tokens > manager.max_context_window_tokens:
@@ -172,6 +188,10 @@ class ContextEpoch:
         self.session_id = source.id
         self.source_signatures = signatures
         self.selected_messages = copy.deepcopy(packet.messages)
+        self.shortened_outputs = sum(
+            (message.metadata or {}).get("output_shortened") is True
+            for message in packet.messages
+        )
         return packet
 
     @staticmethod

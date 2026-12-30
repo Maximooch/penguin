@@ -474,15 +474,6 @@ def _line_count(output_text: str) -> int:
     return output_text.count("\n") + 1 if output_text else 0
 
 
-def _safe_artifact_id(artifact_id: Optional[str], output_hash: str) -> str:
-    """Return a filesystem-safe artifact id."""
-
-    raw_id = str(artifact_id or "").strip()
-    if raw_id and all(char.isalnum() or char in {"-", "_", "."} for char in raw_id):
-        return raw_id[:96]
-    return output_hash[:16]
-
-
 def _truncate_output_preview(
     output_text: str,
     *,
@@ -555,38 +546,42 @@ def prepare_model_visible_tool_output(
             max_chars=max_chars,
         )
 
-    artifact_path: Optional[str] = None
-    safe_id = _safe_artifact_id(artifact_id, output_hash)
-    if artifact_dir is not None:
-        directory = Path(artifact_dir)
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"tool-output-{safe_id}.txt"
-        path.write_text(full_output, encoding="utf-8")
-        artifact_path = str(path)
-
+    from penguin.tools.output_artifacts import (
+        legacy_output_ref,
+        output_ref,
+        write_output_artifact,
+    )
     from penguin.tools.output_handles import get_default_output_handle_store
 
-    get_default_output_handle_store().register(
+    artifact_path: Optional[str] = None
+    safe_id = output_ref(output_hash)
+    if artifact_dir is not None:
+        artifact_path = str(
+            write_output_artifact(Path(artifact_dir), full_output, output_hash)
+        )
+
+    store = get_default_output_handle_store()
+    store.register(
         safe_id,
         full_output,
         artifact_path=artifact_path,
         output_hash=output_hash,
     )
+    if artifact_id:
+        store.alias(safe_id, legacy_output_ref(artifact_id, output_hash))
 
     effective_max = max(int(max_chars), 0)
     notice_parts = [
         "Tool output truncated",
+        f"ref_id={safe_id}",
+        f"Use read_ref(handle='{safe_id}', offset=0, limit=4000, grep=...) "
+        "for omitted content. Please do not rerun the tool.",
         f"bytes={byte_count}",
         f"lines={line_count}",
         f"hash={output_hash}",
-        f"ref_id={safe_id}",
     ]
     if artifact_path:
         notice_parts.append(f"artifact={artifact_path}")
-    notice_parts.append(
-        f"Use read_ref(handle='{safe_id}', offset=0, limit=4000, grep=...) "
-        "for omitted content; do not rerun the tool."
-    )
     notice = "\n\n[" + " ".join(notice_parts) + "]"
     preview_budget = max(effective_max - len(notice), 0)
     preview = _truncate_output_preview(
