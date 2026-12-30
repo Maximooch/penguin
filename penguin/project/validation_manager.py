@@ -1,205 +1,198 @@
-"""Validation Manager for Penguin.
+"""Evidence-based pytest validation for project workflows."""
 
-For the MVP, this module implements a validation step centered on pytest.
-"""
+from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
+import os
+import signal
 import sys
-from typing import Any, Dict, List, Union
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any
 
+from penguin.system.tool_environment import build_tool_environment, hosted_tools_enabled
 
-from penguin.system.tool_environment import build_tool_environment
-from penguin.project.models import Task
+from .exceptions import ValidationError
+from .gate_commands import command_line, run_check
+
+if TYPE_CHECKING:
+    from .gate_commands import CheckTools
+    from .models import Task
+
+__all__ = ["ValidationManager"]
 
 logger = logging.getLogger(__name__)
 
+_MAX_REPORT_BYTES = 8 * 1024 * 1024
+_MAX_OUTPUT_BYTES = 8192
+
+
+def _read_counts(report: Path) -> tuple[int, int]:
+    """Count executed cases. A zero exit code alone also permits all-skipped runs."""
+    if not report.is_file() or report.is_symlink():
+        return 0, 0
+    with report.open("rb") as stream:
+        data = stream.read(_MAX_REPORT_BYTES + 1)
+    if len(data) > _MAX_REPORT_BYTES or b"<!DOCTYPE" in data or b"\0" in data:
+        raise ValidationError("Invalid or oversized test report")
+    root = ET.fromstring(data)
+    if root.tag not in {"testsuite", "testsuites"}:
+        raise ValidationError("Invalid pytest report")
+    count = failed = 0
+    for case in root.iter("testcase"):
+        if case.find("skipped") is not None:
+            continue
+        count += 1
+        if case.find("failure") is not None or case.find("error") is not None:
+            failed += 1
+    return count, failed
+
 
 class ValidationManager:
-    """Manages validation of task deliverables by running tests."""
+    """Run targeted or workspace tests and retain bounded execution evidence."""
 
-    def __init__(self, workspace_path: Union[str, Path]):
-        """Initialize ValidationManager.
+    def __init__(self, workspace_path: str | Path, *, tools: CheckTools | None = None):
+        self.workspace_path = Path(workspace_path).resolve()
+        self.tools = tools
 
-        Args:
-            workspace_path: Path to the workspace root where tests will be run.
-        """
-        self.workspace_path = Path(workspace_path)
-        logger.info("ValidationManager initialized.")
+    def _targets(self, paths: list[str]) -> list[str]:
+        targets = []
+        for name in paths:
+            if not isinstance(name, str) or not name.strip():
+                raise ValidationError("Invalid changed file")
+            path = Path(name.replace("\\", "/"))
+            if (
+                path.is_absolute()
+                or PureWindowsPath(name).drive
+                or ".." in path.parts
+                or not (self.workspace_path / path)
+                .resolve()
+                .is_relative_to(self.workspace_path)
+            ):
+                raise ValidationError("Changed file outside the project")
+            if path.suffix == ".py" and (
+                path.name.startswith("test_") or path.name.endswith("_test.py")
+            ):
+                targets.append("./" + path.as_posix())
+        return list(dict.fromkeys(targets))
 
-    def _build_acceptance_criteria_results(
-        self,
-        task: Task,
-        tests_passed: bool,
-        tests_run: bool,
-    ) -> List[Dict[str, Any]]:
-        """Build a minimal evidence map for acceptance criteria."""
-        criteria = list(getattr(task, "acceptance_criteria", []) or [])
-
-        if not criteria:
-            return []
-
-        if tests_passed and tests_run:
-            status = "covered_by_test_evidence"
-        else:
-            status = "unchecked"
-
-        return [
-            {
-                "criterion": criterion,
-                "status": status,
-            }
-            for criterion in criteria
-        ]
-
-    async def validate_task_completion(self, task: Task, changed_files: List[str]) -> Dict[str, Any]:
-        """Validate task completion by running pytest, targeting changed files."""
-        logger.info("Performing validation for task: %s", task.title)
-
-        test_files_to_run = [
-            file for file in changed_files
-            if file.startswith("tests/") or file.startswith("test_") or file.endswith("_test.py")
-        ]
-
-        if test_files_to_run:
-            command = [sys.executable, "-m", "pytest"] + test_files_to_run
-            logger.info(
-                "Found %s changed test files. Running targeted tests.",
-                len(test_files_to_run),
+    async def _local_pytest(self, argv: list[str]) -> tuple[int, str, str]:
+        """Run fixed argv for trusted local library callers without a Penguin core."""
+        if hosted_tools_enabled():
+            raise ValidationError("Hosted validation requires a tool manager")
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                env=build_tool_environment(),
+                cwd=self.workspace_path,
+                stdout=out,
+                stderr=err,
+                start_new_session=(os.name == "posix"),
             )
-        else:
-            command = [sys.executable, "-m", "pytest"]
-            logger.info("No test files were modified. Running full test suite as a fallback.")
+            try:
+                await asyncio.wait_for(process.communicate(), timeout=300)
+            except (TimeoutError, asyncio.CancelledError):
+                if process.returncode is None:
+                    try:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+                raise
+            out.seek(0)
+            err.seek(0)
+            return (
+                process.returncode,
+                out.read(_MAX_OUTPUT_BYTES).decode(errors="replace"),
+                err.read(_MAX_OUTPUT_BYTES).decode(errors="replace"),
+            )
 
-        evidence: Dict[str, Any] = {
-            "command": command,
+    async def validate_task_completion(
+        self, task: Task, changed_files: list[str]
+    ) -> dict[str, Any]:
+        """Require a clean exit, an intact report and at least one executed test."""
+        evidence: dict[str, Any] = {
             "changed_files": changed_files,
-            "test_files_to_run": test_files_to_run,
-            "targeted": bool(test_files_to_run),
+            "test_files_to_run": [],
+            "targeted": False,
             "pytest_available": True,
             "pytest_exit_code": None,
             "stdout": "",
             "stderr": "",
             "tests_run": False,
             "tests_passed": False,
+            "executed": 0,
+            "failed": 0,
         }
-
+        summary = "Tests failed."
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                env=build_tool_environment(),
-                cwd=self.workspace_path,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            targets = self._targets(changed_files)
+            evidence.update(targeted=bool(targets), test_files_to_run=targets)
+            with tempfile.TemporaryDirectory(prefix="penguin-check-") as tmp:
+                report = Path(tmp) / "results.xml"
+                argv = [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-o",
+                    "junit_logging=no",
+                    f"--junitxml={report}",
+                    *targets,
+                ]
+                evidence["command"] = argv
+                if self.tools is None:
+                    code, stdout, stderr = await self._local_pytest(argv)
+                    evidence.update(stdout=stdout, stderr=stderr)
+                else:
+                    code = await run_check(
+                        self.tools, self.workspace_path, command_line(argv), timeout=300
+                    )
+                evidence["pytest_exit_code"] = code
+                count, failed = await asyncio.to_thread(_read_counts, report)
+            passed = code == 0 and count > 0 and failed == 0
+            evidence.update(
+                tests_run=count > 0, tests_passed=passed, executed=count, failed=failed
             )
-
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=300)
-            stdout_text = stdout.decode()
-            stderr_text = stderr.decode()
-
-            evidence["pytest_exit_code"] = process.returncode
-            evidence["stdout"] = stdout_text
-            evidence["stderr"] = stderr_text
-
-            if process.returncode == 0:
-                validated = True
+            if passed:
                 summary = "Tests passed."
-                evidence["tests_run"] = True
-                evidence["tests_passed"] = True
-            elif process.returncode == 5:
-                validated = False
+            elif code == 5:
                 summary = "No tests found to run."
-            else:
-                validated = False
-                summary = "Tests failed."
-                evidence["tests_run"] = True
-
-            acceptance_criteria_results = self._build_acceptance_criteria_results(
-                task=task,
-                tests_passed=evidence["tests_passed"],
-                tests_run=evidence["tests_run"],
-            )
-            acceptance_criteria_gate_passed = all(
-                item["status"] == "covered_by_test_evidence"
-                for item in acceptance_criteria_results
-            )
-
-            if not acceptance_criteria_results:
-                acceptance_criteria_gate_passed = True
-
-            details = (
-                f"pytest exit code: {process.returncode}\n\n"
-                f"STDOUT:\n{stdout_text}\n\nSTDERR:\n{stderr_text}"
-            )
-
-            logger.info(
-                "Validation for '%s' completed. Success: %s.",
-                task.title,
-                validated,
-            )
-
-            return {
-                "validated": validated,
-                "summary": summary,
-                "details": details,
-                "evidence": evidence,
-                "review_required": bool(getattr(task, "acceptance_criteria", [])),
-                "acceptance_criteria_results": acceptance_criteria_results,
-                "acceptance_criteria_gate_passed": acceptance_criteria_gate_passed,
-            }
-
+            elif code == 0:
+                summary = "Missing passing test evidence."
+            elif "No module named pytest" in evidence["stderr"]:
+                evidence["pytest_available"] = False
+                summary = "Validation failed: pytest not found."
         except FileNotFoundError:
-            logger.warning("`pytest` command not found. Failing validation closed.")
             evidence["pytest_available"] = False
-            acceptance_criteria_results = self._build_acceptance_criteria_results(
-                task=task,
-                tests_passed=False,
-                tests_run=False,
-            )
-            return {
-                "validated": False,
-                "summary": "Validation failed: pytest not found.",
-                "details": "Pytest is not installed in the environment.",
-                "evidence": evidence,
-                "review_required": bool(getattr(task, "acceptance_criteria", [])),
-                "acceptance_criteria_results": acceptance_criteria_results,
-                "acceptance_criteria_gate_passed": False if acceptance_criteria_results else True,
+            summary = "Validation failed: pytest not found."
+        except TimeoutError:
+            summary = "Tests timed out."
+        except (ValidationError, OSError, ValueError, ET.ParseError) as exc:
+            logger.warning("Test evidence unavailable (%s)", type(exc).__name__)
+            summary = "Could not verify test execution."
+
+        validated = evidence["tests_passed"]
+        criteria = [
+            {
+                "criterion": criterion,
+                "status": "covered_by_test_evidence" if validated else "unchecked",
             }
-        except asyncio.TimeoutError:
-            logger.error("Validation for '%s' timed out.", task.title)
-            acceptance_criteria_results = self._build_acceptance_criteria_results(
-                task=task,
-                tests_passed=False,
-                tests_run=False,
-            )
-            return {
-                "validated": False,
-                "summary": "Tests timed out.",
-                "details": "The test suite took longer than 5 minutes to run.",
-                "evidence": evidence,
-                "review_required": bool(getattr(task, "acceptance_criteria", [])),
-                "acceptance_criteria_results": acceptance_criteria_results,
-                "acceptance_criteria_gate_passed": False if acceptance_criteria_results else True,
-            }
-        except Exception as exc:
-            logger.error(
-                "An unexpected error occurred during validation for '%s': %s",
-                task.title,
-                exc,
-                exc_info=True,
-            )
-            acceptance_criteria_results = self._build_acceptance_criteria_results(
-                task=task,
-                tests_passed=False,
-                tests_run=False,
-            )
-            return {
-                "validated": False,
-                "summary": "An unexpected error occurred during validation.",
-                "details": str(exc),
-                "evidence": evidence,
-                "review_required": bool(getattr(task, "acceptance_criteria", [])),
-                "acceptance_criteria_results": acceptance_criteria_results,
-                "acceptance_criteria_gate_passed": False if acceptance_criteria_results else True,
-            }
+            for criterion in getattr(task, "acceptance_criteria", []) or []
+        ]
+        return {
+            "validated": validated,
+            "summary": summary,
+            "details": (
+                f"pytest exit code: {evidence['pytest_exit_code']}\n"
+                f"Executed: {evidence['executed']}. Failed: {evidence['failed']}."
+            ),
+            "evidence": evidence,
+            "review_required": bool(criteria),
+            "acceptance_criteria_results": criteria,
+            "acceptance_criteria_gate_passed": validated or not criteria,
+        }

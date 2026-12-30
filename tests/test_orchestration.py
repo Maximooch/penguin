@@ -1,6 +1,6 @@
 """Tests for the orchestration system (Phase 2).
 
-Run with: pytest tests/test_orchestration.py -v
+Run with uv run pytest tests/test_orchestration.py -v
 """
 
 import asyncio
@@ -178,6 +178,10 @@ class TestNativeBackend:
         assert workflow_id is not None
         assert workflow_id.startswith("ituv-task-123-")
         assert UUID(hex=workflow_id.rsplit("-", 1)[-1])
+        await backend._active_workflows[workflow_id]
+        result = await backend.get_workflow_result(workflow_id)
+        assert result.status.value == "failed"
+        assert "project manager" in result.error_message
     
     @pytest.mark.asyncio
     async def test_get_workflow_status(self, backend):
@@ -185,8 +189,7 @@ class TestNativeBackend:
         
         workflow_id = await backend.start_workflow(task_id="task-status")
         
-        # Let it start
-        await asyncio.sleep(0.1)
+        await backend._active_workflows[workflow_id]
         
         info = await backend.get_workflow_status(workflow_id)
         
@@ -200,7 +203,6 @@ class TestNativeBackend:
         from penguin.orchestration.backend import WorkflowStatus
         
         workflow_id = await backend.start_workflow(task_id="task-pause")
-        await asyncio.sleep(0.1)
         
         # Pause
         success = await backend.pause_workflow(workflow_id)
@@ -215,6 +217,7 @@ class TestNativeBackend:
         
         info = await backend.get_workflow_status(workflow_id)
         assert info.status == WorkflowStatus.RUNNING
+        await backend._active_workflows[workflow_id]
     
     @pytest.mark.asyncio
     async def test_cancel_workflow(self, backend):
@@ -222,13 +225,15 @@ class TestNativeBackend:
         from penguin.orchestration.backend import WorkflowStatus
         
         workflow_id = await backend.start_workflow(task_id="task-cancel")
-        await asyncio.sleep(0.1)
         
         success = await backend.cancel_workflow(workflow_id)
         assert success
         
         info = await backend.get_workflow_status(workflow_id)
         assert info.status == WorkflowStatus.CANCELLED
+        assert not backend._active_workflows
+        assert not backend._feedback_queues
+        assert not backend._gates
     
     @pytest.mark.asyncio
     async def test_list_workflows(self, backend):
@@ -237,8 +242,7 @@ class TestNativeBackend:
         for i in range(3):
             await backend.start_workflow(task_id=f"task-list-{i}")
         
-        await asyncio.sleep(0.1)
-        
+        await asyncio.gather(*backend._active_workflows.values())
         workflows = await backend.list_workflows()
         assert len(workflows) == 3
 

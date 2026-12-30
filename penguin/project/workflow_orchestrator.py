@@ -10,11 +10,11 @@ import uuid
 from typing import Any, Dict, Optional
 
 from .claims import acquire_task
+from .gate_commands import run_recipe
 from .manager import ProjectManager
 from .task_executor import ProjectTaskExecutor
 from .validation_manager import ValidationManager
 from .git_manager import GitManager
-from .exceptions import ValidationError
 from .models import TaskPhase, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -52,56 +52,10 @@ class WorkflowOrchestrator:
             logger.debug("[WorkflowOrchestrator DEBUG] %s", message)
 
     async def _execute_use_recipe(self, recipe: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute a minimal usage recipe, currently supporting shell steps only."""
-        recipe_name = recipe.get("name", "unnamed")
-        steps = recipe.get("steps", [])
-        if not steps:
-            raise ValidationError(
-                f"Recipe '{recipe_name}' has no executable steps",
-                field="recipe",
-                value=recipe_name,
-            )
-
-        results = []
-        for index, step in enumerate(steps, start=1):
-            if "shell" not in step:
-                step_type = next(iter(step.keys()), "unknown")
-                raise ValidationError(
-                    f"Unsupported recipe step type '{step_type}'",
-                    field="recipe_step",
-                    value=step_type,
-                )
-
-            command = step["shell"]
-            process = await asyncio.create_subprocess_shell(
-                command,
-                cwd=str(self.project_manager.workspace_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=120)
-            step_result = {
-                "index": index,
-                "type": "shell",
-                "command": command,
-                "returncode": process.returncode,
-                "stdout": stdout.decode(),
-                "stderr": stderr.decode(),
-            }
-            results.append(step_result)
-
-            if process.returncode != 0:
-                return {
-                    "success": False,
-                    "recipe": recipe_name,
-                    "steps": results,
-                }
-
-        return {
-            "success": True,
-            "recipe": recipe_name,
-            "steps": results,
-        }
+        """Execute the blueprint with the current runtime's permission checks."""
+        run_mode = getattr(self.task_executor, "run_mode", None)
+        tools = getattr(getattr(run_mode, "core", None), "tool_manager", None)
+        return await run_recipe(recipe, tools, self.project_manager.workspace_path)
 
     async def run_next_task(self, project_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """
@@ -222,7 +176,11 @@ class WorkflowOrchestrator:
                 validation_result = await self.validation_manager.validate_task_completion(task, changed_files)
                 workflow_result["validation"] = validation_result
 
-                if not validation_result.get("validated"):
+                if (
+                    validation_result.get("validated") is not True
+                    or validation_result.get("acceptance_criteria_gate_passed", True)
+                    is not True
+                ):
                     # Validation failed - mark as failed
                     success = settle(
                         task.id, TaskStatus.FAILED
@@ -262,7 +220,7 @@ class WorkflowOrchestrator:
                             "error": str(exc),
                         }
 
-                    if not use_result.get("success"):
+                    if use_result.get("success") is not True:
                         success = settle(
                             task.id,
                             TaskStatus.FAILED,
