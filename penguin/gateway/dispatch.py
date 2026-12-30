@@ -298,7 +298,7 @@ class Dispatcher:
             metadata=metadata,
         )
         if delivery.channel == "human":
-            if not await self.bus.send(envelope):
+            if not await self.bus.send(envelope, raise_on_handler_error=True):
                 raise GatewayError("No human recipient", code="DELIVERY_FAILED")
             return
         if delivery.channel in {"webhook", "channel"}:

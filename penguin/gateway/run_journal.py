@@ -194,8 +194,11 @@ def close_occurrence(
             delivery = "delivered"
         elif outcome == "delivery_failed":
             delivery, delivery_error = "failed", error or "DELIVERY_FAILED"
+        elif outcome == "delivery_unknown":
+            delivery, delivery_error = "unknown", "DELIVERY_UNKNOWN"
         else:
             delivery, delivery_error = "unknown", f"DELIVERY_{outcome.upper()}"
+            outcome = "delivery_unknown"
         append_event(
             db, run_id, f"delivery.{delivery}", run.status, stamp, delivery_error
         )

@@ -46,3 +46,19 @@ async def test_registered_recipient_returns_true() -> None:
 
     assert delivered is True
     assert received == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_lost_receipt_can_be_distinguished_from_missing_recipient() -> None:
+    """Existing callers keep their boolean, durable callers can detect ambiguity."""
+    bus = MessageBus()
+    msg = ProtocolMessage(sender="qa", recipient="human", content="hello")
+    assert not await bus.send(msg, raise_on_handler_error=True)
+
+    def fail(_: ProtocolMessage) -> None:
+        raise ConnectionError("acknowledgement lost")
+
+    bus.register_handler("human", fail)
+    assert not await bus.send(msg)
+    with pytest.raises(ConnectionError):
+        await bus.send(msg, raise_on_handler_error=True)

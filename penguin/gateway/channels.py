@@ -240,6 +240,14 @@ class WebhookAdapter(_RequestChannel):
                 url, json=message.model_dump(exclude={"target"})
             )
             response.raise_for_status()
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise GatewayError(
+                "Webhook connection failed", code="DELIVERY_FAILED"
+            ) from exc
+        except httpx.RequestError as exc:
+            raise GatewayError(
+                "Webhook acknowledgement lost", code="DELIVERY_UNKNOWN"
+            ) from exc
         except httpx.HTTPError as exc:
             raise GatewayError(
                 "Webhook delivery failed", code="DELIVERY_FAILED"

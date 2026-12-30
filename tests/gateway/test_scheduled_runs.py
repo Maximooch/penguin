@@ -12,12 +12,14 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from penguin.cli import daemon as cli
+from penguin.gateway.channels import DeliveryConfig, WebhookAdapter
 from penguin.gateway.jobs import JobStore, ScheduledJob
 from penguin.gateway.run_journal import utc_time
 from penguin.gateway.scheduler import SchedulerService
@@ -297,6 +299,57 @@ async def test_stop_during_send_never_replays_the_prompt(
         await restarted.stop()
     core.process.assert_awaited_once()
     dispatcher.deliver.assert_awaited_once()
+
+
+@pytest.mark.parametrize("channel", ["human", "channel", "webhook"])
+async def test_lost_acknowledgement_keeps_an_unknown_receipt(
+    store: JobStore,
+    dispatcher: Dispatcher,
+    core: Any,
+    channel: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accepted = []
+
+    async def accept(message: Any) -> None:
+        accepted.append(message.session_id)
+        raise ConnectionError("secret acknowledgement details")
+
+    def relay(request: httpx.Request) -> httpx.Response:
+        accepted.append(json.loads(request.content)["session_id"])
+        raise httpx.ReadError("secret acknowledgement details")
+
+    adapter = dispatcher.channels["webhook"]
+    assert isinstance(adapter, WebhookAdapter)
+    adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(relay))
+    monkeypatch.setenv("PENGUIN_WEBHOOK_URL_OPS", "https://example.test/submit")
+    dispatcher.bus.register_handler("human", accept)
+    dispatcher.register("ops", SimpleNamespace(send=accept))
+    destination = DeliveryConfig(
+        channel=channel, target=None if channel == "human" else "ops"
+    )
+    store.remove("ping")
+    store.add(
+        ScheduledJob(
+            id="ping", prompt="private", interval_seconds=30, delivery=destination
+        ),
+        0,
+    )
+    scheduler = SchedulerService(store, dispatcher, clock=lambda: 30)
+    try:
+        await asyncio.gather(*await scheduler.tick())
+        assert not await scheduler.tick()
+    finally:
+        await adapter.stop()
+    store.recover(32)
+    (row,) = store.history("ping")
+    assert row["status"] == "succeeded" and not row["error"]
+    assert row["delivery_status"] == "unknown"
+    assert row["delivery_error"] == "DELIVERY_UNKNOWN"
+    assert _events(store, row["run_id"])[-1] == "delivery.unknown"
+    assert "secret" not in json.dumps(row)
+    assert accepted == [row["session_id"]]
+    core.process.assert_awaited_once()
 
 
 def _phase_one(store: JobStore) -> None:

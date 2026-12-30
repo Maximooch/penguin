@@ -215,10 +215,14 @@ class SchedulerService:
             error = exc.decision.reason
         except GatewayError as exc:
             error = exc.code
+            if status == "delivery_failed" and error == "DELIVERY_UNKNOWN":
+                status = "delivery_unknown"
             logger.warning("Job %s failed (%s)", job.id, error)
         except Exception as exc:
             # Providers and third-party adapters may raise arbitrary exceptions.
             error = type(exc).__name__
+            if status == "delivery_failed":
+                status, error = "delivery_unknown", "DELIVERY_UNKNOWN"
             logger.error("Job %s failed (%s)", job.id, error)
         finally:
             finalizer = asyncio.create_task(
