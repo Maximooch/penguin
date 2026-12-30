@@ -169,6 +169,9 @@ def reconcile_files(
     """
     from penguin.project.runtime_jobs import TERMINAL_RUNTIME_JOB_STATUSES
 
+    from .attempts import require_local_operator
+
+    require_local_operator()
     root = root.resolve(strict=True)
     with storage._get_connection() as db:
         rows = db.execute(

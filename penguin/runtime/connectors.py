@@ -204,6 +204,9 @@ async def reconcile_connector(
     A lost retry acknowledgement can still be looked up. The replay slot is
     consumed before I/O, so another recovery cannot send a third request.
     """
+    from .attempts import require_local_operator
+
+    require_local_operator()
     caps = connector.capabilities
     if not isinstance(payload, bytes):
         raise ValueError("Supply the original immutable payload")

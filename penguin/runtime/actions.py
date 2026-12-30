@@ -207,8 +207,12 @@ def resolve_action(
     """Record an operator's observation once. Never execute or resurrect a Run."""
     from penguin.project.runtime_jobs import TERMINAL_RUNTIME_JOB_STATUSES
 
+    from .attempts import require_local_operator
+
+    require_local_operator()
     if (
         decision not in {"applied", "not_applied"}
+        or not isinstance(proof, str)
         or not 1 <= len(proof.strip()) <= 2048
     ):
         raise ValueError("Provide an outcome and a bounded evidence reference")

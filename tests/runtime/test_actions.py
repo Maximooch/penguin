@@ -12,6 +12,7 @@ import pytest
 from penguin.project import ProjectManager
 from penguin.project.exceptions import StateTransitionError, StorageError
 from penguin.runtime.actions import ActionBlocked, ActionJournal
+from penguin.runtime.attempts import bind_attempt
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 from penguin.tools.runtime import ToolCall
 
@@ -77,6 +78,13 @@ def test_interruption_barrier_survives_reopen(
             resolver("other-run", op, "applied", proof="receipt")
         with pytest.raises(ValueError):
             resolver(journal.run_id, op, "applied", proof="   ")
+        with bind_attempt("worker"), pytest.raises(PermissionError):
+            resolver(journal.run_id, op, "not_applied", proof="model says so")
+        with (
+            execution_context_scope(ExecutionContext(directory=str(tmp_path))),
+            pytest.raises(PermissionError),
+        ):
+            manager.runs.reconcile_files(journal.run_id, op, root=tmp_path)
         decision = resolver(journal.run_id, op, "applied", proof="private-proof")
         assert not decision.review_required and decision.state == expected
         assert (
