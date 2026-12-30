@@ -4323,8 +4323,11 @@ async def _process_chat_message(
 @router.websocket("/api/v1/chat/stream")
 async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core)):
     """Stream chat responses with the same approval identity as HTTP."""
+    from penguin.tools.providers.mcp_service import mcp_web_scope
+
     auth = await require_websocket_auth(websocket)
-    with approval_owner_scope(websocket_approval_owner(websocket, auth)):
+    owner = websocket_approval_owner(websocket, auth)
+    with approval_owner_scope(owner), mcp_web_scope((auth or {}).get("method")):
         await _stream_authenticated_chat(websocket, core)
 
 

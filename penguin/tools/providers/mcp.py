@@ -46,18 +46,36 @@ def active_mcp_provider(owner: Any, default: Any) -> Any:
 class MCPToolProvider:
     """Expose external MCP server tools through Penguin's ToolManager."""
 
-    def __init__(self, config: dict[str, Any] | Config | None = None) -> None:
-        data = (
-            config if isinstance(config, dict) else {"mcp": getattr(config, "mcp", {})}
-        )
-        self.config = isolated_mcp_config(data)
+    def __init__(
+        self,
+        config: dict[str, Any] | Config | MCPToolProvider | None = None,
+        *,
+        disabled: bool = False,
+    ) -> None:
+        if disabled:
+            self.config = {}
+        elif isinstance(config, MCPToolProvider):
+            # Each caller gets fresh transports with the startup configuration.
+            self.config = config.config
+        else:
+            data = (
+                config
+                if isinstance(config, dict)
+                else {"mcp": getattr(config, "mcp", {})}
+            )
+            self.config = isolated_mcp_config(data)
         self.changes = MCPChangeFeed()
         self._manager: MCPClientManager | None = None
         self._manager_lock = threading.RLock()
         # Closed for good: a provider owned by a closed ACP session must not
         # reconnect (and spawn servers nothing will close) for a background
         # agent that inherited it.
-        self._closed = False
+        self._closed = disabled
+
+    @property
+    def closed(self) -> bool:
+        """Return whether this provider has been permanently retired."""
+        return self._closed
 
     @property
     def enabled(self) -> bool:

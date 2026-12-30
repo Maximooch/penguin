@@ -106,6 +106,16 @@ Use `--json` on these commands for machine-readable diagnostics. Status payloads
 include server status, transport, tool count, last error, output cap, pending
 list changes, failure count and seconds until the next eligible retry.
 
+Authenticated web clients have separate MCP connections and approval scopes.
+A browser session shares the scope of the local credential used to sign in.
+Explicit reconnect can reopen that caller's closed web catalog. Other users,
+the CLI and negotiated ACP sessions keep their own connections. Service
+credentials and delegated callers cannot inherit a local user's servers.
+Each web process supports 32 distinct active or closed credential scopes.
+Reaching this limit disables MCP for additional credentials until restart.
+Passive status requests consume no slots. The boundary isolates connections,
+while server-side accounts and files still follow the operator's configuration.
+
 Discovery runs when Penguin needs tools. After a failure, a server is eligible
 for another attempt after 1, 2, 4, 8, 16, 32 and then 60 seconds. A successful
 listing resets the delay. Status reads and elapsed time alone never initiate
