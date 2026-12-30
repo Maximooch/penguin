@@ -3,6 +3,18 @@
 # If you don't already have a config.yml file you can either configure it in the setup wizard, or rename this file to config.yml and edit values as needed.
 # If you already have a config.yml file, you can edit it to your liking.
 
+# Only the operator can opt into project instructions and installed distributions.
+skills:
+  enabled: true
+  include_bundled: true
+  trust_project_skills: false
+  packages: []
+  max_scan_depth: 6
+  max_skill_dirs: 2000
+  scan_paths:
+    user: ["~/.penguin/skills", "~/.agents/skills", "~/.claude/skills"]
+    project: [".penguin/skills", ".agents/skills"]
+
 workspace:
   path: ~/penguin_workspace
   create_dirs:

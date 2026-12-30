@@ -10,6 +10,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from pydantic import Field
+
 try:  # pragma: no cover - import availability depends on optional extra
     from mcp.server.fastmcp import FastMCP
 
@@ -74,6 +76,7 @@ DEFAULT_DENIED_PATTERNS = (
     "send_message",
 )
 
+_OMITTED = object()
 _JSON_TYPE_TO_PYTHON: dict[str, Any] = {
     "string": str,
     "integer": int,
@@ -302,10 +305,13 @@ class PenguinMCPServer:
         properties = input_schema.get("properties", {})
         required = set(input_schema.get("required", []))
         param_to_property: dict[str, str] = {}
+        preserve_null: set[str] = set()
 
         async def handler(**kwargs: Any) -> str:
             arguments = {
-                param_to_property.get(key, key): value for key, value in kwargs.items()
+                param_to_property.get(key, key): value
+                for key, value in kwargs.items()
+                if value is not _OMITTED and (value is not None or key in preserve_null)
             }
             return self.call_tool(tool_name, arguments)
 
@@ -318,7 +324,16 @@ class PenguinMCPServer:
             if param_name in param_to_property:
                 param_name = f"{param_name}_{len(param_to_property)}"
             param_to_property[param_name] = property_name
-            default = inspect.Parameter.empty if property_name in required else None
+            # FastMCP supplies the declared default for each absent parameter.
+            # For nullable fields only, use an identity marker so an explicit
+            # null can still clear a value. Keep all other tool defaults intact.
+            default = None
+            if property_name in required:
+                default = inspect.Parameter.empty
+                preserve_null.add(param_name)
+            elif _allows_null(property_schema):
+                default = Field(default_factory=lambda: _OMITTED)
+                preserve_null.add(param_name)
             annotation = _python_annotation_for_schema(property_schema)
             if runtime_tool is not None:
                 annotation = runtime_tool.argument_types.get(property_name, annotation)
@@ -391,13 +406,26 @@ def _object_schema(schema: Any) -> dict[str, Any]:
     return result
 
 
+def _allows_null(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    kind = schema.get("type")
+    return (
+        kind == "null"
+        or (isinstance(kind, list) and "null" in kind)
+        or any(_allows_null(item) for item in schema.get("anyOf", []))
+        or any(_allows_null(item) for item in schema.get("oneOf", []))
+    )
+
+
 def _python_annotation_for_schema(schema: Any) -> Any:
     if not isinstance(schema, dict):
         return Any
     schema_type = schema.get("type")
     if isinstance(schema_type, list):
         schema_type = next((item for item in schema_type if item != "null"), None)
-    return _JSON_TYPE_TO_PYTHON.get(str(schema_type), Any)
+    annotation = _JSON_TYPE_TO_PYTHON.get(str(schema_type), Any)
+    return annotation | None if _allows_null(schema) else annotation
 
 
 def _safe_identifier(value: str) -> str:

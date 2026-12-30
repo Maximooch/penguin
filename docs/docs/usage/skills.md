@@ -16,25 +16,61 @@ my-skill/
 └── assets/       # optional templates/resources
 ```
 
-## Current Status
+## Discovery and trust
 
-Implemented so far:
+Penguin loads skill names and descriptions into conversation context, then
+loads a skill's instructions only on activation. Each session tracks its own
+activations. Configure discovery in your user configuration file.
 
-- Local skill discovery from configured user/project scan paths
-- `SKILL.md` frontmatter validation
-- Compact skill catalog loading as `MessageCategory.CONTEXT`
-- Explicit skill activation through runtime tools
-- Activated skill content loaded as `MessageCategory.CONTEXT`
-- Per-session activation dedupe
-- CLI commands for listing, inspecting, activating, and diagnosing skills
+```yaml
+skills:
+  enabled: true
+  trust_project_skills: false
+  include_bundled: true
+  packages: []
+  max_scan_depth: 6
+  max_skill_dirs: 2000
+  scan_paths:
+    user: ["~/.penguin/skills", "~/.agents/skills", "~/.claude/skills"]
+    project: [".penguin/skills", ".agents/skills"]
+```
 
-Not implemented yet:
+Set `trust_project_skills: true` in the user file to opt into instructions
+from checked-out projects. This setting applies across projects. Keep it off
+if you work with untrusted repositories. A project cannot enable trust, add
+a Python package or label its own skill directories as user or bundled roots.
 
-- Web API skill endpoints
-- TUI skill panel/actions
-- Package-manager based skill installation
-- Skill eval runner
-- Automatic skill-trigger heuristics
+Relative user paths start in your home directory. Relative bundled paths start
+in the installed Penguin package. Project paths must stay under the active
+project, even if a caller supplies an absolute path. Project-authored paths
+must be relative. Use real YAML booleans, static paths and lists of up to 64
+entries. Environment-variable expansion, parent traversal, network paths,
+linked manifests and redirected scan directories are rejected. The maximum
+depth can be set from 0 to 32, and the candidate limit from 1 to 10,000.
+
+The first valid name wins, in order of user, bundled, approved Python packages,
+then trusted project paths. Within one directory Penguin visits shallow paths
+first and sorts siblings by name. A manifest is limited to 256 KiB. Frontmatter
+is limited to 16,384 characters and cannot use YAML anchors or aliases.
+
+### Python distribution metadata
+
+A wheel can declare a static skill directory in its `pyproject.toml`.
+
+```toml
+[project.entry-points."penguin.skills"]
+csv-cleanup = "example_pack.skills.csv_cleanup"
+
+[tool.setuptools.package-data]
+example_pack = ["skills/csv_cleanup/SKILL.md"]
+```
+
+Include the manifest as package data, with `name: csv-cleanup`. After installing
+the reviewed wheel in Penguin's environment, add its distribution name under
+`skills.packages`, for example `packages: [example-pack]`. Penguin checks the
+wheel's installed file list and reads the manifest in place. Discovery never
+calls `EntryPoint.load()`. Callable entry points, archives and editable source
+trees outside the environment's package directories are unsupported.
 
 ## Skill File Format
 
@@ -62,7 +98,9 @@ Required frontmatter fields:
 | `name` | Stable skill identifier. Use a lowercase slug such as `csv-cleanup`. |
 | `description` | Short catalog description used to help decide when the skill is relevant. |
 
-Optional frontmatter fields may be preserved as metadata. `allowed-tools`, when present, is treated as advisory metadata only; it does not bypass Penguin's normal tool permissions.
+Optional frontmatter fields are preserved as metadata. `allowed-tools` is a
+list of tool names that the author expects to use. It neither grants access
+nor changes the active agent's permissions.
 
 ## Manual Installation
 
@@ -78,7 +116,7 @@ mkdir -p .penguin/skills
 cp -R ./my-skill .penguin/skills/my-skill
 ```
 
-Project skills are intentionally trust-sensitive. Penguin should not treat arbitrary repository-owned instructions as trusted just because a folder exists. Enable or trust project skill loading deliberately in configuration when using project-local skills.
+Review a project skill before enabling project discovery in your user file.
 
 ## CLI Commands
 
@@ -145,24 +183,19 @@ penguin-cli skill doctor
 
 to inspect malformed frontmatter, invalid names, missing required fields, collisions, and ignored project skills.
 
-## Security Notes
+## Security notes
 
-Skills are instruction bundles, not permission grants.
+Review instructions before trusting a new source. Activating a skill loads
+text and a bounded list of resources. It never executes scripts. Any command,
+file access or other action still passes through the corresponding tool's
+permission checks.
 
-- Do not auto-trust project skills from arbitrary repositories.
-- Treat `allowed-tools` as a hint, not an authorization bypass.
-- Scripts inside skill folders still need to go through Penguin's normal command/file/network permission model.
-- Package-manager installation is deferred; install by copying folders until local runtime semantics are stable.
+## Web API
 
-## Planned Interfaces
-
-### Web API
-
-Planned endpoints:
-
-- `GET /api/v1/skills` for compact catalog and diagnostics
-- `GET /api/v1/skills/{name}` for full `SKILL.md` inspection without activation
-- `POST /api/v1/skills/{name}/activate` to load skill content into a session as `CONTEXT`
+- `GET /api/v1/skills` returns the catalog and diagnostics.
+- `GET /api/v1/skills/{name}` inspects a skill without activating it.
+- `POST /api/v1/skills/{name}/activate` loads context into a session.
+- `POST /api/v1/skills/{name}/deactivate` removes its active context.
 
 ### TUI
 

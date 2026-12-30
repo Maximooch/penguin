@@ -1,11 +1,9 @@
 from typing import Any, Dict, List, Literal, NoReturn, Optional
 from fastapi import (
-    APIRouter,
     Depends,
     WebSocket,
     WebSocketDisconnect,
     HTTPException,
-    BackgroundTasks,
     Request,
     Response,
     UploadFile,
@@ -26,7 +24,6 @@ from pathlib import Path
 import re
 from contextlib import nullcontext, suppress
 import tempfile
-import time
 import uuid
 from websockets.exceptions import ConnectionClosed
 import httpx
@@ -45,8 +42,6 @@ from penguin.llm.runtime import (
     restore_reasoning_variant_override as restore_llm_reasoning_variant_override,
     resolve_reasoning_payload,
 )
-from penguin.run_mode import RunMode
-from penguin.runtime.time_limits import MAX_MINUTES
 from penguin.core_runtime.session_goals import (
     GoalConflictError,
     GoalNotFoundError,
@@ -172,21 +167,42 @@ from penguin.web.services.system_status import (
     get_path_info,
     get_vcs_info,
 )
-from penguin.web.services.project_payloads import TaskSummary, serialize_task_payload
-from penguin.web.services.project_execution import bound_task
-from penguin.web.schemas.task_execution import TaskRequest
-from penguin.web.services.task_execution import (
-    execute_task_sync as run_sync_task,
-    queue_task,
+from penguin.web.dependencies import get_core, router
+from penguin.web.project_routes import (
+    router as project_router,
+    create_project as create_project,
+    delete_project as delete_project,
+    get_project as get_project,
+    init_project as init_project,
+    list_projects as list_projects,
+    run_project as run_project,
+    start_project as start_project,
 )
+from penguin.web.task_routes import (
+    router as task_router,
+    complete_task as complete_task,
+    create_task as create_task,
+    delete_task as delete_task,
+    execute_task as execute_task,
+    execute_task_from_project as execute_task_from_project,
+    execute_task_sync as execute_task_sync,
+    get_task as get_task,
+    list_tasks as list_tasks,
+    resume_task_clarification as resume_task_clarification,
+    start_task as start_task,
+)
+from penguin.web.schemas.projects import (
+    ClarificationAnswerRequest as ClarificationAnswerRequest,
+    ProjectCreateRequest as ProjectCreateRequest,
+    ProjectInitRequest as ProjectInitRequest,
+    ProjectRunRequest as ProjectRunRequest,
+    ProjectStartRequest as ProjectStartRequest,
+    TaskCreateRequest as TaskCreateRequest,
+    TaskExecutionRequest as TaskExecutionRequest,
+)
+from penguin.web.schemas.task_execution import TaskRequest as TaskRequest
 from penguin.web.services.task_stream import stream_task as stream_runmode_task
 from penguin.web.specification_routes import router as specification_router
-from penguin.web.services.projects import (
-    delete_project_with_tasks,
-    initialize_project_from_blueprint,
-    run_project_workflow,
-    start_project_execution,
-)
 from penguin.web.services.local_discovery import (
     local_model_candidates,
     remember_local_selection,
@@ -232,13 +248,6 @@ def _format_error_response(error: Exception, status_code: int = 500) -> HTTPExce
         return HTTPException(
             status_code=status_code, detail={"error": penguin_error.to_dict()}
         )
-
-
-def _serialize_task_payload(
-    task: TaskSummary, *, include_metadata: bool = True
-) -> Dict[str, Any]:
-    """Serialize a task for web responses using the shared PM payload shape."""
-    return serialize_task_payload(task, include_metadata=include_metadata)
 
 
 MAX_IMAGES_PER_REQUEST = 10
@@ -469,13 +478,6 @@ def _ensure_session_directory_map(core: PenguinCore) -> dict[str, str]:
         session_dirs = {}
         setattr(core, "_opencode_session_directories", session_dirs)
     return session_dirs
-
-
-def _get_session_request_gate(
-    core: PenguinCore, session_id: Optional[str]
-) -> asyncio.Lock:
-    """Return a REST request gate scoped to one session."""
-    return process_lifecycle.get_session_request_gate(core, session_id)
 
 
 def _bind_session_directory(
@@ -1809,13 +1811,8 @@ class SkillDeactivateRequest(BaseModel):
     session_id: str = "default"
 
 
-router = APIRouter()
 router.include_router(browser_auth_router)
 router.include_router(specification_router)
-
-
-async def get_core():
-    return router.core
 
 
 def _get_coordinator(core: PenguinCore):
@@ -4034,68 +4031,21 @@ async def _process_chat_message(
         with execution_context_scope(execution_context), local_workspace_session(
             http_request, message=request
         ):
-            request_gate = _get_session_request_gate(core, request_session_id)
-            gate_locked_before = request_gate.locked()
-            gate_wait_started = time.perf_counter()
-            active_request_count = process_lifecycle.active_request_count(
-                core, request_session_id
+            process_result = await process_chat_turn(
+                core,
+                execution_context,
+                reasoning_buffer=reasoning_buf if include_reasoning else None,
+                input_data=input_data,
+                context=request.context,
+                max_iterations=request.max_iterations,
+                context_files=context_files,
+                streaming=effective_streaming,
+                stream_callback=stream_cb,
+                api_client_override=request_api_client,
+                model_config_override=request_model_config,
             )
-            _request_log_debug(
-                "chat.trace.before_process request=%s session=%s gate=%s gate_locked=%s active=%s cm=%s tracked=%s ctx=%s",
-                execution_context.request_id or "unknown",
-                request_session_id or "unknown",
-                hex(id(request_gate)),
-                gate_locked_before,
-                active_request_count,
-                hex(id(getattr(core, "conversation_manager", None)))
-                if getattr(core, "conversation_manager", None) is not None
-                else "none",
-                bool(request_tracked),
-                execution_context.as_dict(),
-            )
-            async with request_gate:
-                gate_wait_ms = (time.perf_counter() - gate_wait_started) * 1000
-                _request_log_debug(
-                    "chat.trace.gate_acquired request=%s session=%s gate=%s wait_ms=%.2f tracked=%s",
-                    execution_context.request_id or "unknown",
-                    request_session_id or "unknown",
-                    hex(id(request_gate)),
-                    gate_wait_ms,
-                    bool(request_tracked),
-                )
-                process_started = time.perf_counter()
-                process_result = await process_chat_turn(
-                    core,
-                    execution_context,
-                    reasoning_buffer=reasoning_buf if include_reasoning else None,
-                    input_data=input_data,
-                    context=request.context,
-                    conversation_id=effective_session_id,
-                    agent_id=request.agent_id,
-                    max_iterations=request.max_iterations,
-                    context_files=context_files,
-                    streaming=effective_streaming,
-                    stream_callback=stream_cb,
-                    api_client_override=request_api_client,
-                    model_config_override=request_model_config,
-                )
-                process_ms = (time.perf_counter() - process_started) * 1000
-                if process_result.get("status") == "session_not_found":
-                    raise session_admission.SessionAdmissionError(
-                        404, "session_not_found"
-                    )
-            _request_log_debug(
-                "chat.trace.after_process request=%s session=%s status=%s iterations=%s response_len=%s actions=%s usage=%s process_ms=%.2f preview=%r",
-                execution_context.request_id or "unknown",
-                request_session_id or "unknown",
-                process_result.get("status"),
-                process_result.get("iterations"),
-                len(process_result.get("assistant_response", "") or ""),
-                len(process_result.get("action_results", []) or []),
-                process_result.get("usage") or {},
-                process_ms,
-                _preview_text(process_result.get("assistant_response", "")),
-            )
+            if process_result.get("status") == "session_not_found":
+                raise session_admission.SessionAdmissionError(404, "session_not_found")
 
         link_turn = (
             request.link_execution is not None
@@ -4671,8 +4621,6 @@ async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) ->
                                 execution_context,
                                 stream_queue=response_queue,
                                 input_data=input_data,
-                                conversation_id=effective_session_id,
-                                agent_id=agent_id,
                                 max_iterations=max_iterations,
                                 context_files=context_files,
                                 context=context,
@@ -4891,492 +4839,8 @@ async def _cancel_socket_tasks(*tasks: asyncio.Task | None) -> None:
         await asyncio.gather(*owned, return_exceptions=True)
 
 
-# Enhanced Project Management API
-class ProjectCreateRequest(BaseModel):
-    name: str
-    description: Optional[str] = None
-    workspace_path: Optional[str] = None
-
-
-class ProjectUpdateRequest(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
-    status: Optional[str] = None
-
-
-class ProjectInitRequest(BaseModel):
-    name: str
-    description: Optional[str] = None
-    workspace_path: Optional[str] = None
-    blueprint_path: Optional[str] = None
-
-
-class ProjectStartRequest(BaseModel):
-    project_identifier: str
-    continuous: bool = Field(True, strict=True)
-    time_limit: Optional[int] = Field(None, strict=True, ge=1, le=MAX_MINUTES)
-    session_id: Optional[str] = None
-    directory: Optional[str] = None
-
-
-class ProjectRunRequest(BaseModel):
-    spec_path: Optional[str] = None
-    markdown_content: Optional[str] = None
-    continuous: bool = Field(True, strict=True)
-    time_limit: Optional[int] = Field(None, strict=True, ge=1, le=MAX_MINUTES)
-    session_id: Optional[str] = None
-    directory: Optional[str] = None
-
-
-class TaskCreateRequest(BaseModel):
-    project_id: str
-    title: str
-    description: Optional[str] = None
-    parent_task_id: Optional[str] = None
-    priority: Optional[int] = 1
-
-
-class ClarificationAnswerRequest(BaseModel):
-    answer: str
-    answered_by: Optional[str] = None
-    question_id: Optional[str] = None
-    session_id: Optional[str] = None
-    directory: Optional[str] = None
-
-
-class TaskUpdateRequest(BaseModel):
-    title: Optional[str] = None
-    description: Optional[str] = None
-    status: Optional[str] = None
-    priority: Optional[int] = None
-
-
-class TaskExecutionRequest(BaseModel):
-    session_id: Optional[str] = None
-    directory: Optional[str] = None
-
-
-# Project Management Endpoints
-@router.post("/api/v1/projects")
-async def create_project(
-    request: ProjectCreateRequest, core: PenguinCore = Depends(get_core)
-):
-    """Create a new project."""
-    try:
-        project = await core.project_manager.create_project_async(
-            name=request.name,
-            description=request.description or f"Project: {request.name}",
-            workspace_path=request.workspace_path,
-        )
-        return {
-            "id": project.id,
-            "name": project.name,
-            "description": project.description,
-            "status": project.status,
-            "workspace_path": project.workspace_path,
-            "created_at": project.created_at if project.created_at else None,
-        }
-    except Exception as e:
-        logger.error(f"Error creating project: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/api/v1/projects")
-async def list_projects(core: PenguinCore = Depends(get_core)):
-    """List all projects."""
-    try:
-        projects = await core.project_manager.list_projects_async()
-        return {
-            "projects": [
-                {
-                    "id": project.id,
-                    "name": project.name,
-                    "description": project.description,
-                    "status": project.status,
-                    "workspace_path": project.workspace_path,
-                    "created_at": project.created_at if project.created_at else None,
-                    "updated_at": project.updated_at if project.updated_at else None,
-                }
-                for project in projects
-            ]
-        }
-    except Exception as e:
-        logger.error(f"Error listing projects: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/api/v1/projects/init")
-async def init_project(
-    request: ProjectInitRequest, core: PenguinCore = Depends(get_core)
-):
-    """Initialize a project and optionally sync a Blueprint into it."""
-    return await initialize_project_from_blueprint(
-        core=core,
-        name=request.name,
-        description=request.description,
-        workspace_path=request.workspace_path,
-        blueprint_path=request.blueprint_path,
-    )
-
-
-@router.post("/api/v1/projects/start")
-async def start_project(
-    request: ProjectStartRequest, core: PenguinCore = Depends(get_core)
-):
-    """Start project execution through the real RunMode path."""
-    return await start_project_execution(
-        core=core,
-        project_identifier=request.project_identifier,
-        continuous=request.continuous,
-        time_limit=request.time_limit,
-        session_id=request.session_id,
-        directory=request.directory,
-    )
-
-
-@router.post("/api/v1/projects/run")
-async def run_project(
-    request: ProjectRunRequest, core: PenguinCore = Depends(get_core)
-):
-    """Parse a project spec and immediately start the resulting project workflow."""
-    return await run_project_workflow(
-        core=core,
-        spec_path=request.spec_path,
-        markdown_content=request.markdown_content,
-        continuous=request.continuous,
-        time_limit=request.time_limit,
-        session_id=request.session_id,
-        directory=request.directory,
-    )
-
-
-@router.get("/api/v1/projects/{project_id}")
-async def get_project(project_id: str, core: PenguinCore = Depends(get_core)):
-    """Get a specific project by ID."""
-    try:
-        project = await core.project_manager.get_project_async(project_id)
-        if not project:
-            raise HTTPException(
-                status_code=404, detail=f"Project {project_id} not found"
-            )
-
-        # Get tasks for this project
-        tasks = await core.project_manager.list_tasks_async(project_id=project_id)
-
-        return {
-            "id": project.id,
-            "name": project.name,
-            "description": project.description,
-            "status": project.status,
-            "workspace_path": project.workspace_path,
-            "created_at": project.created_at if project.created_at else None,
-            "updated_at": project.updated_at if project.updated_at else None,
-            "tasks": [_serialize_task_payload(task) for task in tasks],
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting project: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# Temporarily disabled - update_project method not implemented in ProjectManager
-# @router.put("/api/v1/projects/{project_id}")
-# async def update_project(...):
-
-
-@router.delete("/api/v1/projects/{project_id}")
-async def delete_project(project_id: str, core: PenguinCore = Depends(get_core)):
-    """Delete a project and its tasks."""
-    return await delete_project_with_tasks(core=core, project_id=project_id)
-
-
-# Task Management Endpoints
-@router.post("/api/v1/tasks")
-async def create_task(
-    request: TaskCreateRequest, core: PenguinCore = Depends(get_core)
-):
-    """Create a new task in a project."""
-    try:
-        task = await core.project_manager.create_task_async(
-            project_id=request.project_id,
-            title=request.title,
-            description=request.description or request.title,
-            parent_task_id=request.parent_task_id,
-            priority=request.priority or 1,
-        )
-        return _serialize_task_payload(task)
-    except Exception as e:
-        logger.error(f"Error creating task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/api/v1/tasks")
-async def list_tasks(
-    project_id: Optional[str] = None,
-    status: Optional[str] = None,
-    core: PenguinCore = Depends(get_core),
-):
-    """List tasks, optionally filtered by project or status."""
-    try:
-        # Parse status filter
-        status_filter = None
-        if status:
-            from penguin.project.models import TaskStatus
-
-            try:
-                normalized_status = status.strip().lower()
-                status_filter = TaskStatus(normalized_status)
-            except ValueError:
-                valid_options = ", ".join(
-                    task_status.value for task_status in TaskStatus
-                )
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Invalid status: {status}. Valid options: {valid_options}",
-                )
-
-        tasks = await core.project_manager.list_tasks_async(
-            project_id=project_id, status=status_filter
-        )
-
-        return {"tasks": [_serialize_task_payload(task) for task in tasks]}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error listing tasks: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/api/v1/tasks/{task_id}")
-async def get_task(task_id: str, core: PenguinCore = Depends(get_core)):
-    """Get a specific task by ID."""
-    try:
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        return _serialize_task_payload(task)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error getting task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# Temporarily disabled - general update_task method not implemented in ProjectManager
-# Use update_task_status for status changes or implement full update_task method
-# @router.put("/api/v1/tasks/{task_id}")
-# async def update_task(...):
-
-
-@router.delete("/api/v1/tasks/{task_id}")
-async def delete_task(task_id: str, core: PenguinCore = Depends(get_core)):
-    """Delete a task by ID."""
-    try:
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        core.project_manager.storage.delete_task(task_id)
-        return {
-            "task": _serialize_task_payload(task),
-            "message": f"Task '{task.title}' deleted successfully.",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error deleting task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/api/v1/tasks/{task_id}/clarification/resume")
-async def resume_task_clarification(
-    task_id: str,
-    request: ClarificationAnswerRequest,
-    core: PenguinCore = Depends(get_core),
-):
-    """Answer the latest open clarification request and resume task execution."""
-    try:
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        project = None
-        if task.project_id and hasattr(core.project_manager, "get_project_async"):
-            project = await core.project_manager.get_project_async(task.project_id)
-        run_mode = RunMode(core=core)
-        async with bound_task(
-            core, project, session_id=request.session_id, directory=request.directory
-        ):
-            result = await run_mode.resume_with_clarification(
-                task_id=task_id,
-                answer=request.answer,
-                answered_by=request.answered_by,
-                **({"question_id": request.question_id} if request.question_id else {}),
-            )
-
-        if result.get("message") == "clarification_scope_mismatch":
-            raise HTTPException(409, detail="clarification_scope_mismatch")
-        updated_task = await core.project_manager.get_task_async(task_id)
-        response_task = updated_task or task
-
-        return {
-            "task_id": task_id,
-            "result": result,
-            "task": _serialize_task_payload(response_task),
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error resuming task clarification: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# Task Status Management
-@router.post("/api/v1/tasks/{task_id}/start")
-async def start_task(task_id: str, core: PenguinCore = Depends(get_core)):
-    """Return a task to active status without claiming it for execution."""
-    try:
-        from penguin.project.models import TaskStatus
-
-        # Get the task first to check its current status
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        # If task is already active, that's fine - just return success
-        if task.status == TaskStatus.ACTIVE:
-            return {
-                "id": task.id,
-                "title": task.title,
-                "status": task.status.value,
-                "message": "Task is already in active state",
-            }
-
-        # Otherwise, try to transition to active
-        success = core.project_manager.update_task_status(
-            task_id, TaskStatus.ACTIVE, "Started via API"
-        )
-        if not success:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Cannot start task - invalid status transition from {task.status.value}",
-            )
-
-        # Get the updated task
-        updated_task = await core.project_manager.get_task_async(task_id)
-        return {
-            "id": updated_task.id,
-            "title": updated_task.title,
-            "status": updated_task.status.value,
-            "message": "Task moved to active state successfully",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error starting task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/api/v1/tasks/{task_id}/complete")
-async def complete_task(task_id: str, core: PenguinCore = Depends(get_core)):
-    """Approve a review-ready task into completed status."""
-    from penguin.project.exceptions import StateTransitionError, TaskNotFoundError
-
-    try:
-        task = await core.project_manager.approve_task_async(
-            task_id, reviewer="api", notes="Approved via API"
-        )
-    except TaskNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except StateTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {
-        "id": task.id,
-        "title": task.title,
-        "status": task.status.value,
-        "message": "Task approved successfully",
-    }
-
-
-@router.post("/api/v1/tasks/{task_id}/execute")
-async def execute_task_from_project(
-    task_id: str,
-    request: Optional[TaskExecutionRequest] = None,
-    core: PenguinCore = Depends(get_core),
-):
-    """Execute a task using RunMode so web responses preserve current lifecycle truth."""
-    try:
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        if not hasattr(core, "engine") or not core.engine:
-            raise HTTPException(
-                status_code=503, detail="Engine layer not available for task execution"
-            )
-
-        payload = request or TaskExecutionRequest()
-        project = None
-        get_project_async = getattr(core.project_manager, "get_project_async", None)
-        if task.project_id and callable(get_project_async):
-            project_candidate = get_project_async(task.project_id)
-            project = (
-                await project_candidate
-                if asyncio.iscoroutine(project_candidate)
-                else project_candidate
-            )
-        run_mode = RunMode(core=core)
-        async with bound_task(
-            core, project, session_id=payload.session_id, directory=payload.directory
-        ) as execution_context:
-            result = await run_mode.start(
-                name=task.title,
-                description=task.description,
-                context={
-                    "task_id": task_id,
-                    "project_id": task.project_id,
-                    "priority": task.priority,
-                    "session_id": execution_context.session_id,
-                    "conversation_id": execution_context.conversation_id,
-                    "directory": execution_context.directory,
-                },
-            )
-
-        updated_task = await core.project_manager.get_task_async(task_id)
-        response_task = updated_task or task
-
-        return {
-            "task_id": task_id,
-            "result": result,
-            "task": _serialize_task_payload(response_task),
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error executing task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/api/v1/tasks/execute")
-async def execute_task(
-    request: TaskRequest,
-    background_tasks: BackgroundTasks,
-    core: PenguinCore = Depends(get_core),
-):
-    """Validate and accept one background RunMode request."""
-    return await queue_task(core, request, background_tasks)
-
-
-# Enhanced task execution with Engine support
-@router.post("/api/v1/tasks/execute-sync")
-async def execute_task_sync(
-    request: TaskRequest, core: PenguinCore = Depends(get_core)
-):
-    """Await a bounded Engine task or continuous RunMode execution."""
-    return await run_sync_task(core, request)
+router.include_router(project_router)
+router.include_router(task_router)
 
 
 @router.get("/api/v1/token-usage")
