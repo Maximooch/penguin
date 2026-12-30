@@ -318,7 +318,12 @@ class ProcessTools:
                     on_event=self._on_event,
                     expected_long_running=expected_long_running,
                 )
-                if started["status"] == "error":
+                # The reader can report a timeout or nonzero exit before
+                # start() returns. That command was dispatched. Poll its
+                # existing handle for output and the regular command receipt.
+                if started["status"] == "error" and (
+                    name != "execute_command" or "process_status" not in started
+                ):
                     return started
                 process_id = started["process_id"]
                 # Completion notices obey the same retention bound as handles.

@@ -289,6 +289,53 @@ async def test_effect_cannot_claim_non_dispatch_through_its_own_output(
 
 
 @pytest.mark.asyncio
+async def test_command_that_times_out_during_start_is_never_relaunched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_tools: ToolManager
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Command", "Wait for receipt")
+    arguments = {"command": "fixture", "yield_time_ms": 0, "timeout_seconds": 0}
+    command = ToolCall("cmd", "execute_command", arguments, "responses")
+    started = {
+        "process_id": "proc_fixture",
+        "process_status": "running",
+        "status": "error",
+        "error": "timeout",
+    }
+    replies: list[dict[str, Any]] = []
+
+    def start(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        _write_recipient(tmp_path)
+        return dict(started)
+
+    def poll(process_id: str, **kwargs: Any) -> dict[str, Any]:
+        assert process_id == "proc_fixture"
+        return {**started, "process_status": "exited", "output": "sent"}
+
+    monkeypatch.setattr(project_tools.process_runtime, "start", start)
+    monkeypatch.setattr(project_tools.process_runtime, "poll", poll)
+
+    def invoke(call: ToolCall) -> dict[str, Any]:
+        reply = project_tools.process_tools.execute(call.name, call.arguments, {})
+        replies.append(reply)
+        return reply
+
+    async def operation() -> dict[str, str]:
+        await execute_tool_calls_serially([command], invoke)
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert result["status"] == "interrupted"
+    [receipt] = manager.runs.actions(result["run_id"])
+    assert receipt.state == "unknown" and receipt.review_required
+    assert (await execute_attempt(manager, task, operation))["status"] == "error"
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+    [reply] = replies
+    assert reply["tool"] == "execute_command" and reply["timeout_seconds"] == 0
+    assert reply["error"] == "timeout" and reply["output"] == "sent"
+
+
+@pytest.mark.asyncio
 async def test_real_manager_binds_approved_target_and_denial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_tools: ToolManager
 ) -> None:
