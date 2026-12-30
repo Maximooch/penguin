@@ -1859,10 +1859,12 @@ class ActionExecutor:
                 )
                 # Offload synchronous tools to thread pool to avoid blocking the event loop.
                 # asyncio.to_thread preserves contextvars for per-request execution context.
-                result = await asyncio.to_thread(handler, handler_params)
+                from penguin.tools.editing.observation import observe_action_edits
 
-                if asyncio.iscoroutine(result):
-                    result = await result
+                async with observe_action_edits(action_id, action.action_type.value):
+                    result = await asyncio.to_thread(handler, handler_params)
+                    if asyncio.iscoroutine(result):
+                        result = await result
 
             logger.info(f"Action {action.action_type.value} executed successfully")
             # --------------------------------------------------

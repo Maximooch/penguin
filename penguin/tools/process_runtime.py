@@ -27,6 +27,8 @@ from penguin.tools.output_handles import get_default_output_handle_store
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from penguin.tools.windows_process_tree import WindowsJob
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_WAIT_MS = 5_000
@@ -86,7 +88,9 @@ class ManagedProcess:
     retired: bool = False
     expected_long_running: bool = False
     log_identity: tuple[int, int] | None = None
+    instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     log_ref_id: str = field(default_factory=lambda: f"process_{uuid.uuid4().hex}")
+    windows_job: WindowsJob | None = None
 
     def claim_completion_reason(self, reason: str) -> bool:
         """Record why a running process is being ended; the first claim wins."""
@@ -126,6 +130,7 @@ class ProcessRuntime:
         log_dir: str | Path | None = None,
         max_processes: int = 128,
     ) -> None:
+        self.supervisor_id = uuid.uuid4().hex
         self._processes: dict[str, ManagedProcess] = {}
         self._max_events_per_process = max(1, max_events_per_process)
         self._max_processes = max_processes
@@ -263,20 +268,28 @@ class ProcessRuntime:
                             effective_env[SANDBOX_ACTIVE_ENV_VAR] = "1"
                     else:
                         popen_cmd = base_argv
-                process = subprocess.Popen(
-                    popen_cmd,
-                    cwd=resolved_cwd,
-                    env=effective_env,
-                    stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=os.name == "posix",
-                    creationflags=(
-                        subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-                    ),
-                )
+                options = {
+                    "cwd": resolved_cwd,
+                    "stdin": subprocess.PIPE if stdin else subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "bufsize": 1,
+                }
+                windows_job = None
+                if os.name == "nt":
+                    from penguin.tools.windows_process_tree import start_in_job
+
+                    process, windows_job = start_in_job(
+                        popen_cmd, env=effective_env, **options
+                    )
+                else:
+                    process = subprocess.Popen(
+                        popen_cmd,
+                        env=effective_env,
+                        start_new_session=os.name == "posix",
+                        **options,
+                    )
             except OSError as exc:
                 if log_path:
                     Path(log_path).unlink(missing_ok=True)
@@ -288,6 +301,7 @@ class ProcessRuntime:
                 process,
                 env_overrides={key: str(value) for key, value in (env or {}).items()},
                 owns_group=os.name == "posix",
+                windows_job=windows_job,
                 log_path=log_path,
                 log_identity=log_identity,
                 owner=owner,
@@ -331,6 +345,56 @@ class ProcessRuntime:
                     next_sequence=record.next_sequence - 1,
                 )
 
+    def owned_snapshot(
+        self,
+        process_id: str,
+        *,
+        owner: tuple[str, str],
+        supervisor_id: str,
+        instance_id: str,
+        roots: tuple[Path, ...],
+    ) -> dict[str, Any] | None:
+        """Inspect exactly one live supervisor record, without advancing a cursor.
+
+        Stable request IDs can be replayed across runtimes. Require both
+        generation IDs, the owner and a still-authorized working directory.
+        Hold the registry lock until the snapshot is complete so retirement
+        cannot substitute a different record or an archived receipt.
+        """
+        if supervisor_id != self.supervisor_id:
+            return None
+        with self._lock:
+            record = self._processes.get(process_id)
+            if (
+                record is None
+                or record.retired
+                or record.instance_id != instance_id
+                or record.owner != owner
+                or not any(Path(record.cwd).is_relative_to(root) for root in roots)
+            ):
+                return None
+            with record.changed:
+                payload = self._snapshot(
+                    record,
+                    output="",
+                    since_sequence=0,
+                    next_sequence=record.next_sequence - 1,
+                )
+                payload["output_tail"] = self._tail(record)
+                payload["session_id"], payload["agent_id"] = record.owner
+                return payload
+
+    @staticmethod
+    def _tail(record: ManagedProcess, limit: int = 8192) -> str:
+        """Bound work by the visible tail instead of copying every retained event."""
+        chunks = []
+        for event in reversed(record.events):
+            if not limit:
+                break
+            chunks.append(event.text[-limit:])
+            limit -= len(chunks[-1])
+        return "".join(reversed(chunks))
+
     def list_processes(
         self,
         *,
@@ -345,6 +409,7 @@ class ProcessRuntime:
                 if (owner is None or record.owner == owner)
                 and (agent_task_id is None or record.agent_task_id == agent_task_id)
             }
+
     def _retired_path(self, process_id: str) -> Path | None:
         if self._retired_dir is None:
             return None
@@ -384,6 +449,8 @@ class ProcessRuntime:
             with record.write_lock:
                 if record.process.stdin is not None:
                     record.process.stdin.close()
+            if record.windows_job is not None:
+                record.windows_job.close()
             del self._processes[record.process_id]
             # A poll waiting on this record now answers from the receipt.
             record.retired = True
@@ -635,41 +702,17 @@ class ProcessRuntime:
         return result
 
     def _signal(self, record: ManagedProcess, mode: str) -> None:
-        from penguin.system.tool_environment import build_tool_environment
-
         try:
-            if os.name == "nt" and record.process.poll() is None:
-                if mode == "interrupt":
+            if record.windows_job is not None:
+                record.windows_job.observe_children(record.process)
+                if mode == "interrupt" and record.process.poll() is None:
                     try:
                         record.process.send_signal(signal.CTRL_BREAK_EVENT)
                         return
                     except OSError:
-                        # Services/headless hosts may have no console. Use the
-                        # same bounded tree termination as other stop modes.
-                        if record.process.poll() is not None:
-                            return
-                # Killing only cmd.exe leaves its Python/build children alive.
-                result = subprocess.run(
-                    [
-                        str(
-                            Path(os.environ.get("SystemRoot", "C:\\Windows"))
-                            / "System32"
-                            / "taskkill.exe"
-                        ),
-                        "/PID",
-                        str(record.process.pid),
-                        "/T",
-                        "/F",
-                    ],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                    env=build_tool_environment(),
-                )
-                if result.returncode and record.process.poll() is None:
-                    from penguin.tools.windows_process_tree import terminate_owned_tree
-                    logger.warning("taskkill failed; using native owned-tree cleanup")
-                    terminate_owned_tree(record.process)
+                        # A headless host may not have a shared console.
+                        logger.debug("No Windows console for Ctrl+Break", exc_info=True)
+                record.windows_job.terminate()
             elif record.owns_group:
                 if record.process.returncode is not None and _pid_in_use(
                     record.process.pid
@@ -889,9 +932,7 @@ class ProcessRuntime:
                 since_sequence=0,
                 next_sequence=record.next_sequence - 1,
             )
-            payload["output_tail"] = "".join(event.text for event in record.events)[
-                -8192:
-            ]
+            payload["output_tail"] = self._tail(record)
             payload["session_id"], payload["agent_id"] = record.owner
         try:
             record.on_event(kind, payload)
@@ -940,6 +981,8 @@ class ProcessRuntime:
             "status": "error" if error else "completed",
             "result": result,
             "process_id": record.process_id,
+            "process_supervisor_id": self.supervisor_id,
+            "process_instance_id": record.instance_id,
             "process_status": status,
             "returncode": returncode,
             "command": record.command,
@@ -962,7 +1005,7 @@ class ProcessRuntime:
     def get_process_info(
         self, process_id: str, *, max_output_chars: int = 2000
     ) -> dict[str, Any] | None:
-        """Read-only peek at a running or recently exited process for E-core inspection."""
+        """Inspect a running or recently exited process without consuming output."""
         with self._lock:
             record = self._processes.get(process_id)
         if record is None:
