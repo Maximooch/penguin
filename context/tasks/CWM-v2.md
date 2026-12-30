@@ -2,13 +2,44 @@
 
 ## Status
 
-- State: draft task brief
+- State: core policy and deterministic tool previews implemented. Later phases remain proposals.
 - Created: 2026-05-23
 - Research revision: 2026-07-29
 - Owner: Maximus / Penguin
 - Scope: `penguin/system/` conversation context pipeline, with future shared Penguin/Link package path
 
-## Problem
+## Implemented scope and evidence
+
+Phases 1 and 3 now run during request assembly. See the
+[configuration reference](../../docs/docs/configuration.md#context-budgets)
+for the supported settings. The larger YAML sketch below includes future
+features. Penguin uses category and recency trimming plus deterministic
+tool previews. It does not call a model to summarize dialogue.
+
+* `penguin/config_context.py` resolves the four presets, explicit overrides
+  and provider limits. `penguin/system/context_packet.py` reserves fixed
+  overhead before selection and reports content-free size diagnostics.
+* `ContextEpoch` keeps active-turn additions in the suffix. Its signature
+  covers the provider projection, including replay repairs. A changed
+  timestamp or UI annotation alone leaves the prefix unchanged.
+  Deliberate image overflow retains exactly the newest configured image
+  parts. Native calls and adjacent results leave the packet together.
+* `ToolResultCompactor` shortens only detached request rows, including a
+  hard per-batch text cap. Original records keep their hashes and artifact
+  pointers. The scoped handle store supports retrieval without rerunning
+  tools. Local artifacts are verified before recovery.
+* `tests/system/test_context_policy.py`, `test_context_prefix.py`,
+  `test_context_packet.py`, `test_context_window_total_budget.py` and
+  `test_tool_result_compactor.py` cover policy, pressure, replay integrity,
+  deterministic recovery and 785 batch allocation boundaries.
+  `tests/llm/openrouter_wire/test_context_*.py` and
+  `test_tool_output_budget.py` cover both HTTP encoders.
+* Live cache hit rates and provider billing deltas still need measurement.
+  The remaining Phase 2 provider-specific cache controls, selective
+  retrieval, optional summarization, optical representations and graph
+  work are outside this change.
+
+## Original problem
 
 Penguin's current `ContextWindowManager` is mostly a category-budget retention and trimming system. It preserves coherence by carrying a large working set forward until a budget threshold trips. That is now hurting latency and cost, especially with large-context OpenRouter models.
 

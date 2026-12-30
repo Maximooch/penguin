@@ -81,8 +81,10 @@ export PENGUIN_WEB_LOG_ENABLED=false
 
 - Coding workflow tools: file reads/writes/diffs, shell commands, test execution, search,
   code analysis, and background process management.
-- Context Window Manager: category-based token budgets, multimodal truncation, and live usage
-  reporting to keep histories within model limits. This supports theoretically infinite sessions.
+- [Context budgets](docs/docs/configuration.md#context-budgets) preserve recent
+  dialogue and complete tool exchanges. The default caps estimated input at
+  48,000 tokens or 70% of the model window, whichever is smaller. Use
+  `read_ref` to retrieve omitted output from a registered session handle.
 - Persistent memory and file-backed context: declarative notes, summary notes, `context/`
   artifacts, docs cache, and daily journal continuity.
 - Multi-agent execution: isolated or shared-context subagents, delegation, planner/

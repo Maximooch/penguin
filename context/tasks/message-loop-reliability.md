@@ -7,19 +7,19 @@ assistant turns, using Codex's `response.completed`-driven loop as the reference
 
 - `penguin/llm/contracts.py`
   - [x] Add typed `LLMCallStatus` and `LLMCallResult` for one provider attempt.
-  - [ ] Extend lifecycle metadata with terminal-event and retry-attempt grouping.
+  - [x] Extend lifecycle metadata with terminal-event and retry-attempt grouping.
 
 - `penguin/llm/api_client.py`
   - [x] Populate `LLMCallResult` for successful, retryable, fatal, and cancelled
         provider attempts while preserving legacy string responses.
-  - [ ] Stop formatting provider failures as assistant text on Engine-owned paths.
+  - [x] Stop formatting provider failures as assistant text on Engine-owned paths.
 
 - `penguin/llm/runtime.py`
   - [x] Drive retry/failure decisions from `LLMCallResult`, not text prefixes.
   - [x] Raise structured provider errors when retryable/fatal failures remain.
   - [x] Log native tool-call batch size, names, argument chars, duration, and
         result statuses.
-  - [ ] Add provider-specific retry budgets/backoff and reconnect notices.
+  - [x] Add provider-specific retry budgets/backoff and reconnect notices.
 
 - `penguin/llm/adapters/openai.py`
   - [x] Treat Codex/OpenAI stream transport closes before `response.completed` as
@@ -35,12 +35,12 @@ assistant turns, using Codex's `response.completed`-driven loop as the reference
   - [x] Log provider-attempt waterfall timing, context snapshot, tool-schema
         count, stream finalization timing, tool phase timing, and per-iteration
         loop summaries.
-  - [ ] Split transient stream chunks from committed assistant messages.
+  - [x] Split transient stream chunks from committed assistant messages.
   - [x] Abort or discard uncommitted stream buffers on failed attempts.
 
 - `penguin/system/context_window.py`
   - [x] Log context-window snapshots with total/adjusted tokens, category
-        totals, over-budget flags, and largest message previews.
+        totals, over-budget flags, and message sizes without content.
   - [x] Log trim results with removed message count and tokens freed.
 
 - `penguin/tools/runtime.py`
@@ -63,13 +63,15 @@ assistant turns, using Codex's `response.completed`-driven loop as the reference
 - `penguin/core.py`
   - [x] Add a scoped stream-abort helper so failed attempts do not finalize partial
         assistant text as dialog.
-  - [ ] Emit explicit recoverable provider-failure events for TUI/web clients.
+  - [x] Emit explicit recoverable provider-failure events for TUI/web clients
+        through `penguin/llm/provider_events.py` and the backend adapters.
 
 - `penguin/web/routes.py`
   - [x] Include process `status`, `recoverable`, and structured `error` in chat
         responses when present.
-  - [ ] Ensure web/SSE clients render recoverable provider failures distinctly
-        from normal assistant messages.
+  - [x] Publish retry and terminal failure details separately from assistant
+        messages on REST, websocket and SSE transports.
+  - [ ] Verify final rendering in each frontend.
 
 - `tests/test_engine_initialization.py`
   - [x] Cover retryable provider failures through typed attempt results.
@@ -85,16 +87,24 @@ assistant turns, using Codex's `response.completed`-driven loop as the reference
   - [x] Cover Codex stream breakdown lifecycle data for function-call argument
         deltas.
 
-- `tests/llm/test_provider_contract_matrix.py`
-  - [ ] Add incomplete-stream fixtures for completed/failed/cancelled/interrupted
-        provider-native replay.
+- `tests/llm/test_provider_contract_matrix.py` and `tests/llm/openrouter_wire/`
+  - [x] Exercise incomplete and cancelled streams, released native calls and
+        terminal tool statuses. Prepared-request parity remains a separate task.
 
-- `tests/api/`
-  - [ ] Add route contract tests for recoverable provider failure payloads.
+- `tests/api/test_provider_error_transport.py`
+  - [x] Add route contract tests for recoverable provider failure payloads.
 
-- `tests/system/`
-  - [ ] Add long-run fault-injection loop tests: intermittent disconnects must not
-        persist partial assistant text as completed turns and must release next turn.
+- `tests/llm/openrouter_wire/test_engine_recovery.py`
+  - [x] Reuse an Engine, client and session for 24 turns on each transport.
+        Disconnects and cancellations leave no partial accepted text or tool
+        calls in the next request, and a later turn can proceed.
+
+## Regression evidence
+
+Run `uv run python -m pytest -q tests/llm/openrouter_wire tests/llm/test_provider_retry_policy.py tests/core_runtime/test_transient_provider_streams.py tests/api/test_provider_error_transport.py`.
+The scripted transports reject live network access. The tests inspect
+request counts, attempt identities, cancellation during backoff and the
+absence of failed text in accepted conversation and UI records.
 
 ## Deferred Follow-up
 
