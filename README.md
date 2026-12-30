@@ -79,8 +79,9 @@ export PENGUIN_WEB_LOG_ENABLED=false
 
 ## What You Get
 
-- Coding workflow tools: file reads/writes/diffs, shell commands, test execution, search,
-  code analysis, and background process management.
+- Coding tools include [file edits](docs/docs/tools/file-edits.md) with stale-file
+  checks, shell commands, test execution, search, code analysis, and background
+  process management.
 - [Context budgets](docs/docs/configuration.md#context-budgets) preserve recent
   dialogue and complete tool exchanges. The default caps estimated input at
   48,000 tokens or 70% of the model window, whichever is smaller. Use

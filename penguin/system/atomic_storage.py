@@ -19,7 +19,13 @@ if TYPE_CHECKING:
     from _thread import RLock
     from collections.abc import Callable, Iterator
 
-__all__ = ["atomic_write_text", "interprocess_lock", "store_lock", "synchronized_store"]
+__all__ = [
+    "atomic_write_text",
+    "interprocess_lock",
+    "replace_file",
+    "store_lock",
+    "synchronized_store",
+]
 
 logger = logging.getLogger(__name__)
 _LOCKS: WeakValueDictionary[str, RLock] = WeakValueDictionary()
@@ -140,8 +146,16 @@ def _sharing_violation(error: OSError, source: Path, target: Path) -> bool:
     return source_access in (0, 32, 33, 303) and target_access in (0, 2, 3, 32, 33, 303)
 
 
-def _replace(source: Path, target: Path) -> None:
+def replace_file(
+    source: Path,
+    target: Path,
+    *,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """Publish a staged sibling, revalidating before every Windows retry."""
     for attempt in range(len(_RETRY_DELAYS) + 1):
+        if before_replace is not None:
+            before_replace()
         try:
             os.replace(source, target)
             return
@@ -174,7 +188,7 @@ def atomic_write_text(target: Path, text: str) -> None:
             output.write(text)
             output.flush()
             os.fsync(output.fileno())
-        _replace(temporary, target)
+        replace_file(temporary, target)
     finally:
         if temporary is not None:
             try:
