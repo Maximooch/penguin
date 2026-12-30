@@ -47,6 +47,7 @@ class AgentTreeController:
         self.root_id = root_session_id or f"runtime-{uuid4().hex}"
         self.store = store_for(core)
         self.runtimes: dict[str, AgentRuntimeSpec] = {}
+        self.retiring: set[str] = set()
         self._requests: dict[tuple[str, str], AgentRuntimeSpec] = {}
         self.executor = AgentExecutor(core, scheduler=scheduler)
         self.executor.owner = self
@@ -102,6 +103,15 @@ class AgentTreeController:
             return
         if self.store is not None:
             self.store.remove(spec.runtime_id)
+        self.detach(spec)
+
+    def detach(self, spec: AgentRuntimeSpec) -> None:
+        """Release an in-memory handle only for the named runtime generation."""
+        if self.runtimes.get(spec.agent_id) is not spec:
+            return
+        # Shutdown leaves terminal status readable to observers of this core.
+        if self._shutdown is None:
+            self.executor.detach(spec.agent_id)
         self.runtimes.pop(spec.agent_id)
         if spec.request_id:
             self._requests.pop((spec.parent_execution_id, spec.request_id), None)
@@ -133,8 +143,10 @@ class AgentTreeController:
 
     async def shutdown(self) -> int:
         """Join the same disposal operation even if a waiter is cancelled."""
+        from penguin.multi.disposal import dispose_tree
+
         if self._shutdown is None:
-            self._shutdown = asyncio.create_task(self.executor.shutdown())
+            self._shutdown = asyncio.create_task(dispose_tree(self))
         return await asyncio.shield(self._shutdown)
 
 

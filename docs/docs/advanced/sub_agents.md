@@ -88,8 +88,12 @@ The CLI exposes these persona presets via `penguin agent personas`, and you can 
 Sub-agents can also be managed directly from model output using ActionXML tags:
 
 - `<spawn_sub_agent>{...}</spawn_sub_agent>` – create a child (defaults to isolated session/CW). Supports `id`, `parent`, `persona`, `system_prompt`, `share_session`, `share_context_window`, `shared_context_window_max_tokens`, `model_config_id` or `model_overrides`, `default_tools`, and an optional `initial_prompt`.
-- `<stop_sub_agent>{"id": "child"}</stop_sub_agent>` – pause a child (engine-driven loops should skip work).
-- `<resume_sub_agent>{"id": "child"}</resume_sub_agent>` – resume a paused child.
+- `<pause_sub_agent>{"id":"child"}</pause_sub_agent>` closes admission while current work finishes.
+- `<resume_sub_agent>{"id":"child"}</resume_sub_agent>` allows new assignments.
+- `<cancel_agent_task>{"task_id":"..."}</cancel_agent_task>` targets a specific attempt.
+- `<restart_agent_task>{"task_id":"..."}</restart_agent_task>` reruns the assignment as a new attempt. Check for side effects first.
+- `<delete_sub_agent>{"id":"child"}</delete_sub_agent>` retires an idle leaf and preserves its history.
+- `stop_sub_agent` is a deprecated alias for pause plus cancellation.
 - `<delegate>{"parent": "default", "child": "child", "content": "…", "channel": "dev-room"}</delegate>` – send a message to a child and record a delegation event (includes `channel`).
 
 See `penguin/prompt_actions.py` for the full syntax and examples.

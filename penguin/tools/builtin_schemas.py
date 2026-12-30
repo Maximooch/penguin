@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from penguin.multi.policy import AGENT_CONTROL_TOOLS
 from penguin.tools.core.todo_tools import get_todo_tool_schemas
 from penguin.tools.editing.registry import (
     get_edit_tool_public_names,
@@ -1580,34 +1581,25 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                 "required": ["id"],
             },
         },
-        {
-            "name": "stop_sub_agent",
-            "description": "Pause a running sub-agent. Messages still log but engine-driven actions stop.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "string",
-                        "description": "The sub-agent ID to pause",
-                    }
+        *(
+            {
+                "name": name,
+                "description": description,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        selector: {"type": "string", "minLength": 1},
+                        "runtime_id": {
+                            "type": "string",
+                            "description": "Optional guard against a reused agent ID.",
+                        },
+                    },
+                    "required": [selector],
+                    "additionalProperties": False,
                 },
-                "required": ["id"],
-            },
-        },
-        {
-            "name": "resume_sub_agent",
-            "description": "Resume a paused sub-agent.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "id": {
-                        "type": "string",
-                        "description": "The sub-agent ID to resume",
-                    }
-                },
-                "required": ["id"],
-            },
-        },
+            }
+            for name, (selector, description) in AGENT_CONTROL_TOOLS.items()
+        ),
         {
             "name": "get_agent_status",
             "description": "Get status of background agents. Query a specific agent or get all agent statuses.",

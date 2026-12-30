@@ -2,20 +2,41 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 from penguin.system.execution_context import get_current_execution_context
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+AGENT_CONTROL_TOOLS = {
+    "pause_sub_agent": ("id", "Block new turns. The current task can finish."),
+    "resume_sub_agent": ("id", "Allow new turns without replaying prior work."),
+    "cancel_agent_task": ("task_id", "Cancel one attempt and its active descendants."),
+    "restart_agent_task": (
+        "task_id",
+        "Explicitly rerun a settled assignment as a new background task. "
+        "This can repeat side effects.",
+    ),
+    "delete_sub_agent": (
+        "id",
+        "Retire an idle leaf agent and preserve its conversation and tasks.",
+    ),
+    "stop_sub_agent": (
+        "id",
+        "Deprecated. Pauses new turns and cancels the current task.",
+    ),
+}
+
 SUBAGENT_TOOL_NAMES = frozenset(
     {
+        *AGENT_CONTROL_TOOLS,
         "delegate",
         "delegate_explore_task",
         "get_agent_status",
         "get_context_info",
-        "resume_sub_agent",
         "send_message",
         "spawn_sub_agent",
-        "stop_sub_agent",
         "sync_context",
         "wait_for_agents",
     }
@@ -63,6 +84,7 @@ def disabled_subagent_result(tool_name: str) -> dict[str, str]:
 
 
 __all__ = [
+    "AGENT_CONTROL_TOOLS",
     "SUBAGENT_TOOL_NAMES",
     "disabled_subagent_result",
     "subagents_enabled",

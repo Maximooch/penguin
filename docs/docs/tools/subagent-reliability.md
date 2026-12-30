@@ -51,6 +51,30 @@ They receive system instructions and the assignment. Set `context_policy` to
 endpoint using `model_config_id`. Inline model overrides support generation
 settings and reject endpoint URLs and unknown keys.
 
+## Controlling a child
+
+All controls use the same root session and check the caller's ancestry.
+A returned `runtime_id` can be supplied to prevent a command from acting on
+a new agent with a reused name.
+
+| Tool | Required argument | Effect |
+| --- | --- | --- |
+| `pause_sub_agent` | `id` | Refuse future assignments and let the active task finish. |
+| `resume_sub_agent` | `id` | Allow new assignments without replaying a previous one. |
+| `cancel_agent_task` | `task_id` | Cancel that attempt, its active descendants and the processes it started. |
+| `restart_agent_task` | `task_id` | Rerun a settled assignment in the same runtime as a new attempt. |
+| `delete_sub_agent` | `id` | Retire an idle child with no descendants and preserve its history. |
+
+A restart can repeat side effects. Inspect the attempt before restarting,
+especially if its outcome is uncertain. The response includes a new `task_id`
+and the original `restarts_task_id`. The deprecated `stop_sub_agent` alias
+pauses new assignments and cancels the current task together.
+
+HTTP callers can use `POST /api/v1/agents/{agent_id}/control` with an
+`action` of `pause`, `resume`, `cancel`, `restart` or `delete`. Include the
+`task_id` for cancel and restart. To target an existing root from a separate
+administrative connection, pass the `root_session_id` from the spawn receipt.
+
 ## Messaging and observation
 
 `send_message` queues messages for registered agents in the current runtime.
@@ -67,7 +91,7 @@ Queues are in memory and do not survive a backend restart.
 
 `delegate` rejects a second background task for a busy child with `agent_busy`.
 Use `send_message` to steer it, `get_agent_status` to inspect it, or
-`stop_sub_agent` to cancel it. Failed delivery includes recovery guidance.
+`cancel_agent_task` to cancel it. Failed delivery includes recovery guidance.
 
 `wait_for_agents` accepts either `ids` for agents or `task_ids` for exact
 attempts. An agent selection binds to the turn running when the wait starts.

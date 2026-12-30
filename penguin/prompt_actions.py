@@ -807,19 +807,34 @@ Create a child agent for isolated or shared-session work.
 ```
 
 
-### stop_sub_agent
-Pause a sub-agent, cancelling a running background task when applicable.
+### pause_sub_agent
+Call `pause_sub_agent` with `{"id":"researcher"}` to block future assignments.
+A running task keeps its current state and can finish.
+ActionXML fallback `<pause_sub_agent>{"id":"researcher"}</pause_sub_agent>`.
 
-**Native tool call:** call `stop_sub_agent` with `{"id":"researcher"}`.
-**ActionXML fallback syntax:** `<stop_sub_agent>{"id":"researcher"}</stop_sub_agent>`
-
+### cancel_agent_task
+Use the immutable task ID from spawn or status. This cancels the selected
+attempt and its active descendants. It does not pause future work.
+ActionXML fallback `<cancel_agent_task>{"task_id":"..."}</cancel_agent_task>`.
 
 ### resume_sub_agent
-Resume a previously paused sub-agent.
+Call `resume_sub_agent` with `{"id":"researcher"}` to allow new assignments.
+Resuming does not replay the last assignment.
+ActionXML fallback `<resume_sub_agent>{"id":"researcher"}</resume_sub_agent>`.
 
-**Native tool call:** call `resume_sub_agent` with `{"id":"researcher"}`.
-**ActionXML fallback syntax:** `<resume_sub_agent>{"id":"researcher"}</resume_sub_agent>`
+### restart_agent_task
+Call `restart_agent_task` with `{"task_id":"..."}` only when explicitly rerunning
+a settled assignment is safe. It creates a new attempt and may repeat side effects.
+ActionXML fallback `<restart_agent_task>{"task_id":"..."}</restart_agent_task>`.
 
+### delete_sub_agent
+Call `delete_sub_agent` with `{"id":"researcher"}` to retire an idle agent with
+no children. Its conversation and attempt history remain available.
+ActionXML fallback `<delete_sub_agent>{"id":"researcher"}</delete_sub_agent>`.
+
+### stop_sub_agent
+Deprecated alias for pausing a child and cancelling its active task together.
+Use the explicit controls above.
 
 ### get_agent_status
 Query background sub-agent status for one agent or all running agents.
@@ -829,8 +844,9 @@ Query background sub-agent status for one agent or all running agents.
 
 **Payload fields:**
 - `id` (optional) - Agent ID to query
-- `agent_id` (optional alias for `id`)
-- `include_result` (optional, default: `false`) - Include completed result payload
+- `task_id` (optional, mutually exclusive with `id`) - Select a specific attempt
+- `include_result` (optional, default: `false`) - Read a page of the result
+- `result_offset` (optional) - Use the previous page's `next_offset` value
 
 **ActionXML fallback examples:**
 ```actionxml

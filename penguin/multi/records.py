@@ -62,6 +62,8 @@ class AgentTaskRecord:
     started_at: float | None
     ended_at: float | None
     outcome: ChildExecutionOutcome
+    restarts_task_id: str | None = None
+    execution_timeout: float | None = None
 
     @classmethod
     def snapshot(cls, task: AgentTask, runtime: AgentRuntimeSpec) -> AgentTaskRecord:
@@ -79,6 +81,8 @@ class AgentTaskRecord:
             started_at=task.started_at,
             ended_at=task.finished_at,
             outcome=ChildExecutionOutcome.observe(task),
+            restarts_task_id=task.restarts_task_id,
+            execution_timeout=task.execution_timeout,
         )
 
     def to_dict(self) -> dict[str, Any]:

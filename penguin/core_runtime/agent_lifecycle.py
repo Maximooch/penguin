@@ -335,6 +335,20 @@ def delete_agent_conversation(core: Any, agent_id: str) -> bool:
     if agent_id == "default":
         raise ValueError("Cannot delete the default agent")
 
+    from penguin.multi.control import managed_tree, owned_child
+    from penguin.multi.disposal import release_runtime
+
+    tree = managed_tree(core, agent_id)
+    if tree is not None:
+        spec = owned_child(tree, agent_id)
+        runtime = getattr(getattr(core, "tool_manager", None), "_process_runtime", None)
+        if runtime is not None and spec.session_id:
+            processes = runtime.list_processes(owner=(spec.session_id, agent_id))
+            if any(status != "exited" for status in processes.values()):
+                raise ValueError("Use delete_sub_agent to stop owned processes")
+        release_runtime(tree, spec, archive=True)
+        return True
+
     removed = core.conversation_manager.remove_agent(agent_id)
     registry = agent_registry_for(core)
     if registry is not None:
@@ -708,6 +722,10 @@ def unregister_agent(
 ) -> bool:
     """Unregister an agent while preserving compatibility with legacy callers."""
 
+    from penguin.multi.control import managed_tree
+
+    if managed_tree(core, agent_id) is not None:
+        return delete_agent_conversation(core, agent_id)
     if preserve_conversation:
         registry = agent_registry_for(core)
         if registry is not None:
@@ -931,7 +949,17 @@ def smoke_check_agents(core: Any) -> dict[str, Any]:
 
 
 def set_agent_paused(core: Any, agent_id: str, paused: bool = True) -> None:
-    """Mark an agent as paused or resumed using conversation metadata."""
+    """Gate child admission independently from shared conversation metadata."""
+    from penguin.multi.control import managed_tree, owned_child
+
+    tree = managed_tree(core, agent_id)
+    if tree is not None:
+        owned_child(tree, agent_id)
+        if paused:
+            tree.executor.pause(agent_id)
+        else:
+            tree.executor.resume(agent_id)
+        return
     conversation = core.conversation_manager.get_agent_conversation(agent_id)
     session = getattr(conversation, "session", None) if conversation else None
     metadata = getattr(session, "metadata", None)
@@ -950,7 +978,12 @@ def set_agent_paused(core: Any, agent_id: str, paused: bool = True) -> None:
 
 
 def is_agent_paused(core: Any, agent_id: str) -> bool:
-    """Return whether an agent is paused via conversation metadata."""
+    """Read child availability without manufacturing a new conversation."""
+    from penguin.multi.controller import agent_trees_for
+
+    for tree in agent_trees_for(core):
+        if agent_id in tree.runtimes:
+            return tree.executor.is_paused(agent_id)
     conversation = core.conversation_manager.get_agent_conversation(agent_id)
     session = getattr(conversation, "session", None) if conversation else None
     metadata = getattr(session, "metadata", None)

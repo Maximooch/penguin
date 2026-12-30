@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from penguin.multi.policy import AGENT_CONTROL_TOOLS
 from penguin.security.tool_approval import ToolGrant, wait_for_tool_approval
 from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.tools.process_tools import PROCESS_TOOL_NAMES
@@ -73,10 +74,9 @@ ASYNC_TOOL_NAMES = frozenset(
         "pydoll_browser_navigate",
         "pydoll_browser_screenshot",
         "reindex_workspace",
-        "resume_sub_agent",
+        *AGENT_CONTROL_TOOLS,
         "send_message",
         "spawn_sub_agent",
-        "stop_sub_agent",
         "sync_context",
         "wait_for_agents",
     }
@@ -99,6 +99,8 @@ class AsyncToolDispatcher:
         """Build the selected async tool coroutine without scheduling it."""
 
         manager = self._tool_manager
+        if tool_name in AGENT_CONTROL_TOOLS:
+            return manager._execute_agent_control(tool_name, tool_input)
         tool_map: dict[str, Callable[[], Awaitable[Any]]] = {
             "memory_search": lambda: manager.perform_memory_search(
                 tool_input["query"],
@@ -123,8 +125,6 @@ class AsyncToolDispatcher:
             ),
             "send_message": lambda: manager._execute_send_message(tool_input),
             "spawn_sub_agent": lambda: manager._execute_spawn_sub_agent(tool_input),
-            "stop_sub_agent": lambda: manager._execute_stop_sub_agent(tool_input),
-            "resume_sub_agent": lambda: manager._execute_resume_sub_agent(tool_input),
             "get_agent_status": lambda: manager._execute_get_agent_status(tool_input),
             "wait_for_agents": lambda: manager._execute_wait_for_agents(tool_input),
             "get_context_info": lambda: manager._execute_get_context_info(tool_input),

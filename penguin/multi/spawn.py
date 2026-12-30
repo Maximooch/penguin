@@ -83,6 +83,7 @@ class SpawnReceipt:
             "status": "ok",
             "agent_id": spec.agent_id,
             "runtime_id": spec.runtime_id,
+            "root_session_id": spec.root_session_id,
             "display_name": spec.display_name,
             "parent": spec.parent_agent_id,
             "share_session": spec.options["share_session"],
@@ -201,6 +202,8 @@ class AgentAdmissionService:
         if actor and actor != "default" and parent != actor:
             raise ValueError("Child must inherit its executing parent's policy")
         validate_spawn_request({"parent": parent})
+        if parent in self.tree.retiring:
+            raise ValueError("Parent agent is being deleted")
         parent_spec = self.tree.runtimes.get(parent)
         if parent_spec is None and any(
             parent in tree.runtimes for tree in agent_trees_for(self.core)
