@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from penguin.prompt.workspace import workspace_turn
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -81,6 +83,7 @@ def _trace_engine_process(
     )
 
 
+@workspace_turn
 async def run_engine_process(
     owner: Any,
     *,

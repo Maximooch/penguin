@@ -11,10 +11,12 @@ from pydantic import BaseModel, StrictBool, conint, constr
 
 from penguin.core_runtime.session_goals import (
     MAX_GOAL_OBJECTIVE_CHARS,
+    MAX_TIME_BUDGET_SECONDS,
 )
 
 __all__ = [
     "SessionGoalRunRequest",
+    "SessionGoalTimeRequest",
     "SessionGoalUpdateRequest",
     "SessionGoalUserStatus",
 ]
@@ -31,6 +33,8 @@ StrictGoalTimeoutSeconds = conint(
     strict=True,
     gt=0,
 )
+StrictTimeBudgetSeconds = conint(strict=True, gt=0, le=MAX_TIME_BUDGET_SECONDS)
+StrictDuration = constr(strict=True, strip_whitespace=True, min_length=1, max_length=48)
 StrictGoalObjective = constr(
     strict=True,
     strip_whitespace=True,
@@ -74,10 +78,17 @@ class SessionGoalUpdateRequest(_StrictRequest):
     status: Optional[SessionGoalUserStatus] = None
     replace: StrictBool = False
     token_budget: Optional[StrictGoalTokenBudget] = None
+    time_budget_seconds: Optional[StrictTimeBudgetSeconds] = None
     metadata: Optional[Dict[str, Any]] = None
     display_command: Optional[StrictGoalDisplayCommand] = None
     client_message_id: Optional[StrictGoalClientMessageID] = None
     client_part_id: Optional[StrictGoalClientMessageID] = None
+
+
+class SessionGoalTimeRequest(_StrictRequest):
+    """An explicit, restart-durable allowance for the existing goal."""
+
+    duration: StrictDuration
 
 
 class SessionGoalRunRequest(_StrictRequest):
