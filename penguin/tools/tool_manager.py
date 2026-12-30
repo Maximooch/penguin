@@ -17,7 +17,7 @@ from collections import defaultdict
 # from .core.support import create_folder, create_file, write_to_file, read_file, list_files, encode_image_to_base64, find_file
 
 from penguin.system.tool_environment import build_tool_environment
-from penguin.config import config, WORKSPACE_PATH
+from penguin.config import config
 from penguin.config_browser import BrowserConfig
 from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
@@ -215,9 +215,7 @@ class ToolManager:
             self._lazy_lock = threading.RLock()
             # Track what's been initialized - expanded for all tools
             self._lazy_initialized = {
-                "declarative_memory_tool": False,
                 "grep_search": False,
-                "summary_notes_tool": False,
                 "notebook_executor": False,
                 "perplexity_provider": False,
                 "memory_provider": False,
@@ -230,12 +228,10 @@ class ToolManager:
 
             # Placeholder attributes for ALL lazy loading
             self._skill_tools = None
-            self._declarative_memory_tool = None
             self._task_tools = None
             self._todo_tools = TodoTools(lambda: self._core)
             self._grep_search = None
             self._file_map = LazyFileMap(self._file_root)
-            self._summary_notes_tool = None
             self._notebook_executor = None
             self._perplexity_provider = None
             self._memory_provider = None
@@ -522,17 +518,10 @@ class ToolManager:
         return self._skill_tools
 
     @property
-    def declarative_memory_tool(self):
-        if not self._lazy_initialized["declarative_memory_tool"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["declarative_memory_tool"]:
-                    with profile_operation(
-                        "ToolManager.lazy_load_declarative_memory_tool"
-                    ):
-                        logger.debug("Lazy-loading declarative memory tool")
-                        self._declarative_memory_tool = DeclarativeMemoryTool()
-                        self._lazy_initialized["declarative_memory_tool"] = True
-        return self._declarative_memory_tool
+    def declarative_memory_tool(self) -> DeclarativeMemoryTool:
+        """Use the current workspace even after a runtime root change."""
+        workspace = memory_tools.note_workspace(self, "add_declarative_note")
+        return DeclarativeMemoryTool(workspace)
 
     @property
     def grep_search(self) -> GrepSearch:
@@ -552,19 +541,10 @@ class ToolManager:
             return self._file_map.load(FileMap)
 
     @property
-    def summary_notes_tool(self):
-        if not self._lazy_initialized["summary_notes_tool"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["summary_notes_tool"]:
-                    with profile_operation("ToolManager.lazy_load_summary_notes_tool"):
-                        logger.debug("Lazy-loading summary notes tool")
-                        # Use WORKSPACE_PATH for summary notes
-                        summary_notes_path = os.path.join(
-                            WORKSPACE_PATH, "notes", "summary_notes.yml"
-                        )
-                        self._summary_notes_tool = SummaryNotes(summary_notes_path)
-                        self._lazy_initialized["summary_notes_tool"] = True
-        return self._summary_notes_tool
+    def summary_notes_tool(self) -> SummaryNotes:
+        """Bind each note operation to the authorized workspace."""
+        workspace = memory_tools.note_workspace(self, "add_summary_note")
+        return SummaryNotes(str(workspace / "notes" / "summary_notes.yml"))
 
     @property
     def notebook_executor(self):
@@ -3078,8 +3058,8 @@ class ToolManager:
                     "find_file", tool_input, file_root=file_root,
                     context=effective_context,
                 ),
-                "add_declarative_note": lambda: self.add_declarative_note(
-                    tool_input["category"], tool_input["content"]
+                "add_declarative_note": lambda: memory_tools.write_note(
+                    self, tool_name, tool_input, effective_context
                 ),
                 "grep_search": lambda: self.perform_grep_search(
                     tool_input["pattern"],
@@ -3140,8 +3120,8 @@ class ToolManager:
                     tool_input,
                     context=effective_context,
                 ),
-                "add_summary_note": lambda: self.add_summary_note(
-                    tool_input["category"], tool_input["content"]
+                "add_summary_note": lambda: memory_tools.write_note(
+                    self, tool_name, tool_input, effective_context
                 ),
                 # "tavily_search": lambda: self.tavily_search(tool_input["query"]),
                 "perplexity_search": lambda: self.perplexity_provider.format_results(
@@ -3447,7 +3427,7 @@ class ToolManager:
                 self.log_error(e, f"Error occurred while executing tool: {tool_name}")
                 return {"error": error_message}
 
-    def add_declarative_note(self, category, content):
+    def add_declarative_note(self, category: str, content: str) -> str:
         return self.declarative_memory_tool.add_note(category, content)
 
     def get_file_map(
@@ -3582,7 +3562,7 @@ class ToolManager:
 
     def add_summary_note(self, category: str, content: str) -> str:
         self.summary_notes_tool.add_summary(category, content)
-        return f"Summary note added: {category} - {content}"
+        return "Summary note saved."
 
     def get_summary_notes(self) -> List[Dict[str, Any]]:
         return self.summary_notes_tool.get_summaries()

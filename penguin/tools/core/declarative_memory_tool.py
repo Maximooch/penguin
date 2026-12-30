@@ -1,39 +1,29 @@
-import logging
-import os
+"""Compatibility API for declarative notes in one explicit workspace."""
+
+from __future__ import annotations
+
+from pathlib import Path
 
 from penguin.memory.declarative_memory import DeclarativeMemory
-from penguin.config import WORKSPACE_PATH
+from penguin.memory.local_notes import LocalNotes
 
-logger = logging.getLogger(__name__)
+__all__ = ["DeclarativeMemoryTool"]
 
 
 class DeclarativeMemoryTool:
-    def __init__(self):
-        try:
-            # Use WORKSPACE_PATH instead of hardcoded relative path
-            notes_dir = os.path.join(WORKSPACE_PATH, "notes")
-            os.makedirs(notes_dir, exist_ok=True)  # Ensure the notes directory exists
-            file_path = os.path.join(notes_dir, "declarative_notes.yml")
-            logger.info(f"Initializing DeclarativeMemory with file path: {file_path}")
-            self.declarative_memory = DeclarativeMemory(file_path)
-        except Exception as e:
-            logger.error(f"Error initializing DeclarativeMemory: {str(e)}")
-            raise
+    """Keep note contents and private paths out of logs and result messages."""
+
+    def __init__(self, workspace: Path | str | None = None) -> None:
+        if workspace is None:
+            from penguin.config import get_workspace_root
+
+            workspace = get_workspace_root()
+        store = LocalNotes.for_workspace(Path(workspace), "declarative")
+        self.declarative_memory = DeclarativeMemory(str(store.path))
 
     def add_note(self, category: str, content: str) -> str:
-        try:
-            self.declarative_memory.add_note(category, content)
-            return f"Added note to {category}: {content}"
-        except Exception as e:
-            error_msg = f"Error adding note: {str(e)}"
-            logger.error(error_msg)
-            return error_msg
+        self.declarative_memory.add_note(category, content)
+        return "Declarative note saved."
 
-    def get_notes(self) -> list:
-        try:
-            notes = self.declarative_memory.get_notes()
-            logger.debug(f"Retrieved notes from DeclarativeMemory: {notes}")
-            return notes
-        except Exception as e:
-            logger.error(f"Error getting notes: {str(e)}")
-            return []
+    def get_notes(self) -> list[dict[str, str]]:
+        return self.declarative_memory.get_notes()

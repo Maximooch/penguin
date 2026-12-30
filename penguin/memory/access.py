@@ -188,7 +188,10 @@ def memory_tool_allowed(
             return True
         if not memory_settings(config)["enabled"]:
             return False
-        MemoryScope.capture(manager, context)
+        scope = MemoryScope.capture(manager, context)
+        if name in {"add_summary_note", "add_declarative_note"}:
+            # These legacy workspace files have no per-tenant ownership.
+            return scope.owner is None and scope.agent_id == "default"
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
     return True
