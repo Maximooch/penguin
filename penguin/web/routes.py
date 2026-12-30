@@ -110,6 +110,7 @@ from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
     SessionGoalUpdateRequest,
 )
+from penguin.web.services.provider_chat import chat_failure, process_chat_turn
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
@@ -4182,7 +4183,10 @@ async def _process_chat_message(
                     bool(request_tracked),
                 )
                 process_started = time.perf_counter()
-                process_result = await core.process(
+                process_result = await process_chat_turn(
+                    core,
+                    execution_context,
+                    reasoning_buffer=reasoning_buf if include_reasoning else None,
                     input_data=input_data,
                     context=request.context,
                     conversation_id=effective_session_id,
@@ -4207,6 +4211,12 @@ async def _process_chat_message(
                 process_ms,
                 _preview_text(process_result.get("assistant_response", "")),
             )
+
+        failure = chat_failure(process_result, request_session_id)
+        if failure is not None:
+            if request.external_subscription_execution is not None:
+                failure["execution"] = request.external_subscription_execution.public_result()
+            return failure
 
         # Build response
         if (
@@ -4369,6 +4379,10 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
 
                 # Handle dict payloads {token, type, include_reasoning}
                 if isinstance(item, dict):
+                    if item.get("event") == "provider.retry":
+                        await websocket.send_json(item)
+                        queue.task_done()
+                        continue
                     tkn = item.get("token", "")
                     mtype = item.get("type", "assistant")
                     inc_reason = bool(item.get("include_reasoning", False))
@@ -4742,7 +4756,10 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 try:
                     with execution_context_scope(execution_context):
                         process_task = asyncio.create_task(
-                            core.process(
+                            process_chat_turn(
+                                core,
+                                execution_context,
+                                stream_queue=response_queue,
                                 input_data=input_data,
                                 conversation_id=effective_session_id,
                                 agent_id=agent_id,
@@ -4778,8 +4795,8 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     f"core.process finished. Result keys: {list(process_result.keys())}"
                 )
 
-                # Finalize streaming message (adds to conversation with reasoning)
-                if hasattr(core, "finalize_streaming_message"):
+                failure = chat_failure(process_result, effective_session_id)
+                if failure is None and hasattr(core, "finalize_streaming_message"):
                     core.finalize_streaming_message(
                         agent_id=agent_id,
                         session_id=effective_session_id,
@@ -4809,6 +4826,17 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     logger.error(f"Error waiting for sender task: {e}", exc_info=True)
                     if sender_task and not sender_task.done():
                         sender_task.cancel()
+
+                if failure is not None:
+                    await websocket.send_json({
+                        "event": "error",
+                        "data": {
+                            **failure,
+                            "code": failure["status"],
+                            "message": failure["error"]["message"],
+                        },
+                    })
+                    continue
 
                 # Send final complete message AFTER sender is done
                 logger.info("Sending 'complete' event to client.")
