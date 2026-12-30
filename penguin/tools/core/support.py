@@ -50,29 +50,24 @@ def create_file(
     content: str = "",
     workspace_path: Optional[str] = None,
 ) -> str:
-    try:
-        logging.getLogger(__name__).debug(
-            f"Attempting to create file at: {os.path.abspath(path)}"
-        )
-        logging.getLogger(__name__).debug(f"Current working directory: {os.getcwd()}")
+    """Publish a new UTF-8 file without reading or replacing an existing file."""
+    from penguin.tools.editing.creation import create_text_file
 
-        root_env = os.environ.get("PENGUIN_WRITE_ROOT", "").lower()
-        root_pref = (
-            root_env
-            if root_env in ("project", "workspace")
-            else get_default_write_root()
+    root_env = os.environ.get("PENGUIN_WRITE_ROOT", "").lower()
+    root_pref = (
+        root_env if root_env in ("project", "workspace") else get_default_write_root()
+    )
+
+    def resolve() -> Path:
+        return enforce_allowed_path(
+            Path(path), root_pref=root_pref, cwd_override=workspace_path
         )
-        safe_path = enforce_allowed_path(
-            Path(path),
-            root_pref=root_pref,
-            cwd_override=workspace_path,
-        )
-        safe_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(safe_path, "w") as f:
-            f.write(content)
-        return f"File created successfully at {os.path.abspath(safe_path)}"
-    except Exception as e:
-        return f"Error creating file: {str(e)}\nStack trace: {traceback.format_exc()}"
+
+    try:
+        created = create_text_file(resolve, content)
+    except (OSError, ValueError, TypeError) as exc:
+        return f"Error creating file: {exc}"
+    return f"File created successfully at {created}"
 
 
 def generate_and_apply_diff(

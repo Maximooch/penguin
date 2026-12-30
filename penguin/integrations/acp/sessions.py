@@ -84,6 +84,19 @@ class SessionRegistry:
         ]
         self.save(session)
 
+    def discard_new(self, sid: str, previous: Any) -> None:
+        """Undo only the just-created native session before it has an owner."""
+        if not is_session_id(sid) or sid not in self.store.session_index:
+            return
+        current = self.store.current_session
+        if not self.store.delete_session(sid):
+            raise RequestError.internal_error({"reason": "Session rollback failed"})
+        if current is not None and current.id == sid:
+            self.store.current_session = previous
+        assets = self.store.base_path.resolve() / "acp-assets" / sid
+        if assets.resolve() == assets and assets.is_dir() and not any(assets.iterdir()):
+            assets.rmdir()
+
     def execution_roots(self, sid: str, roots: tuple[Path, ...]) -> tuple[Path, ...]:
         """Include only this session's private copies of attached resources."""
         if not self.available:
@@ -143,6 +156,43 @@ class SessionRegistry:
             if self._journal_path(session).exists():
                 session.metadata.pop("acp_history", None)
             self.save(session)
+
+    def commit_replay(
+        self, session: Any, roots: tuple[Path, ...], updates: list[dict[str, Any]]
+    ) -> None:
+        """Publish replay results and roots together after transport delivery."""
+        with self.store._store_lock:
+            path = self._journal_path(session)
+            metadata = session.metadata
+            prior = metadata.copy()
+            new_roots = [str(root) for root in self.execution_roots(session.id, roots)]
+            if updates and not path.exists():
+                updates = [*metadata.get("acp_history", []), *updates]
+            payload = "".join(json.dumps(item) + "\n" for item in updates).encode()
+            initial = path.stat() if path.exists() else None
+            offset = initial.st_size if initial else 0
+            try:
+                if payload:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("ab" if initial else "xb") as journal:
+                        journal.write(payload)
+                metadata["acp_additional_directories"] = [
+                    str(root) for root in roots[1:]
+                ]
+                metadata["execution_allowed_roots"] = new_roots
+                self.save(session)
+            except BaseException:
+                metadata.clear()
+                metadata.update(prior)
+                if payload and path.exists():
+                    with path.open("r+b") as journal:
+                        journal.seek(offset)
+                        # Never truncate another session writer's records.
+                        if journal.read(len(payload) + 1) == payload:
+                            journal.truncate(offset)
+                    if initial is None and path.stat().st_size == 0:
+                        path.unlink()
+                raise
 
     def _journal_path(self, session: Any) -> Path:
         if not is_session_id(session.id):

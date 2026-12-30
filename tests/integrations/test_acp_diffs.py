@@ -24,6 +24,7 @@ from penguin.tools.tool_manager import ToolManager
 async def test_committed_native_diff_through_real_tool_dispatch(tmp_path, matches):
     target = tmp_path / "file.txt"
     target.write_text("before\n", encoding="utf-8")
+    original_image = target.read_bytes()
     core = PersistentCore(tmp_path / "sessions")
     core.tool_manager = ToolManager(
         {"workspace_path": str(tmp_path)}, lambda *_args: None, fast_startup=True
@@ -72,8 +73,8 @@ async def test_committed_native_diff_through_real_tool_dispatch(tmp_path, matche
         ]
         if matches:
             assert diffs
-            assert diffs[-1].old_text == "before\n"
-            assert diffs[-1].new_text == "after\n"
+            assert diffs[-1].old_text.encode() == original_image
+            assert diffs[-1].new_text.encode() == target.read_bytes()
             assert diffs[-1].path == str(target)
             assert target.read_text() == "after\n"
         else:

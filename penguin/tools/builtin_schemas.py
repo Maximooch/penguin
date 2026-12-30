@@ -173,7 +173,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "create_file",
-            "description": "Create a new file at the specified path with optional content. Use this when you need to create a new file in the project structure.",
+            "description": "Create a new UTF-8 file with optional content. Existing paths are refused. Use write_file for intentional replacement.",
             "input_schema": {
                 "type": "object",
                 "properties": {
