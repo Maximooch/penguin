@@ -11,6 +11,7 @@ from dotenv import find_dotenv
 from penguin.config_context import ContextPolicy
 from penguin.config_mcp import normalize_mcp_settings
 from penguin.config_memory import memory_settings, tool_settings
+from penguin.config_paths import get_user_config_path
 from penguin.config_schema import (
     APIConfig,
     AgentModelSettings,
@@ -288,13 +289,6 @@ def _find_git_root(start_path: Path) -> Optional[Path]:
         if path.parent == path:
             return None
         path = path.parent
-
-def get_user_config_path() -> Path:
-    if os.name == 'posix':
-        base = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
-    else:
-        base = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming'))
-    return base / 'penguin' / 'config.yml'
 
 def get_project_config_paths(cwd_override: Optional[str] = None) -> Dict[str, Path]:
     start_dir = Path(cwd_override or os.getenv("PENGUIN_CWD") or Path.cwd())

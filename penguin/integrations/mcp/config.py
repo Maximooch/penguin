@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping, Union
 
 from penguin.integrations.mcp.approval import approval_mode
+from penguin.integrations.mcp.oauth_config import OAuthConfig, https_endpoint
 
 ServerEntries = Union[Mapping[str, Any], list[Any]]
 
@@ -34,10 +35,27 @@ class MCPServerConfig:
     disabled_tools: set[str] = field(default_factory=set)
     output_token_limit: int | None = None
     default_tools_approval_mode: str = "auto"
+    oauth: OAuthConfig | None = None
 
     def __post_init__(self) -> None:
         """Apply the same mode validation to native and YAML configuration."""
         approval_mode(self.default_tools_approval_mode)
+        if self.oauth is not None:
+            if (
+                not isinstance(self.oauth, OAuthConfig)
+                or self.transport != "streamable_http"
+                or self.bearer_token_env_var
+                or self.http_headers
+                or self.env_http_headers
+                or self.command
+                or self.args
+                or self.env
+                or self.cwd
+            ):
+                raise ValueError(
+                    "MCP OAuth requires Streamable HTTP without other credentials"
+                )
+            https_endpoint(self.url)
 
     @classmethod
     def from_mapping(cls, name: str, data: Mapping[str, Any]) -> MCPServerConfig:
@@ -92,6 +110,7 @@ class MCPServerConfig:
             ),
             http_headers=http_headers,
             env_http_headers=env_http_headers,
+            oauth=OAuthConfig.parse(data.get("oauth")),
             enabled=_parse_bool(data.get("enabled"), default=True),
             startup_timeout_sec=float(
                 data.get("startup_timeout_sec", data.get("startupTimeoutSec", 10.0))
