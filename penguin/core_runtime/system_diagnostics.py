@@ -199,18 +199,16 @@ def get_memory_provider_status(owner: Any) -> dict[str, Any]:
         "indexing_task_running": False,
     }
 
-    if (
-        hasattr(owner.tool_manager, "_indexing_task")
-        and owner.tool_manager._indexing_task
-    ):
-        task = owner.tool_manager._indexing_task
-        status["indexing_task_running"] = not task.done()
+    task = getattr(owner.tool_manager, "_indexing_task", None)
+    if task is not None:
+        done = task.done()
+        cancelled = task.cancelled()
+        error = task.exception() if done and not cancelled else None
+        status["indexing_task_running"] = not done
         status["indexing_task_status"] = {
-            "done": task.done(),
-            "cancelled": task.cancelled(),
-            "exception": (
-                str(task.exception()) if task.done() and task.exception() else None
-            ),
+            "done": done,
+            "cancelled": cancelled,
+            "exception": str(error) if error else None,
         }
 
     return status
