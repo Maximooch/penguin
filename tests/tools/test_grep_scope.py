@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -317,10 +318,14 @@ async def test_concurrent_live_views_match_only_their_own_sources(
         with execution_context_scope(
             ExecutionContext(session_id=name, agent_id="default", directory=root)
         ):
+            arguments = {"pattern": "needle", "scope": "both", "session_id": other}
+            borrowed = {"session_id": other, "directory": str(tmp_path / other)}
+            denied = await manager.execute_tool_async("grep_search", arguments, borrowed)
+            assert json.loads(denied)["error"] == "permission_denied"
+            # A matching caller cannot redirect the bound view via model
+            # arguments or an unrelated directory in nested tool metadata.
             result = await manager.execute_tool_async(
-                "grep_search",
-                {"pattern": "needle", "scope": "both", "session_id": other},
-                {"session_id": other, "directory": str(tmp_path / other)},
+                "grep_search", arguments, {**borrowed, "session_id": name}
             )
         assert isinstance(result, list)
         assert [entry["source"] for entry in result] == [
