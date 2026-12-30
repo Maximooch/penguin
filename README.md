@@ -108,6 +108,7 @@ Penguin exposes the same runtime through several surfaces:
 - `penguin-cli` - scriptable CLI interface for prompts, tasks, config, and automation.
 - `penguin-web` - REST + WebSocket/SSE backend for the TUI and custom integrations.
 - Python API - `PenguinAgent`, `PenguinClient`, and `PenguinAPI` for embedding Penguin in code.
+- [Workspace notes](docs/docs/usage/workspace_notes.md) can supply a persona and private context for an approved local session and model.
 
 ### Web/API Surface Notes
 

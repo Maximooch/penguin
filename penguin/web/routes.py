@@ -78,6 +78,7 @@ from penguin.web.services.external_subscription import (
     validate_external_subscription_execution,
 )
 from penguin.web.services.file_search import get_file_search_service
+from penguin.web.services.workspace_prompt import local_workspace_session
 from penguin.web.services.link_inference import (
     LinkExecutionRequest,
     resolve_link_inference_runtime,
@@ -4169,7 +4170,9 @@ async def _process_chat_message(
             )
 
         # Process the message with all available options
-        with execution_context_scope(execution_context):
+        with execution_context_scope(execution_context), local_workspace_session(
+            http_request, message=request
+        ):
             request_gate = _get_session_request_gate(core, request_session_id)
             gate_locked_before = request_gate.locked()
             gate_wait_started = time.perf_counter()
@@ -4758,7 +4761,9 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                         reasoning_payload,
                     )
                 try:
-                    with execution_context_scope(execution_context):
+                    with execution_context_scope(execution_context), local_workspace_session(
+                        websocket
+                    ):
                         process_task = asyncio.create_task(
                             core.process(
                                 input_data=input_data,

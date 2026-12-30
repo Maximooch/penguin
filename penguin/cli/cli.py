@@ -234,6 +234,7 @@ from penguin.config import (
     _ensure_env_loaded,  # Lazy env loading for startup performance
 )
 from penguin.core import PenguinCore
+from penguin.prompt.workspace import workspace_session
 from penguin.llm.api_client import APIClient
 from penguin.llm.model_config import ModelConfig
 from penguin.project.spec_parser import parse_project_specification_from_markdown
@@ -752,11 +753,8 @@ async def _run_penguin_direct_prompt(prompt_text: str, output_format: str):
         # print(json.dumps({"type": "user", "message": {"content": actual_prompt}, "session_id": "placeholder_session_id"}))
         pass
 
-    response = await _core.process(
-        {"text": actual_prompt},
-        streaming=False,  # For non-interactive, we process fully then format output.
-        # If output_format is stream-json, core.process would need to handle that.
-    )
+    with workspace_session():
+        response = await _core.process({"text": actual_prompt}, streaming=False)
 
     if output_format == "text":
         assistant_response_text = response.get("assistant_response", "")
