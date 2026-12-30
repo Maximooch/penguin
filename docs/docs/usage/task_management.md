@@ -31,6 +31,43 @@ For concrete, currently supported CLI commands, prefer:
 
 This page mixes current concepts with illustrative patterns. Many examples below are workflow guidance, not a promise that every shown CLI flag already exists as a literal command.
 
+## Run history
+
+A Run is one execution attempt. A task may need several attempts before a
+reviewer approves it. A successful Run has status `succeeded`. A Run waiting for
+input or review retains `waiting_input` or `pending_review`.
+
+The local workspace API provides three ways to inspect attempts.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/v1/runs?project_id=...&task_id=...&status=...&limit=50` | Newest attempts matching every supplied filter |
+| `GET /api/v1/runs/{run_id}` | Current status, timestamps, attempt and parent IDs, environment ID, cancellation intent and links |
+| `GET /api/v1/runs/{run_id}/events?after=0&limit=100` | Committed lifecycle events in ascending sequence order, plus a `next_after` cursor |
+
+Use the returned `next_after` value for the next page. Sequence numbers can have
+gaps because other Runs share the journal. Both lists accept limits from 1 to
+500. Existing databases upgrade in place. Existing attempts remain visible,
+with events recorded from the upgrade onward. The journal and status updates
+commit together. Each entry records a state change and a reason code when
+available. Heartbeats only advance timestamps.
+
+Python callers can use the same projections directly.
+
+```python
+from penguin.project import ProjectManager
+
+manager = ProjectManager("./workspace")
+for run in manager.runs.list(task_id="task_123"):
+    print(run.run_id, run.status, run.attempt_number)
+    for event in manager.runs.events(run.run_id, after=0):
+        print(event.sequence, event.type)
+```
+
+Use opaque identifiers for idempotency keys. The public projection omits raw
+results, prompts, job metadata, errors, cancellation text and process ownership.
+Link and A2A service credentials cannot enumerate local workspace Runs.
+
 ## Creating Effective Tasks
 
 ### Task Design Principles

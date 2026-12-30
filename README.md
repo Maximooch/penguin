@@ -111,6 +111,7 @@ Penguin exposes the same runtime through several surfaces:
 - Isolated runtimes can use [run-scoped Link inference](docs/docs/api/link-runtime-inference.md) without a server-wide service secret.
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
+- Inspect durable [Run history](docs/docs/usage/task_management.md#run-history) at `GET /api/v1/runs` or through `ProjectManager.runs`.
   - Task payloads include `status`, `phase`, `dependencies`, `dependency_specs`, `artifact_evidence`, `recipe`, `metadata`, and `clarification_requests` where relevant.
 - `POST /api/v1/tasks/{task_id}/execute` now routes through `RunMode`, so non-terminal outcomes like `waiting_input` and clarification-needed results are preserved instead of being flattened into fake completion/failure states.
 - `POST /api/v1/tasks/{task_id}/clarification/resume` answers the latest open clarification request and resumes execution through the same `RunMode` lifecycle.
