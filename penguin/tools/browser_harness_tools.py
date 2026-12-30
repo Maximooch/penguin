@@ -7,30 +7,63 @@ Penguin's base install and Python 3.10 users are not penalized.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import importlib
 import importlib.metadata
-import importlib.util
+import json
+import logging
 import os
 import re
 import socket
 import threading
+import typing
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from penguin.security.approval_owner import approval_owner
 from penguin.system.execution_context import get_current_execution_context_dict
+from penguin.tools import browser_backend
+from penguin.tools.browser_open import open_tab_bounded
 from penguin.tools.browser_harness_ownership import BrowserHarnessOwnershipStore
 
+if typing.TYPE_CHECKING:
+    from collections.abc import Iterator
+
 _HELPERS_LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
 
 
 class BrowserHarnessUnavailableError(RuntimeError):
     """Raised when the optional browser-harness backend cannot be used."""
 
+    def __init__(self, message: str, *, reason: str = "daemon_unavailable"):
+        super().__init__(message)
+        self.reason = reason
+
 
 def _slug(value: str) -> str:
     value = value.strip() or "default"
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value)[:80] or "default"
+
+
+def _wait_for_document(helpers: Any, timeout: float) -> tuple[bool, str | None]:
+    """Check the actual document if the harness missed the load event."""
+    try:
+        if helpers.wait_for_load(timeout=timeout):
+            return True, "complete"
+    except TimeoutError:
+        logger.debug("Browser load event timed out after %.2fs", timeout)
+    try:
+        state = helpers.js("document.readyState")
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        logger.debug("Document state unavailable after load timeout", exc_info=True)
+        return False, None
+    # An interactive document can still be waiting for images or app data.
+    if state in ("loading", "interactive", "complete"):
+        return state == "complete", state
+    return False, None
 
 
 class BrowserHarnessAdapter:
@@ -45,6 +78,9 @@ class BrowserHarnessAdapter:
         self.execution_context = (
             execution_context or get_current_execution_context_dict()
         )
+        # Isolated navigation runs on its own thread without the request's
+        # context variables. Capture the verified principal before handing off.
+        self._owner = approval_owner()
 
     @property
     def session_id(self) -> Optional[str]:
@@ -63,6 +99,16 @@ class BrowserHarnessAdapter:
     @property
     def name(self) -> str:
         configured = self.config.get("name") or self.config.get("bu_name")
+        if self._owner:
+            # A configured name can collide across credentials, truncation or
+            # punctuation. Keep configured names and principals out of telemetry.
+            scope = json.dumps(
+                [self._owner, self.session_id, self.agent_id, configured]
+            )
+            suffix = hashlib.blake2s(
+                scope.encode(), digest_size=12, person=b"pgn-brws"
+            ).hexdigest()
+            return f"penguin-{suffix}"
         if configured:
             return _slug(str(configured))
         if self.session_id or self.agent_id:
@@ -112,25 +158,25 @@ class BrowserHarnessAdapter:
                 continue
         return None
 
-    @staticmethod
-    def _find_package_path(package_name: str) -> Optional[str]:
-        try:
-            spec = importlib.util.find_spec(package_name)
-        except (ModuleNotFoundError, ValueError):
-            spec = None
-        if spec is None:
-            return None
-        if spec.submodule_search_locations:
-            return str(next(iter(spec.submodule_search_locations)))
-        return str(spec.origin) if spec.origin else None
+    @property
+    def _harness_enabled(self) -> bool:
+        return bool(
+            self.config.get("backend", "auto") in {"auto", "harness"}
+            and self.config.get("enabled", True)
+            and self.config.get("use_real_chrome", True)
+        )
 
     def backend_diagnostics(self) -> Dict[str, Any]:
-        harness_path = self._find_package_path("browser_harness")
-        pydoll_path = self._find_package_path("pydoll")
+        selection = browser_backend.select_browser(
+            self.config.get("backend", "auto"),
+            harness_enabled=self._harness_enabled,
+            warn=True,
+        )
+        harness_path = selection.harness_path
+        pydoll_path = selection.pydoll_path
         return {
             "contract": "penguin-browser-tools-v1",
-            "selected_backend": "browser-harness",
-            "selected_backend_importable": harness_path is not None,
+            **selection.public(),
             "browser_harness": {
                 "importable": harness_path is not None,
                 "package_path": harness_path,
@@ -262,6 +308,17 @@ class BrowserHarnessAdapter:
         return payload
 
     def _load_modules(self, env: Optional[Dict[str, str]] = None):
+        if not self._harness_enabled or not browser_backend.supports_harness():
+            raise BrowserHarnessUnavailableError(
+                "Chrome attachment is disabled in user settings."
+                if not self._harness_enabled
+                else browser_backend.HARNESS_UNSUPPORTED,
+                reason=(
+                    "harness_disabled"
+                    if not self._harness_enabled
+                    else "unsupported_python"
+                ),
+            )
         for key, value in (env or {}).items():
             os.environ[key] = value
         try:
@@ -278,14 +335,19 @@ class BrowserHarnessAdapter:
                 and getattr(helpers, "NAME", expected_name) != expected_name
             ):
                 helpers = importlib.reload(helpers)
-        except ModuleNotFoundError as exc:
+            if expected_name and any(
+                getattr(module, "NAME", expected_name) != expected_name
+                for module in (admin, helpers)
+            ):
+                raise BrowserHarnessUnavailableError(
+                    "The browser daemon identity does not match. Check BU_NAME "
+                    "and retry from the original Penguin session and agent.",
+                    reason="identity_mismatch",
+                )
+        except ImportError as exc:
             raise BrowserHarnessUnavailableError(
-                "browser-harness is not installed. It is not published on PyPI; "
-                "install `penguin-ai[browser]` for the PyDoll fallback, then "
-                "install browser-harness from a local checkout/source tree into "
-                "the same environment."
+                browser_backend.HARNESS_INSTALL, reason="harness_missing"
             ) from exc
-
         return admin, helpers
 
     def _ensure_ready_unlocked(self):
@@ -294,18 +356,50 @@ class BrowserHarnessAdapter:
         try:
             admin.ensure_daemon(name=self.name, env=env)
         except Exception as exc:
+            if isinstance(exc, PermissionError):
+                raise BrowserHarnessUnavailableError(
+                    "Chrome denied remote debugging. Review the permission in "
+                    "chrome://inspect/#remote-debugging for the local connection.",
+                    reason="debugging_denied",
+                ) from exc
             raise BrowserHarnessUnavailableError(
-                "browser-harness could not connect to Chrome. Start Chrome with "
-                "remote debugging enabled and allow remote debugging at "
-                "chrome://inspect/#remote-debugging, then retry. "
-                f"Original error: {exc}"
+                "Browser daemon unavailable. Check that Chrome is running and "
+                "allows remote debugging at chrome://inspect/#remote-debugging.",
+                reason="daemon_unavailable",
             ) from exc
         if self.started_by_penguin:
             self.ownership_store.record_started(self.identity())
         return helpers
 
-    def _ensure_ready(self):
+    @contextmanager
+    def _helper_scope(self) -> Iterator[None]:
+        """Keep legacy helper reloads bound to one identity and restore its env."""
         with _HELPERS_LOCK:
+            environment = self._base_env()
+            keys = set(environment) | {
+                "BROWSER_USE_API_KEY",
+                "BU_CDP_URL",
+                "BU_CDP_WS",
+                "BH_AGENT_WORKSPACE",
+                "BH_DOMAIN_SKILLS",
+                "BH_TMP_DIR",
+                "PENGUIN_SESSION_ID",
+                "PENGUIN_AGENT_ID",
+            }
+            before = {key: os.environ.get(key) for key in keys}
+            try:
+                for key in keys - environment.keys():
+                    os.environ.pop(key, None)
+                yield
+            finally:
+                for key, value in before.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    def _ensure_ready(self):
+        with self._helper_scope():
             return self._ensure_ready_unlocked()
 
     def identity(self) -> Dict[str, Any]:
@@ -318,10 +412,30 @@ class BrowserHarnessAdapter:
             "domain_skills_enabled": self.domain_skills_enabled,
             "started_by_penguin": self.started_by_penguin,
             "ownership_path": self.ownership_path,
-            "env": self._base_env(),
+            "env": {
+                key: value
+                for key, value in self._base_env().items()
+                if key not in {"BU_CDP_URL", "BU_CDP_WS"}
+            },
         }
 
     def status(self, include_page: bool = True) -> Dict[str, Any]:
+        diagnostics = self.backend_diagnostics()
+        if diagnostics["selected_backend"] != "browser-harness":
+            response: dict[str, Any] = {
+                "result": diagnostics["hint"],
+                "backend": diagnostics,
+                "connected": None,
+                "connection_state": "not_checked",
+            }
+            if self._harness_enabled:
+                response.update(
+                    identity=self.identity(),
+                    connected=False,
+                    connection_state="unavailable",
+                    error=diagnostics["hint"],
+                )
+            return response
         ownership_record = self.ownership_store.get(self.name)
         payload: Dict[str, Any] = {
             "result": "Browser harness status",
@@ -335,19 +449,25 @@ class BrowserHarnessAdapter:
             },
             "python": {"executable": os.sys.executable},
             "host": {"hostname": socket.gethostname()},
-            "backend": self.backend_diagnostics(),
+            "backend": diagnostics,
         }
         try:
-            with _HELPERS_LOCK:
+            with self._helper_scope():
                 helpers = self._ensure_ready_unlocked()
+                info = helpers.page_info() if include_page else None
         except BrowserHarnessUnavailableError as exc:
-            payload["connected"] = False
-            payload["error"] = str(exc)
+            payload.update(connected=False, error=str(exc), connection_state=exc.reason)
+            return payload
+        except (OSError, RuntimeError, ValueError):
+            payload.update(
+                connected=False,
+                connection_state="daemon_unavailable",
+                error="Chrome page unavailable. Recheck the daemon connection.",
+            )
             return payload
 
-        payload["connected"] = True
+        payload.update(connected=True, connection_state="connected")
         if include_page:
-            info = helpers.page_info()
             payload["page_info"] = info
             if isinstance(info, dict):
                 payload["domain_skills"] = self.domain_skill_matches(
@@ -368,7 +488,7 @@ class BrowserHarnessAdapter:
         the harness modules for its target and rewrites ``BU_NAME``, which
         would otherwise repoint a call in progress at another daemon.
         """
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             return self._cleanup_unlocked(owned_only, force, name, dry_run)
 
     def _cleanup_unlocked(
@@ -379,6 +499,10 @@ class BrowserHarnessAdapter:
         dry_run: bool,
     ) -> dict[str, Any]:
         target_name = _slug(name or self.name)
+        if self._owner and (target_name != self.name or force or not owned_only):
+            return {
+                "error": "Cleanup requires this session's Penguin-owned daemon."
+            }
         record = self.ownership_store.get(target_name)
         owned_by_penguin = bool(record and record.get("started_by_penguin"))
 
@@ -446,26 +570,17 @@ class BrowserHarnessAdapter:
         url: str,
         wait: bool = True,
         timeout: float = 15.0,
-    ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
-            helpers = self._ensure_ready_unlocked()
-            target_id = helpers.new_tab(url)
-            loaded = helpers.wait_for_load(timeout=timeout) if wait else None
-            info = helpers.page_info()
-        result = {
-            "result": "Opened browser tab",
-            "target_id": target_id,
-            "loaded": loaded,
-            "page_info": info,
-            "backend": "browser-harness",
-            "identity": self.identity(),
-        }
-        domain_url = info.get("url") if isinstance(info, dict) else None
-        result["domain_skills"] = self.domain_skill_matches(domain_url or url)
-        return result
+        operation_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Open one tab under a wall-clock deadline, including helper startup."""
+        if not self._harness_enabled or not browser_backend.supports_harness():
+            return {"status": "error", "error": self.backend_diagnostics()["hint"]}
+        return open_tab_bounded(
+            self, url, wait, timeout, operation_timeout, _HELPERS_LOCK
+        )
 
     def page_info(self) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             info = helpers.page_info()
         return {
@@ -492,7 +607,7 @@ class BrowserHarnessAdapter:
         filepath = directory / f"browser_harness_screenshot_{timestamp}.png"
         resolved_max_dim = self.screenshot_max_dim if max_dim is None else max_dim
 
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             saved_path = helpers.capture_screenshot(
                 path=str(filepath),
@@ -533,7 +648,7 @@ class BrowserHarnessAdapter:
         clicks: int = 1,
         return_page_info: bool = True,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.click_at_xy(x, y, button=button, clicks=clicks)
             page_info = helpers.page_info() if return_page_info else None
@@ -550,7 +665,7 @@ class BrowserHarnessAdapter:
         return result
 
     def type_text(self, text: str) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.type_text(text)
         return {
@@ -560,7 +675,7 @@ class BrowserHarnessAdapter:
         }
 
     def press_key(self, key: str, modifiers: int = 0) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.press_key(key, modifiers=modifiers)
         return {
@@ -577,7 +692,7 @@ class BrowserHarnessAdapter:
         clear_first: bool = True,
         timeout: float = 0.0,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.fill_input(
                 selector,
@@ -602,10 +717,11 @@ class BrowserHarnessAdapter:
         idle_ms: int = 500,
         seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        state = None
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             if mode == "load":
-                ok = helpers.wait_for_load(timeout=timeout)
+                ok, state = _wait_for_document(helpers, timeout)
             elif mode == "element":
                 if not selector:
                     return {"error": "browser_wait mode='element' requires selector"}
@@ -630,6 +746,7 @@ class BrowserHarnessAdapter:
         return {
             "result": "Wait completed" if ok else "Wait timed out",
             "ok": bool(ok),
+            "ready_state": state,
             "mode": mode,
             "timeout": timeout,
             "backend": "browser-harness",
@@ -640,7 +757,7 @@ class BrowserHarnessAdapter:
         expression: str,
         target_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             value = helpers.js(expression, target_id=target_id)
         return {
@@ -650,7 +767,7 @@ class BrowserHarnessAdapter:
         }
 
     def list_tabs(self, include_chrome: bool = False) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             tabs = helpers.list_tabs(include_chrome=include_chrome)
             current = helpers.current_tab()
@@ -662,7 +779,7 @@ class BrowserHarnessAdapter:
         }
 
     def switch_tab(self, target_id: str) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             session_id = helpers.switch_tab(target_id)
             info = helpers.page_info()
@@ -718,11 +835,13 @@ class BrowserHarnessOpenTabTool:
         url: str,
         wait: bool = True,
         timeout: float = 15.0,
+        operation_timeout: float | None = None,
     ) -> Dict[str, Any]:
         return _runtime_adapter(self.config).open_tab(
             url=url,
             wait=wait,
             timeout=timeout,
+            operation_timeout=operation_timeout,
         )
 
 

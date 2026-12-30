@@ -101,6 +101,16 @@ class FileSnapshot:
 
     def verify(self) -> None:
         """Compare metadata and all bytes, including same-size and same-time edits."""
+        if self.data is None:
+            # A create-only operation has no authority to read content that
+            # appeared since preflight, even while checking for a conflict.
+            if self.path.resolve() != self.path:
+                raise StaleEditError(self.path)
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                return
+            raise StaleEditError(self.path)
         if self != FileSnapshot.read(self.path):
             raise StaleEditError(self.path)
 

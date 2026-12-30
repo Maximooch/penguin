@@ -110,6 +110,40 @@ example, `product` maps to work mode `build` plus the product overlay, while
 `terse` maps to build mode plus minimal personality and plain response style.
 New configuration should use the orthogonal fields above.
 
+### Per-session prompts
+
+Python callers can render a prompt without a running core.
+
+```python
+from penguin.system_prompt import PromptComposition, render_prompt
+
+settings = PromptComposition(work_mode="review", output_style="plain")
+rendered = render_prompt(settings)
+print(rendered.fingerprint)
+for section in rendered.sections:
+    print(section.name, section.source, section.estimated_tokens)
+```
+
+`core.prompt_composition` and `core.get_rendered_prompt()` return immutable
+snapshots for the active conversation, agent and authenticated caller. Use
+`set_prompt_mode`, `set_work_mode`, `set_output_style` or `set_system_prompt` to
+change the next turn. Changes live in the core process. Set persistent defaults
+in configuration. New agents and model clients start with the installation
+defaults in `core.system_prompt`. A legacy `get_builder()` call returns an
+independent builder with the current task's compatibility defaults.
+
+Fingerprints cover the rendered UTF-8 bytes. Section estimates use four bytes
+per token for diagnostics. The context window manager separately budgets the
+actual request. Avoid logging `rendered.text` or personality preferences.
+
+Each Engine turn on an initialized core adds a small `<runtime_facts>` block
+before the latest user content in a detached request. It includes the local
+timestamp with UTC offset, operating system, architecture, Penguin version,
+recognized provider and model names, and known token limits. The provider and
+model see these facts. Tool calls and retries in the same turn reuse them.
+The transcript retains the original user content. Paths, hostnames, session
+identifiers, credentials and permission decisions stay outside the block.
+
 Prompt settings do not create default execution limits. An unconfigured goal
 still continues until completion, interruption, required input, or a real
 external/runtime failure. Configured token, iteration, and time limits remain
@@ -163,10 +197,10 @@ supported set.
 **Model selection and behavior:**
 
 ```bash
-PENGUIN_DEFAULT_MODEL=openai/gpt-5          # Default model id
+PENGUIN_DEFAULT_MODEL=openai/gpt-5.5        # Default model id
 PENGUIN_DEFAULT_PROVIDER=openrouter          # Default provider
 PENGUIN_CLIENT_PREFERENCE=openrouter         # native | litellm | openrouter | link
-PENGUIN_MODEL=openai/gpt-5                   # Legacy fallback model id
+PENGUIN_MODEL=openai/gpt-5.5                 # Legacy fallback model id
 PENGUIN_PROVIDER=openrouter                  # Legacy fallback provider
 PENGUIN_TEMPERATURE=0.7
 PENGUIN_MAX_OUTPUT_TOKENS=4000
@@ -238,33 +272,26 @@ GITHUB_WEBHOOK_SECRET=replace-me
 
 ### 2. YAML Configuration File
 
-Create a `config.yml` for advanced configuration. The full schema below
-matches what `penguin/config.py` and the package default
-(`penguin/config.yml`) actually read.
+Create a `config.yml` for advanced configuration. The following example
+shows the main settings. For smaller, tested fragments, see the
+[recommended models](./recommended-models.md).
 
 ```yaml
 # --- Model ---
 model:
-  default: openai/gpt-5          # Default model id
+  default: openai/gpt-5.5        # Default model id
   provider: openrouter           # openai | anthropic | openrouter | google | ...
   client_preference: openrouter  # native | litellm | openrouter | link
-  temperature: 0.3
-  max_output_tokens: 50000
-  context_window: 170000
+  max_output_tokens: 8192
   streaming_enabled: true
   vision_enabled: true
-  service_tier: auto             # OpenAI only: auto | default | flex | priority | ultrafast
 
 # --- Per-model overrides (resolved by LLMModelConfig.for_model) ---
 model_configs:
-  openai/gpt-5:
-    context_window: 390000
-    max_output_tokens: 120000
+  openai/gpt-5.5:
+    max_output_tokens: 8192
     provider: openrouter
-    temperature: 0.5
-    reasoning:
-      enabled: true
-      effort: high
+    client_preference: openrouter
 
 # --- Provider base URL ---
 api:
@@ -296,6 +323,10 @@ context:
     - ./
   autoload_project_docs: true
   load_from_project: true
+  project_context:
+    retrieval: selective  # selective | eager | off
+    autoload_budget: 0.10
+    max_tokens: 4096
   scratchpad_dir: context
 
 # --- Security ---
@@ -334,9 +365,10 @@ agents:
     description: Code reviewer - read-only quality and security analysis
     system_prompt: '...'
     model:
-      model: anthropic/claude-haiku-4.5
+      model: anthropic/claude-haiku-5.5
       provider: openrouter
-      max_output_tokens: 100000
+      client_preference: openrouter
+      max_output_tokens: 4096
     permissions:
       mode: read_only
     default_tools:
@@ -428,6 +460,77 @@ and the effect of credential changes.
 Model credentials and web deployment options have their own configuration
 paths. The legacy `logging:`, `providers:`, `web:`, `paths:` and
 `project.storage` or `project.execution` examples do not configure them.
+
+## Project references
+
+Penguin selects project references at the start of each user turn. Automatic
+excerpts share at most 10% of the remaining input budget and 4,096 tokens by
+default. Explicit attachments use the category allowance first. Tool calls
+reuse the selected excerpts. The next user turn can pick up file changes.
+
+Use `context.project_context.retrieval: off` to disable automatic document
+reads. Explicit attachments still work. `selective` ranks passages by overlap
+with the latest user message. `eager` considers every eligible passage within
+the same limits. Project settings may turn off automatic reads. Configure
+increases and opt-ins in your user settings.
+
+With `autoload_project_docs` enabled, Penguin checks `PENGUIN.md`, `AGENTS.md`,
+then `README.md` in the approved project and workspace. It uses the first
+available document. Set `load_from_project: false` to use the workspace alone.
+You can nominate additional documents in the workspace's
+`context/context_config.yml`.
+
+```yaml
+core_files:
+  - architecture/runtime.md
+  - tasks/current.md
+```
+
+Names are relative to the context directory. Default discovery excludes
+archives, journals, cached docs, backups, generated logs and session dumps.
+For history, select `context/archive/` as the search root or attach an exact
+document such as `context/archive/plans/old-plan.md`. The same read and root
+checks apply. See [project references](./system/context-window.md#project-references)
+for file types, limits and retention.
+
+## Optional history summaries
+
+Penguin keeps history summaries off by default. Turning them on allows an
+additional **billable request** containing older dialogue and bounded tool
+previews. Set this in your user configuration. Project files can disable
+summaries but cannot enable them or select a model.
+
+```yaml
+context:
+  summarize:
+    enabled: true
+    trigger: 0.55
+    target: 0.35
+    model: null
+    max_input_tokens: 12000
+    max_output_tokens: 1200
+    min_savings: 0.20
+    retry_after_messages: 8
+    timeout_seconds: 30
+```
+
+At the start of a user turn, Penguin considers a summary when estimated
+history reaches `trigger` times the input budget remaining after the fixed
+prompt and tool schemas. It selects complete middle turns toward the smaller
+`target` fraction, subject to the separate summary input and output limits.
+The proposed reference must save at least `min_savings` of the space it
+replaces. The default cooldown requires eight additional messages before
+another attempt on unchanged history.
+
+Leave `model` null to use the active model. An explicit identifier selects
+another model on the same provider and endpoint. Use a model that can return
+structured JSON. Available routes include OpenRouter, native Anthropic and
+foreground OpenAI API-key requests over HTTP. Link billing contexts, OAuth,
+background and persistent reasoning, unsupported clients, and tasks with
+explicit token limits or OpenAI spending limits skip the extra call.
+The original transcript remains intact. See
+[history summaries](./system/context-window.md#history-summaries)
+for failure behavior and cache scope.
 
 ## Context budgets
 
@@ -561,23 +664,23 @@ penguin -p "…" --output-format text|json|stream-json
 
 ## Model Provider Configuration
 
-Model providers are configured with the `model:` block plus per-model
-overrides in `model_configs:`. Provider credentials always come from
-environment variables (`<PROVIDER>_API_KEY`); the wizard (`penguin config
-setup`) writes them to the user-level `.env`.
+Select a startup route with `model.default`, `model.provider` and
+`model.client_preference`. A named `model_configs` entry can supply limits
+for that model or serve as a persona's `model.id`. Set up credentials
+separately. The [model catalog](./recommended-models.md) includes complete
+single-model and team fragments.
 
 ```yaml
 model:
-  default: openai/gpt-5
+  default: openai/gpt-5.5
   provider: openrouter
   client_preference: openrouter
 
 model_configs:
-  anthropic/claude-sonnet-4.5:
+  anthropic/claude-sonnet-5.6:
     provider: openrouter
-    context_window: 990000
-    max_output_tokens: 63000
-    temperature: 0.5
+    client_preference: openrouter
+    max_output_tokens: 8192
 ```
 
 The resolved model config is produced by
@@ -685,7 +788,7 @@ these flags for subscription models.
 
 ```yaml
 model_configs:
-  gpt-5.2:
+  gpt-5.5:
     provider: openai
     client_preference: native
     verbosity: medium

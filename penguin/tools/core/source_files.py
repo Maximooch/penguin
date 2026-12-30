@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from penguin.system.context_hygiene import excluded_context
 from penguin.system.session_paths import is_indirect_path
 
 if TYPE_CHECKING:
@@ -117,12 +118,17 @@ def read_filter(
 def directory_skip_reason(
     directory: Path,
     *,
+    selected_root: Path | None = None,
     include_external: bool = False,
     excluded: frozenset[str] = SKIP_DIRECTORIES,
 ) -> str | None:
     """Explain why a descendant was pruned, keeping direct root selection explicit."""
     name = directory.name.casefold()
-    if name in excluded or name.startswith(".env"):
+    if (
+        name in excluded
+        or name.startswith(".env")
+        or excluded_context(directory, selected_root=selected_root)
+    ):
         return "excluded"
     try:
         if is_indirect_path(directory):
@@ -136,8 +142,15 @@ def directory_skip_reason(
     return None
 
 
-def skip_directory(directory: Path, *, include_external: bool = False) -> bool:
+def skip_directory(
+    directory: Path,
+    *,
+    selected_root: Path | None = None,
+    include_external: bool = False,
+) -> bool:
     """Check a descendant before walking it. A directly selected root is exempt."""
     return (
-        directory_skip_reason(directory, include_external=include_external) is not None
+        directory_skip_reason(
+            directory, selected_root=selected_root, include_external=include_external
+        ) is not None
     )

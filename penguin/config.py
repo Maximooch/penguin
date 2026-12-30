@@ -9,12 +9,15 @@ import yaml
 from dotenv import find_dotenv
 
 from penguin.config_context import ContextPolicy
+from penguin.config_mcp import normalize_mcp_settings
 from penguin.config_memory import memory_settings, tool_settings
 from penguin.config_schema import (
     APIConfig,
     AgentModelSettings,
     AgentPersonaConfig,
     AuditConfig,
+    BrowserConfig,
+    BrowserHarnessConfig,
     Config,
     DiagnosticsConfig,
     OutputConfig,
@@ -32,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "APIConfig", "AgentModelSettings", "AgentPersonaConfig", "AuditConfig",
+    "BrowserConfig", "BrowserHarnessConfig",
     "Config", "DiagnosticsConfig", "OutputConfig", "SecurityConfig",
     "RuntimeConfig", "Colors", "FeatureFlags", "ContextPolicy",
     "get_api_key", "get_config_value", "get_project_config_paths",
@@ -143,6 +147,8 @@ def load_config(*, _include_resolution_metadata: bool = False):
                     logger.debug("Loaded override config: %s", override_path)
         except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
             logger.warning("Error loading PENGUIN_CONFIG_PATH: %s", exc)
+    user_settings = normalize_mcp_settings(user_settings)
+    override_config = normalize_mcp_settings(override_config)
     trusted_settings = deep_merge_dicts(
         user_settings.copy(),
         {
@@ -156,7 +162,12 @@ def load_config(*, _include_resolution_metadata: bool = False):
         data: dict[str, Any], *, project_root: Path | None = None
     ) -> None:
         """Merge restrictions without replacing implicit security defaults."""
-        layer = project_settings(data, trusted_settings, project_root=project_root)
+        layer = project_settings(
+            data,
+            trusted_settings,
+            project_root=project_root,
+            operator_override=override_config,
+        )
         if "security" in layer:
             existing = merged.setdefault("security", {})
             if isinstance(existing, dict):
@@ -1136,6 +1147,7 @@ def _load_typed_config(cls: type[Config], config_path: Path | None) -> Config:
         model_configs=model_configs_section,
         agent_personas=agent_personas,
         mcp=mcp_config,
+        browser=BrowserConfig.from_config(config_data),
         elastic=elastic_config,
         context=ContextPolicy.from_config(config_data),
         memory=memory_settings(config_data),

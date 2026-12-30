@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from penguin.config_browser import BrowserConfig, BrowserHarnessConfig
 from penguin.config_context import ContextPolicy
 from penguin.config_memory import memory_settings, tool_settings
 from penguin.config_security import DEFAULT_RESTRICTIONS, security_enabled
@@ -22,6 +23,8 @@ __all__ = [
     "AgentModelSettings",
     "AgentPersonaConfig",
     "AuditConfig",
+    "BrowserConfig",
+    "BrowserHarnessConfig",
     "Config",
     "DiagnosticsConfig",
     "OutputConfig",
@@ -505,6 +508,7 @@ class Config:
     context: ContextPolicy = field(default_factory=ContextPolicy)
     memory: dict[str, Any] = field(default_factory=memory_settings)
     tools: dict[str, Any] = field(default_factory=tool_settings)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
 
     @property
     def model(self) -> dict[str, Any]:
@@ -517,6 +521,7 @@ class Config:
         if not isinstance(self.diagnostics, DiagnosticsConfig):
             self.diagnostics = DiagnosticsConfig.from_dict(self.diagnostics)
         self.context = ContextPolicy.from_config(self)
+        self.browser = BrowserConfig.from_config(self)
         # Initialize model_config if it's None
         if self.model_config is None:
             # Import inside the method to avoid circular imports
@@ -571,6 +576,7 @@ class Config:
             "workspace_dir": str(self.workspace_dir),
             "skills": deepcopy(self.skills),
             "mcp": deepcopy(self.mcp),
+            "browser": self.browser.model_dump(mode="json", exclude_none=True),
             "cache_dir": str(self.cache_dir),
             "workspace_path": str(self.workspace_path),
             "model_configs": deepcopy(self.model_configs),

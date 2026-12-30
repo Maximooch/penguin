@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from penguin.memory.access import MemoryScope, memory_tool_allowed
 from penguin.security.scoped_paths import enforce_execution_path
+from penguin.system.context_hygiene import excluded_context
 
 if TYPE_CHECKING:
     from penguin.tools.tool_manager import ToolManager
@@ -105,6 +106,7 @@ def note_file(path: Path, notes: Path) -> bool:
     """Limit automatic indexing to regular workspace notes, before hashing."""
     return (
         path.is_relative_to(notes)
+        and not excluded_context(path, selected_root=notes)
         and _public_path(path.relative_to(notes))
         and path.suffix.casefold() in {".md", ".markdown", ".txt", ".yaml", ".yml"}
         and not path.is_symlink()
@@ -128,6 +130,7 @@ def index_files(root: Path, extensions: list[str]) -> list[Path]:
             continue
         if (
             _public_path(path.relative_to(root))
+            and not excluded_context(path, selected_root=root)
             and not path.is_symlink()
             and path.is_file()
             and path.resolve() == path

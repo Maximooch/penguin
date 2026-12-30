@@ -24,7 +24,7 @@ versioned as `penguin.runtime_event.v1` and includes:
 | `subject` | Human-readable subject derived from scope and event type |
 | `time` | Millisecond timestamp |
 | `stream_id` | Replay stream, usually session-scoped when a session is known |
-| `sequence` | Monotonic per-stream sequence number |
+| `sequence` | Per-stream order within a live producer or in durable replay |
 | `scope` | Normalized `session_id`, `conversation_id`, `agent_id`, `task_id`, `run_id`, `project_id`, and `directory` fields when present |
 | `correlation` | Correlation ids such as request/message/tool-call ids |
 | `actor` | Explicit actor metadata when supplied by the caller |
@@ -42,6 +42,7 @@ The wrapper builds a `runtime_event`, then projects the public OpenCode fields
 | Area | Owner |
 |------|-------|
 | Envelope construction, normalization, redaction | `penguin.system.runtime_events` |
+| Fields retained on disk | `penguin.system.runtime_event_projection` |
 | Durable append/replay/retention | `penguin.system.runtime_event_ledger` |
 | EventBus recording hook and SSE replay | `penguin.web.sse_events` |
 | OpenCode event normalization and recording helpers | `penguin.web.services.opencode_events` |
@@ -56,9 +57,17 @@ OpenCode payload shaping.
 
 ## Durable Ledger
 
-The durable runtime event ledger is a SQLite-backed store for redacted public
-`RuntimeEvent` envelopes. It is not the conversation transcript, not private
-diagnostics, and not a replacement for persisted session state.
+The SQLite ledger stores a metadata projection of each `RuntimeEvent`. It keeps
+event and routing IDs, timing, status, numeric usage, cost, and tool names. It
+omits message text, deltas, reasoning, tool arguments and output, raw
+directories, and unrecognized extension fields. Directory filters compare a
+digest of the normalized path. Secret-shaped identifiers are replaced with
+opaque digests. Treat this database as private workspace metadata.
+
+The first open of an older ledger rewrites existing rows in one transaction.
+Allow time and disk space for the migration on a large database. Stop older
+writers before upgrading. Copies made before the migration may still contain
+transcript data. Conversation files are unaffected.
 
 Default path:
 
@@ -94,12 +103,27 @@ events. It supports:
 
 The per-connection queue only buffers live delivery for currently connected
 clients. Durable replay comes from the runtime event ledger. A reconnecting
-client should send the last delivered event id; Penguin replays retained events
+client should send the last delivered event id. Penguin replays retained events
 after that id and then resumes live streaming.
+
+Treat the cursor as an opaque string. Independent producers may emit the same
+live sequence number before either batch reaches disk. The ledger assigns each
+new event a strictly increasing sequence within its stream under the SQLite
+writer lock. The cursor stays the same on replay, even when the sequence changes.
+Delivering a duplicate cursor does not consume a sequence number. Live producers
+cache up to 4,096 stream counters. An evicted stream resumes above the previous
+high-water mark, so sequence numbers can have gaps.
 
 If the requested cursor is no longer retained, Penguin emits a
 `server.replay_gap` event with the missing `lastEventID`, oldest retained event
 id, newest retained event id, and `reason="last_event_id_not_available"`.
+
+Live delivery includes the original public message content. When replay would
+need omitted content, the server sends `server.replay_gap` with
+`reason="content_not_retained"` and the last omitted event ID. Consecutive
+omissions within a replay page can share one gap. Refresh the authorized
+session history and pending requests before applying later updates. Do not
+resubmit the turn.
 
 ## Testing Expectations
 

@@ -50,7 +50,7 @@ from penguin.llm.api_client import APIClient  # type: ignore
 from penguin.llm.background_task import new_background_task
 from penguin.llm.contracts import FinishReason, LLMProviderError, stable_payload_hash
 from penguin.system.context_epoch import ContextEpoch
-from penguin.system.context_packet import build_context_packet
+from penguin.system.context_packet import prepare_context_packet
 from penguin.tools.output_artifacts import artifact_directory
 from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.provider_turn import (
@@ -84,7 +84,7 @@ from penguin.core_runtime.stream_cleanup import stop_producer
 from penguin.core_runtime.stream_scope import StreamScope, resolve_stream_scope
 from penguin.tools.inspection_progress import (
     InspectionProgress,
-    allow_repeated_verification,
+    allow_repeated_tool_use,
 )
 from penguin.tools.process_wait import ProcessWaitGuard
 from penguin.llm.tool_delivery import (
@@ -460,7 +460,7 @@ class LoopState:
 
         self.empty_tool_only_count += 1
         identity = identity or tool_results_loop_identity(iteration_results)
-        if allow_repeated_verification(identity):
+        if allow_repeated_tool_use(identity):
             self.last_tool_only_signature = None
             self.repeated_tool_only_count = 0
             return False, None
@@ -632,6 +632,8 @@ class EngineRunState:
     api_client: Optional[Any] = None
     model_config: Optional[Any] = None
     provider_attempt_usage: Dict[str, Any] = field(default_factory=dict)
+    summary_usage: Dict[str, Any] = field(default_factory=dict)
+    summary_budget_limited: bool = False
     stream_scope: StreamScope | None = None
     provider_state: ProviderRunState = field(default_factory=ProviderRunState)
     context_epochs: Dict[tuple[int, str], ContextEpoch] = field(default_factory=dict)
@@ -1506,10 +1508,14 @@ class Engine:
             usage,
         )
 
-    def _consume_provider_attempt_usage(self) -> Dict[str, Any]:
-        """Return and clear usage accumulated across provider retries."""
+    def _consume_provider_attempt_usage(self, api_client: Any = None) -> Dict[str, Any]:
+        """Count a separate summary once, even if one of the requests failed."""
         run_state = _CURRENT_ENGINE_RUN_STATE.get() or self._default_run_state
         usage = dict(getattr(run_state, "provider_attempt_usage", {}))
+        if not usage and api_client is not None:
+            usage = self._extract_usage_from_api_client(api_client)
+        usage = _accumulate_usage(usage, getattr(run_state, "summary_usage", {}))
+        run_state.summary_usage = {}
         run_state.provider_attempt_usage = {}
         return usage
 
@@ -1579,7 +1585,7 @@ class Engine:
         # Tool-only turns are valid for providers like OpenAI/Codex. Treat an
         # empty assistant transcript as in-progress work rather than a loop.
         if iteration_results and (
-            not stripped_response or allow_repeated_verification(identity)
+            not stripped_response or allow_repeated_tool_use(identity)
         ):
             loop_state.empty_response_count = 0
             loop_state.repeat_count = 0
@@ -1849,17 +1855,31 @@ class Engine:
         finish_summary: str | None = None
         provider_error: dict[str, Any] | None = None
 
+        from penguin.multi.executor import current_agent_task
+
+        child = current_agent_task()
+        token_budget = config.token_budget
+        if child is not None and child.token_budget is not None:
+            token_budget = (
+                child.token_budget
+                if token_budget is None
+                else min(token_budget, child.token_budget)
+            )
+
         def budget_spent() -> bool:
             return (
-                config.token_budget is not None
-                and int(cumulative_usage.get("total_tokens", 0) or 0)
-                >= config.token_budget
+                token_budget is not None
+                and int(cumulative_usage.get("total_tokens", 0) or 0) >= token_budget
             )
 
         # Reset loop state for this run
         self._get_loop_state().reset()
         run_state = _CURRENT_ENGINE_RUN_STATE.get()
         recovery = run_state.provider_state.recovery if run_state else None
+        if run_state is not None:
+            run_state.summary_budget_limited = (
+                config.token_budget is not None or recovery is not None
+            )
         if recovery is not None:
             cumulative_usage, all_action_results = recovery.restore_loop(
                 self._get_loop_state()
@@ -3879,17 +3899,25 @@ class Engine:
                 engine_id=id(self),
                 agent_id=agent_id or self.current_agent_id or self.default_agent_id,
             )
-        packet = build_context_packet(
+        packet = await prepare_context_packet(
             cm.conversation,
             api_client=api_client,
             model_config=model_config,
             tool_kwargs=extra_kwargs,
             apply_notice=self._apply_agent_mode_notice,
             epoch=epoch,
+            budget_limited=bool(run_state and run_state.summary_budget_limited),
             replay=turn.replay,
             artifact_dir=self._tool_output_artifact_dir(cm),
+            core=getattr(cm, "core", None),
+            agent_id=agent_id or self.current_agent_id or self.default_agent_id,
         )
         messages = packet.messages
+        if packet.summary_usage:
+            usage_state = run_state or self._default_run_state
+            usage_state.summary_usage = _accumulate_usage(
+                usage_state.summary_usage, packet.summary_usage
+            )
         if isinstance(cm, _ScopedConversationManager):
             cm._request_window = packet.window
         request_id, session_id = self._trace_request_fields()
@@ -3971,7 +3999,7 @@ class Engine:
                     eager_accumulator = acc
 
             try:
-                with turn.activate():
+                with turn.activate(), packet.activate(api_client):
                     assistant_response = await self._call_llm_with_retry(
                         api_client,
                         messages,
@@ -4173,9 +4201,7 @@ class Engine:
                 ],
             )
 
-        usage = self._consume_provider_attempt_usage()
-        if not usage:
-            usage = self._extract_usage_from_api_client(api_client)
+        usage = self._consume_provider_attempt_usage(api_client)
         _trace_log_info(
             "engine.llm_step.done request=%s session=%s agent=%s conv_session=%s "
             "duration_ms=%.2f response_len=%s actions=%s usage=%s",
@@ -4227,19 +4253,22 @@ class Engine:
                         queue.put_nowait(chunk)
 
                 # Call provider with streaming enabled
-                packet = build_context_packet(
+                packet = await prepare_context_packet(
                     cm.conversation,
                     api_client=api_client,
                     model_config=getattr(api_client, "model_config", None),
                     tool_kwargs={},
                     apply_notice=self._apply_agent_mode_notice,
                     artifact_dir=self._tool_output_artifact_dir(cm),
+                    core=getattr(cm, "core", None),
+                    agent_id=agent_id or self.current_agent_id or self.default_agent_id,
                 )
-                full_response = await api_client.get_response(
-                    packet.messages,
-                    stream=True,
-                    stream_callback=_cb,
-                )
+                with packet.activate(api_client):
+                    full_response = await api_client.get_response(
+                        packet.messages,
+                        stream=True,
+                        stream_callback=_cb,
+                    )
                 if closing:
                     return
 

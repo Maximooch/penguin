@@ -172,7 +172,8 @@ async def resolve_external_subscription_capabilities() -> dict[str, Any]:
             )
         except Exception as exc:
             logger.warning(
-                "OpenAI OAuth refresh failed during Link capability lookup: %s",
+                "Failed to refresh OpenAI OAuth token while resolving "
+                "Link capabilities: %s",
                 exc,
             )
     return build_external_subscription_capabilities(openai_record=openai_record)

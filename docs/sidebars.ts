@@ -29,6 +29,11 @@ const sidebars: SidebarsConfig = {
       label: 'Configuration',
     },
     {
+      type: 'doc',
+      id: 'recommended-models',
+      label: 'Recommended Models',
+    },
+    {
       type: 'category',
       label: 'Concepts & Architecture',
       items: [
@@ -41,6 +46,7 @@ const sidebars: SidebarsConfig = {
         'system/state-management',
         'system/blueprints',
         'system/orchestration',
+        'system/dynamic-workflows',
       ],
     },
     {
@@ -52,6 +58,7 @@ const sidebars: SidebarsConfig = {
         'usage/task_management',
         'usage/checkpointing',
         'usage/cli_commands',
+        'usage/prompt_controls',
         'usage/skills',
         'usage/project_management',
         'usage/api_usage',

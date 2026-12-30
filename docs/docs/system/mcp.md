@@ -20,19 +20,28 @@ Penguin can consume local STDIO MCP servers and expose their tools through Pengu
 Put server definitions in your user configuration. By default, Penguin
 ignores all MCP servers and overrides in `.penguin/config.yml` and
 `.penguin/settings.local.yml`, including the `mcpServers` and `mcp_servers`
-aliases. To allow project-supplied server commands and remote endpoints
-across repositories, set the following flag in your **user** configuration
+aliases. To allow project-supplied servers across repositories, set the
+appropriate flags in your **user** configuration
 (`~/.config/penguin/config.yml`, or `%APPDATA%\penguin\config.yml` on Windows).
 
 ```yaml
 mcp:
   trust_project_mcp: true
+  trust_project_remote_mcp: false
 ```
 
 Use this opt-in only when all repositories you open are trusted. Server
 discovery may start a project command before any tool is called. A project
 cannot opt itself in. An explicitly selected configuration file can still
 define its own servers without authorizing discovery from project files.
+
+Local project commands require `trust_project_mcp: true`. After upgrading,
+project HTTP and SSE servers also require `trust_project_remote_mcp: true`.
+Both flags must be literal booleans. Use HTTPS or a loopback HTTP address.
+Define authenticated servers in the user file or an explicitly selected
+configuration file. Project endpoints cannot provide authentication, custom
+headers, query parameters or fragments. They cannot replace an operator's
+server by reusing its key or declared name.
 
 Example config shape:
 
@@ -94,8 +103,20 @@ uv run penguin-cli mcp close
 ```
 
 Use `--json` on these commands for machine-readable diagnostics. Status payloads
-include server status, transport, tool count, last error, output cap, and whether
-a list-change notification has been observed.
+include server status, transport, tool count, last error, output cap, pending
+list changes, failure count and seconds until the next eligible retry.
+
+Discovery runs when Penguin needs tools. After a failure, a server is eligible
+for another attempt after 1, 2, 4, 8, 16, 32 and then 60 seconds. A successful
+listing resets the delay. Status reads and elapsed time alone never initiate
+connections. Refresh and reconnect can force an immediate attempt. A missing
+MCP SDK requires installation before discovery can succeed.
+
+A server's `notifications/tools/list_changed` invalidates its list. The next
+lookup refreshes that server on the existing connection. Healthy peers retain
+their tools. A failed server loses its cached tools and open connection.
+Penguin never automatically repeats a failed tool invocation. Closing a session
+discards all its tools and prevents background callers from reconnecting it.
 
 ### Host Tool Policy And Output Caps
 
@@ -113,8 +134,32 @@ mcp:
         - "get_*"
       disabled_tools:
         - "delete_*"
+      default_tools_approval_mode: prompt
       output_token_limit: 12000
 ```
+
+An empty `enabled_tools` list hides all tools. The server setting
+`default_tools_approval_mode` controls additional approval checks for visible
+tools. Invalid modes raise a configuration error.
+
+| Mode | Effect |
+| --- | --- |
+| `auto` (default) | Follow Penguin's ordinary tool policy. |
+| `approve` | Explicitly delegate approval to the ordinary policy. |
+| `prompt` | Ask for fresh consent on each call, even with full access. |
+| `writes` | Ask on every call except tools with a true `readOnlyHint`. Destructive hints and recognized browser tools always prompt. |
+| `deny` | Exclude this server before starting discovery and reject its tools. |
+
+MCP annotations come from the server. Choose `prompt` for servers whose
+annotations you cannot verify. All external calls remain classified as
+`network.post`. A read-only hint never relaxes an existing restriction. A
+network host allowlist alone cannot approve an external tool, since its
+arguments cannot prove which hosts it will contact.
+
+Approval prompts show server and tool names, transport, risk, policy, argument
+names and short operation labels. The original arguments go only to the
+approved call. A reconnect or a changed tool definition invalidates a pending
+grant. Refresh the catalog and request approval again before retrying.
 
 `output_token_limit` caps oversized MCP tool results before they enter Penguin's
 conversation/tool-result flow. This is intentionally conservative: noisy external
@@ -168,6 +213,11 @@ Blueprint tools:
 `penguin_blueprint_sync` defaults to dry-run.
 
 ### Runtime-Gated Tools
+
+[Read-only audit workflows](dynamic-workflows.md) also need an explicit
+user configuration setting and a trusted stdio host that presents approval
+requests. Select the source with `--workflow-session SESSION_ID`. Scope the
+server to these tools with `--allow-tool 'penguin_workflow_*'`.
 
 Runtime tools are exposed only with:
 

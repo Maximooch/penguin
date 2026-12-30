@@ -6,18 +6,20 @@ import yaml  # type: ignore
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 
-from penguin.system.tool_environment import build_tool_environment
 from penguin.config import CONVERSATION_CONFIG
 from penguin.system.session_paths import validate_session_id
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_messages import format_messages
 from penguin.system.context_window import ContextWindowManager
+from penguin.system.summary_history import SummaryCache
 from penguin.utils.diagnostics import diagnostics
+
+if TYPE_CHECKING:
+    from penguin.system.context_loader import ContextFiles
 
 try:
     from penguin.system.message_bus import MessageBus, ProtocolMessage
@@ -78,6 +80,8 @@ class ConversationSystem:
             checkpoint_manager: Manager for conversation checkpointing (optional)
         """
         self.context_window = context_window_manager
+        self.context_files: ContextFiles | None = None
+        self.summary_cache = SummaryCache()
         self.session_manager = session_manager
         self.checkpoint_manager = checkpoint_manager
         self.system_prompt = system_prompt
@@ -528,10 +532,13 @@ class ConversationSystem:
         *,
         epoch: Optional[ContextEpoch] = None,
         request_window: Optional[ContextWindowManager] = None,
+        request_session: Optional[Session] = None,
     ) -> List[Dict[str, Any]]:
         """Derive a budgeted model request without changing persisted history."""
         selection = epoch or ContextEpoch()
-        packet = selection.select(self.session, request_window or self.context_window)
+        packet = selection.select(
+            request_session or self.session, request_window or self.context_window
+        )
         return format_messages(packet, prefix_ids=selection.prefix_ids)
 
     def _format_session_messages(self, session: Session) -> List[Dict[str, Any]]:
@@ -602,140 +609,18 @@ class ConversationSystem:
             return True
 
     def load_context_file(self, file_path: str) -> bool:
-        """Load a context file into the conversation.
-
-        Args:
-            file_path: Path to the file to load
-
-        Returns:
-            True if successful, False otherwise
-        """
-        try:
-            from penguin.config import WORKSPACE_PATH, config as global_config
-
-            # Try multiple locations
-            search_locations = [
-                Path(WORKSPACE_PATH) / "context" / file_path,
-                Path(file_path),  # Current directory
-            ]
-
-            # Try project root if enabled
-            context_config = global_config.get("context", {})
-            if context_config.get("load_from_project", True):
-                try:
-                    import subprocess
-
-                    result = subprocess.run(
-                        ["git", "rev-parse", "--show-toplevel"],
-                        env=build_tool_environment(),
-                        capture_output=True,
-                        text=True,
-                        cwd=".",
-                    )
-                    if result.returncode == 0:
-                        project_root = Path(result.stdout.strip())
-                        search_locations.append(project_root / file_path)
-                except Exception:
-                    pass
-
-            # Try each location
-            for full_path in search_locations:
-                if full_path.exists() and full_path.is_file():
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        content = f.read()
-
-                    self.add_context(content, source=file_path)
-                    logger.info(f"Loaded context file: {file_path} (from {full_path})")
-                    return True
-
-            logger.warning(f"Context file not found in any location: {file_path}")
+        """Attach one approved file to this exact conversation."""
+        if self.context_files is None:
             return False
-        except Exception as e:
-            logger.error(f"Error loading context file {file_path}: {str(e)}")
+        document = self.context_files.attachment(file_path)
+        if document is None:
             return False
-
-            with open(full_path, "r", encoding="utf-8") as f:
-                content = f.read()
-
-            self.add_context(content, source=file_path)
-            logger.info(f"Loaded context file: {file_path}")
-            return True
-        except Exception as e:
-            logger.error(f"Error loading context file {file_path}: {str(e)}")
-            return False
+        self.add_context(document.text, source=document.source)
+        return True
 
     def list_context_files(self) -> List[Dict[str, Any]]:
-        """List available context files in workspace and project.
-
-        Returns:
-            List of file information dictionaries
-        """
-        from penguin.config import WORKSPACE_PATH, config as global_config
-
-        context_config = global_config.get("context", {})
-        load_from_project = context_config.get("load_from_project", True)
-
-        files = []
-
-        # 1. List files from context/ folder
-        context_dir = Path(WORKSPACE_PATH) / "context"
-        if context_dir.exists():
-            for entry in context_dir.iterdir():
-                if entry.is_file() and not entry.name.startswith("."):
-                    files.append(
-                        {
-                            "path": f"context/{entry.name}",
-                            "name": entry.name,
-                            "location": "workspace_context",
-                            "size": entry.stat().st_size,
-                            "modified": datetime.fromtimestamp(
-                                entry.stat().st_mtime
-                            ).isoformat(),
-                        }
-                    )
-
-        # 2. List files from project root (if enabled)
-        if load_from_project:
-            try:
-                import subprocess
-
-                result = subprocess.run(
-                    ["git", "rev-parse", "--show-toplevel"],
-                    env=build_tool_environment(),
-                    capture_output=True,
-                    text=True,
-                    cwd=".",
-                )
-                if result.returncode == 0:
-                    project_root = Path(result.stdout.strip())
-                    doc_files = [
-                        "README.md",
-                        "ARCHITECTURE.md",
-                        "architecture.md",
-                        "AGENTS.md",
-                        "PENGUIN.md",
-                        "CONTRIBUTING.md",
-                    ]
-                    for doc_file in doc_files:
-                        doc_path = project_root / doc_file
-                        if doc_path.exists() and doc_path.is_file():
-                            if not any(f["name"] == doc_file for f in files):
-                                files.append(
-                                    {
-                                        "path": doc_file,
-                                        "name": doc_file,
-                                        "location": "project_root",
-                                        "size": doc_path.stat().st_size,
-                                        "modified": datetime.fromtimestamp(
-                                            doc_path.stat().st_mtime
-                                        ).isoformat(),
-                                    }
-                                )
-            except Exception as e:
-                logger.debug(f"Could not list project files: {e}")
-
-        files.sort(key=lambda x: x["name"])
-        return files
+        """List approved context files for this conversation."""
+        return self.context_files.available() if self.context_files else []
 
     def reset(self) -> None:
         """Reset the conversation state with a new empty session."""

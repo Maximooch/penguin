@@ -217,7 +217,9 @@ class AgentStore:
                         (task, root, runtime, agent, state, owner_pid, record, prompt)
                         SELECT ?, root, runtime, agent, ?, ?, ?, ?
                         FROM agent_runtimes
-                        WHERE runtime = ? AND root = ? AND agent = ? AND paused = 0""",
+                        WHERE runtime = ? AND root = ? AND agent = ? AND paused = 0
+                          AND (COALESCE(json_extract(spec,'$.single_turn'),0) = 0
+                               OR json_extract(spec,'$.initial_task_id') = ?)""",
                     (
                         record.task_id,
                         record.state,
@@ -227,6 +229,7 @@ class AgentStore:
                         record.runtime_id,
                         record.root_session_id,
                         record.agent_id,
+                        record.task_id,
                     ),
                 )
                 if inserted.rowcount != 1:

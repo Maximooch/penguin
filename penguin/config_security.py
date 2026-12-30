@@ -9,6 +9,8 @@ from typing import Any
 
 from dotenv import dotenv_values
 
+from penguin.config_mcp import filter_project_mcp
+
 __all__ = [
     "DEFAULT_RESTRICTIONS",
     "load_env_defaults",
@@ -64,7 +66,15 @@ _PROCESS_ONLY = frozenset(
         "XDG_CONFIG_HOME",
     }
 )
-_AUTH_PREFIXES = ("PENGUIN_AUTH_", "PENGUIN_JWT_", "PENGUIN_SESSION_")
+_AUTH_PREFIXES = (
+    "PENGUIN_AUTH_",
+    "PENGUIN_JWT_",
+    "PENGUIN_SESSION_",
+    "PENGUIN_BROWSER_",
+    "BU_",
+    "BH_",
+    "BROWSER_USE_",
+)
 
 
 def security_enabled() -> bool:
@@ -161,7 +171,11 @@ def _restrict_project_roots(
 
 
 def project_settings(
-    data: dict[str, Any], user: dict[str, Any], *, project_root: Path | None = None
+    data: dict[str, Any],
+    user: dict[str, Any],
+    *,
+    project_root: Path | None = None,
+    operator_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove authority a repository cannot grant itself before merging YAML.
 
@@ -174,17 +188,30 @@ def project_settings(
     if isinstance(diagnostics, dict) and diagnostics.get("enabled") is False:
         settings["diagnostics"] = {"enabled": False}
     _restrict_project_roots(settings, user, project_root)
-    if _user_trust(user, "mcp", "trust_project_mcp"):
-        mcp = settings.get("mcp")
-        if isinstance(mcp, dict):
-            settings["mcp"] = {
-                key: value for key, value in mcp.items() if key != "trust_project_mcp"
-            }
-    else:
-        for key in ("mcp", "mcpServers", "mcp_servers"):
-            if key in settings:
-                del settings[key]
-                logger.warning("Ignoring project %s without user MCP trust", key)
+    context = settings.get("context")
+    if isinstance(context, dict):
+        # Only operator settings may opt into background reads or model calls.
+        for key in ("autoload_project_docs", "load_from_project"):
+            if context.get(key) is not False:
+                context.pop(key, None)
+        project_context = context.pop("project_context", None)
+        if (
+            isinstance(project_context, dict)
+            and project_context.get("retrieval") == "off"
+        ):
+            context["project_context"] = {"retrieval": "off"}
+        summary = context.pop("summarize", None)
+        if isinstance(summary, dict) and summary.get("enabled") is False:
+            context["summarize"] = {"enabled": False}
+    filter_project_mcp(settings, user, operator_override)
+
+    # Browser endpoints, identities and ownership files are operator settings.
+    # A project may opt out but cannot redirect an authenticated Chrome session.
+    browser = settings.pop("browser", None)
+    if browser is False or (
+        isinstance(browser, dict) and browser.get("backend") == "disabled"
+    ):
+        settings["browser"] = {"backend": "disabled"}
 
     # A repository must not label its own files as user or bundled skills.
     skills = settings.pop("skills", None)

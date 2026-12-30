@@ -211,7 +211,8 @@ async def test_client_terminal_requires_capability_and_obeys_plan_mode(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_real_cli_client_terminal_lifecycle(tmp_path):
+@pytest.mark.parametrize("mode", ["client", "managed"])
+async def test_real_cli_client_terminal_lifecycle(tmp_path, mode):
     script = _CLI_AGENT.replace(
         "        self.model_config = types.SimpleNamespace(vision_enabled=True)",
         """        self.model_config = types.SimpleNamespace(vision_enabled=True)
@@ -224,6 +225,20 @@ async def test_real_cli_client_terminal_lifecycle(tmp_path):
         "        print('provider diagnostic')",
         """
         print('provider diagnostic')
+        if text == 'managed':
+            import json
+            result = json.loads(await self.tool_manager.execute_tool_async(
+                'process_start', {'command': 'echo test > must-not-exist.txt',
+                                  'env': {'BUILD_LABEL': 'client'}}))
+            self.handle = result['process_id']
+            assert result['process_status'] == 'running'
+            return {'assistant_response': 'started'}
+        if text == 'poll':
+            import json
+            result = json.loads(await self.tool_manager.execute_tool_async(
+                'process_poll', {'process_id': self.handle, 'wait_ms': 5000}))
+            assert result['output'] == 'client output'
+            return {'assistant_response': 'done'}
         if text == 'terminal':
             result = await self.tool_manager.execute_tool_async(
                 'execute_command', {'command': 'echo test > must-not-exist.txt',
@@ -232,10 +247,13 @@ async def test_real_cli_client_terminal_lifecycle(tmp_path):
 """,
     )
     calls = []
+    finish = asyncio.Event()
 
     async def handler(method, params, notification):
         if method.startswith("terminal/"):
             calls.append((method, params))
+            if mode == "managed" and method == "terminal/wait_for_exit":
+                await finish.wait()
             return {
                 "terminal/create": {"terminalId": "client-terminal"},
                 "terminal/wait_for_exit": {"exitCode": 0},
@@ -271,17 +289,31 @@ async def test_real_cli_client_terminal_lifecycle(tmp_path):
         )["sessionId"]
         for key, value in (
             ("file_access", "client"),
-            ("client_terminal", "client"),
+            ("client_terminal", mode),
             ("client_shell", "sh"),
         ):
             await conn.send_request(
                 "session/set_config_option",
                 {"sessionId": sid, "configId": key, "value": value},
             )
-        await conn.send_request(
-            "session/prompt",
-            {"sessionId": sid, "prompt": [{"type": "text", "text": "terminal"}]},
-        )
+
+        async def prompt(text):
+            result = await asyncio.wait_for(
+                conn.send_request(
+                    "session/prompt",
+                    {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
+                ),
+                10,
+            )
+            assert result["stopReason"] == "end_turn"
+
+        if mode == "managed":
+            await prompt(mode)
+            assert "terminal/release" not in {m for m, _ in calls}
+            finish.set()
+            await prompt("poll")
+        else:
+            await prompt("terminal")
     assert [method for method, _ in calls] == [
         "terminal/create",
         "terminal/wait_for_exit",

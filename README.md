@@ -114,6 +114,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   [Markdown project runs](docs/docs/usage/project_management.md#run-a-markdown-project),
   [checked task artifacts](docs/docs/usage/project_management.md#checked-task-artifacts)
   and [workflow checks before review](docs/docs/system/orchestration.md).
+- Optional [read-only audit workflows](docs/docs/system/dynamic-workflows.md)
+  with plan approval, isolated child agents and a report of reviewed findings.
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 
 ## Interfaces
@@ -151,7 +153,10 @@ Penguin exposes the same runtime through several surfaces:
 - Permission checks start enabled unless the launching process sets
   `PENGUIN_YOLO=true`. The [security API](docs/docs/advanced/security.md)
   can restore checks. Automatically discovered [project MCP servers](docs/docs/system/mcp.md)
-  require an opt-in in the user configuration. Unregistered agents and
+  require `mcp.trust_project_mcp` in the user configuration. Remote project
+  servers also require `mcp.trust_project_remote_mcp`. Set a server's
+  [`default_tools_approval_mode`](docs/docs/system/mcp.md#host-tool-policy-and-output-caps)
+  to `prompt` to require fresh consent on every call. Unregistered agents and
   unclassified tools are denied. A subagent's `default_tools` list limits its
   visible and executable tools, and an empty list disables all tools.
 - [PenguinAPI](docs/docs/usage/python_api_reference.md#penguinapi) can inspect
@@ -244,18 +249,22 @@ Under the hood, the `latest` targets override the project default with `--exclud
 | `[pydoll]` | PyDoll browser automation fallback only |
 | `[all]` | Everything above that is available from PyPI |
 
-Browser-harness is Penguin's preferred `browser_*` backend on this branch, but it
-is currently a local/source dependency rather than a PyPI package. For local
-browser-harness testing, install Penguin's browser extra for the PyPI-available
-fallback and then install browser-harness into the same environment from a source
-checkout:
+On Python 3.11 or newer, Penguin automatically selects browser-harness when
+installed. Install the browser extra for PyDoll and add browser-harness from
+a trusted local checkout in the same environment.
 
 ```bash
 uv tool install --with-editable /path/to/browser-harness "penguin-ai[browser]"
 ```
 
-If browser-harness is unavailable, the `pydoll_browser_*` tools remain available
-as the compatibility fallback.
+In the [dashboard](docs/docs/usage/web_interface.md#browser-status), choose
+**Refresh status** to check installation and recent activity without opening
+Chrome. The `browser_status` tool can start a daemon and inspect the current
+tab, so use it only with permission to attach. On Python 3.10 or without
+browser-harness, use the separate `pydoll_browser_*` tools. In your user
+configuration, `browser.backend` accepts `auto`, `harness`, `pydoll`, or
+`disabled`. See [browser settings](docs/docs/api_reference/tool_manager.md#browser-settings)
+for connection permissions, troubleshooting and restrictions.
 
 ## TUI Runtime
 
@@ -414,6 +423,7 @@ See [speed-mode configuration](docs/docs/usage/web_interface.md#openai-speed-mod
 ## Documentation
 
 - [Hosted tool environments and security activation gates](docs/docs/security/hosted-tool-environment.md)
+- [GitHub drafts, webhook commands and review or CI repair](docs/docs/usage/github_contributions.md)
 
 - [Official Documentation](https://penguin-rho.vercel.app)
 - [Release Notes](https://github.com/Maximooch/penguin/releases)

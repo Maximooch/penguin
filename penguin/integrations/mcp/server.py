@@ -8,7 +8,7 @@ import logging
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any
 
 try:  # pragma: no cover - import availability depends on optional extra
     from mcp.server.fastmcp import FastMCP
@@ -23,14 +23,18 @@ from penguin.integrations.mcp.server_resources import (
 )
 from penguin.integrations.mcp.server_tools import (
     MCPServerTool,
+    RunModeJobRegistry,
     build_blueprint_tools,
     build_ituv_tools,
-    RunModeJobRegistry,
     build_pm_tools,
     build_runmode_tools,
     build_session_tools,
 )
-from penguin.tools.tool_manager import ToolManager
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from penguin.tools.tool_manager import ToolManager
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,7 @@ DEFAULT_EXPOSED_TOOLS = (
     "penguin_blueprint_*",
     "penguin_runmode_*",
     "penguin_ituv_*",
+    "penguin_workflow_*",
     "penguin_session_*",
     "penguin_artifacts_*",
     "penguin_checkpoints_*",
@@ -106,7 +111,7 @@ class PenguinMCPServer:
     def __init__(
         self,
         tool_manager: ToolManager,
-        config: Optional[PenguinMCPServerConfig] = None,
+        config: PenguinMCPServerConfig | None = None,
         core: Any = None,
     ) -> None:
         self.tool_manager = tool_manager
@@ -130,7 +135,12 @@ class PenguinMCPServer:
                 "on Python 3.10+."
             )
 
-        mcp = FastMCP(self.config.name)
+        if any(tool.native_handler is not None for tool in self._runtime_tools):
+            from penguin.integrations.mcp.server_tools.dynamic import workflow_lifespan
+
+            mcp = FastMCP(self.config.name, lifespan=workflow_lifespan(self.core))
+        else:
+            mcp = FastMCP(self.config.name)
         for schema in self._tool_schemas:
             handler = self._build_tool_handler(schema)
             mcp.add_tool(
@@ -143,7 +153,7 @@ class PenguinMCPServer:
             register_penguin_resources_and_prompts(mcp, self)
         return mcp
 
-    def run(self, transport: Optional[str] = None) -> None:
+    def run(self, transport: str | None = None) -> None:
         """Run the FastMCP server."""
         selected_transport = transport or self.config.transport
         if selected_transport != "stdio":
@@ -190,6 +200,8 @@ class PenguinMCPServer:
             name = schema.get("name")
             if not isinstance(name, str) or not self._is_allowed(name):
                 continue
+            if name.startswith("penguin_workflow_"):
+                continue
             schemas.append(
                 {
                     "name": name,
@@ -219,17 +231,35 @@ class PenguinMCPServer:
         if self.config.expose_runtime_tools:
             tools.extend(build_runmode_tools(self.core, self._runmode_job_registry))
             tools.extend(build_ituv_tools(self.core))
+            if HAS_MCP_SERVER_SDK and self.config.transport == "stdio":
+                from penguin.integrations.mcp.server_tools.dynamic import (
+                    build_workflow_tools,
+                )
+
+                tools.extend(build_workflow_tools(self.core))
         if self.config.expose_session_tools:
             tools.extend(build_session_tools(self.core))
         return tools
 
     def _is_allowed(self, tool_name: str) -> bool:
-        if any(_glob_match(tool_name, pattern) for pattern in self.config.deny_patterns):
+        if (
+            tool_name.startswith("penguin_workflow_")
+            and tool_name not in self._runtime_tool_map
+        ):
             return False
-        return any(_glob_match(tool_name, pattern) for pattern in self.config.allow_tools)
+        if any(
+            _glob_match(tool_name, pattern) for pattern in self.config.deny_patterns
+        ):
+            return False
+        return any(
+            _glob_match(tool_name, pattern) for pattern in self.config.allow_tools
+        )
 
     def _build_tool_handler(self, schema: dict[str, Any]) -> Callable[..., Any]:
         tool_name = schema["name"]
+        runtime_tool = self._runtime_tool_map.get(tool_name)
+        if runtime_tool is not None and runtime_tool.native_handler is not None:
+            return runtime_tool.native_handler
         input_schema = _object_schema(schema.get("input_schema"))
         properties = input_schema.get("properties", {})
         required = set(input_schema.get("required", []))
@@ -271,8 +301,8 @@ class PenguinMCPServer:
 def build_penguin_mcp_server(
     tool_manager: ToolManager,
     *,
-    allow_tools: Optional[Iterable[str]] = None,
-    deny_patterns: Optional[Iterable[str]] = None,
+    allow_tools: Iterable[str] | None = None,
+    deny_patterns: Iterable[str] | None = None,
     name: str = "penguin",
     core: Any = None,
     expose_pm_tools: bool = True,

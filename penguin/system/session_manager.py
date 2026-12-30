@@ -36,6 +36,7 @@ from penguin.system.session_paths import (
     session_path,
     validate_session_id,
 )
+from penguin.system.session_preferences import preference_path, read_preferences
 from penguin.system.state import MessageCategory, Session, create_message
 
 if TYPE_CHECKING:
@@ -933,6 +934,8 @@ class SessionManager:
                 backup = session_path(
                     self.base_path, session_id, self.format, backup=True
                 )
+                prompt_file = preference_path(self.base_path, session_id)
+                previous = read_preferences(prompt_file)
                 if self._read_index_stat() != self._last_index_stat:
                     self.session_index = self._load_or_create_index()
                     self._saved_index = deepcopy(self.session_index)
@@ -944,11 +947,14 @@ class SessionManager:
                     # Keep the authoritative file until every other delete worked.
                     primary.with_name(primary.name + ".temp").unlink(missing_ok=True)
                     backup.unlink(missing_ok=True)
+                    prompt_file.unlink(missing_ok=True)
                     primary.unlink(missing_ok=True)
                 except OSError:
                     if row is not None:
                         self.session_index[session_id] = row
                         self._save_index(self.session_index)
+                    if previous is not None and not prompt_file.exists():
+                        atomic_write_text(prompt_file, previous)
                     raise
                 with self._dirty_lock:
                     self._bind_session(session_id, None)

@@ -412,7 +412,7 @@ Switches to a different model at runtime through PenguinCore's model methods. Pr
 
 **Parameters**
 
-- `model_id` – Model identifier (e.g., "anthropic/claude-3-5-sonnet-20240620")
+- `model_id` selects a model such as `anthropic/claude-sonnet-5.6` on OpenRouter.
 
 **Returns**: True if successful, False otherwise
 
@@ -706,7 +706,7 @@ print(response['assistant_response'])
 
 ```python
 # Switch to a different model at runtime
-success = await core.load_model("openai/gpt-4o")
+success = await core.load_model("openai/gpt-5.5")
 if success:
     print(f"Switched to: {core.get_current_model()['model']}")
 ```

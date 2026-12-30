@@ -130,6 +130,9 @@ def settle_task_messages(db: sqlite3.Connection, task: AgentTaskRecord) -> None:
     if row is None:
         return
     spec = json.loads(row["spec"])
+    if spec.get("single_turn"):
+        # The owning workflow receives the result. Never enqueue it as chat.
+        return
     parent = spec["parent_agent_id"]
     target = task.parent_task_id
     if target:
@@ -269,13 +272,16 @@ class AgentInbox:
                     raise ValueError("Conflicting reuse of delivery_id")
                 return MessageDeliveryRecord.read(previous)
             recipient = db.execute(
-                """SELECT paused, json_extract(spec, '$.session_id') AS session
+                """SELECT paused, json_extract(spec, '$.session_id') AS session,
+                          json_extract(spec, '$.single_turn') AS single_turn
                    FROM agent_runtimes WHERE root = ? AND runtime = ? AND agent = ?""",
                 (self.root, self.runtime, spec.agent_id),
             ).fetchone()
             reason = None
             if recipient is None or recipient["session"] != spec.session_id:
                 reason = "recipient_unavailable"
+            elif recipient["single_turn"]:
+                reason = "single_turn"
             elif mode == "follow_up" and recipient["paused"]:
                 reason = "recipient_paused"
             elif mode == "follow_up":

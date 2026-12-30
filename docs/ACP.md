@@ -119,9 +119,24 @@ default to 60 seconds and accept deadlines up to 600 seconds. Output is bounded
 to 64 KiB and `max_chars`. Only explicit validated environment overrides are
 sent, never the host environment. Cancellation attempts kill/release, including
 a bounded wait for a late create response; incomplete cleanup is reported.
-Background process handles, yielding and terminal stdin are not advertised in
-client mode. The standard ACP terminal API has no stdin method. Local mode
-retains Penguin's existing complete managed-process interface.
+For work across prompts, select `client_terminal=managed`. The editor must
+support terminal RPCs and client file mode. This adds `process_start`,
+`process_poll`, `process_status` and kill-only `process_stop`.
+`execute_command` yields after three seconds by default. Set `yield_time_ms`
+to zero to receive a handle as soon as the editor confirms creation. Both launch
+tools retain the same 60-second default and 600-second maximum lifetime.
+A poll reads a bounded tail snapshot. Repeating it may show the same text.
+There is no cursor or terminal stdin RPC.
+
+A handle belongs to the initiating agent in the current root session on that
+connection. Child sessions cannot use these handles. Up to four commands per root
+and 32 per adapter may run. The most recent 64 completed handles are retained.
+Stop live commands before changing the file or terminal backend, reloading or
+deleting. Closing requests termination and release. Reopening restores the mode
+and shell only. A failed connection, timeout or kill request without an observed
+exit leaves the outcome unknown. Verify it in the editor before retrying.
+A client must enforce its own execution and filesystem policy. Local mode keeps
+Penguin's managed-process interface.
 
 Read/write permission prompts for one canonical file may offer an exact-resource
 grant until close or a remembered grant for that saved session. Grants bind the
@@ -176,21 +191,38 @@ core/scope fixtures over raw stdio, plus cancellation and replay contracts. They
 do not claim verification in a particular GUI editor. Background shell-task
 client-specific goal extensions remain separate work.
 
+## File changes in the editor
+
+Canonical local writes, exact edits and patches report complete snapshots
+after successful publication, including the actual line endings. Both native
+tool dispatch and legacy action handlers use the same transaction evidence.
+The create-only tool refuses an existing path. Use `write_file` to replace
+an existing text file. The editor receives no file image for a failed create,
+a denied action or a rolled-back transaction.
+
+Each image pair is limited to 128 KiB. A dispatch can include at most 16 paths
+and 256 KiB of snapshot content. Deletion, binary data and oversized images
+produce omission notices. Snapshots never contain a truncated file.
+Client buffer RPCs and externally applied Git patches lack a verified pair of
+transaction images. These operations keep their textual results.
+
 ## Background processes
 
 Real scoped process events create separate execution cards that remain live after
 the initiating model turn. They show a bounded output tail, exit status and
-capture failures. They do not poll or advance the model's output cursor. Reload
-checks an existing root-session process handle without consuming output; absent
-handles produce an explicitly unknown outcome, never a claimed successful exit.
-Historical child-process cards replay, but reconnecting child process activity is
-not reconstructed without a live observed child. These cards are ACP tool updates,
-not a claim to implement a client-specific task panel or terminal RPC.
+capture failures. Replaying a saved root or child card reads a non-consuming
+snapshot only if the supervisor and process instance IDs still match, the
+session and agent own it, and its working directory remains authorized.
+A legacy card without that evidence, a recycled process ID or a restarted
+supervisor yields an unknown outcome. A saved card grants no authority to
+issue a signal or resume work. Verify the command's effects before rerunning.
+A closed root stays reserved while an owned child process remains unresolved.
 
 The producer regression runs a real subprocess on Windows and Linux. It includes
 the separate Windows ProcessRuntime capture fix (#146) as an explicit dependency.
-Windows tree termination uses taskkill, not Job Object ownership; detached-child
-cleanup guarantees are outside this adapter's claims.
+On Windows, managed processes start suspended and enter a Job Object before
+running. See [process ownership and limits](docs/tools/processes.md) for the
+scope of cleanup. The editor's own terminal processes have a separate lifecycle.
 
 `session/delete` is advertised only by the transport with its installed handler.
 It rejects busy sessions and unresolved background processes, checks indexed ACP
@@ -213,10 +245,22 @@ from an explicitly scoped token event. The adapter sends current context tokens
 and window size, not an invented spend figure. Global, missing, malformed and
 unknown-window data are omitted; no runtime-wide usage is attributed to a session.
 
-`$/cancel_request` targets an active or queued prompt by its JSON-RPC request ID.
-Stale IDs cannot cancel a later turn in the same session. `session/cancel` remains
-the whole-turn cancellation interface. Cancellation of short control operations
-or session setup is not implemented; partial session deletion is never attempted.
+## Cancellation during setup
+
+Use [ACP request cancellation](https://agentclientprotocol.com/protocol/v1/cancellation)
+with the original JSON-RPC request ID for `session/new`, `session/load`,
+`session/resume` or an active or queued prompt. String and numeric IDs are
+distinct. Stale requests cannot stop a different turn. `session/cancel`
+continues to target a whole prompt turn.
+
+While setup is pending, cancellation returns error `-32800` after cleaning
+up the candidate provider and isolated runtime. Initialization may need to
+finish before the new runtime can close. A cancelled reload preserves the
+previous roots, permissions and provider. The client may have observed some
+historical notifications already. Discard that partial replay and load again.
+After commit the adapter sends the successful response even if a cancellation
+arrives while it is being written. Deletion and short control operations do
+not support request cancellation.
 
 
 ## Integrated live baseline verification

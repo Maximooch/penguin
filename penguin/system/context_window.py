@@ -1133,75 +1133,30 @@ class ContextWindowManager:
     def load_project_instructions(
         self, workspace_root: str = "."
     ) -> Tuple[str, Dict[str, Any]]:
-        """
-        Load project instruction files (PENGUIN.md, AGENTS.md, README.md) with simple autoloading.
-        Simplified version without complex contributor system.
+        """Preview the highest-priority document using the configured token budget."""
+        from penguin.system.context_loader import ContextFiles
+        from penguin.system.project_context import ProjectReferences
 
-        Args:
-            workspace_root: Root directory of the workspace
-
-        Returns:
-            Tuple of (project_content, debug_info)
-        """
-        from pathlib import Path
-
-        workspace = Path(workspace_root).resolve()
-        content_parts = []
-        loaded_files = []
-
-        # Priority order: PENGUIN.md > AGENTS.md > README.md
-        doc_files = [
-            ("PENGUIN.md", "Project Instructions", 2400),  # 600 tokens worth
-            ("AGENTS.md", "Agent Specifications", 2000),  # 500 tokens worth
-            ("README.md", "Project Overview", 1200),  # 300 tokens worth
+        files = ContextFiles(Path(workspace_root).absolute())
+        policy = self.policy
+        session = Session()
+        references = ProjectReferences.retrieve(
+            files, policy, (), "", frozenset()
+        )
+        rows = references.project(session, self).messages
+        names = ["PENGUIN.md", "AGENTS.md", "README.md"]
+        documents = [
+            row for row in rows if row.metadata["source"].split("#")[0] in names
         ]
-
-        for filename, section_title, max_chars in doc_files:
-            doc_path = workspace / filename
-            if doc_path.exists():
-                try:
-                    with open(doc_path, "r", encoding="utf-8") as f:
-                        content = f.read()
-                        # Limit content to prevent context overflow
-                        if len(content) > max_chars:
-                            content = content[:max_chars] + "\n... (truncated)"
-                        content_parts.append(
-                            f"## {section_title} ({filename})\n{content}"
-                        )
-                        loaded_files.append(filename)
-
-                        # If we found PENGUIN.md or AGENTS.md, don't fall back to README
-                        if filename in ["PENGUIN.md", "AGENTS.md"]:
-                            break
-
-                except Exception as e:
-                    logger.warning(f"Failed to read {filename}: {e}")
-
-        assembled_content = "\n\n".join(content_parts) if content_parts else ""
-        token_count = self.token_counter(assembled_content) if assembled_content else 0
-
-        # Compute truncation flag correctly by re-evaluating based on the
-        # stored parts lengths versus their caps. Track truncation during load
-        # to avoid referencing out-of-scope variables.
-        truncated = False
-        try:
-            # If any chosen file's content was longer than its max_chars, we appended
-            # the marker; use that as a reliable signal.
-            truncated = any(
-                part.endswith("... (truncated)") or "(truncated)" in part
-                for part in content_parts
-            )
-        except Exception:
-            truncated = False
-
-        debug_info = {
-            "loaded_files": loaded_files,
-            "total_tokens": token_count,
-            "files_checked": [f[0] for f in doc_files],
-            "truncated": truncated,
+        text = "\n\n".join(row.content for row in documents)
+        return text, {
+            "loaded_files": list(dict.fromkeys(
+                row.metadata["source"].split("#")[0] for row in documents
+            )),
+            "total_tokens": self.estimate_tokens(text) if text else 0,
+            "files_checked": names,
+            "truncated": any(row.content.endswith("…") for row in documents),
         }
-
-        return assembled_content, debug_info
 
     def get_allocation_report(self) -> Dict[str, Any]:
         """

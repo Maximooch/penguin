@@ -31,6 +31,7 @@ _CLI_COMMANDS = {
     "perf_test",
     "profile",
     "project",
+    "prompt",
     "skill",
 }
 
@@ -133,6 +134,10 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         from penguin.cli.project_list import main as project_list_main
 
         return project_list_main(args[2:])
+    if _first_arg(args) == "prompt":
+        from penguin.cli.prompt_controls import main as prompt_main
+
+        return prompt_main(args[1:])
     if _first_arg(args) == "agent" and len(args) > 1:
         from penguin.cli.agent_runtime import AGENT_RUNTIME_COMMANDS, main as agent_main
 

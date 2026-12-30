@@ -1,216 +1,292 @@
-#!/usr/bin/env -S uv run
-"""Standalone smoke test for ConversationManager project-doc autoloading.
-
-Run with `python tests/system/test_conversation_manager_autoload.py`.
-Checks two cases:
-  1. Autoload pulls in PENGUIN.md when enabled.
-  2. Autoload stays off when config flag is false.
-
-Exits with non-zero status if any check fails.
-"""
+"""Contract tests for bounded document selection at the user-turn boundary."""
 
 from __future__ import annotations
 
-import copy
+import asyncio
 import os
-import sys
-import tempfile
-import traceback
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Callable, Iterator
+from copy import deepcopy
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from penguin.config_context import ContextPolicy
+from penguin.config_security import project_settings
+from penguin.llm.model_config import ModelConfig
+from penguin.security.permission_engine import PermissionResult
+from penguin.system.context_epoch import ContextEpoch
+from penguin.system.context_loader import ContextFiles
+from penguin.system.context_packet import (
+    ContextPacket,
+    build_context_packet,
+    prepare_context_packet,
+)
+from penguin.system.context_window import ContextWindowManager
+from penguin.system.conversation import ConversationSystem
+from penguin.system.conversation_manager import ConversationManager
+from penguin.system.execution_context import ExecutionContext, execution_context_scope
+from penguin.system.state import MessageCategory
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
-@contextmanager
-def _temporary_workspace() -> Iterator[Path]:
-    """Provide a temporary workspace and patch global config paths."""
-
-    import importlib
-    import sys
-
-    original_env = os.environ.get("PENGUIN_WORKSPACE")
-    with tempfile.TemporaryDirectory(prefix="penguin_autoload_") as tmp_dir:
-        workspace = Path(tmp_dir)
-        os.environ["PENGUIN_WORKSPACE"] = str(workspace)
-
-        # Ensure penguin.config is loaded/reloaded after env override
-        cfg_module = sys.modules.get("penguin.config")
-        if cfg_module is not None and hasattr(cfg_module, "WORKSPACE_PATH"):
-            cfg_module = importlib.reload(cfg_module)
-        else:
-            cfg_module = importlib.import_module("penguin.config")
-
-        # Capture config globals that depend on workspace path
-        original_workspace = cfg_module.WORKSPACE_PATH
-        original_conversations = cfg_module.CONVERSATIONS_PATH
-        paths_present = "paths" in cfg_module.config
-        original_paths = copy.deepcopy(cfg_module.config.get("paths", {}))
-
-        # Patch config globals and derived paths
-        cfg_module.WORKSPACE_PATH = workspace
-        cfg_module.CONVERSATIONS_PATH = workspace / "conversations"
-        cfg_module.CONVERSATIONS_PATH.mkdir(parents=True, exist_ok=True)
-
-        cfg_module.config.setdefault("paths", {})
-        cfg_module.config["paths"].update(
-            {
-                "workspace": str(workspace),
-                "conversations": str(cfg_module.CONVERSATIONS_PATH),
-                "memory_db": str(workspace / "memory_db"),
-                "logs": str(workspace / "logs"),
-            }
-        )
-
-        for folder in ("memory_db", "logs", "context"):
-            (workspace / folder).mkdir(parents=True, exist_ok=True)
-
-        # SimpleContextLoader captures WORKSPACE_PATH at import time.
-        loader_module = sys.modules.get("penguin.system.context_loader")
-        if loader_module is not None and hasattr(loader_module, "WORKSPACE_PATH"):
-            loader_module = importlib.reload(loader_module)
-        else:
-            loader_module = importlib.import_module("penguin.system.context_loader")
-
-        original_loader_workspace = loader_module.WORKSPACE_PATH
-        loader_module.WORKSPACE_PATH = workspace
-
-        # Ensure ConversationManager module sees refreshed config each time
-        manager_module = sys.modules.get("penguin.system.conversation_manager")
-        if manager_module is not None:
-            importlib.reload(manager_module)
-
-        
-        try:
-            yield workspace
-        finally:
-            # Restore context loader and config globals
-            loader_module.WORKSPACE_PATH = original_loader_workspace
-            cfg_module.WORKSPACE_PATH = original_workspace
-            cfg_module.CONVERSATIONS_PATH = original_conversations
-            if paths_present:
-                cfg_module.config["paths"] = original_paths
-            else:
-                cfg_module.config.pop("paths", None)
-
-            if original_env is None:
-                os.environ.pop("PENGUIN_WORKSPACE", None)
-            else:
-                os.environ["PENGUIN_WORKSPACE"] = original_env
-
-
-def _find_project_docs_message(conversation_manager) -> bool:
-    from penguin.system.state import MessageCategory
-
-    for message in conversation_manager.conversation.session.messages:
-        if message.category != MessageCategory.CONTEXT:
-            continue
-        if not isinstance(message.content, str):
-            continue
-        metadata = message.metadata or {}
-        if metadata.get("source") == "project_docs":
-            return True
-        if "Project Instructions (PENGUIN.md)" in message.content:
-            return True
-        if "Agent Specifications (AGENTS.md)" in message.content:
-            return True
-    return False
-
-def _get_config_module():
-    import importlib
-    import sys
-
-    module = sys.modules.get("penguin.config")
-    if module is None or not hasattr(module, "config"):
-        module = importlib.import_module("penguin.config")
-    return module
-
-
-def _set_autoload_flag(value: bool) -> Callable[[], None]:
-    """Apply the autoload flag and return a restore callback."""
-
-    cfg_module = _get_config_module()
-
-    context_cfg = cfg_module.config.setdefault("context", {})
-    had_key = "autoload_project_docs" in context_cfg
-    previous = context_cfg.get("autoload_project_docs")
-    context_cfg["autoload_project_docs"] = value
-
-    def _restore() -> None:
-        if had_key:
-            context_cfg["autoload_project_docs"] = previous
-        else:
-            context_cfg.pop("autoload_project_docs", None)
-
-    return _restore
-
-
-def _make_conversation_manager(workspace: Path):
-    from penguin.system.conversation_manager import ConversationManager
-
-    return ConversationManager(
-        model_config=None,
-        api_client=None,
-        workspace_path=workspace,
-        system_prompt="",
-        auto_save_interval=0,
+def _model() -> ModelConfig:
+    return ModelConfig(
+        model="test", provider="openrouter", max_context_window_tokens=100_000
     )
 
 
-def _test_autoload_enabled() -> Tuple[bool, str]:
-    with _temporary_workspace() as workspace:
-        restore_autoload = _set_autoload_flag(True)
-        try:
-            (workspace / "PENGUIN.md").write_text("Penguin rules!", encoding="utf-8")
-            cm = _make_conversation_manager(workspace)
-            if _find_project_docs_message(cm):
-                return True, "project docs context message detected"
-            return False, "expected project docs context message not found"
-        finally:
-            restore_autoload()
+def _conversation(root: Path, **settings: Any) -> ConversationSystem:
+    window = ContextWindowManager(
+        model_config=_model(),
+        policy=ContextPolicy(target_prompt_tokens=8000, **settings),
+        token_counter=len,
+    )
+    conversation = ConversationSystem(context_window_manager=window)
+    conversation.context_files = ContextFiles(root, root)
+    return conversation
 
 
-def _test_autoload_disabled() -> Tuple[bool, str]:
-    with _temporary_workspace() as workspace:
-        restore_autoload = _set_autoload_flag(False)
-        try:
-            (workspace / "PENGUIN.md").write_text("Penguin rules!", encoding="utf-8")
-            cm = _make_conversation_manager(workspace)
-            if not _find_project_docs_message(cm):
-                return True, "autoload disabled successfully"
-            return False, "project docs context message appeared despite flag being disabled"
-        finally:
-            restore_autoload()
+def _write(root: Path, **files: str) -> None:
+    folder = root / "context"
+    folder.mkdir(exist_ok=True)
+    (folder / "context_config.yml").write_text(
+        yaml.safe_dump({"core_files": list(files)}), encoding="utf-8"
+    )
+    for name, text in files.items():
+        (folder / name).write_text(text, encoding="utf-8")
 
 
-def main() -> int:
-    checks = [
-        ("autoload enabled loads PENGUIN.md", _test_autoload_enabled),
-        ("autoload flag disables loading", _test_autoload_disabled),
+def _options() -> dict[str, Any]:
+    return dict(
+        api_client=SimpleNamespace(system_prompt=""),
+        model_config=_model(),
+        tool_kwargs={},
+        apply_notice=lambda rows: rows,
+    )
+
+
+def _packet(
+    conversation: ConversationSystem, epoch: ContextEpoch | None = None
+) -> ContextPacket:
+    return build_context_packet(conversation, epoch=epoch, **_options())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_autoload_is_per_turn_and_never_written_to_the_session(
+    tmp_path: Path, enabled: bool
+) -> None:
+    (tmp_path / "PENGUIN.md").write_text("Project rules", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Lower priority", encoding="utf-8")
+    manager = ConversationManager(
+        workspace_path=tmp_path,
+        model_config=_model(),
+        auto_save_interval=0,
+        context_policy=ContextPolicy(autoload_project_docs=enabled),
+        skills_config={"skills": {"enabled": False}},
+    )
+    try:
+        conversation = manager.conversation
+        assert "Project rules" not in repr(conversation.session)
+        conversation.prepare_conversation("hello")
+        before = deepcopy(conversation.session)
+        packet = _packet(conversation)
+        assert ("Project rules" in repr(packet.messages)) == enabled
+        assert "Lower priority" not in repr(packet.messages)
+        assert conversation.session == before
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_selective_snippets_use_latest_user_and_freeze_until_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(
+        tmp_path,
+        **{
+            "book.md": "unrelated " * 10000 + "\n# Index\nquartz shard location",
+            "rest.md": "old coffee recipe",
+        },
+    )
+    conversation = _conversation(tmp_path)
+    conversation.prepare_conversation("coffee")
+    conversation.add_assistant_message("ok")
+    conversation.prepare_conversation("Where is the quartz shard?")
+    reads = []
+    read = ContextFiles.references
+
+    def count(source: ContextFiles, **kwargs: Any) -> Any:
+        reads.append(source.workspace)
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return read(source, **kwargs)
+
+    monkeypatch.setattr(ContextFiles, "references", count)
+    epoch = ContextEpoch()
+    first = await prepare_context_packet(conversation, epoch=epoch, **_options())
+    assert "book.md#L" in first.messages[0]["content"]
+    assert "quartz shard location" in first.messages[0]["content"]
+    assert "recipe" not in repr(first.messages)
+    assert first.window and first.window.get_usage(MessageCategory.CONTEXT) <= 800
+    assert first.window.get_token_usage()["total"] <= 8000
+    (tmp_path / "context" / "book.md").write_text("quartz updated", encoding="utf-8")
+    conversation.add_message("system", "coffee", MessageCategory.SYSTEM_OUTPUT)
+    second = await prepare_context_packet(conversation, epoch=epoch, **_options())
+    assert second.messages[: len(first.messages)] == first.messages
+    assert epoch.generation == 1
+    assert reads == [tmp_path]
+    conversation.prepare_conversation("quartz")
+    third = await prepare_context_packet(conversation, **_options())
+    assert "quartz updated" in third.messages[0]["content"]
+    assert reads == [tmp_path, tmp_path]
+    assert "quartz updated" not in repr(conversation.session.messages)
+
+
+def test_manual_attachment_outranks_automatic_context_with_no_duplicate(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path, **{"manual.md": "manual attachment", "other.md": "quartz " * 500})
+    conversation = _conversation(tmp_path, project_context={"max_tokens": 160})
+    assert conversation.load_context_file("context/manual.md")
+    conversation.prepare_conversation("manual quartz")
+    packet = _packet(conversation)
+    text = repr(packet.messages)
+    assert text.count("manual attachment") == 1
+    assert "other.md#L" in text
+    assert packet.window
+    assert packet.window.get_usage(MessageCategory.CONTEXT) <= 160 + 96
+    # Existing explicit references may consume the entire category allowance.
+    conversation.add_context("fixed" * 350, source="deliberate")
+    constrained = _packet(conversation)
+    assert "manual attachment" in repr(constrained.messages)
+    assert "deliberate" in repr(constrained.messages)
+    assert (
+        constrained.window
+        and constrained.window.get_usage(MessageCategory.CONTEXT) <= 2000
+    )
+
+
+def test_eager_opt_out_and_policy_validation(tmp_path: Path) -> None:
+    _write(tmp_path, **{"book.md": "carrot cake"})
+    for strategy in ("off", "selective", "eager"):
+        conversation = _conversation(tmp_path, project_context={"retrieval": strategy})
+        conversation.prepare_conversation("quartz")
+        assert ("carrot cake" in repr(_packet(conversation).messages)) == (
+            strategy == "eager"
+        )
+        assert conversation.load_context_file("book.md")
+        assert repr(_packet(conversation).messages).count("carrot cake") == 1
+    for value in ({"retrieval": "unknown"}, {"max_tokens": -1}, {"autoload_budget": 2}):
+        with pytest.raises(ValidationError):
+            ContextPolicy(project_context=value)
+    for value in ({"retrieval": "eager"}, {"max_tokens": 80000}):
+        request = {
+            "context": {
+                "project_context": value,
+                "load_from_project": True,
+                "autoload_project_docs": True,
+            }
+        }
+        assert not project_settings(request, {}).get("context")
+    assert project_settings({"context": {"project_context": {"retrieval": "off"}}}, {})[
+        "context"
+    ]["project_context"] == {"retrieval": "off"}
+
+
+def test_attachments_stay_within_roots_and_obey_current_policy(tmp_path: Path) -> None:
+    workspace, project = tmp_path / "workspace", tmp_path / "project"
+    workspace.mkdir()
+    project.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    _write(workspace, **{"book.md": "inside"})
+    script = project / "main.py"
+    script.write_text("print(1)", encoding="utf-8")
+    forbidden = project / ".env.md"
+    forbidden.write_text("secret", encoding="utf-8")
+    source = ContextFiles(workspace, project)
+    assert source.attachment("book.md").text == "inside"
+    assert source.attachment(str(script)).source == "main.py"
+    assert source.attachment(str(outside)) is None
+    assert source.attachment("../outside.md") is None
+    assert source.attachment("context/../../outside.md") is None
+    assert source.attachment(".env.md") is None
+    assert source.attachment("context_config.yml") is None
+    assert source.attachment("main.py:stream.txt") is None
+    assert source.attachment(".hidden/notes.md") is None
+    assert source.attachment("conversations/private.md") is None
+    assert source.attachment("book.md\x00") is None
+    assert [row["path"] for row in source.available()] == ["context/book.md"]
+    with execution_context_scope(ExecutionContext(allowed_roots=(str(project),))):
+        assert source.attachment("book.md") is None
+        assert source.attachment("main.py")
+    with execution_context_scope(ExecutionContext(allowed_roots=())):
+        assert not source.available()
+        assert source.attachment(str(script)) is None
+
+    allowed = Mock(return_value=(PermissionResult.ASK, "needs approval"))
+    manager = ConversationManager.__new__(ConversationManager)
+    manager.current_agent_id = "default"
+    manager.core = SimpleNamespace(
+        tool_manager=SimpleNamespace(check_tool_permission=allowed)
+    )
+    checked = ContextFiles(workspace, project, authorize=manager._allow_context_read)
+    assert checked.attachment("main.py") is None
+    allowed.return_value = (PermissionResult.ALLOW, "")
+    assert checked.attachment("main.py")
+    allowed.return_value = (PermissionResult.DENY, "")
+    assert checked.attachment("main.py") is None
+    assert not checked.available()
+
+
+def test_config_traversal_links_binary_and_size_limits(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        **{"safe.md": "safe", "large.md": "x" * 300000, "binary.md": "bad\x00data"},
+    )
+    root = tmp_path / "context"
+    (tmp_path / "secret.md").write_text("secret", encoding="utf-8")
+    os.link(tmp_path / "secret.md", root / "linked.md")
+    config = [
+        "safe.md",
+        "linked.md",
+        "large.md",
+        "binary.md",
+        "../secret.md",
+        str(tmp_path / "secret.md"),
+        "safe.md",
+        "context_config.yml",
+        10,
     ]
-
-    failures = 0
-    for name, func in checks:
-        try:
-            passed, detail = func()
-        except Exception as exc:  # noqa: BLE001 - surface unexpected failures
-            failures += 1
-            print(f"❌ {name}: unexpected error: {exc}")
-            traceback.print_exc()
-            continue
-
-        if passed:
-            print(f"✅ {name}: {detail}")
-        else:
-            failures += 1
-            print(f"❌ {name}: {detail}")
-
-    if failures:
-        print(f"\n{failures} check(s) failed.")
-        return 1
-
-    print("\nAll autoload checks passed.")
-    return 0
+    (root / "context_config.yml").write_text(
+        yaml.safe_dump({"core_files": config}), encoding="utf-8"
+    )
+    source = ContextFiles(tmp_path)
+    documents = list(source.references(instructions=False))
+    assert [row.source for row in documents] == ["context/safe.md"]
+    assert source.attachment("linked.md") is None
+    (root / "context_config.yml").write_text("- malformed", encoding="utf-8")
+    assert not source.configured()
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def test_directory_link_cannot_redirect_context(tmp_path: Path) -> None:
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "note.md").write_text("secret", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(tmp_path / "outside"), str(workspace / "context"))
+    else:
+        (workspace / "context").symlink_to(
+            tmp_path / "outside", target_is_directory=True
+        )
+    source = ContextFiles(workspace)
+    assert source.attachment("note.md") is None
+    assert not source.available()
