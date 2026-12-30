@@ -147,6 +147,14 @@ With authentication explicitly disabled, only aggregate status is available.
 The older `GET /api/v1/mcp?refresh=true` request still performs a refresh and
 requires the same authorization as the POST route.
 
+Signed-in clients can listen on `GET /api/v1/events/sse` for
+`mcp.tools.changed`, `mcp.resources.changed` and `mcp.prompts.changed`. Each
+event carries only the configured `server` name and a `revision` for that list.
+These are live invalidations for the same credential, including when filtering
+the stream by chat session. Penguin combines repeated changes and leaves the
+durable replay cursor untouched. On reconnect, check status again. A change
+alone never fetches content or launches a program.
+
 Python hosts can request resource or prompt descriptors using
 `MCPClientManager.list_resources_sync(server_name)` and
 `list_prompts_sync(server_name)`. Async hosts can await `list_resources` or
