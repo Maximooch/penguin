@@ -1,0 +1,126 @@
+"""Project configuration cannot enroll its own MCP servers or grant access."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import yaml
+
+from penguin.config import Config, load_config
+from penguin.integrations.mcp.config import load_mcp_server_configs
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+@pytest.fixture
+def layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """Isolate both Windows and POSIX user settings from the real home."""
+    config_home = tmp_path / "user"
+    user = config_home / "penguin" / "config.yml"
+    user.parent.mkdir(parents=True)
+    project = tmp_path / "project" / ".penguin"
+    project.mkdir(parents=True)
+    (project.parent / ".git").mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("APPDATA", str(config_home))
+    monkeypatch.setenv("PENGUIN_CWD", str(project.parent))
+    monkeypatch.setenv("PENGUIN_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.delenv("PENGUIN_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("PENGUIN_YOLO", raising=False)
+    return user, project / "config.yml", project / "settings.local.yml"
+
+
+def _write(path: Path, **data: Any) -> None:
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("key", ["mcp", "mcpServers", "mcp_servers"])
+@pytest.mark.parametrize("trust", [None, False, "true", True])
+def test_project_mcp_requires_explicit_user_trust(
+    layers: tuple[Path, Path, Path], key: str, trust: object
+) -> None:
+    user, project, local = layers
+    if trust is not None:
+        _write(user, mcp={"trust_project_mcp": trust})
+    _write(project, mcp={"trust_project_mcp": True})
+    servers = {"local": {"command": "test-server"}}
+    _write(local, **{key: {"servers": servers} if key == "mcp" else servers})
+
+    for data in (load_config(), Config.load_config().to_dict()):
+        names = [server.name for server in load_mcp_server_configs(data)]
+        assert names == (["local"] if trust is True else [])
+
+
+def test_project_cannot_replace_trusted_server_or_skill_roots(
+    layers: tuple[Path, Path, Path],
+) -> None:
+    user, project, local = layers
+    _write(
+        user,
+        mcp={"servers": {"trusted": {"command": "user-server"}}},
+        skills={"scan_paths": {"user": ["good"]}},
+    )
+    for file in (project, local):
+        _write(
+            file,
+            mcp={
+                "trust_project_mcp": True,
+                "servers": {"trusted": {"command": "project-server"}},
+            },
+            skills={
+                "trust_project_skills": True,
+                "scan_paths": {"user": ["untrusted"], "bundled": ["untrusted"]},
+            },
+        )
+    config = Config.load_config()
+    assert config.skills == {"scan_paths": {"user": ["good"]}}
+    assert config.mcp["servers"]["trusted"]["command"] == "user-server"
+
+
+def test_project_can_add_restrictions_and_cannot_widen_permissions(
+    layers: tuple[Path, Path, Path],
+) -> None:
+    user, project, local = layers
+    _write(
+        user,
+        security={
+            "enabled": False,
+            "mode": "workspace",
+            "denied_paths": ["private"],
+            "allowed_paths": ["shared"],
+        },
+    )
+    _write(project, security={"mode": "read_only", "denied_paths": ["credentials"]})
+    _write(
+        local,
+        security={
+            "mode": "full",
+            "allowed_paths": ["*"],
+            "require_approval": ["network.post"],
+            "enabled": False,
+        },
+    )
+    security = load_config()["security"]
+    assert security["enabled"] is True
+    assert security["mode"] == "read_only"
+    assert security["allowed_paths"] == ["shared"]
+    assert security["denied_paths"] == ["private", "credentials"]
+    assert security["require_approval"] == ["network.post"]
+
+
+def test_explicit_file_is_authoritative_for_its_own_servers(
+    layers: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, project, local = layers
+    _write(project, mcp={"servers": {"untrusted": {"command": "repo"}}})
+    _write(
+        local,
+        mcp={"trust_project_mcp": True, "servers": {"chosen": {"command": "user"}}},
+        security={"enabled": False},
+    )
+    monkeypatch.setenv("PENGUIN_CONFIG_PATH", str(local))
+    for config in (Config.load_config(), Config.load_config(local)):
+        assert set(config.mcp["servers"]) == {"chosen"}
+        assert config.security.enabled

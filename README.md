@@ -118,6 +118,10 @@ Penguin exposes the same runtime through several surfaces:
   Goal control and run operations use explicit `404`, `409`, and `422` responses
   for missing state, lifecycle conflicts, and invalid input.
 - `GET /api/v1/events/sse` streams OpenCode-compatible events and now includes session-scoped clarification status visibility for web clients.
+- Permission checks start enabled unless the launching process sets
+  `PENGUIN_YOLO=true`. The [security API](docs/docs/advanced/security.md)
+  can restore checks. Automatically discovered [project MCP servers](docs/docs/system/mcp.md)
+  require an opt-in in the user configuration.
 - `PenguinAPI.run_task(...)` and `PenguinAPI.resume_with_clarification(...)` are aligned with the web route behavior so programmatic callers see the same lifecycle truth.
 
 These surfaces are still under active audit, but the current direction is explicit: web/API consumers should receive the same task/clarification truth that the backend runtime uses internally.

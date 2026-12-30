@@ -17,6 +17,23 @@ pip install "penguin-ai[mcp]"
 
 Penguin can consume local STDIO MCP servers and expose their tools through Penguin's ToolManager.
 
+Put server definitions in your user configuration. By default, Penguin
+ignores all MCP servers and overrides in `.penguin/config.yml` and
+`.penguin/settings.local.yml`, including the `mcpServers` and `mcp_servers`
+aliases. To allow project-supplied server commands and remote endpoints
+across repositories, set the following flag in your **user** configuration
+(`~/.config/penguin/config.yml`, or `%APPDATA%\penguin\config.yml` on Windows).
+
+```yaml
+mcp:
+  trust_project_mcp: true
+```
+
+Use this opt-in only when all repositories you open are trusted. Server
+discovery may start a project command before any tool is called. A project
+cannot opt itself in. An explicitly selected configuration file can still
+define its own servers without authorizing discovery from project files.
+
 Example config shape:
 
 ```yaml

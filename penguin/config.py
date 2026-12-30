@@ -10,8 +10,10 @@ logger = logging.getLogger(__name__)
 # import logging
 from typing import Any, Dict, Optional, Literal, List, Callable, Union
 
-import yaml  # type: ignore
-from dotenv import find_dotenv, load_dotenv  # type: ignore
+import yaml
+from dotenv import find_dotenv
+
+from penguin.config_security import load_env_defaults, project_settings, security_enabled
 
 # LinkAI Workspace Configuration
 # LINKAI_WORKSPACE_ID = os.getenv('LINKAI_WORKSPACE_ID')
@@ -40,8 +42,8 @@ def load_config(*, _include_resolution_metadata: bool = False):
 
     Note: Enterprise-managed policy layer can be added above these in future.
     
-    Security lists (allowed_paths, denied_paths, require_approval) are merged
-    additively. Other security settings follow normal precedence (higher overrides lower).
+    Automatically found project files can add security restrictions. Trust in
+    project MCP servers and skills comes only from the user configuration.
     """
     
     # Keys in security section that should merge additively (append lists)
@@ -117,11 +119,13 @@ def load_config(*, _include_resolution_metadata: bool = False):
     else:  # Windows
         config_base = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming'))
         user_config_path = config_base / "penguin" / "config.yml"
+    user_settings: dict[str, Any] = {}
     try:
         if user_config_path.exists():
             with open(user_config_path) as f:
                 user_config = yaml.load(f, Loader=_yaml_loader) or {}
                 if isinstance(user_config, dict):
+                    user_settings = user_config
                     merged = deep_merge_dicts(merged, user_config)
                     merge_explicit_model_settings(user_config)
                 logger.debug(f"Loaded user config: {user_config_path}")
@@ -154,6 +158,7 @@ def load_config(*, _include_resolution_metadata: bool = False):
             with open(project_config_path) as f:
                 project_config = yaml.safe_load(f) or {}
                 if isinstance(project_config, dict):
+                    project_config = project_settings(project_config, user_settings)
                     merged = deep_merge_dicts(merged, project_config)
                     merge_explicit_model_settings(project_config)
                 logger.debug(f"Loaded project config: {project_config_path}")
@@ -165,6 +170,7 @@ def load_config(*, _include_resolution_metadata: bool = False):
             with open(project_local_path) as f:
                 project_local = yaml.safe_load(f) or {}
                 if isinstance(project_local, dict):
+                    project_local = project_settings(project_local, user_settings)
                     merged = deep_merge_dicts(merged, project_local)
                     merge_explicit_model_settings(project_local)
                 logger.debug(f"Loaded project local overrides: {project_local_path}")
@@ -220,6 +226,8 @@ def load_config(*, _include_resolution_metadata: bool = False):
 
     if _include_resolution_metadata:
         merged["_explicit_model_settings"] = explicit_model_settings
+    if isinstance(merged.get("security"), dict):
+        merged["security"]["enabled"] = security_enabled()
     return merged
 
 # -------------------------
@@ -431,10 +439,8 @@ class RuntimeConfig:
         # Initialize security settings from config
         security_config = startup_config.get('security', {})
         self._security_mode = security_config.get('mode', 'workspace')
-        self._security_enabled = security_config.get('enabled', True)
-        # Check for YOLO mode override
-        if os.environ.get('PENGUIN_YOLO', '').lower() in ('1', 'true', 'yes'):
-            self._security_enabled = False
+        self._security_enabled = security_enabled()
+        if not self._security_enabled:
             logger.warning("RuntimeConfig: YOLO mode enabled - permission checks disabled")
         
         # Observer list for components that need to react to config changes
@@ -634,27 +640,12 @@ class RuntimeConfig:
         return f"Security mode set to {mode_lower}"
     
     def set_security_enabled(self, enabled: bool) -> str:
-        """Enable or disable security/permission checks (YOLO mode toggle).
-        
-        Args:
-            enabled: True to enable checks, False to disable (YOLO mode)
-            
-        Returns:
-            Success message string
-        """
-        old_enabled = self._security_enabled
-        self._security_enabled = bool(enabled)
-        
-        if not self._security_enabled:
-            logger.warning("RuntimeConfig: Security checks DISABLED (YOLO mode)")
-        else:
-            logger.info("RuntimeConfig: Security checks enabled")
-        
-        # Notify observers
-        self._notify_observers('security_enabled', self._security_enabled)
-        
-        status = "enabled" if self._security_enabled else "disabled (YOLO mode)"
-        return f"Security checks {status}"
+        """Restore checks at runtime. Disabling requires a process restart."""
+        if not enabled:
+            raise ValueError("Only PENGUIN_YOLO at startup may disable security checks")
+        self._security_enabled = True
+        self._notify_observers("security_enabled", True)
+        return "Security checks enabled"
     
     def to_dict(self) -> Dict[str, Any]:
         """Export current runtime configuration as a dictionary.
@@ -813,7 +804,7 @@ def _ensure_env_loaded():
     # first value loaded for a key wins, so the project file is loaded first.
     project_env = find_dotenv()
     if project_env:
-        load_dotenv(dotenv_path=project_env, override=False)
+        load_env_defaults(project_env)
 
     # User-level: ~/.config/penguin/.env (or APPDATA equivalent) – persistent
     # keys that fill in whatever the shell and project did not set.
@@ -824,7 +815,7 @@ def _ensure_env_loaded():
             user_env_dir = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming')) / 'penguin'
         user_env_path = user_env_dir / '.env'
         if user_env_path.exists():
-            load_dotenv(dotenv_path=str(user_env_path), override=False)
+            load_env_defaults(str(user_env_path))
     except Exception:
         # Non-fatal if user-level .env loading fails
         pass
@@ -1121,8 +1112,8 @@ class SecurityConfig:
     require_approval: List[str] = field(default_factory=lambda: [
         "filesystem.delete", "git.push", "git.force"
     ])
-    # Enable/disable permission checks
-    enabled: bool = field(default=True)
+    # Effective startup state. YAML cannot disable checks.
+    enabled: bool = field(default_factory=security_enabled)
     # Audit logging configuration
     audit: AuditConfig = field(default_factory=AuditConfig)
     
@@ -1139,7 +1130,7 @@ class SecurityConfig:
             require_approval=list(data.get("require_approval", [
                 "filesystem.delete", "git.push", "git.force"
             ])),
-            enabled=data.get("enabled", True),
+            enabled=security_enabled(),
             audit=AuditConfig.from_dict(data.get("audit", {})),
         )
     
@@ -1583,6 +1574,14 @@ class Config:
             elastic_data if isinstance(elastic_data, dict) else {}
         )
 
+        mcp_config = config_data.get("mcp")
+        mcp_config = dict(mcp_config) if isinstance(mcp_config, dict) else {}
+        # A trust flag alone must not shadow a compatible top-level server map.
+        if not (mcp_config.get("servers") or mcp_config.get("mcpServers")):
+            mcp_config["servers"] = (
+                config_data.get("mcpServers") or config_data.get("mcp_servers") or {}
+            )
+
         return cls(
             model_config=llm_model_config,
             api=APIConfig(base_url=config_data.get("api", {}).get("base_url")),
@@ -1596,15 +1595,7 @@ class Config:
             fast_startup=config_data.get("performance", {}).get("fast_startup", False),
             model_configs=model_configs_section,
             agent_personas=agent_personas,
-            mcp=(
-                config_data["mcp"]
-                if isinstance(config_data.get("mcp"), dict)
-                else {
-                    "servers": config_data.get("mcpServers")
-                    or config_data.get("mcp_servers")
-                    or {}
-                }
-            ),
+            mcp=mcp_config,
             elastic=elastic_config,
         )
 

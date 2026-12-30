@@ -92,9 +92,6 @@ security:
   # Security mode: read_only, workspace, or full
   mode: workspace
   
-  # Enable/disable permission checks entirely
-  enabled: true
-  
   # Additional allowed paths (beyond workspace/project)
   allowed_paths:
     - /path/to/shared/resources
@@ -116,11 +113,15 @@ security:
 
 ### Environment Variables
 
-Security can be controlled via environment variables:
+Permission checks start enabled. To opt out for a trusted process, set
+`PENGUIN_YOLO=true` in the launching environment. YAML `security.enabled: false`
+and automatically loaded `.env` files cannot disable checks. Project files
+may request read-only mode, add denied paths and require extra approvals.
+Configure additional allowed paths or broader modes in your user settings.
 
 ```bash
-# Disable all permission checks (YOLO mode - use with caution!)
-PENGUIN_YOLO=true
+# Starts a local runtime with permission checks disabled. Use with caution.
+PENGUIN_YOLO=true uv run penguin-web
 ```
 
 > Note: `security.mode` itself is set from the YAML `security:` block or
@@ -129,8 +130,9 @@ PENGUIN_YOLO=true
 
 ### Runtime Configuration
 
-Security settings can be changed at runtime via the Web API or
-`RuntimeConfig` (`set_security_mode`, `set_security_enabled`):
+The Web API and `RuntimeConfig` can change the mode or restore checks after
+a YOLO startup. Attempts to disable checks through either endpoint return
+HTTP 400. A rejected update leaves the previous mode in effect.
 
 ```bash
 # Via API
@@ -138,8 +140,8 @@ curl -X PATCH http://127.0.0.1:9000/api/v1/security/config \
   -H "Content-Type: application/json" \
   -d '{"mode": "read_only"}'
 
-# Toggle YOLO mode (disables permission checks)
-curl -X POST "http://127.0.0.1:9000/api/v1/security/yolo?enable=true"
+# Restore permission checks
+curl -X POST "http://127.0.0.1:9000/api/v1/security/yolo?enable=false"
 
 # Read current security config
 curl http://127.0.0.1:9000/api/v1/security/config
