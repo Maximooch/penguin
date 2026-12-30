@@ -64,6 +64,21 @@ Runtime-gated with `--allow-runtime-tools`.
 | `penguin_runmode_cancel_job` | yes | Cooperative cancellation; not hard thread kill |
 | `penguin_runmode_resume_clarification` | yes | Resume waiting clarification flow |
 
+## Dynamic audit tools
+
+These [read-only audit tools](../system/dynamic-workflows.md) use the stdio
+transport, `--allow-runtime-tools` and the user's `orchestration.dynamic_workflows.enabled`
+setting. Each server uses the primary source session selected at startup.
+
+| Tool | Effect |
+| --- | --- |
+| `penguin_workflow_plan_dynamic` | Request a draft audit plan and persist it for review |
+| `penguin_workflow_start_dynamic` | Ask the operator to confirm the workflow ID and plan digest before dispatch |
+| `penguin_workflow_get` | Read the status, steps, charges and report |
+| `penguin_workflow_list` | List recent audit runs for the selected source |
+| `penguin_workflow_signal` | Pause or cancel, or ask for confirmation to resume or inject feedback |
+| `penguin_workflow_artifacts` | Return structured evidence references and content digests |
+
 ## ITUV Tools
 
 Runtime-gated with `--allow-runtime-tools`.

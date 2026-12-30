@@ -9,7 +9,7 @@ import logging
 import time
 from contextlib import nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -190,6 +190,7 @@ class _Admission:
     execution_timeout: float | None
     runtime_id: str
     isolated: bool
+    single_turn: bool = False
 
 
 class AgentAdmissionService:
@@ -237,6 +238,8 @@ class AgentAdmissionService:
         if parent in self.tree.retiring:
             raise ValueError("Parent agent is being deleted")
         parent_spec = self.tree.runtimes.get(parent)
+        if parent_spec is not None and parent_spec.single_turn:
+            raise ValueError("A single-turn agent cannot create children")
         if parent_spec is None and any(
             parent in tree.runtimes for tree in agent_trees_for(self.core)
         ):
@@ -394,6 +397,7 @@ class AgentAdmissionService:
                     directory=scope.get("directory"),
                     agent_mode=scope.get("agent_mode"),
                     initial_task_id=task.task_id if task else None,
+                    single_turn=plan.single_turn,
                 )
                 if checkout is not None:
                     spec = bind_checkout(self.core, spec, checkout)
@@ -448,6 +452,24 @@ class AgentAdmissionService:
         plan = self._plan(payload, default_parent=default_parent)
         provision = self._provision(plan)
         return self._publish(plan, provision, provision.create() if provision else None)
+
+    def admit_once(self, payload: Mapping[str, Any]) -> SpawnReceipt:
+        """Reserve a single isolated turn behind its unreleased execution gate.
+
+        Only trusted coordinators can request this mode. The coordinator owns
+        result delivery, cancellation and retiring the runtime after the turn.
+        """
+        plan = self._plan(payload, default_parent="default")
+        if (
+            not plan.prompt
+            or not plan.request_id
+            or plan.isolated
+            or plan.options.get("context_policy") != "task"
+            or plan.options.get("default_tools") is None
+        ):
+            raise ValueError("Expected a bounded single-turn assignment")
+        plan = replace(plan, single_turn=True, digest=f"once:{plan.digest}")
+        return self._publish(plan, None, None)
 
     async def spawn(
         self, payload: Mapping[str, Any], *, default_parent: str = "default"

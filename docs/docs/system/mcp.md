@@ -169,6 +169,11 @@ Blueprint tools:
 
 ### Runtime-Gated Tools
 
+[Read-only audit workflows](dynamic-workflows.md) also need an explicit
+user configuration setting and a trusted stdio host that presents approval
+requests. Select the source with `--workflow-session SESSION_ID`. Scope the
+server to these tools with `--allow-tool 'penguin_workflow_*'`.
+
 Runtime tools are exposed only with:
 
 ```bash
