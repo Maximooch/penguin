@@ -118,11 +118,6 @@ async def test_hard_exit_cannot_repeat_a_remote_write(
     manager = ProjectManager(tmp_path)
     [run] = manager.runs.list()
     task = manager.get_task(run.task_id)
-    now = datetime.now(timezone.utc) + timedelta(hours=1)
-    assert recovery_sweep(manager.storage, now=now).settled == 1
-    assert recovery_sweep(manager.storage, now=now).settled == 0
-    [action] = manager.runs.actions(run.run_id)
-    assert action.state == state and action.review_required == (stage != "prepared")
     starts = []
 
     async def replacement() -> dict[str, str]:
@@ -133,6 +128,18 @@ async def test_hard_exit_cannot_repeat_a_remote_write(
         )
         return DONE
 
+    # A client can arrive during the grace period, before the recovery
+    # sweep has established that the old process exited.
+    early = await execute_attempt(manager, task, replacement)
+    assert early["message"] == "action_requires_review" and not starts
+    assert not manager.claim_task(task.id, owner="early-worker")
+    assert manager.runs.list() == [run]
+
+    now = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert recovery_sweep(manager.storage, now=now).settled == 1
+    assert recovery_sweep(manager.storage, now=now).settled == 0
+    [action] = manager.runs.actions(run.run_id)
+    assert action.state == state and action.review_required == (stage != "prepared")
     result = await execute_attempt(manager, task, replacement)
     if stage == "prepared":
         assert result["status"] == "completed" and len(starts) == 1
@@ -144,6 +151,89 @@ async def test_hard_exit_cannot_repeat_a_remote_write(
         result = await execute_attempt(manager, task, replacement)
         assert result["status"] == "interrupted"
         assert result["message"] == "action_already_applied"
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+
+
+@pytest.mark.asyncio
+async def test_two_admitted_workers_cannot_race_an_uncheckpointed_receipt(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Dispatch", "Only one writer")
+    admitted = asyncio.Event()
+    acknowledged = asyncio.Event()
+    done = asyncio.Event()
+
+    async def first() -> dict[str, str]:
+        await admitted.wait()
+        await execute_tool_calls_serially(
+            [SEND], lambda _: _write_recipient(tmp_path) or "accepted"
+        )
+        acknowledged.set()
+        await done.wait()
+        return DONE
+
+    async def second() -> dict[str, str]:
+        admitted.set()
+        await acknowledged.wait()
+        try:
+            await execute_tool_calls_serially(
+                [replace(SEND, id="new")],
+                lambda _: _write_recipient(tmp_path) or "accepted",
+            )
+        finally:
+            done.set()
+        return DONE
+
+    winner, loser = await asyncio.wait_for(
+        asyncio.gather(
+            execute_attempt(manager, task, first),
+            execute_attempt(manager, task, second),
+        ),
+        timeout=10,
+    )
+    assert winner["status"] == "completed"
+    assert loser["message"] == "action_requires_review"
+    assert manager.runs.actions(loser["run_id"]) == []
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+
+
+@pytest.mark.asyncio
+async def test_only_clarification_resume_can_continue_an_acknowledged_turn(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Dispatch", "Clarify after sending")
+
+    async def wait_for_input() -> dict[str, str]:
+        await execute_tool_calls_serially(
+            [SEND], lambda _: _write_recipient(tmp_path) or "accepted"
+        )
+        return {"status": "waiting_input"}
+
+    async def continue_turn() -> dict[str, str]:
+        await execute_tool_calls_serially(
+            [replace(SEND, id="second", arguments={"amount": 8})],
+            lambda _: "accepted",
+        )
+        return DONE
+
+    first = await execute_attempt(manager, task, wait_for_input)
+    manager = ProjectManager(tmp_path)
+    task = manager.get_task(task.id)
+    blocked = await execute_attempt(manager, task, wait_for_input)
+    assert blocked["message"] == "action_requires_review"
+    assert not manager.claim_task(task.id, owner="unrelated")
+    result = await execute_attempt(
+        manager,
+        task,
+        continue_turn,
+        resume=first["run_id"],
+        answer_version=task.updated_at,
+    )
+    assert result["status"] == "completed" and result["run_id"] == first["run_id"]
+    actions = manager.runs.actions(result["run_id"])
+    assert [action.generation for action in actions] == [1, 2]
     assert (tmp_path / "recipient").read_bytes() == b"sent\n"
 
 

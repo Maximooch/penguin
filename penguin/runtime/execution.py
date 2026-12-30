@@ -58,7 +58,7 @@ def _begin(
 ) -> RuntimeJobRecord:
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        if action_hold(db, f"task:{task.id}"):
+        if action_hold(db, f"task:{task.id}", current_run=resume):
             raise RunStopped(Decision("interrupted", "action_requires_review"))
         if db.execute(
             "SELECT 1 FROM verification_submissions WHERE task_id=?", (task.id,)

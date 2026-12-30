@@ -460,7 +460,8 @@ def admit_review(
     def rejected(reason: str) -> StateTransitionError:
         return StateTransitionError(reason, previous, "pending_review", task.id)
 
-    if action_hold(db, f"task:{task.id}"):
+    run = claim_attempt(db, storage, task.id) if previous == "running" else None
+    if action_hold(db, f"task:{task.id}", current_run=run.job_id if run else None):
         raise rejected("An action still needs reconciliation")
     if context is None or not task.execution_history or task.phase != TaskPhase.DONE:
         raise rejected(
@@ -480,7 +481,6 @@ def admit_review(
         or previous not in {"active", "running"}
     ):
         raise rejected("Missing a successful execution for this task")
-    run = claim_attempt(db, storage, task.id) if previous == "running" else None
     reference = context.get("run_id")
     if run is None and reference:
         row = db.execute(
@@ -508,9 +508,7 @@ def admit_review(
     }:
         raise rejected("The current Run cannot submit review evidence")
 
-    if db.execute(
-        "SELECT 1 FROM run_reviews WHERE run_id=?", (run.job_id,)
-    ).fetchone():
+    if db.execute("SELECT 1 FROM run_reviews WHERE run_id=?", (run.job_id,)).fetchone():
         raise rejected("This Run was already submitted for review")
     acceptance = assess(db, storage, run.job_id, task.id)
     if acceptance.required and (

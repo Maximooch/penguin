@@ -143,12 +143,27 @@ def _work_key(db: sqlite3.Connection, run: sqlite3.Row) -> str:
     return f"run:{run['job_id']}"
 
 
-def action_hold(db: sqlite3.Connection, work_key: str) -> bool:
-    """Check an unresolved effect without relying on bounded schedule history."""
+def action_hold(
+    db: sqlite3.Connection, work_key: str, *, current_run: str | None = None
+) -> bool:
+    """Block related work even before the recovery sweep can declare an exit.
+
+    An acknowledged write may still be missing its enclosing checkpoint.
+    Only its original Run can continue, including a clarification resume.
+    A review hold applies to every Run, including its original owner.
+    """
     return (
         db.execute(
-            "SELECT 1 FROM run_actions WHERE work_key=? AND review_required=1 LIMIT 1",
-            (work_key,),
+            """SELECT 1 FROM run_actions WHERE work_key=? AND review_required=1
+               UNION ALL
+               SELECT 1 FROM runtime_jobs r JOIN run_actions a ON a.run_id=r.job_id
+               WHERE r.status IN ('pending','queued','starting','running',
+                                  'cancelling','cancel_requested','waiting_input')
+                 AND a.work_key=? AND a.run_id IS NOT ?
+                 AND a.effect NOT IN ('read','signal')
+                 AND a.state IN ('prepared','dispatching','acknowledged')
+               LIMIT 1""",
+            (work_key, work_key, current_run),
         ).fetchone()
         is not None
     )
@@ -290,7 +305,7 @@ class ActionJournal:
             if not claimed.rowcount:
                 raise ActionBlocked("lost_action_owner")
             run = self._live(db)
-            if action_hold(db, _work_key(db, run)):
+            if action_hold(db, _work_key(db, run), current_run=self.run_id):
                 raise ActionBlocked("action_requires_review")
             db.commit()
 
@@ -403,15 +418,7 @@ class ActionJournal:
                     raise ActionBlocked("action_identity_conflict")
                 raise ActionBlocked("action_already_recorded")
             if call.effect not in _NON_MUTATING:
-                if (
-                    action_hold(db, work)
-                    or db.execute(
-                        "SELECT 1 FROM run_actions WHERE work_key=? AND run_id!=? "
-                        "AND state IN ('prepared','dispatching') "
-                        "AND effect NOT IN ('read','signal') LIMIT 1",
-                        (work, self.run_id),
-                    ).fetchone()
-                ):
+                if action_hold(db, work, current_run=self.run_id):
                     raise ActionBlocked("action_requires_review")
                 if db.execute(
                     """SELECT 1 FROM run_actions WHERE work_key=? AND input_digest=?
@@ -474,7 +481,7 @@ class ActionJournal:
         with self.storage._get_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.require_dispatch(db, operation_id)
-            if action_hold(db, row["work_key"]):
+            if action_hold(db, row["work_key"], current_run=self.run_id):
                 raise ActionBlocked("action_requires_review")
             if row["authorization_digest"] not in (None, digest):
                 raise ActionBlocked("action_scope_changed")
@@ -490,7 +497,7 @@ class ActionJournal:
         with self.storage._get_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = self._live(db)
-            if action_hold(db, _work_key(db, run)):
+            if action_hold(db, _work_key(db, run), current_run=self.run_id):
                 raise ActionBlocked("action_requires_review")
             at = _now()
             changed = db.execute(

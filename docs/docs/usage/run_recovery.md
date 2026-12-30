@@ -35,6 +35,10 @@ digest and the worker generation. A separate committed dispatch marker
 precedes the adapter call. The tool permission boundary records the authorized
 resource digest when available. A completed tool response adds a result
 digest. An old owner cannot settle the operation after losing its lease.
+While the previous Run still owns an unfinished write or an uncheckpointed
+receipt, a replacement cannot start the same work. This protection also
+applies during the grace period before recovery can confirm a process exit.
+The original Run can still resume after a clarification.
 
 | Last observation after recovery | How to proceed |
 | --- | --- |

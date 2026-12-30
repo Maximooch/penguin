@@ -390,7 +390,7 @@ def _eligible(db: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     ).fetchone()
     if (
         not row
-        or action_hold(db, f"task:{row['task_id']}")
+        or action_hold(db, f"task:{row['task_id']}", current_run=run_id)
         or db.execute(
             "SELECT 1 FROM run_actions WHERE run_id=? AND state IN "
             "('prepared','dispatching') LIMIT 1",
