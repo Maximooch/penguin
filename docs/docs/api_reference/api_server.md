@@ -1489,6 +1489,23 @@ configuration invalidates its cookie. A rotated bearer token has a new scope.
 Clients sharing a credential also share an approval identity. Disabling web
 authentication places ordinary local callers in one shared scope.
 
+Set `PENGUIN_SESSION_SECRET` in the server process for deployments with
+multiple workers or persistent browser cookies. Otherwise Penguin uses
+`PENGUIN_JWT_SECRET` when configured. Without either secret, cookies expire
+on process restart. Sign in again with the same API key to reach that
+credential's saved records. A generated startup token changes at restart.
+
+The fallback identity key lives in `private/credential-owner.key` beside
+the user configuration. Protect the profile with user-only access. This file
+contains random bytes and cannot sign a login. Keep the identity key with
+private backups of the corresponding records. Losing or rotating the key,
+changing the configured signing secret or switching credentials changes
+which records are visible. Damaged or redirected key storage blocks access.
+Pending approvals and in-memory grants still expire with the process.
+Set web authentication, signing and service credentials in the server
+environment. Penguin ignores these settings in automatically loaded `.env`
+files.
+
 Send the session ID as `session_id`, `sessionID` or the
 `X-Penguin-Session-Id` header. All supplied non-empty values must agree.
 The same rules apply on all three reply endpoints.
