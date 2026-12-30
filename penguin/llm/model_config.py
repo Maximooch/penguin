@@ -14,6 +14,11 @@ from penguin.llm.reasoning_variants import (
     model_reasoning_levels,
     reasoning_effort_from_metadata,
 )
+from penguin.llm.responses_capabilities import (
+    Verbosity,
+    normalize_verbosity,
+    responses_capabilities,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +96,13 @@ class ModelConfig:
     # OpenRouter debug mode - echoes upstream request body (development only)
     debug_upstream: bool = False
 
+    # OpenAI Responses options are scoped to this model, never provider-wide.
+    supports_reasoning_summaries: bool | None = None
+    supports_parallel_tool_calls: bool | None = None
+    supports_verbosity: bool | None = None
+    default_verbosity: Verbosity | None = None
+    verbosity: Verbosity | None = None
+
     def __post_init__(self):
         self._reasoning_enabled_explicit = self.reasoning_enabled is not None
         self._reasoning_effort_explicit = self.reasoning_effort is not None
@@ -101,6 +113,8 @@ class ModelConfig:
                 and self.reasoning_effort == "persistent"
             )
         self.service_tier = normalize_openai_service_tier(self.service_tier)
+        self.verbosity = normalize_verbosity(self.verbosity)
+        self.default_verbosity = normalize_verbosity(self.default_verbosity)
         model_lower = self.model.lower()
         provider_lower = self.provider.lower()
         is_modal_kimi_k3 = (
@@ -325,6 +339,10 @@ class ModelConfig:
             "service_tier": self.service_tier,
             "debug_upstream": self.debug_upstream,
         }
+        if self.provider == "openai":
+            config.update(responses_capabilities(vars(self)))
+            if self.verbosity:
+                config["verbosity"] = self.verbosity
         if self.api_base:
             config["api_base"] = self.api_base
         if self.max_output_tokens is not None:
@@ -596,6 +614,8 @@ class ModelConfig:
             supports_reasoning=True if supported_reasoning_levels else None,
             supported_reasoning_levels=list(supported_reasoning_levels) or None,
             native_tools=model_specific.get("native_tools"),
+            verbosity=normalize_verbosity(model_specific.get("verbosity")),
+            **(responses_capabilities(model_specific) if provider == "openai" else {}),
             service_tier=normalize_openai_service_tier(
                 model_specific.get("service_tier")
                 or os.getenv("PENGUIN_OPENAI_SERVICE_TIER")
