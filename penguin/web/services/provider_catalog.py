@@ -71,7 +71,9 @@ _PROVIDER_METADATA: dict[str, dict[str, Any]] = {
     "modal": {
         "name": "Modal",
         "env": [
+            "MODAL_AUTH_MODE",
             "MODAL_ENDPOINT",
+            "MODAL_MODEL",
             "MODAL_PROXY_TOKEN_ID",
             "MODAL_PROXY_TOKEN_SECRET",
         ],

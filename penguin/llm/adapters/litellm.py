@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-# penguin/llm/litellm_gateway.py
-
 import asyncio
 import base64
 import importlib
@@ -11,13 +9,15 @@ import os
 import traceback
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, Union
 
-from PIL import Image  # type: ignore
+from PIL import Image
 
 from ..contracts import FinishReason, LLMError, LLMUsage
 from ..litellm_support import _format_feature_message
 from ..model_config import ModelConfig
 from ..provider_transform import build_llm_error, normalize_finish_reason
 from ..request_state import RequestStateOwner, scoped_request
+
+__all__ = ["LiteLLMGateway"]
 
 logger = logging.getLogger(__name__)
 

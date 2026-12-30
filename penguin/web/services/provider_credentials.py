@@ -12,6 +12,12 @@ from threading import RLock
 from typing import Any
 
 from penguin.llm.local_endpoint import LOCAL_PROVIDERS, local_endpoint
+from penguin.llm.modal_endpoint import (
+    apply_modal_record,
+    clear_modal_record,
+    modal_record,
+    selected_modal_record,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -183,21 +189,7 @@ def _sanitize_record(payload: dict[str, Any]) -> dict[str, Any]:
         return record
 
     if auth_type == "modal":
-        endpoint = payload.get("endpoint")
-        token_id = payload.get("tokenId")
-        token_secret = payload.get("tokenSecret")
-        if not isinstance(endpoint, str) or not endpoint.strip():
-            raise ValueError("Modal auth requires non-empty 'endpoint'")
-        if not isinstance(token_id, str) or not token_id.strip():
-            raise ValueError("Modal auth requires non-empty 'tokenId'")
-        if not isinstance(token_secret, str) or not token_secret.strip():
-            raise ValueError("Modal auth requires non-empty 'tokenSecret'")
-        return {
-            "type": "modal",
-            "endpoint": endpoint.strip(),
-            "tokenId": token_id.strip(),
-            "tokenSecret": token_secret.strip(),
-        }
+        return modal_record(payload)
 
     if auth_type == "wellknown":
         key = payload.get("key")
@@ -241,6 +233,13 @@ def get_provider_credentials() -> dict[str, dict[str, Any]]:
         )
 
         for provider_id in provider_ids:
+            if provider_id == "modal":
+                record = selected_modal_record(records.get(provider_id))
+                if record is None:
+                    merged.pop(provider_id, None)
+                else:
+                    merged[provider_id] = record
+                continue
             env_record = _credential_record_from_environment(provider_id)
             if env_record is not None:
                 stored = records.get(provider_id)
@@ -315,6 +314,8 @@ def set_provider_credential(provider_id: str, payload: dict[str, Any]) -> None:
     pid = provider_id.strip().lower()
     if not pid:
         raise ValueError("provider_id is required")
+    if (pid == "modal") != (normalized["type"] == "modal"):
+        raise ValueError("Use Modal Proxy Tokens only for the Modal provider.")
 
     if pid in LOCAL_PROVIDERS:
         target = local_endpoint(pid, credentials={})
@@ -386,17 +387,7 @@ def _credential_record_from_environment(provider_id: str) -> dict[str, Any] | No
         return None
 
     if pid == "modal":
-        endpoint = os.getenv("MODAL_ENDPOINT", "").strip()
-        token_id = os.getenv("MODAL_PROXY_TOKEN_ID", "").strip()
-        token_secret = os.getenv("MODAL_PROXY_TOKEN_SECRET", "").strip()
-        if endpoint and token_id and token_secret:
-            return {
-                "type": "modal",
-                "endpoint": endpoint,
-                "tokenId": token_id,
-                "tokenSecret": token_secret,
-            }
-        return None
+        return selected_modal_record()
 
     if pid == "openai":
         access = os.getenv("OPENAI_OAUTH_ACCESS_TOKEN", "").strip()
@@ -450,11 +441,7 @@ def _clear_applied_environment_credentials(
         return
 
     if pid == "modal" and auth_type == "modal":
-        _clear_env_if_matches("MODAL_ENDPOINT", credential_record.get("endpoint"))
-        _clear_env_if_matches("MODAL_PROXY_TOKEN_ID", credential_record.get("tokenId"))
-        _clear_env_if_matches(
-            "MODAL_PROXY_TOKEN_SECRET", credential_record.get("tokenSecret")
-        )
+        clear_modal_record(credential_record)
         return
 
     if pid == "openai" and auth_type == "oauth":
@@ -496,6 +483,11 @@ def provider_connected(
 
         return cached_discovery(pid, credentials=all_records).connected
     record = all_records.get(pid)
+    if pid == "modal":
+        try:
+            return bool(isinstance(record, dict) and modal_record(record))
+        except ValueError:
+            return False
     if isinstance(record, dict):
         auth_type = record.get("type")
         if auth_type == "api" and isinstance(record.get("key"), str):
@@ -504,11 +496,6 @@ def provider_connected(
             )
         if auth_type == "oauth" and isinstance(record.get("refresh"), str):
             return bool(record["refresh"].strip())
-        if auth_type == "modal":
-            return all(
-                isinstance(record.get(field), str) and bool(record[field].strip())
-                for field in ("endpoint", "tokenId", "tokenSecret")
-            )
         if auth_type == "wellknown" and isinstance(record.get("token"), str):
             return bool(record["token"].strip())
 
@@ -528,6 +515,8 @@ def apply_credentials_to_environment(
     auth_type = (
         credential_record.get("type") if isinstance(credential_record, dict) else None
     )
+    if (pid == "modal") != (auth_type == "modal"):
+        raise ValueError("Use Modal Proxy Tokens only for the Modal provider.")
 
     if auth_type == "api":
         if pid in LOCAL_PROVIDERS:
@@ -553,15 +542,7 @@ def apply_credentials_to_environment(
         return
 
     if auth_type == "modal" and pid == "modal":
-        endpoint = credential_record.get("endpoint")
-        token_id = credential_record.get("tokenId")
-        token_secret = credential_record.get("tokenSecret")
-        if isinstance(endpoint, str) and endpoint:
-            os.environ["MODAL_ENDPOINT"] = endpoint
-        if isinstance(token_id, str) and token_id:
-            os.environ["MODAL_PROXY_TOKEN_ID"] = token_id
-        if isinstance(token_secret, str) and token_secret:
-            os.environ["MODAL_PROXY_TOKEN_SECRET"] = token_secret
+        apply_modal_record(credential_record)
         return
 
     if auth_type == "oauth" and pid == "openai":

@@ -218,7 +218,9 @@ async def test_offline_smoke_uses_one_scoped_request_without_tools(
         async def client(_pool: Any, _url: str) -> httpx.AsyncClient:
             return http
 
-        monkeypatch.setattr("penguin.llm.openrouter_gateway.OpenRouterGateway", gateway)
+        monkeypatch.setattr(
+            "penguin.llm.adapters.openrouter.OpenRouterGateway", gateway
+        )
         monkeypatch.setattr(ConnectionPoolManager, "get_client", client)
         await _smoke(core, monkeypatch, route)
     (request,) = requests

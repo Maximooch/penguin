@@ -188,7 +188,7 @@ class LLMPreparedRequest:
     body: Dict[str, Any]
     url: str = ""
     transport: str = ""
-    headers: Dict[str, str] = field(default_factory=dict)
+    headers: Dict[str, str] = field(default_factory=dict, repr=False)
     request_payload_hash: str = ""
     capabilities: Optional[LLMProviderCapabilities] = None
     diagnostics: Dict[str, Any] = field(default_factory=dict)

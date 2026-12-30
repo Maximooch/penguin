@@ -866,6 +866,8 @@ def test_modal_runtime_availability_requires_endpoint_and_proxy_token_pair(
     monkeypatch,
 ) -> None:
     for name in (
+        "MODAL_AUTH_MODE",
+        "MODAL_MODEL",
         "MODAL_ENDPOINT",
         "MODAL_PROXY_TOKEN_ID",
         "MODAL_PROXY_TOKEN_SECRET",
@@ -884,6 +886,8 @@ def test_modal_runtime_availability_requires_endpoint_and_proxy_token_pair(
     monkeypatch.setenv("MODAL_PROXY_TOKEN_ID", "wk-test")
     monkeypatch.setenv("MODAL_PROXY_TOKEN_SECRET", "ws-test")
 
+    assert provider_credential_available(config) is False
+    monkeypatch.setenv("MODAL_ENDPOINT", "https://example-endpoint.modal.direct")
     assert provider_credential_available(config) is True
 
 
