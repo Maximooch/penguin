@@ -41,6 +41,37 @@ Its response can describe an error or another runtime status.
 A duplicate POST returns the persisted response when one exists.
 Otherwise, it returns `status: recovering` and `request_state: accepted`.
 
+### Owner crashes
+
+Penguin records the serving process with each new acceptance and refreshes
+its heartbeat every five seconds. After 30 seconds without a heartbeat, a
+lookup, cancellation or duplicate POST checks whether that process exited.
+Only a confirmed exit on the same host can settle an unfinished claim.
+An unresponsive process, an owner on another host or a legacy row with
+no owner information stays `accepted`. A heartbeat or result arriving during
+the check takes precedence.
+
+A confirmed crash produces a terminal receipt like this one.
+
+```json
+{
+  "state": "completed",
+  "response": {
+    "session_id": "session_1",
+    "status": "interrupted",
+    "recoverable": false,
+    "outcome_unknown": true,
+    "response": "",
+    "action_results": []
+  }
+}
+```
+
+Link should show that the process ended and the outcome is unknown.
+Do not resubmit the work. Tools may have affected external systems before the
+crash. A2A maps this result to `TASK_STATE_FAILED`. The original request ID
+remains claimed indefinitely, including after another restart.
+
 Agent ID/mode and mutually exclusive execution-descriptor checks run before
 acceptance. Rejected admission does not create a receipt.
 An HTTP error raised after acceptance is persisted as `response: {"detail": ...}`
@@ -91,8 +122,8 @@ HTTP response or a Link restart.
   and requests cancellation. The receipt stays accepted until cleanup and
   result persistence finish.
 - Already completed: the original result is returned unchanged.
-- Accepted but owner lost: the receipt stays accepted. Cancellation does not
-  invent proof of termination or authorize replay.
+- Accepted but owner lost: the receipt stays accepted until the crash is
+  confirmed. Cancellation alone never authorizes replay.
 
 The poll interval is 250 ms, not an execution deadline. Database contention and
 runtime cleanup can delay completion. As with session abort, stopping the owner
@@ -103,14 +134,15 @@ Cancellation tombstones have no expiry and remain in the receipt database.
 
 Receipts live in `chat-requests.sqlite3` under the runtime workspace.
 All processes that serve the same requests must use the same database.
-The database stores request hashes and results, not the original request payloads.
+The database stores request hashes and results. Active claims also record
+the serving host, process ID, opaque runtime ID and heartbeat. Penguin
+removes these ownership records when a result becomes final.
 Receipts have no automatic expiry.
 
 This contract prevents duplicate execution after a Link crash or a lost acknowledgement.
 It does not resume arbitrary tools after a Penguin process crash.
-A crash after acceptance, or a failed result write, leaves the receipt accepted.
+A failed result write leaves the receipt accepted while its owner may be alive.
 No timeout or lease converts that uncertainty into permission to execute again.
-Automatic reconciliation of those cases remains separate work.
 
 CAUTION: Do not remove the receipt database while clients can retry old requests.
 Removal loses the evidence that prevents duplicate execution.
@@ -123,5 +155,5 @@ CI runs the receipt route tests with the minimum supported Pydantic 2 version
 on Python 3.10 and current Pydantic 2 on Python 3.12.
 
 ```sh
-uv run pytest tests/web/test_chat_requests.py tests/web/test_chat_request_contention.py tests/web/test_link_execution_authority.py -q
+uv run pytest tests/web/test_chat_requests.py tests/web/test_chat_request_contention.py tests/web/test_chat_request_owners.py tests/web/test_chat_request_lifecycle.py tests/web/test_link_execution_authority.py -q
 ```
