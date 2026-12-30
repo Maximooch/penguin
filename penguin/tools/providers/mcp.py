@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from penguin.integrations.mcp.catalogs import MCPChangeFeed
 from penguin.integrations.mcp.config import load_mcp_server_configs
 from penguin.integrations.mcp.names import is_mcp_tool_name
 from penguin.security.mcp_isolation import isolated_mcp_config
@@ -45,17 +46,36 @@ def active_mcp_provider(owner: Any, default: Any) -> Any:
 class MCPToolProvider:
     """Expose external MCP server tools through Penguin's ToolManager."""
 
-    def __init__(self, config: dict[str, Any] | Config | None = None) -> None:
-        data = (
-            config if isinstance(config, dict) else {"mcp": getattr(config, "mcp", {})}
-        )
-        self.config = isolated_mcp_config(data)
+    def __init__(
+        self,
+        config: dict[str, Any] | Config | MCPToolProvider | None = None,
+        *,
+        disabled: bool = False,
+    ) -> None:
+        if disabled:
+            self.config = {}
+        elif isinstance(config, MCPToolProvider):
+            # Each caller gets fresh transports with the startup configuration.
+            self.config = config.config
+        else:
+            data = (
+                config
+                if isinstance(config, dict)
+                else {"mcp": getattr(config, "mcp", {})}
+            )
+            self.config = isolated_mcp_config(data)
+        self.changes = MCPChangeFeed()
         self._manager: MCPClientManager | None = None
         self._manager_lock = threading.RLock()
         # Closed for good: a provider owned by a closed ACP session must not
         # reconnect (and spawn servers nothing will close) for a background
         # agent that inherited it.
-        self._closed = False
+        self._closed = disabled
+
+    @property
+    def closed(self) -> bool:
+        """Return whether this provider has been permanently retired."""
+        return self._closed
 
     @property
     def enabled(self) -> bool:
@@ -75,7 +95,9 @@ class MCPToolProvider:
     def _create_manager(self) -> MCPClientManager:
         from penguin.integrations.mcp.manager import MCPClientManager
 
-        return MCPClientManager(load_mcp_server_configs(self.config))
+        return MCPClientManager(
+            load_mcp_server_configs(self.config), changes=self.changes
+        )
 
     def is_mcp_tool(self, tool_name: str) -> bool:
         """Return whether a public tool name belongs to this provider."""

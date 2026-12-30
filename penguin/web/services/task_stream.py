@@ -16,6 +16,7 @@ from penguin.project.clarification_policy import open_question
 from penguin.runtime.clarification_view import public_question, shared_status
 from penguin.security.approval_owner import approval_owner, approval_owner_scope
 from penguin.system.execution_context import get_current_execution_context
+from penguin.tools.providers.mcp_service import mcp_web_scope
 from penguin.web.middleware.auth import require_websocket_auth, websocket_approval_owner
 from penguin.web.schemas.task_execution import TaskStreamRequest
 from penguin.web.services.task_execution import admit_launch
@@ -169,7 +170,7 @@ async def stream_task(socket: WebSocket, core: Any) -> None:
             return
         try:
             launch = TaskStreamRequest.model_validate_json(text)
-            with approval_owner_scope(owner):
+            with approval_owner_scope(owner), mcp_web_scope(auth.get("method")):
                 code = await _exchange(socket, core, launch)
         except (ValidationError, HTTPException) as exc:
             code = 1008

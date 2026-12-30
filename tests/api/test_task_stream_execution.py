@@ -27,6 +27,7 @@ from penguin.system.execution_context import get_current_execution_context
 from penguin.system.runtime_event_ledger import RuntimeEventLedger
 from penguin.system.session_manager import SessionManager
 from penguin.system.state import Session
+from penguin.tools.providers.mcp_service import web_mcp_owner
 from penguin.web import sse_events
 from penguin.web.middleware.auth import AuthConfig, AuthenticationMiddleware
 from penguin.web.routes import get_core, router
@@ -60,6 +61,7 @@ class _Engine:
         self.settings = SimpleNamespace(streaming_default=False)
         self._pending_scoped_conversation_managers: dict[tuple[str, str], Any] = {}
         self.calls = []
+        self.mcp_owners: list[str | None] = []
         self.results = []
         self.entered = Event()
         self.exited = Event()
@@ -90,6 +92,7 @@ class _Engine:
         assert scope.agent_mode == "build" and scope.require_existing_session
         assert scope.allowed_roots == (str(self.owner.root),)
         self.calls.append((scope, approval_owner(), arguments))
+        self.mcp_owners.append(web_mcp_owner())
         self.entered.set()
         try:
             result = self.results.pop(0)
@@ -239,6 +242,8 @@ def test_authorized_wait_to_resume_matches_http_and_socket(
     assert "private-answer" not in accepted.text
     assert len(core.engine.calls) == 2
     assert core.engine.calls[1][1] == caller
+    assert core.engine.mcp_owners == [caller, caller]
+    assert web_mcp_owner() is None
     assert (
         core.engine.calls[1][2]["task_context"]["clarification_answer"]
         == "private-answer"
@@ -276,6 +281,7 @@ def test_http_checks_authority_and_exact_session_before_launch(
         assert result.json()["response"] == "Ready."
     [(_, owner, _)] = core.engine.calls
     assert owner
+    assert core.engine.mcp_owners == [owner]
 
 
 @pytest.mark.parametrize("headers", [{}, {"X-API-Key": "link-service-only"}])
@@ -616,6 +622,8 @@ async def test_live_authenticated_clarification_exchange(
             assert accepted.status_code == 200
             assert accepted.json()["result"]["status"] == "pending_review"
             assert accepted.json()["result"]["run_id"] == pending["run_id"]
+            assert core.engine.mcp_owners == [core.engine.calls[0][1]] * 2
+            assert all(core.engine.mcp_owners)
             [answered] = accepted.json()["task"]["clarification_requests"]
             assert answered["status"] == "answered"
             assert "Private response" not in accepted.text

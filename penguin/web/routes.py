@@ -204,11 +204,6 @@ from penguin.web.services.opencode_provider import (
     set_provider_auth_record,
 )
 from penguin.web.services.provider_catalog import apply_cached_codex_model_metadata
-from penguin.web.services.mcp import (
-    close_mcp as close_mcp_service,
-    get_mcp_status as get_mcp_status_service,
-    reconnect_mcp as reconnect_mcp_service,
-)
 from penguin.system.execution_context import (
     ExecutionContext,
     execution_context_scope,
@@ -1911,32 +1906,6 @@ async def list_skills(
         )
 
     return payload
-
-
-@router.get("/api/v1/mcp")
-async def get_mcp_status(
-    refresh: bool = False,
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Return MCP server diagnostics for web/TUI clients."""
-    return get_mcp_status_service(core, refresh=refresh)
-
-
-@router.post("/api/v1/mcp/reconnect")
-async def reconnect_mcp(
-    server_name: Optional[str] = None,
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Reconnect one or all configured MCP servers."""
-    return reconnect_mcp_service(core, server_name=server_name)
-
-
-@router.post("/api/v1/mcp/close")
-async def close_mcp(
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Close all MCP sessions."""
-    return close_mcp_service(core)
 
 
 @router.get("/api/v1/skills/{name}")
@@ -4321,8 +4290,11 @@ async def _process_chat_message(
 @router.websocket("/api/v1/chat/stream")
 async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core)):
     """Stream chat responses with the same approval identity as HTTP."""
+    from penguin.tools.providers.mcp_service import mcp_web_scope
+
     auth = await require_websocket_auth(websocket)
-    with approval_owner_scope(websocket_approval_owner(websocket, auth)):
+    owner = websocket_approval_owner(websocket, auth)
+    with approval_owner_scope(owner), mcp_web_scope((auth or {}).get("method")):
         await _stream_authenticated_chat(websocket, core)
 
 

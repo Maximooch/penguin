@@ -737,7 +737,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"detail": "Credential identity unavailable"},
             )
-        with approval_owner_scope(owner):
+        from penguin.tools.providers.mcp_service import mcp_web_scope
+
+        with approval_owner_scope(owner), mcp_web_scope(auth_result["method"]):
             return await call_next(request)
 
     async def _authenticate_request(self, request: Request) -> dict:

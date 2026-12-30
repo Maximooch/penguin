@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from penguin.security.approval import get_approval_manager
 from penguin.security.approval_owner import approval_owner, approval_owner_scope
 from penguin.system.runtime_events import opencode_payload_from_runtime_event
+from penguin.web.services.mcp_events import MCP_EVENTS, CatalogSubscription, caller_feed
 from penguin.web.services.opencode_events import (
     GLOBAL_STATUS_EVENTS,
     directory_matches,
@@ -116,6 +117,7 @@ async def events_sse(
     # Live callbacks run in the emitter's context. Capture the subscriber's
     # identity before returning the streaming response, also for replay.
     subscriber = approval_owner()
+    mcp_feed = caller_feed(core)
 
     # Use conversation_id if session_id not provided (API compatibility)
     effective_session_id = session_id or conversation_id
@@ -141,6 +143,7 @@ async def events_sse(
 
     async def event_generator() -> AsyncIterator[str]:
         queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=_SSE_QUEUE_MAX_EVENTS)
+        catalogs: CatalogSubscription | None = None
         # Reconnect-only dedupe bridge: events can arrive after subscription but
         # before replay drains. The set is intentionally per connection; durable
         # replay identity comes from the runtime event ledger.
@@ -183,6 +186,9 @@ async def events_sse(
                 props = {}
 
             event_name = normalized.get("type")
+            # Only the caller's authenticated provider can issue invalidations.
+            if event_name in MCP_EVENTS:
+                return False
             if event_name in {"permission.asked", "permission.replied"}:
                 key = "id" if event_name == "permission.asked" else "requestID"
                 request_id = props.get(key)
@@ -304,6 +310,8 @@ async def events_sse(
 
             try:
                 queue.put_nowait(normalized)
+                if catalogs is not None:
+                    catalogs.ready.set()
                 event_id = normalized.get("id")
                 if isinstance(event_id, str):
                     queued_live_event_ids.add(event_id)
@@ -409,6 +417,8 @@ async def events_sse(
         vcs_watch = watch_vcs_directory(core, directory, effective_session_id)
 
         try:
+            if mcp_feed is not None:
+                catalogs = CatalogSubscription(mcp_feed)
             # Send initial server.connected event
             connected_event = {
                 "type": "server.connected",
@@ -434,16 +444,27 @@ async def events_sse(
                         yield frame
                     continue
                 try:
-                    # Wait for event with timeout for keepalive
-                    event = await asyncio.wait_for(
-                        queue.get(),
-                        timeout=_SSE_KEEPALIVE_TIMEOUT_SECONDS,
-                    )
-                    event_id = event.get("id")
-                    if isinstance(event_id, str):
-                        queued_live_event_ids.discard(event_id)
-                        mark_delivered(event_id)
-                    yield sse_event_frame(event)
+                    if catalogs is not None:
+                        # A notification must not take a durable event's queue
+                        # slot or advance the client's Last-Event-ID cursor.
+                        if queue.empty():
+                            await asyncio.wait_for(
+                                catalogs.ready.wait(), _SSE_KEEPALIVE_TIMEOUT_SECONDS
+                            )
+                        catalogs.ready.clear()
+                        for update in catalogs.take():
+                            yield sse_event_frame(update)
+                        event = None if queue.empty() else queue.get_nowait()
+                    else:
+                        event = await asyncio.wait_for(
+                            queue.get(), timeout=_SSE_KEEPALIVE_TIMEOUT_SECONDS
+                        )
+                    if event is not None:
+                        event_id = event.get("id")
+                        if isinstance(event_id, str):
+                            queued_live_event_ids.discard(event_id)
+                            mark_delivered(event_id)
+                        yield sse_event_frame(event)
                 except asyncio.TimeoutError:
                     # Send keepalive comment
                     yield ": keepalive\n\n"
@@ -459,6 +480,8 @@ async def events_sse(
             # Client disconnected
             pass
         finally:
+            if catalogs is not None:
+                catalogs.close()
             # Always unsubscribe
             try:
                 core.event_bus.unsubscribe("opencode_event", event_handler)
@@ -574,6 +597,8 @@ def _install_runtime_event_ledger_recorder(core: Any) -> None:
 
     async def ledger_handler(event_type: str, data: Any) -> None:
         if event_type != "opencode_event" or not isinstance(data, dict):
+            return
+        if isinstance(data.get("type"), str) and data["type"] in MCP_EVENTS:
             return
         try:
             runtime_event = record_opencode_event(core, data, persist=False)
