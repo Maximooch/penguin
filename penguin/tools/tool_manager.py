@@ -19,6 +19,7 @@ from collections import defaultdict
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import config, WORKSPACE_PATH
+from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import get_allowed_roots, get_default_write_root
 from penguin.memory.summary_notes import SummaryNotes
@@ -344,9 +345,7 @@ class ToolManager:
             self._process_runtime = None
             self._process_tools = None
             self._process_runtime_lock = threading.RLock()
-            self._permission_enabled = os.environ.get(
-                "PENGUIN_YOLO", ""
-            ).lower() not in ("1", "true", "yes")
+            self._permission_enabled = security_enabled()
 
             self._tool_aliases = {
                 "enhanced_read": "read_file",
@@ -753,12 +752,9 @@ class ToolManager:
                     self._security_mode
                     or security_policy.get("mode", "workspace")
                 )
-                yolo = os.environ.get("PENGUIN_YOLO", "").lower() in (
-                    "1",
-                    "true",
-                    "yes",
-                )
-                enforcer = _PermissionEnforcer(mode=mode, yolo=yolo, audit_all=True)
+                # The startup decision is captured once. Re-enabling checks
+                # must also work in a process launched with PENGUIN_YOLO.
+                enforcer = _PermissionEnforcer(mode=mode, yolo=False, audit_all=True)
 
                 # Publish only after all configured policies are valid.
                 if _WorkspaceBoundaryPolicy is not None:
@@ -2708,7 +2704,9 @@ class ToolManager:
         elif config_key == "security_mode":
             self._security_mode = str(new_value).lower()
         elif config_key == "security_enabled":
-            self._permission_enabled = bool(new_value)
+            if new_value is not True:
+                raise ValueError("Disabling security requires PENGUIN_YOLO at startup")
+            self._permission_enabled = True
         if config_key in (
             "project_root",
             "workspace_root",

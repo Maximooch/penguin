@@ -12,11 +12,11 @@ This module provides the foundational permission checking infrastructure:
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set
+
+from penguin.config_security import security_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -261,27 +261,25 @@ class PermissionEnforcer:
     def __init__(
         self,
         mode: PermissionMode = PermissionMode.WORKSPACE,
-        yolo: bool = False,
+        yolo: bool | None = None,
         audit_all: bool = True,
     ):
         """Initialize the permission enforcer.
         
         Args:
             mode: Default permission mode
-            yolo: If True, bypass all permission checks (--yolo flag)
+            yolo: Explicit enforcement override. Defaults to the startup environment.
             audit_all: If True, log all checks; if False, only log denials
         """
         self._mode = mode
-        self._yolo = yolo
+        self._yolo = not security_enabled() if yolo is None else yolo
         self._audit_all = audit_all
         self._policies: List[PolicyEngine] = []
         self._audit_log: List[PermissionCheck] = []
         self._session_allowlist: Set[str] = set()  # "operation:resource" patterns allowed for session
         
-        # Check for YOLO mode via environment
-        if os.environ.get("PENGUIN_YOLO", "").lower() in ("1", "true", "yes"):
-            self._yolo = True
-            logger.warning("YOLO mode enabled via environment variable - all permission checks bypassed!")
+        if self._yolo:
+            logger.warning("YOLO mode enabled - permission checks bypassed")
     
     @property
     def mode(self) -> PermissionMode:

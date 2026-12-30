@@ -34,6 +34,10 @@ from penguin.security import (
     PathTraversalError,
 )
 
+PROTECTED_FILE = (
+    r"C:\Windows\System32\drivers\etc\hosts" if os.name == "nt" else "/etc/passwd"
+)
+
 
 class TestPermissionEnums:
     """Test permission mode and result enums."""
@@ -164,7 +168,7 @@ class TestWorkspaceBoundaryPolicy:
 
         result, reason = policy.check_operation(
             Operation.FILESYSTEM_WRITE,
-            "/etc/passwd",
+            PROTECTED_FILE,
         )
         assert result == PermissionResult.DENY
 
@@ -295,8 +299,8 @@ class TestPermissionEnforcer:
         result = enforcer.check(Operation.FILESYSTEM_WRITE, str(workspace / "test.txt"))
         assert result == PermissionResult.ALLOW
 
-        # Should deny outside
-        result = enforcer.check(Operation.FILESYSTEM_WRITE, "/etc/passwd")
+        # Should deny protected system paths on each platform.
+        result = enforcer.check(Operation.FILESYSTEM_WRITE, PROTECTED_FILE)
         assert result == PermissionResult.DENY
 
     def test_enforcer_check_and_raise(self, temp_workspace):
@@ -311,10 +315,10 @@ class TestPermissionEnforcer:
         enforcer.add_policy(policy)
 
         with pytest.raises(PermissionDeniedError) as exc_info:
-            enforcer.check_and_raise(Operation.FILESYSTEM_WRITE, "/etc/passwd")
+            enforcer.check_and_raise(Operation.FILESYSTEM_WRITE, PROTECTED_FILE)
 
         assert exc_info.value.operation == Operation.FILESYSTEM_WRITE
-        assert exc_info.value.resource == "/etc/passwd"
+        assert exc_info.value.resource == PROTECTED_FILE
 
     def test_enforcer_session_allowlist(self, temp_workspace):
         workspace, project = temp_workspace
