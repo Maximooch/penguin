@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Tuple, Union
+from typing import Any
 
 import yaml
 
-_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-
 from penguin.skills.models import Skill
+from penguin.skills.paths import read_skill_text
+
+__all__ = [
+    "SkillParseError",
+    "parse_skill_file",
+    "parse_skill_text",
+    "split_frontmatter",
+    "validate_skill_name",
+]
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 class SkillParseError(ValueError):
@@ -22,24 +31,29 @@ _MAX_DESCRIPTION_CHARS = 1024
 _OPTIONAL_LIST_FIELDS = ("allowed-tools", "allowed_tools")
 
 
-def split_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
+def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Split YAML frontmatter from markdown body."""
     if not text.startswith("---\n") and text != "---":
         raise SkillParseError("SKILL.md must start with YAML frontmatter")
 
-    end = text.find("\n---", 4)
-    if end == -1:
+    end = re.search(r"^---[ \t]*$", text[4:], flags=re.MULTILINE)
+    if end is None:
         raise SkillParseError("SKILL.md frontmatter is missing a closing delimiter")
 
-    raw_frontmatter = text[4:end]
-    body_start = end + len("\n---")
+    raw_frontmatter = text[4 : 4 + end.start()]
+    body_start = 4 + end.end()
     if body_start < len(text) and text[body_start] == "\n":
         body_start += 1
 
     try:
+        if len(raw_frontmatter) > 16384 or any(
+            isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken))
+            for token in yaml.scan(raw_frontmatter, Loader=_YAML_LOADER)
+        ):
+            raise SkillParseError("Skill metadata exceeds limits or contains aliases")
         frontmatter = yaml.load(raw_frontmatter, Loader=_YAML_LOADER) or {}
-    except yaml.YAMLError as exc:
-        raise SkillParseError(f"Invalid YAML frontmatter: {exc}") from exc
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise SkillParseError("Invalid YAML frontmatter") from exc
 
     if not isinstance(frontmatter, dict):
         raise SkillParseError("SKILL.md frontmatter must be a mapping")
@@ -47,20 +61,23 @@ def split_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
     return frontmatter, text[body_start:]
 
 
-def _validate_name(value: Any) -> str:
+def validate_skill_name(value: Any) -> str:
+    """Validate a manifest or CLI name without treating it as a path."""
     if not isinstance(value, str) or not value.strip():
         raise SkillParseError("Skill frontmatter requires a non-empty string `name`")
     name = value.strip()
     if not _NAME_RE.match(name):
         raise SkillParseError(
-            "Skill `name` must be lowercase kebab-case, 1-64 chars, using a-z, 0-9, and hyphen"
+            "Skill `name` requires 1-64 lowercase letters, digits or hyphens"
         )
     return name
 
 
 def _validate_description(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise SkillParseError("Skill frontmatter requires a non-empty string `description`")
+        raise SkillParseError(
+            "Skill frontmatter requires a non-empty string `description`"
+        )
     description = " ".join(value.strip().split())
     if len(description) > _MAX_DESCRIPTION_CHARS:
         raise SkillParseError(
@@ -69,7 +86,7 @@ def _validate_description(value: Any) -> str:
     return description
 
 
-def _validate_allowed_tools(frontmatter: Dict[str, Any]) -> list[str]:
+def _validate_allowed_tools(frontmatter: dict[str, Any]) -> list[str]:
     tools_value = None
     for field_name in _OPTIONAL_LIST_FIELDS:
         if field_name in frontmatter:
@@ -81,21 +98,26 @@ def _validate_allowed_tools(frontmatter: Dict[str, Any]) -> list[str]:
     if not isinstance(tools_value, list) or not all(
         isinstance(item, str) and item.strip() for item in tools_value
     ):
-        raise SkillParseError("Skill `allowed-tools` must be a list of non-empty strings")
+        raise SkillParseError(
+            "Skill `allowed-tools` must be a list of non-empty strings"
+        )
     return [item.strip() for item in tools_value]
 
 
-def parse_skill_file(path: Union[str, Path], *, source: str = "project") -> Skill:
-    """Parse and validate a SKILL.md file."""
-    skill_file = Path(path).expanduser().resolve()
-    if skill_file.name != "SKILL.md":
-        raise SkillParseError("Skill file must be named SKILL.md")
-    if not skill_file.exists() or not skill_file.is_file():
-        raise SkillParseError(f"Skill file not found: {skill_file}")
+def parse_skill_file(path: str | Path, *, source: str = "project") -> Skill:
+    """Read a manifest without following links to another file or directory."""
+    skill_file = Path(path).expanduser().absolute()
+    try:
+        text = read_skill_text(skill_file)
+    except (OSError, ValueError) as exc:
+        raise SkillParseError("Expected a readable, unlinked SKILL.md file") from exc
+    return parse_skill_text(text, skill_file, source=source)
 
-    text = skill_file.read_text(encoding="utf-8")
+
+def parse_skill_text(text: str, skill_file: Path, *, source: str) -> Skill:
+    """Validate an in-memory manifest before publishing an installation."""
     frontmatter, body = split_frontmatter(text)
-    name = _validate_name(frontmatter.get("name"))
+    name = validate_skill_name(frontmatter.get("name"))
     description = _validate_description(frontmatter.get("description"))
     allowed_tools = _validate_allowed_tools(frontmatter)
 

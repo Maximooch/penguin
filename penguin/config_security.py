@@ -13,6 +13,7 @@ from dotenv import dotenv_values
 from dotenv.variables import Variable, parse_variables
 
 from penguin.config_mcp import filter_project_mcp
+from penguin.config_skills import valid_project_scan_path
 
 __all__ = [
     "DEFAULT_RESTRICTIONS",
@@ -275,7 +276,9 @@ def project_settings(
 
     # A repository must not label its own files as user or bundled skills.
     skills = settings.pop("skills", None)
-    if isinstance(skills, dict):
+    if skills is False:
+        settings["skills"] = {"enabled": False}
+    elif isinstance(skills, dict):
         allowed: dict[str, Any] = {}
         if skills.get("enabled") is False:
             allowed["enabled"] = False
@@ -285,7 +288,12 @@ def project_settings(
             and isinstance(paths, dict)
             and isinstance(paths.get("project"), list)
         ):
-            allowed["scan_paths"] = {"project": paths["project"]}
+            selected = [
+                path for path in paths["project"][:64] if valid_project_scan_path(path)
+            ]
+            if len(selected) != len(paths["project"]):
+                logger.warning("Ignoring unsafe project skill scan paths")
+            allowed["scan_paths"] = {"project": selected}
         if allowed:
             settings["skills"] = allowed
 

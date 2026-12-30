@@ -23,6 +23,7 @@ from penguin.config_schema import (
     DiagnosticsConfig,
     OutputConfig,
     SecurityConfig,
+    SkillsConfig,
 )
 from penguin.config_security import (
     DEFAULT_RESTRICTIONS,
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "APIConfig", "AgentModelSettings", "AgentPersonaConfig", "AuditConfig",
     "BrowserConfig", "BrowserHarnessConfig",
-    "Config", "DiagnosticsConfig", "OutputConfig", "SecurityConfig",
+    "Config", "DiagnosticsConfig", "OutputConfig", "SecurityConfig", "SkillsConfig",
     "RuntimeConfig", "Colors", "FeatureFlags", "ContextPolicy",
     "get_api_key", "get_config_value", "get_project_config_paths",
     "get_project_root", "get_user_config_path", "get_workspace_root",
@@ -1136,7 +1137,7 @@ def _load_typed_config(cls: type[Config], config_path: Path | None) -> Config:
         diagnostics=diagnostics_config,
         security=security_config,
         output=output_config,
-        skills=config_data.get("skills", {}) if isinstance(config_data.get("skills", {}), dict) else {},
+        skills=SkillsConfig.from_config(config_data),
         fast_startup=config_data.get("performance", {}).get("fast_startup", False),
         model_configs=model_configs_section,
         agent_personas=agent_personas,
