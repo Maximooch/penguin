@@ -30,12 +30,18 @@ def _parser() -> argparse.ArgumentParser:
     for group, commands in (
         ("daemon", ("run", "start", "status", "stop", "logs")),
         ("maintenance", ("run",)),
+        ("schedule", ("add", "list", "history", "pause", "resume", "remove")),
         ("service", ("install", "uninstall")),
     ):
         actions = groups.add_parser(group).add_subparsers(dest="action", required=True)
         for command in commands:
             sub = actions.add_parser(command)
             sub.add_argument("--workspace", help="Penguin workspace directory")
+            if group == "schedule":
+                from penguin.daemon.schedules import configure_schedule_command
+
+                configure_schedule_command(command, sub)
+                continue
             if (
                 group == "daemon" and command in {"run", "start"}
             ) or command == "install":
@@ -84,7 +90,11 @@ def _dispatch(args: argparse.Namespace, layout: Layout) -> int:
         not math.isfinite(args.timeout) or args.timeout <= 0
     ):
         raise ValueError("--timeout must be a positive finite number")
-    if args.group == "service":
+    if args.group == "schedule":
+        from penguin.daemon.schedules import schedule_command
+
+        _print_summary(schedule_command(args, layout), as_json=True)
+    elif args.group == "service":
         from penguin.daemon.services import manage
 
         if args.platform and not args.dry_run:
