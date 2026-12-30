@@ -30,3 +30,27 @@ group. An outside writer can still race a final check and the filesystem
 operation. Avoid concurrent edits to the same files when those guarantees
 matter. Replacing a file creates a new inode and does not preserve hard-link
 relationships or filesystem-specific extended attributes.
+
+## Unified patch compatibility
+
+The Python helpers `apply_diff_to_file`, `apply_unified_patch` and `MultiEdit`
+use the same staging and rollback checks for ordinary file edits. A repeated
+target gets a single final write. The editor rejects conflicting paths,
+out-of-range insertions, malformed hunk lengths and ambiguous offsets.
+Failed edits no longer copy original files and patches to `errors_log/diffs`.
+
+Set `PENGUIN_PATCH_ROBUST=1` to use Git in a repository. Git checks and
+applies the patch locally. A Git attempt ends with its own success, error or
+conflict. Penguin does not replay it through the ordinary file writer. With
+`PENGUIN_PATCH_THREEWAY=1`, Git can update the index for targeted files or
+leave conflict markers for resolution. Inspect the working tree and index
+before retrying a conflict.
+
+`PENGUIN_PATCH_SHADOW=1` requires a Git checkout and selects a local linked
+worktree at `.penguin_shadow_worktree`. Use `PENGUIN_PATCH_BRANCH` to select
+a branch and `PENGUIN_PATCH_COMMIT_MSG` to name the commit. Penguin stages
+and commits only the patch targets there. It refuses a dirty or unrelated
+shadow directory and never falls back to writing the main checkout after
+a shadow failure. It runs no fetch, pull or push. Git owns publication for
+these optional modes. If a shadow commit fails, inspect that checkout before
+trying again.
