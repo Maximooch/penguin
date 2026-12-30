@@ -278,6 +278,18 @@ class WorkflowStore:
         with self.storage._get_connection() as db:
             return _load(self._row(db, workflow_id, actor))
 
+    def execution_status(self, workflow_id: str, actor: str, lease: str) -> str:
+        """Observe stop requests without locking writers or loading all artifacts."""
+        with self.storage._get_connection() as db:
+            row = db.execute(
+                "SELECT status FROM dynamic_workflows "
+                "WHERE workflow_id=? AND actor=? AND lease=?",
+                (workflow_id, actor, lease),
+            ).fetchone()
+            if not lease or row is None:
+                raise WorkflowError("Workflow ownership changed")
+            return row["status"]
+
     def list(self, actor: str, limit: int = 50) -> list[dict[str, Any]]:
         """List recent statuses for one operator."""
         if type(limit) is not int or not 1 <= limit <= 100:
