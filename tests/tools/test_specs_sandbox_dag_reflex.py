@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,7 +79,8 @@ def test_kernel_sandbox_profiles_and_argv(tmp_path: Path) -> None:
     )
     sb = build_seatbelt_profile(cfg)
     assert '(deny file-write* (subpath "/"))' in sb
-    assert str(tmp_path.resolve()) in sb
+    escaped = json.dumps(str(tmp_path.resolve()), ensure_ascii=False)
+    assert f"(allow file-write* (subpath {escaped}))" in sb
     assert "(deny network-outbound)" in sb
 
     bwrap = build_bwrap_argv(["bash", "-c", "echo hi"], cfg)
