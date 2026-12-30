@@ -27,6 +27,7 @@ __all__ = [
     "dispatch_sync",
     "dispatch_tool",
     "reject_dispatch",
+    "require_current_dispatch",
     "stop_actions",
     "tracking_actions",
 ]
@@ -67,6 +68,14 @@ def reject_dispatch() -> None:
     current = current_dispatch()
     if current:
         current.rejected = True
+
+
+def require_current_dispatch() -> None:
+    """Fence a worker that waited behind a lock past cancellation or timeout."""
+    current = current_dispatch()
+    if current:
+        with current.journal.storage._get_connection() as db:
+            current.journal.require_dispatch(db, current.operation_id)
 
 
 def authorize_dispatch(
