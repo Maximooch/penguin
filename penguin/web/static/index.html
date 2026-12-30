@@ -389,7 +389,7 @@
                             ></textarea>
                         </div>
                         <button @click="sendMessage"
-                                :disabled="(!newMessage.trim() && !uploadedImage) || isTyping"
+                                :disabled="(!newMessage.trim() && !uploadedImage) || isTyping || !selectedConversationId"
                                 class="button mt-8">
                             {{ isTyping ? 'Sending...' : 'Send' }}
                         </button>
@@ -409,7 +409,7 @@
     </div>
 
     <script>
-        const { createApp, ref, onMounted, nextTick, watch } = Vue
+        const { createApp, ref, onMounted, onUnmounted, nextTick, watch } = Vue
 
         createApp({
             setup() {
@@ -431,18 +431,35 @@
                 const authBusy = ref(false)
                 const authToken = ref('')
                 const authStatus = ref('')
+                let disposed = false
+                let pendingOpen = null
+                let errorTimer = null
+                let replyIndex = null
 
                 const defaultAuthMessage = 'This local Penguin instance is protected. Paste the startup token printed by penguin-web to authorize this browser.'
+
+                const endTurn = () => {
+                    isTyping.value = false
+                    streamProgress.value = null
+                    currentStreamedResponse.value = ''
+                    replyIndex = null
+                }
+
+                const closeSocket = (reason) => {
+                    const socket = ws.value
+                    ws.value = null
+                    pendingOpen?.(reason)
+                    endTurn()
+                    if (socket && socket.readyState < WebSocket.CLOSING) {
+                        socket.close()
+                    }
+                }
 
                 const setAuthRequired = (message) => {
                     authRequired.value = true
                     authBusy.value = false
                     authStatus.value = message || defaultAuthMessage
-                    isTyping.value = false
-                    streamProgress.value = null
-                    if (ws.value && ws.value.readyState !== WebSocket.CLOSED && ws.value.readyState !== WebSocket.CLOSING) {
-                        ws.value.close()
-                    }
+                    closeSocket('Authorization required')
                 }
 
                 const parseAuthError = async (response) => {
@@ -554,6 +571,7 @@
                 }
 
                 const selectConversation = async (id) => {
+                    if (isTyping.value) return
                     selectedConversationId.value = id
                     try {
                         const data = await fetchAuthorizedJson(`/api/v1/conversations/${id}`)
@@ -581,6 +599,7 @@
                 }
 
                 const startNewConversation = async () => {
+                    if (isTyping.value) return
                     try {
                         const data = await fetchAuthorizedJson('/api/v1/conversations/create', {
                             method: 'POST',
@@ -596,7 +615,7 @@
                         // Add welcome message
                         messages.value.push({
                             role: 'system',
-                            content: 'Welcome to Penguin AI! How can I help you today?',
+                            content: 'Welcome to Penguin! How can I help you today?',
                             timestamp: new Date().toISOString()
                         });
                         
@@ -632,154 +651,142 @@
                     return new Date(timestamp).toLocaleTimeString()
                 }
 
-                const connectWebSocket = () => {
-                    if (authRequired.value || authBusy.value) {
-                        return;
-                    }
+                const showError = (message) => {
+                    if (disposed) return
+                    clearTimeout(errorTimer)
+                    error.value = message
+                    errorTimer = setTimeout(() => { error.value = null }, 5000)
+                }
 
-                    if (ws.value && ws.value.readyState === WebSocket.OPEN) {
-                        ws.value.close();
+                const connectWebSocket = () => {
+                    if (disposed || authRequired.value || authBusy.value) return null
+                    if (ws.value && ws.value.readyState <= WebSocket.OPEN) return ws.value
+
+                    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+                    const socket = new WebSocket(`${protocol}//${window.location.host}/api/v1/chat/stream`)
+                    ws.value = socket
+                    socket.onopen = () => {
+                        if (socket === ws.value) pendingOpen?.()
                     }
-                    
-                    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                    const wsUrl = `${protocol}//${window.location.host}/api/v1/chat/stream`;
-                    ws.value = new WebSocket(wsUrl);
-                    
-                    ws.value.onopen = () => {
-                        console.log('WebSocket connected');
-                    };
-                    
-                    ws.value.onmessage = (event) => {
-                        const data = JSON.parse(event.data);
-                        
+                    socket.onmessage = (event) => {
+                        if (socket !== ws.value || !isTyping.value || pendingOpen) return
+                        let data
+                        try {
+                            data = JSON.parse(event.data)
+                        } catch {
+                            closeSocket('Invalid server response')
+                            showError('Invalid response. Check conversation history before resending.')
+                            return
+                        }
                         if (data.event === 'token') {
-                            // Append token to current response
-                            currentStreamedResponse.value += data.data.token;
-                            
-                            // Find the last assistant message and update it
-                            const lastAssistantMsgIndex = messages.value
-                                .map((msg, idx) => ({ ...msg, idx }))
-                                .filter(msg => msg.role === 'assistant')
-                                .pop();
-                                
-                            if (lastAssistantMsgIndex) {
-                                messages.value[lastAssistantMsgIndex.idx].content = currentStreamedResponse.value;
-                            } else {
-                                // If no assistant message exists yet, create one
+                            currentStreamedResponse.value += data.data.token
+                            if (replyIndex === null) {
+                                replyIndex = messages.value.length
                                 messages.value.push({
                                     role: 'assistant',
-                                    content: currentStreamedResponse.value,
+                                    content: '',
                                     timestamp: new Date().toISOString()
-                                });
+                                })
                             }
-                            
-                            scrollToBottom();
-                        } 
-                        else if (data.event === 'progress') {
-                            // Update progress info
-                            streamProgress.value = data.data;
-                        }
-                        else if (data.event === 'start') {
-                            // Reset current response and progress
-                            currentStreamedResponse.value = '';
-                            streamProgress.value = { iteration: 1, max_iterations: 5 };
-                        }
-                        else if (data.event === 'complete') {
-                            // Finalize with complete response
-                            isTyping.value = false;
-                            
-                            // If response is empty but we have action results, show them
-                            if (!data.data.response && data.data.action_results && data.data.action_results.length > 0) {
+                            messages.value[replyIndex].content = currentStreamedResponse.value
+                            scrollToBottom()
+                        } else if (data.event === 'progress') {
+                            streamProgress.value = data.data
+                        } else if (data.event === 'start') {
+                            streamProgress.value = { iteration: 1, max_iterations: 5 }
+                        } else if (data.event === 'complete') {
+                            if (replyIndex === null && data.data?.response) {
+                                messages.value.push({
+                                    role: 'assistant',
+                                    content: data.data.response,
+                                    timestamp: new Date().toISOString()
+                                })
+                            } else if (!data.data?.response && data.data?.action_results?.length) {
                                 messages.value.push({
                                     role: 'system',
                                     content: 'Actions completed: ' + data.data.action_results.map(a => a.action).join(', '),
                                     timestamp: new Date().toISOString()
-                                });
+                                })
                             }
-                            
-                            streamProgress.value = null;
-                            refreshConversations();
+                            endTurn()
+                            refreshConversations()
+                        } else if (data.event === 'error') {
+                            endTurn()
+                            showError(data.data?.message || 'Task failed')
                         }
-                        else if (data.event === 'error') {
-                            isTyping.value = false;
-                            streamProgress.value = null;
-                            showError(data.data.message);
-                        }
-                    };
-                    
-                    ws.value.onerror = (error) => {
-                        console.error('WebSocket error:', error);
-                        showError('Connection error');
-                        isTyping.value = false;
-                    };
-                    
-                    ws.value.onclose = (event) => {
+                    }
+                    socket.onerror = () => {
+                        if (socket !== ws.value) return
+                        pendingOpen?.('Connection failed')
+                        endTurn()
+                        showError('Connection failed. Check conversation history before resending.')
+                    }
+                    socket.onclose = (event) => {
+                        if (socket !== ws.value) return
                         if (event.code === 1008) {
-                            setAuthRequired(event.reason || defaultAuthMessage);
-                            return;
+                            setAuthRequired(event.reason || defaultAuthMessage)
+                            return
                         }
-                        console.log('WebSocket closed');
-                    };
-                };
-                
-                const showError = (message) => {
-                    error.value = message;
-                    setTimeout(() => {
-                        error.value = null;
-                    }, 5000);
-                };
+                        const sent = isTyping.value && !pendingOpen
+                        closeSocket('Connection closed before sending')
+                        if (sent) showError('Connection closed. Check conversation history before resending.')
+                    }
+                    return socket
+                }
+
+                const waitForOpen = (socket) => new Promise((resolve, reject) => {
+                    if (socket?.readyState === WebSocket.OPEN) {
+                        resolve()
+                        return
+                    }
+                    if (socket?.readyState !== WebSocket.CONNECTING) {
+                        reject(new Error('Connection unavailable'))
+                        return
+                    }
+                    const deadline = setTimeout(() => {
+                        if (socket === ws.value) closeSocket('Connection timed out')
+                    }, 10000)
+                    pendingOpen = (failure) => {
+                        pendingOpen = null
+                        clearTimeout(deadline)
+                        if (failure) reject(new Error(failure))
+                        else resolve()
+                    }
+                })
 
                 const sendMessage = async () => {
-                    const message = newMessage.value.trim();
-                    if ((!message && !uploadedImage.value) || isTyping.value) return;
-
+                    const message = newMessage.value.trim()
+                    const conversation = selectedConversationId.value
+                    if (disposed || authRequired.value || authBusy.value || isTyping.value ||
+                        !conversation || (!message && !uploadedImage.value)) return
+                    isTyping.value = true
                     try {
-                        isTyping.value = true;
-                        
-                        // Add user message to conversation
-                        messages.value.push({ 
-                            role: 'user', 
-                            content: message || (uploadedImage.value ? "[Image]" : ""),
-                            timestamp: new Date().toISOString(),
-                            status: 'sending'
-                        });
-                        
-                        newMessage.value = '';
-                        await scrollToBottom();
-                        
-                        // Use WebSocket for streaming
-                        if (!ws.value || ws.value.readyState !== WebSocket.OPEN) {
-                            connectWebSocket();
-                            // Wait for connection
-                            await new Promise(resolve => {
-                                const checkOpen = () => {
-                                    if (ws.value && ws.value.readyState === WebSocket.OPEN) {
-                                        resolve();
-                                    } else {
-                                        setTimeout(checkOpen, 100);
-                                    }
-                                };
-                                checkOpen();
-                            });
+                        const socket = connectWebSocket()
+                        await waitForOpen(socket)
+                        if (socket !== ws.value || socket.readyState !== WebSocket.OPEN ||
+                            conversation !== selectedConversationId.value || disposed || authRequired.value) {
+                            throw new Error('Connection changed before sending')
                         }
-                        
-                        // Send via WebSocket
-                        ws.value.send(JSON.stringify({
+                        socket.send(JSON.stringify({
                             text: message,
-                            conversation_id: selectedConversationId.value,
+                            conversation_id: conversation,
                             image_path: imagePath.value
-                        }));
-                        
-                        // Clear image after sending
-                        uploadedImage.value = null;
-                        imagePath.value = null;
-                        
-                        autoResize();
-                        
+                        }))
+                        // Keep the draft until the browser accepts the send. A
+                        // disconnect after this point never triggers a replay.
+                        messages.value.push({
+                            role: 'user',
+                            content: message || '[Image]',
+                            timestamp: new Date().toISOString()
+                        })
+                        newMessage.value = ''
+                        uploadedImage.value = null
+                        imagePath.value = null
+                        autoResize()
+                        await scrollToBottom()
                     } catch (err) {
-                        isTyping.value = false;
-                        error.value = `Error: ${err.message}`;
-                        setTimeout(() => error.value = null, 5000);
+                        endTurn()
+                        if (!authRequired.value) showError(err.message)
                     }
                 }
 
@@ -864,18 +871,24 @@
 
                 // Initialize
                 onMounted(async () => {
-                    if (!await bootstrapBrowserAuth()) {
+                    if (!await bootstrapBrowserAuth() || disposed) {
                         return;
                     }
                     await checkImageSupport();
-                    if (authRequired.value) return;
+                    if (authRequired.value || disposed) return;
                     await refreshConversations();
-                    if (authRequired.value) return;
+                    if (authRequired.value || disposed) return;
                     await startNewConversation();
-                    if (authRequired.value) return;
+                    if (authRequired.value || disposed) return;
                     connectWebSocket();
                     autoResize();
                 });
+
+                onUnmounted(() => {
+                    disposed = true
+                    clearTimeout(errorTimer)
+                    closeSocket('Chat closed')
+                })
 
                 return {
                     conversations,
