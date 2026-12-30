@@ -15,7 +15,6 @@ Provides protection against:
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -121,27 +120,14 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
         self._mode = mode
         self._follow_symlinks = follow_symlinks
 
-        # Resolve workspace root
-        if workspace_root:
-            self._workspace_root = Path(workspace_root).resolve()
-        else:
-            from penguin.config import WORKSPACE_PATH
+        if not workspace_root or not project_root:
+            from penguin.utils.path_utils import resolve_tool_roots
 
-            self._workspace_root = Path(WORKSPACE_PATH).resolve()
-
-        # Resolve project root
-        if project_root:
-            self._project_root = Path(project_root).resolve()
-        else:
-            # Try environment, then detect from cwd
-            env_root = os.environ.get("PENGUIN_PROJECT_ROOT") or os.environ.get(
-                "PENGUIN_CWD"
-            )
-            if env_root:
-                self._project_root = Path(env_root).resolve()
-            else:
-                self._project_root = self._detect_project_root()
-
+            roots = resolve_tool_roots()
+            workspace_root = workspace_root or str(roots.workspace)
+            project_root = project_root or str(roots.project)
+        self._workspace_root = Path(workspace_root).expanduser().resolve()
+        self._project_root = Path(project_root).expanduser().resolve()
         # Store allowed/denied patterns
         self._allowed_paths = set(allowed_paths or [])
         self._denied_paths = set(denied_paths or [])
@@ -154,22 +140,6 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
             f"WorkspaceBoundaryPolicy initialized: "
             f"workspace={self._workspace_root}, project={self._project_root}, mode={mode.value}"
         )
-
-    def _detect_project_root(self) -> Path:
-        """Detect project root by looking for .git directory."""
-        try:
-            cwd = Path.cwd().resolve()
-        except Exception:
-            return Path.home()
-
-        path = cwd
-        while path != path.parent:
-            if (path / ".git").exists():
-                return path
-            path = path.parent
-
-        # No git root found, use cwd
-        return cwd
 
     @property
     def mode(self) -> PermissionMode:
@@ -184,14 +154,14 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
 
     def set_project_root(self, path: str) -> None:
         """Update the project root at runtime."""
-        self._project_root = Path(path).resolve()
+        self._project_root = Path(path).expanduser().resolve()
         logger.info(
             f"WorkspaceBoundaryPolicy project_root updated to {self._project_root}"
         )
 
     def set_workspace_root(self, path: str) -> None:
         """Update the workspace root at runtime."""
-        self._workspace_root = Path(path).resolve()
+        self._workspace_root = Path(path).expanduser().resolve()
         logger.info(
             f"WorkspaceBoundaryPolicy workspace_root updated to {self._workspace_root}"
         )
@@ -298,9 +268,8 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
                 workspace_root = Path(workspace_override).expanduser().resolve()
             if isinstance(project_override, str) and project_override:
                 project_root = Path(project_override).expanduser().resolve()
-        except Exception:
-            workspace_root = self._workspace_root
-            project_root = self._project_root
+        except (ValueError, OSError, RuntimeError) as exc:
+            return PermissionResult.DENY, f"Unable to resolve tool roots: {exc}"
 
         # Check for system paths (always deny writes)
         if self._is_system_path(path) and not Operation.is_read_only(operation):

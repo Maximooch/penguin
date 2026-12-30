@@ -1,17 +1,27 @@
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from penguin.tools.tool_manager import ToolManager
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    import pytest
 
 
 def _dummy_log_error(exc: Exception, context: str = "") -> None:
     del exc, context
 
 
-def test_create_file_respects_effective_project_root(tmp_path: Path) -> None:
+def test_create_file_respects_effective_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     project_root = tmp_path / "project"
     project_root.mkdir()
+    monkeypatch.setenv("PENGUIN_CWD", str(tmp_path))
+    monkeypatch.setenv("PENGUIN_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("PENGUIN_WRITE_ROOT", "project")
 
     tool_manager = ToolManager(
         config={},

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 from pathlib import Path
@@ -221,8 +222,6 @@ async def test_native_scheduler_quiet_waits_then_delivers_final_output(
     manager: ToolManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import json
-
     from penguin.engine import LoopState
     from penguin.llm.runtime import execute_pending_tool_calls
     from penguin.system.execution_context import execution_context_scope
@@ -382,6 +381,7 @@ def test_launch_uses_resolved_execution_root(
     override.mkdir()
     # Preserve process-wide configuration changed by the public root setters.
     monkeypatch.setenv("PENGUIN_CWD", str(tmp_path))
+    monkeypatch.setenv("PENGUIN_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("PENGUIN_WRITE_ROOT", "project")
     manager.set_project_root(root)
     manager.set_execution_root("project")
@@ -397,12 +397,36 @@ def test_launch_uses_resolved_execution_root(
             ExecutionContext(session_id="root", directory=directory)
         ):
             result = manager.execute_tool(tool_name, arguments)
+    if directory_kind == "invalid":
+        # A deleted working directory must not run the command in the parent.
+        failure = json.loads(result)
+        assert failure["error"] == "permission_denied"
+        assert str(tmp_path / "missing") in failure["reason"]
+        assert not manager.process_runtime._processes
+        return
     final = manager.process_runtime.poll(
         result["process_id"], wait_ms=2000, wait_for_exit=True
     )
     assert final["returncode"] == 0
     assert final["cwd"] == str(expected.resolve())
     assert str(expected.resolve()) in final["output"]
+
+
+def test_owner_can_stop_existing_job_after_directory_disappears(
+    manager: ToolManager, tmp_path: Path
+) -> None:
+    owner = {"session_id": "job-owner"}
+    started = manager.execute_tool(
+        "process_start",
+        {"command": WAIT_FOR_INPUT, "stdin": True, "yield_time_ms": 0},
+        owner,
+    )
+    assert started["process_status"] == "running"
+    owner["directory"] = str(tmp_path / "deleted")
+    result = manager.execute_tool(
+        "process_stop", {"process_id": started["process_id"]}, owner
+    )
+    assert result["process_status"] == "exited"
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])

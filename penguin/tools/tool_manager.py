@@ -21,7 +21,7 @@ from penguin.system.tool_environment import build_tool_environment
 from penguin.config import config, WORKSPACE_PATH
 from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
-from penguin.utils.path_utils import get_allowed_roots, get_default_write_root
+from penguin.utils.path_utils import resolve_tool_roots
 from penguin.memory.summary_notes import SummaryNotes
 from penguin.security import (
     AgentModePolicy,
@@ -188,45 +188,11 @@ class ToolManager:
             self.log_error = log_error_func
             self.fast_startup = fast_startup
             self.tool_capability_policy = ToolCapabilityPolicy.from_environment()
-            # Resolve the active project root (prefer env override, then git-root)
-            project_root_env = os.environ.get("PENGUIN_PROJECT_ROOT")
-            if project_root_env:
-                try:
-                    self.project_root = str(
-                        Path(project_root_env).expanduser().resolve()
-                    )
-                    logger.info(
-                        "ToolManager env override project_root=%s", self.project_root
-                    )
-                except Exception:
-                    logger.warning(
-                        "Invalid PENGUIN_PROJECT_ROOT=%s; falling back to auto-detect",
-                        project_root_env,
-                    )
-                    project_root_env = None
-            if not project_root_env:
-                try:
-                    prj_root, _ws_root, *_ = get_allowed_roots()
-                    self.project_root = str(prj_root)
-                except Exception:
-                    # Fallback to current working directory
-                    self.project_root = os.getcwd()
-            # Determine active file root (project or workspace)
-            configured_workspace = (
-                config.get("workspace_path") if isinstance(config, dict)
-                else getattr(config, "workspace_path", None)
-            )
-            self.workspace_root = str(configured_workspace or WORKSPACE_PATH)
-            root_pref_env = os.environ.get("PENGUIN_WRITE_ROOT", "").lower()
-            if root_pref_env in ("project", "workspace"):
-                self.file_root_mode = root_pref_env
-            else:
-                self.file_root_mode = get_default_write_root()
-            self._file_root = (
-                self.project_root
-                if self.file_root_mode == "project"
-                else self.workspace_root
-            )
+            roots = resolve_tool_roots(config)
+            self.project_root = str(roots.project)
+            self.workspace_root = str(roots.workspace)
+            self.file_root_mode = roots.mode
+            self._file_root = str(roots.active)
             logger.info(
                 "ToolManager init: project_root=%s workspace_root=%s mode=%s file_root=%s",
                 self.project_root,
@@ -770,11 +736,15 @@ class ToolManager:
         if not self._permission_enabled:
             return None, None
 
-        ctx = context if context is not None else self._merged_execution_context()
+        name = self._canonical_tool_name(tool_name)
+        ctx = dict(context) if context is not None else self._merged_execution_context()
+        try:
+            self._bind_file_roots(ctx, name)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return PermissionResult.DENY, str(exc)
         agent_id = ctx.get("agent_id") or "default"
         if self.agent_policies.get(agent_id) is None:
             return PermissionResult.DENY, f"Agent '{agent_id}' has no registered policy"
-        name = self._canonical_tool_name(tool_name)
         policy = self.effective_tool_policy(ctx)
         if not policy.allows(tool_name, name):
             return PermissionResult.DENY, policy.denial_reason
@@ -2660,6 +2630,8 @@ class ToolManager:
         """
         self.file_root_mode = mode
         self._file_root = self.project_root if mode == "project" else self.workspace_root
+        os.environ["PENGUIN_PROJECT_ROOT"] = self.project_root
+        os.environ["PENGUIN_WORKSPACE"] = self.workspace_root
         os.environ["PENGUIN_WRITE_ROOT"] = mode
         os.environ["PENGUIN_CWD"] = self._file_root
         if self._lazy_initialized.get("notebook_executor") and self._notebook_executor:
@@ -2678,11 +2650,14 @@ class ToolManager:
         """
         logger.info(f"ToolManager received config change: {config_key}={new_value}")
 
-        if config_key == "project_root":
-            self.project_root = str(new_value)
-            self._use_file_root(self.file_root_mode)
-        elif config_key == "workspace_root":
-            self.workspace_root = str(new_value)
+        if config_key in ("project_root", "workspace_root"):
+            root = Path(new_value).expanduser().resolve()
+            if not root.is_dir():
+                raise ValueError(f"Invalid {config_key} directory: {root}")
+            if config_key == "project_root":
+                self.project_root = str(root)
+            else:
+                self.workspace_root = str(root)
             self._use_file_root(self.file_root_mode)
         elif config_key == "execution_mode":
             mode_lower = str(new_value).lower()
@@ -2732,6 +2707,12 @@ class ToolManager:
         # an explicit context dictionary.
         if current.get("agent_id"):
             merged["agent_id"] = current["agent_id"]
+        # A nested dispatch may add metadata, but it cannot replace a live
+        # request's directory or inject extra roots into a narrower session.
+        root_keys = ("directory", "project_root", "workspace_root", "allowed_roots")
+        if any(current.get(key) is not None for key in root_keys):
+            for key in root_keys:
+                merged[key] = current.get(key)
         from penguin.security.session_access import apply_session_access
 
         return apply_session_access(merged)
@@ -2740,17 +2721,54 @@ class ToolManager:
         """Resolve effective file root for a tool call without global mutation."""
         return self._file_root_for_context(self._merged_execution_context(context))
 
-    def _file_root_for_context(self, merged: dict[str, Any]) -> str:
+    def _file_root_for_context(
+        self, merged: dict[str, Any], *, require_directory: bool = True
+    ) -> str:
         """Resolve the root from a previously merged execution snapshot."""
-        candidate = merged.get("directory") or merged.get("project_root")
-        if isinstance(candidate, str) and candidate:
-            try:
-                resolved = Path(candidate).expanduser().resolve()
-                if resolved.exists() and resolved.is_dir():
-                    return str(resolved)
-            except Exception:
-                pass
-        return self._file_root
+        from penguin.security.scoped_paths import enforce_execution_path
+
+        requested = (
+            merged.get("directory")
+            or merged.get("project_root")
+            or merged.get("workspace_root")
+        )
+        candidate = requested or self._file_root
+        if not isinstance(candidate, (str, Path)):
+            raise ValueError("Tool directory must be a path.")
+        root = enforce_execution_path(Path(candidate))
+        if not requested and root != Path(self._file_root):
+            raise ValueError(
+                f"Active tool root changed since selection: {self._file_root}"
+            )
+        if require_directory and not root.is_dir():
+            raise ValueError(
+                f"Tool directory does not exist or is not a directory: {root}"
+            )
+        return str(root)
+
+    def _bind_file_roots(self, context: dict[str, Any], name: str) -> str:
+        """Use one root for relative arguments, grants, and their policy checks."""
+        # Owners must still be able to inspect and stop existing jobs when
+        # a checkout disappears. These calls launch no new work.
+        existing_job = name in {
+            "process_poll",
+            "process_status",
+            "process_logs",
+            "process_stop",
+            "get_agent_status",
+            "cancel_agent_task",
+            "stop_sub_agent",
+        }
+        root = self._file_root_for_context(context, require_directory=not existing_job)
+        context["directory"] = root
+        # Without explicit paired roots, the inactive project or workspace is
+        # not an extra write grant. This also covers a scope with None fields.
+        for key in ("project_root", "workspace_root"):
+            value = context.get(key) or root
+            if not isinstance(value, (str, Path)):
+                raise ValueError(f"Invalid {key} path.")
+            context[key] = str(Path(value).expanduser().resolve())
+        return root
 
     def _resolve_path_in_root(self, path: str, file_root: str) -> str:
         """Resolve relative paths against the effective file root."""

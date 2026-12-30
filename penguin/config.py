@@ -399,48 +399,20 @@ class RuntimeConfig:
         startup_config = startup_config or {}
         
         # Import here to avoid circular dependency
-        from penguin.utils.path_utils import get_allowed_roots, get_default_write_root
-        
-        # Initialize project root (prefer env, then config, then auto-detect)
-        project_root_env = os.environ.get('PENGUIN_PROJECT_ROOT')
-        if project_root_env:
-            try:
-                self._project_root = str(Path(project_root_env).expanduser().resolve())
-                logger.info(f"RuntimeConfig: Using PENGUIN_PROJECT_ROOT={self._project_root}")
-            except Exception as e:
-                logger.warning(f"Invalid PENGUIN_PROJECT_ROOT: {e}")
-                project_root_env = None
-        
-        if not project_root_env:
-            try:
-                prj_root, _ws_root, *_ = get_allowed_roots()
-                self._project_root = str(prj_root)
-            except Exception:
-                # Fallback to current working directory
-                self._project_root = os.getcwd()
-                logger.warning(f"RuntimeConfig: Falling back to cwd as project_root: {self._project_root}")
-        
-        # Initialize workspace root (prefer env, then config, then default)
-        workspace_env = os.environ.get('PENGUIN_WORKSPACE')
-        if workspace_env:
-            try:
-                self._workspace_root = str(Path(workspace_env).expanduser().resolve())
-            except Exception:
-                self._workspace_root = str(WORKSPACE_PATH)
-        else:
-            self._workspace_root = str(WORKSPACE_PATH)
-        
-        # Initialize execution mode (project vs workspace)
-        root_pref_env = os.environ.get('PENGUIN_WRITE_ROOT', '').lower()
-        if root_pref_env in ('project', 'workspace'):
-            self._execution_mode = root_pref_env
-        else:
-            self._execution_mode = get_default_write_root()
+        from penguin.utils.path_utils import resolve_tool_roots
+
+        roots = resolve_tool_roots(startup_config)
+        self._project_root = str(roots.project)
+        self._workspace_root = str(roots.workspace)
+        self._execution_mode = roots.mode
 
         # Propagate defaults to env for components that rely on env hints.
         # Use setdefault so explicit env overrides still win.
         try:
             os.environ.setdefault("PENGUIN_WRITE_ROOT", self._execution_mode)
+            if self._execution_mode == "workspace" and not os.getenv("PENGUIN_CWD"):
+                # Preserve the original discovery result before moving the CWD.
+                os.environ["PENGUIN_PROJECT_ROOT"] = self._project_root
             os.environ.setdefault("PENGUIN_CWD", self.active_root)
         except Exception:
             logger.debug("RuntimeConfig: failed to set default env roots", exc_info=True)
@@ -546,9 +518,9 @@ class RuntimeConfig:
         
         logger.info(f"RuntimeConfig: Project root changed from {old_root} to {self._project_root}")
         
-        # path_utils security checks read the active root, which is the
-        # workspace in workspace mode.
-        os.environ['PENGUIN_CWD'] = self.active_root
+        # Keep both named roots distinct even while the workspace is active.
+        os.environ["PENGUIN_PROJECT_ROOT"] = self._project_root
+        os.environ["PENGUIN_CWD"] = self.active_root
         
         # Notify observers
         self._notify_observers('project_root', self._project_root)
@@ -581,8 +553,9 @@ class RuntimeConfig:
         self._workspace_root = str(resolved)
         
         logger.info(f"RuntimeConfig: Workspace root changed from {old_root} to {self._workspace_root}")
-        os.environ['PENGUIN_CWD'] = self.active_root
-        
+        os.environ["PENGUIN_WORKSPACE"] = self._workspace_root
+        os.environ["PENGUIN_CWD"] = self.active_root
+
         # Notify observers
         self._notify_observers('workspace_root', self._workspace_root)
         
@@ -611,8 +584,10 @@ class RuntimeConfig:
         
         # Update environment variable
         try:
-            os.environ['PENGUIN_WRITE_ROOT'] = mode_lower
-            os.environ['PENGUIN_CWD'] = self.active_root
+            os.environ["PENGUIN_PROJECT_ROOT"] = self._project_root
+            os.environ["PENGUIN_WORKSPACE"] = self._workspace_root
+            os.environ["PENGUIN_WRITE_ROOT"] = mode_lower
+            os.environ["PENGUIN_CWD"] = self.active_root
         except Exception:
             pass
         
