@@ -92,11 +92,12 @@ def resolve_link_inference_runtime(
         or os.getenv("LINK_INFERENCE_URL")
         or "http://localhost:3001/api/v1"
     ).rstrip("/")
-    return model_config, APIClient(
+    client = APIClient(
         model_config,
         base_url=base_url,
         link_context=context,
     )
+    return client.model_config, client
 
 
 __all__ = ["LinkExecutionRequest", "resolve_link_inference_runtime"]

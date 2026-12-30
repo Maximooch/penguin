@@ -332,7 +332,8 @@ async def resolve_request_runtime(
 
     api_client = api_client_factory(model_config=new_model_config)
     api_client.set_system_prompt(owner.system_prompt)
-    return new_model_config, api_client
+    # Request overrides must reach the handler's own normalized config.
+    return api_client.model_config, api_client
 
 
 async def load_model_for_core(

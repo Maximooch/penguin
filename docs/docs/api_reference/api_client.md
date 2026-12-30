@@ -151,9 +151,13 @@ def __init__(self, model_config: ModelConfig):
     """
 ```
 
-The client automatically attempts to use the most appropriate adapter:
-1. First tries to use a native, provider-specific adapter (e.g., direct Anthropic SDK)
-2. Falls back to generic provider adapters via LiteLLM if native adapter isn't available
+The client selects the configured provider through `ProviderRegistry`. Each
+client and its handler share a private copy of the input `ModelConfig`.
+Provider aliases, native model names and transport overrides are resolved on
+that copy. You can reuse the input for another client without carrying over
+the first client's proxy or credentials. Build a new client to apply changes
+to the original configuration. Request-scoped overrides such as reasoning
+effort and service tier belong on the request client's `model_config`.
 
 ## Key Methods
 
