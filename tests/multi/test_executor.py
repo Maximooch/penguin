@@ -53,17 +53,6 @@ def executor(mock_core):
     return AgentExecutor(mock_core, max_concurrent=3)
 
 
-@pytest.fixture(autouse=True)
-def reset_global_executor():
-    """Reset global executor before/after each test."""
-    import penguin.multi.executor as executor_module
-
-    original = executor_module._executor_instance
-    executor_module._executor_instance = None
-    yield
-    executor_module._executor_instance = original
-
-
 # =============================================================================
 # BASIC INITIALIZATION TESTS
 # =============================================================================
@@ -724,12 +713,12 @@ class TestStatusAndStats:
 
 
 # =============================================================================
-# GLOBAL EXECUTOR TESTS
+# ROOT EXECUTOR TESTS
 # =============================================================================
 
 
-class TestGlobalExecutor:
-    """Test global executor singleton pattern."""
+class TestRootExecutor:
+    """Test root-local lookup and explicit injection."""
 
     def test_get_executor_without_core_returns_none(self):
         """Test get_executor without core returns None."""
@@ -746,16 +735,17 @@ class TestGlobalExecutor:
     def test_get_executor_returns_same_instance(self, mock_core):
         """Test get_executor returns same instance."""
         executor1 = get_executor(mock_core)
-        executor2 = get_executor()  # No core needed second time
+        executor2 = get_executor(mock_core, create=False)
 
         assert executor1 is executor2
 
     def test_set_executor(self, mock_core):
-        """Test set_executor replaces global instance."""
+        """Test set_executor injects the executor for its owning core."""
         custom_executor = AgentExecutor(mock_core, max_concurrent=99)
         set_executor(custom_executor)
 
-        retrieved = get_executor()
+        retrieved = get_executor(mock_core)
+        assert get_executor() is None
 
         assert retrieved is custom_executor
         assert retrieved.max_concurrent == 99

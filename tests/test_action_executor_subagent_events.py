@@ -400,7 +400,7 @@ async def test_wait_for_agents_uses_async_tool_handler() -> None:
 @pytest.mark.asyncio
 async def test_wait_for_agents_action_path_completes_background_agent(
 ) -> None:
-    from penguin.multi.executor import AgentExecutor
+    from penguin.multi.executor import AgentExecutor, set_executor
     from penguin.tools.tool_manager import ToolManager
 
     core = MagicMock()
@@ -417,7 +417,8 @@ async def test_wait_for_agents_action_path_completes_background_agent(
         config={"diagnostics": {"enabled": False}},
         log_error_func=lambda *_args, **_kwargs: None,
     )
-    tool_manager._agent_executor = executor_runner
+    tool_manager.set_core(core)
+    set_executor(executor_runner)
     action_executor = ActionExecutor(
         tool_manager=tool_manager,
         task_manager=cast(Any, SimpleNamespace()),

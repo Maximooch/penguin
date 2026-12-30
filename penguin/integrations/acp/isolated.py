@@ -259,15 +259,14 @@ class IsolatedACPAgent:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             runtime.agent.close()
-            from penguin.multi.executor import get_executor
-
-            executor = get_executor()
-            if executor is not None:
-                await executor.shutdown()
             manager = getattr(runtime.agent.core, "tool_manager", None)
             shutdown_agents = getattr(manager, "shutdown_background_agents", None)
             if callable(shutdown_agents):
                 await shutdown_agents()
+            else:
+                from penguin.multi.controller import shutdown_agent_trees
+
+                await shutdown_agent_trees(runtime.agent.core)
             process_tools = getattr(manager, "_process_tools", None)
             if process_tools is not None:
                 await asyncio.to_thread(process_tools.close)

@@ -550,10 +550,11 @@ class TestWaitForAgentsExecution:
         mock_async_core,
     ):
         """wait_for_agents should complete when polling background task status."""
-        from penguin.multi.executor import AgentExecutor
+        from penguin.multi.executor import AgentExecutor, set_executor
 
         executor = AgentExecutor(mock_async_core, max_concurrent=2)
-        tool_manager._agent_executor = executor
+        tool_manager.set_core(mock_async_core)
+        set_executor(executor)
 
         await executor.spawn_agent("wait-loop-agent", "quick task")
 
@@ -579,7 +580,7 @@ class TestWaitForAgentsExecution:
         mock_async_core,
     ):
         """wait_for_agents should timeout cleanly with partial status payload."""
-        from penguin.multi.executor import AgentExecutor
+        from penguin.multi.executor import AgentExecutor, set_executor
 
         async def _slow_process(
             input_data: Dict[str, Any],
@@ -590,7 +591,8 @@ class TestWaitForAgentsExecution:
 
         mock_async_core.process = AsyncMock(side_effect=_slow_process)
         executor = AgentExecutor(mock_async_core, max_concurrent=1)
-        tool_manager._agent_executor = executor
+        tool_manager.set_core(mock_async_core)
+        set_executor(executor)
 
         await executor.spawn_agent("wait-timeout-agent", "slow task")
 

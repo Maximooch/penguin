@@ -6,6 +6,7 @@ This package provides components for running multiple agents in parallel:
 """
 
 from penguin.multi.admission import validate_spawn_request
+from penguin.multi.controller import AgentTreeController, agent_tree_for
 from penguin.multi.executor import (
     AgentExecutionOutcome,
     AgentExecutor,
@@ -21,6 +22,8 @@ __all__ = [
     "AgentExecutor",
     "AgentState",
     "AgentTask",
+    "AgentTreeController",
+    "agent_tree_for",
     "classify_agent_result",
     "get_executor",
     "set_executor",

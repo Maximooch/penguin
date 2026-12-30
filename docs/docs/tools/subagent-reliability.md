@@ -1,5 +1,16 @@
 # Inspecting and steering subagents
 
+Native tools and ActionXML share an executor for each root session. Descendants
+stay in that tree when they open their own conversations. Shutting down a core
+joins all of its trees. Other runtimes keep running independently.
+
+Python callers can use `get_executor(core, create=False)` to inspect the
+current root without creating it. If your code runs outside a request, use
+`agent_tree_for(core, root_session_id=session_id)` and enter `tree.activate()`
+when starting work. A call with no root session uses the core's unscoped
+tree. The no-argument `get_executor()` lookup is available only for services
+explicitly injected into an isolated runtime.
+
 `send_message` queues messages for registered agents in the current runtime.
 Its `message_ids` receipt means the message was accepted, not that the model has
 read it. At the next model step, the child saves the message in its own session

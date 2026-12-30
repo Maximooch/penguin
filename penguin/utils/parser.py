@@ -2289,26 +2289,10 @@ class ActionExecutor:
     # --------------------------------------------------
 
     def _agent_executor(self, core: Any, *, create: bool) -> Any:
-        """Return the background-agent executor the native tools also use.
+        """Use the same root tree as native tools, including for legacy adapters."""
+        from penguin.multi.executor import get_executor
 
-        Args:
-            core: The core the agents run in.
-            create: Create the executor when none exists yet.
-
-        Returns:
-            The tool manager's ``AgentExecutor`` (shared with wait, status and
-            shutdown), or the global one when no tool manager can supply it.
-        """
-        getter = getattr(self.tool_manager, "_get_agent_executor", None)
-        if callable(getter) and getattr(self.tool_manager, "_core", None) is core:
-            return getter(create=create)
-        from penguin.multi.executor import AgentExecutor, get_executor, set_executor
-
-        executor = get_executor()
-        if executor is None and create:
-            executor = AgentExecutor(core)
-            set_executor(executor)
-        return executor
+        return get_executor(core, create=create)
 
     async def _spawn_sub_agent(self, params: str) -> str:
         """Spawn a sub-agent; defaults to isolated session and context-window.
