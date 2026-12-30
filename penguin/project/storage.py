@@ -16,6 +16,7 @@ from penguin.runtime.attempts import begin_attempt, record_task_transition
 from penguin.runtime.automations import ensure_automation_schema
 from penguin.runtime.evidence import admit_review, ensure_evidence_schema
 from penguin.runtime.persistence import ensure_run_schema, write_job
+from penguin.runtime.verification import recheck_approval
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
 from .runtime_jobs import RuntimeJobRecord
@@ -39,6 +40,7 @@ class ProjectStorage:
         """
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.artifact_root = self.db_path.parent.resolve()
         
         # Initialize database schema
         self._init_schema()
@@ -553,6 +555,7 @@ class ProjectStorage:
                         "Only a pending_review task can be approved",
                         previous["status"], task.status.value, task.id,
                     )
+                recheck_approval(conn, self.artifact_root, task)
             if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
                 admit_review(conn, self, task, previous["status"], review_context)
             if preview_review:

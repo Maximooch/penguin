@@ -114,7 +114,20 @@ class ITUVRunner:
                 record_usage, self.manager.storage, task, self.owner, usage
             )
             return {"applicable": True, "passed": True, "steps": len(usage["steps"])}
-        return self._verify(task, evidence)
+        summary = self._verify(task, evidence)
+        verification = await ValidationManager.verify_task_completion(
+            self.manager.storage, task.id, self.owner
+        )
+        if (
+            verification["executed"] != evidence["test"]["executed"]
+            or verification["usage_steps"] != evidence["use"]["steps"]
+        ):
+            raise ValidationError("Workflow summaries disagree with persisted evidence")
+        return {
+            **summary,
+            "manual_review_count": verification["manual_review_count"],
+            "acceptance_fully_verified": verification["acceptance_fully_verified"],
+        }
 
     async def _implement(self, task: Task) -> dict[str, Any]:
         criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
@@ -147,7 +160,6 @@ class ITUVRunner:
         evidence = result.get("evidence") or {}
         if (
             result.get("validated") is not True
-            or result.get("acceptance_criteria_gate_passed") is not True
             or evidence.get("pytest_exit_code") != 0
             or evidence.get("tests_passed") is not True
             or type(evidence.get("executed")) is not int
@@ -169,10 +181,12 @@ class ITUVRunner:
         if (
             implementation.get("finished") is not True
             or tests.get("passed") is not True
-            or tests.get("executed", 0) < 1
+            or type(tests.get("executed")) is not int
+            or tests["executed"] < 1
             or implementation.get("criteria_count") != len(task.acceptance_criteria)
             or tests.get("criteria_count") != len(task.acceptance_criteria)
             or usage.get("applicable") is not bool(task.recipe)
+            or type(usage.get("steps")) is not int
             or (
                 task.recipe
                 and (usage.get("passed") is not True or usage.get("steps", 0) < 1)

@@ -73,11 +73,11 @@ class ProjectManager:
         """
         self.workspace_path = Path(workspace_path)
         self.workspace_path.mkdir(parents=True, exist_ok=True)
-        self.artifact_root = self.workspace_path.resolve()
         
         # Initialize storage
         db_path = self.workspace_path / "projects.db"
         self.storage = ProjectStorage(db_path)
+        self.artifact_root = self.storage.artifact_root
         self.runs = Runs(self.storage)
         self.automations = Automations(self.storage)
         
