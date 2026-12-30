@@ -1894,25 +1894,19 @@ def _diff_display_path(
     resolved_path: Path,
     workspace_path: Optional[str] = None,
 ) -> str:
+    """Render patch paths with Git-compatible separators on every platform."""
+    path = resolved_path
     if isinstance(requested_path, str) and requested_path.strip():
-        candidate = requested_path.strip()
-        if not os.path.isabs(candidate):
-            return candidate
-        if workspace_path:
-            try:
-                workspace_root = Path(workspace_path).resolve()
-                return str(Path(candidate).resolve().relative_to(workspace_root))
-            except Exception:
-                return candidate
-        return candidate
-
+        path = Path(requested_path.strip())
+        if not path.is_absolute():
+            return path.as_posix()
     if workspace_path:
         try:
-            workspace_root = Path(workspace_path).resolve()
-            return str(resolved_path.resolve().relative_to(workspace_root))
-        except Exception:
-            pass
-    return str(resolved_path)
+            return path.resolve().relative_to(Path(workspace_path).resolve()).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            # An external file cannot be expressed relative to this workspace.
+            return path.as_posix()
+    return path.as_posix()
 
 
 def edit_file_with_pattern(
