@@ -219,6 +219,12 @@ backend's memory. After a restart, the event log cannot restore their contents
 or accept an answer. With authentication disabled, local clients share one
 anonymous identity.
 
+The permission audit endpoints also show only the current credential's
+checks. Recent rows share a bounded buffer. Per-credential counters reset
+on restart or when the number of active credentials exceeds the audit buffer
+capacity and that credential is the least recently used. The local operator's
+audit file and CLI still cover the entire runtime.
+
 ### Browser status
 
 Open the authenticated dashboard at `/dashboard` and select **Refresh status**

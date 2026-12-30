@@ -6164,6 +6164,7 @@ async def get_audit_log(
             result_filter=result,
             category_filter=category,
             agent_filter=agent_id,
+            caller_only=True,
         )
 
         return {
@@ -6201,7 +6202,7 @@ async def get_audit_stats():
         from penguin.security.audit import get_audit_logger
 
         audit_logger = get_audit_logger()
-        stats = audit_logger.get_stats()
+        stats = audit_logger.get_stats(caller_only=True)
 
         return {
             "total": stats.get("total", 0),

@@ -14,13 +14,40 @@ import json
 import logging
 import os
 import threading
-from collections import deque
-from dataclasses import asdict, dataclass, field
+from collections import OrderedDict, deque
+from copy import deepcopy
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+from penguin.security.approval_owner import approval_owner
+
+if TYPE_CHECKING:
+    from penguin.config import AuditConfig
+
+__all__ = [
+    "AuditEntry",
+    "PermissionAuditLogger",
+    "configure_audit_logger",
+    "configure_from_config",
+    "get_audit_logger",
+]
 
 logger = logging.getLogger(__name__)
+
+
+def _empty_stats() -> dict[str, Any]:
+    return {"total": 0, "allow": 0, "ask": 0, "deny": 0, "by_category": {}}
+
+
+def _increment(stats: dict[str, Any], category: str, result: str) -> None:
+    counts = stats["by_category"].setdefault(
+        category, {"total": 0, "allow": 0, "ask": 0, "deny": 0}
+    )
+    for values in (stats, counts):
+        values["total"] += 1
+        if result in {"allow", "ask", "deny"}:
+            values[result] += 1
 
 
 @dataclass
@@ -133,18 +160,15 @@ class PermissionAuditLogger:
         self._include_context = include_context
         self._workspace_root = workspace_root or os.getcwd()
         
-        # In-memory circular buffer for recent entries
-        self._memory_buffer: Deque[AuditEntry] = deque(maxlen=max_memory_entries)
+        # Keep identity separate from exported rows and the operator's log file.
+        self._memory_buffer: deque[tuple[str | None, AuditEntry]] = deque(
+            maxlen=max_memory_entries
+        )
+        self._caller_stats: OrderedDict[str | None, dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
         
         # Statistics
-        self._stats = {
-            "total": 0,
-            "allow": 0,
-            "ask": 0,
-            "deny": 0,
-            "by_category": {},
-        }
+        self._stats = _empty_stats()
         
         # Ensure log directory exists
         if self._enabled and self._log_file:
@@ -228,7 +252,8 @@ class PermissionAuditLogger:
             AuditEntry if logged, None if filtered out
         """
         # Update statistics regardless of filtering
-        self._update_stats(operation, result)
+        owner = approval_owner()
+        self._update_stats(operation, result, owner)
         
         # Check if we should log this entry
         if not self.should_log(operation, result):
@@ -250,7 +275,7 @@ class PermissionAuditLogger:
         
         # Add to memory buffer and write to file
         with self._lock:
-            self._memory_buffer.append(entry)
+            self._memory_buffer.append((owner, entry))
             self._write_to_file(entry)
         
         # Log to standard logger as well
@@ -262,21 +287,21 @@ class PermissionAuditLogger:
         
         return entry
     
-    def _update_stats(self, operation: str, result: str) -> None:
-        """Update statistics counters."""
+    def _update_stats(
+        self, operation: str, result: str, owner: str | None
+    ) -> None:
+        """Bound the number of active callers independently of category filters."""
         result_lower = result.lower()
         category = self._get_category(operation)
         
         with self._lock:
-            self._stats["total"] += 1
-            if result_lower in self._stats:
-                self._stats[result_lower] += 1
-            
-            if category not in self._stats["by_category"]:
-                self._stats["by_category"][category] = {"total": 0, "allow": 0, "ask": 0, "deny": 0}
-            self._stats["by_category"][category]["total"] += 1
-            if result_lower in self._stats["by_category"][category]:
-                self._stats["by_category"][category][result_lower] += 1
+            _increment(self._stats, category, result_lower)
+            if self._max_memory_entries:
+                stats = self._caller_stats.setdefault(owner, _empty_stats())
+                self._caller_stats.move_to_end(owner)
+                if len(self._caller_stats) > self._max_memory_entries:
+                    self._caller_stats.popitem(last=False)
+                _increment(stats, category, result_lower)
     
     def _write_to_file(self, entry: AuditEntry) -> None:
         """Write entry to audit log file."""
@@ -296,6 +321,8 @@ class PermissionAuditLogger:
         result_filter: Optional[str] = None,
         category_filter: Optional[str] = None,
         agent_filter: Optional[str] = None,
+        *,
+        caller_only: bool = False,
     ) -> List[AuditEntry]:
         """Get recent audit entries from memory buffer.
         
@@ -304,12 +331,18 @@ class PermissionAuditLogger:
             result_filter: Filter by result ("allow", "ask", "deny")
             category_filter: Filter by category ("filesystem", "process", etc.)
             agent_filter: Filter by agent ID
+            caller_only: Return only rows created by the current credential.
             
         Returns:
             List of matching AuditEntry objects (newest first)
         """
+        owner = approval_owner()
         with self._lock:
-            entries = list(self._memory_buffer)
+            entries = [
+                entry
+                for principal, entry in self._memory_buffer
+                if not caller_only or principal == owner
+            ]
         
         # Apply filters
         if result_filter:
@@ -324,14 +357,19 @@ class PermissionAuditLogger:
         # Return newest first, limited
         return list(reversed(entries))[:limit]
     
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self, *, caller_only: bool = False) -> dict[str, Any]:
         """Get audit statistics.
+
+        Args:
+            caller_only: Restrict counters to the current credential.
         
         Returns:
             Dictionary with statistics about permission checks
         """
         with self._lock:
-            return dict(self._stats)
+            if caller_only:
+                return deepcopy(self._caller_stats.get(approval_owner(), _empty_stats()))
+            return deepcopy(self._stats)
     
     def get_summary(self) -> str:
         """Get a human-readable summary of recent activity.
@@ -369,13 +407,8 @@ class PermissionAuditLogger:
         """Clear the in-memory buffer and reset statistics."""
         with self._lock:
             self._memory_buffer.clear()
-            self._stats = {
-                "total": 0,
-                "allow": 0,
-                "ask": 0,
-                "deny": 0,
-                "by_category": {},
-            }
+            self._caller_stats.clear()
+            self._stats = _empty_stats()
     
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable audit logging."""
