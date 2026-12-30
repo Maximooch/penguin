@@ -150,7 +150,6 @@ async def test_call_with_retry_replays_after_reasoning_only_stream_failure() -> 
         [
             {
                 "callback": ("thinking", "reasoning"),
-                "text": "Error: LLM network request failed. Diagnostic ID: first",
                 "status": LLMCallStatus.RETRYABLE_ERROR,
                 "error": retryable_error,
             },
@@ -185,7 +184,6 @@ async def test_call_with_retry_does_not_replay_after_assistant_chunk_failure() -
         [
             {
                 "callback": ("partial answer", "assistant"),
-                "text": "Error: LLM network request failed. Diagnostic ID: first",
                 "status": LLMCallStatus.RETRYABLE_ERROR,
                 "error": retryable_error,
             },
@@ -220,7 +218,6 @@ async def test_call_with_retry_does_not_replay_when_tool_call_is_pending() -> No
     client = _ResultClient(
         [
             {
-                "text": "Error: LLM network request failed. Diagnostic ID: first",
                 "status": LLMCallStatus.RETRYABLE_ERROR,
                 "error": retryable_error,
             },
