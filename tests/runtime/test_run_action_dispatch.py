@@ -38,6 +38,19 @@ SEND = ToolCall("send1", "send", {"amount": 7}, "responses", effect="external_mu
 DONE = {"status": "completed", "finish_status": "done"}
 
 
+@pytest.fixture
+def project_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ToolManager:
+    """Restore process-wide roots and cwd after exercising the real manager."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PENGUIN_CWD", str(tmp_path))
+    monkeypatch.setenv("PENGUIN_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("PENGUIN_WRITE_ROOT", "project")
+    tools = ToolManager(config={}, log_error_func=lambda *a: None, fast_startup=True)
+    tools.set_project_root(tmp_path)
+    tools.set_execution_root("project")
+    return tools
+
+
 def _write_recipient(workspace: Path) -> None:
     """Independent recipient state must survive the abrupt process exit."""
     with (workspace / "recipient").open("ab") as recipient:
@@ -165,13 +178,11 @@ async def test_lost_ack_and_swallowed_error_cannot_finish_or_send_again(
 
 @pytest.mark.asyncio
 async def test_real_manager_binds_approved_target_and_denial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_tools: ToolManager
 ) -> None:
     manager = ProjectManager(tmp_path)
     task = manager.create_task("Report", "Create a file")
-    tools = ToolManager(config={}, log_error_func=lambda *a: None, fast_startup=True)
-    tools.set_project_root(tmp_path)
-    tools.set_execution_root("project")
+    tools = project_tools
     context = {
         key: str(tmp_path) for key in ("directory", "project_root", "workspace_root")
     }
@@ -204,13 +215,11 @@ async def test_real_manager_binds_approved_target_and_denial(
 
 @pytest.mark.asyncio
 async def test_cancellation_during_approval_revokes_the_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_tools: ToolManager
 ) -> None:
     manager = ProjectManager(tmp_path)
     task = manager.create_task("Gate", "Pending approval")
-    tools = ToolManager(config={}, log_error_func=lambda *a: None, fast_startup=True)
-    tools.set_project_root(tmp_path)
-    tools.set_execution_root("project")
+    tools = project_tools
     monkeypatch.setattr(
         tools,
         "_permission_response",
