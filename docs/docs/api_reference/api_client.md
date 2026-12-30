@@ -161,6 +161,19 @@ effort and service tier belong on the request client's `model_config`.
 
 ## Key Methods
 
+### Concurrent calls
+
+Use `await client.get_response_result(messages, ...)` to receive an
+`LLMCallResult` for one attempt. It carries the text, status, error, lifecycle,
+finish reason, usage, reasoning and a snapshot of completed tool calls. This
+value can cross a task boundary. Tool execution still drains the pending
+queue once in the requesting task.
+
+The compatibility `get_last_*` methods return the current task's most recent
+attempt on that client or adapter. A parent awaiting a child task should read
+the result returned by the child. A child cannot read or drain its parent's
+pending tool calls.
+
 ### Enhanced Message Processing
 
 ```python

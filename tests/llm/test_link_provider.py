@@ -786,9 +786,11 @@ async def test_stream_read_timeout_is_uncertain_and_not_replayed() -> None:
 async def test_stream_cancellation_remains_cancelled() -> None:
     started = asyncio.Event()
     release = asyncio.Event()
+    lifecycles = []
 
     class _BlockingStream(httpx.AsyncByteStream):
         async def __aiter__(self):
+            lifecycles.append(provider.get_last_request_lifecycle())
             started.set()
             await release.wait()
             yield b"data: [DONE]\n\n"
@@ -813,6 +815,5 @@ async def test_stream_cancellation_remains_cancelled() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert provider.get_last_request_lifecycle().status == (
-        ProviderRequestStatus.CANCELLED
-    )
+    assert lifecycles[0].status == ProviderRequestStatus.CANCELLED
+    assert provider.get_last_request_lifecycle() is None

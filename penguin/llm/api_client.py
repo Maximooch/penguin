@@ -22,6 +22,7 @@ from penguin.utils.callbacks import adapt_stream_callback
 from .adapters import get_adapter  # Keep for native preference
 from .contracts import (
     ErrorCategory,
+    FinishReason,
     LLMCallResult,
     LLMError,
     LLMPreparedRequest,
@@ -36,6 +37,7 @@ from .model_config import ModelConfig
 from .provider_registry import ProviderRegistry
 from .provider_transform import build_llm_error
 from .providers.link.context import LinkInferenceContext
+from .request_state import RequestStateOwner, scoped_request
 
 # Lazy import gateways to avoid import overhead
 # from .litellm_gateway import LiteLLMGateway
@@ -282,7 +284,7 @@ def load_config() -> Dict[str, Any]:
 MODEL_CONFIGS = load_config().get("model_configs", {})
 
 
-class APIClient:
+class APIClient(RequestStateOwner):
     """
     A client for interacting with various AI model APIs, routing requests
     to either a native adapter or the LiteLLM gateway based on configuration.
@@ -312,8 +314,6 @@ class APIClient:
         self.system_prompt = None
         self.logger = logging.getLogger(__name__)
         self.client_handler = None  # Will be set based on preference
-        self._last_error: Optional[LLMError] = None
-        self._last_response_result: Optional[LLMCallResult] = None
         self._base_url = base_url
         self._extra_headers = dict(extra_headers or {})
         self._link_context = link_context
@@ -490,9 +490,9 @@ class APIClient:
     def get_last_error(self) -> Optional[LLMError]:
         """Return canonical error metadata from the latest request."""
 
-        if not isinstance(self._last_error, LLMError):
+        if not isinstance(self._response.error, LLMError):
             return None
-        return self._last_error
+        return self._response.error
 
     def get_last_request_lifecycle(self) -> Optional[LLMRequestLifecycle]:
         """Return lifecycle metadata from the latest provider request."""
@@ -511,9 +511,9 @@ class APIClient:
     def get_last_response_result(self) -> Optional[LLMCallResult]:
         """Return the latest typed provider attempt result."""
 
-        if not isinstance(self._last_response_result, LLMCallResult):
+        if not isinstance(self._response.result, LLMCallResult):
             return None
-        return self._last_response_result
+        return self._response.result
 
     def _handler_has_pending_tool_call(self) -> bool:
         handler = getattr(self, "client_handler", None)
@@ -549,8 +549,18 @@ class APIClient:
             error=resolved_error,
         )
 
+        handler = self.client_handler
+        attempt = handler._response if isinstance(handler, RequestStateOwner) else None
         return LLMCallResult(
             text=str(text or ""),
+            usage=dict(attempt.usage) if attempt else {},
+            finish_reason=(
+                attempt.finish_reason
+                if attempt
+                else (lifecycle.finish_reason if lifecycle else None) or FinishReason.UNKNOWN
+            ),
+            reasoning=attempt.reasoning if attempt else "",
+            tool_calls=handler.snapshot_tool_calls() if attempt and not resolved_error else [],
             status=status,
             error=resolved_error,
             lifecycle=lifecycle,
@@ -693,6 +703,7 @@ class APIClient:
 
         return f"Error: {reason}. Diagnostic ID: {diag_id}."
 
+    @scoped_request
     async def get_response(
         self,
         messages: List[Dict[str, Any]],
@@ -744,8 +755,6 @@ class APIClient:
             session_id_ctx = None
 
         request_id_api = request_id_ctx or os.urandom(4).hex()
-        self._last_error = None
-        self._last_response_result = None
         self.logger.info(
             f"[Request:{request_id_api}] APIClient calling handler {type(self.client_handler).__name__}.get_response session={session_id_ctx} model={getattr(self.model_config, 'model', None)} stream={use_streaming}"
         )
@@ -805,7 +814,7 @@ class APIClient:
                     f"[Error: Handler {type(self.client_handler).__name__} "
                     "interface mismatch]"
                 )
-                self._last_response_result = self._build_response_result(
+                self._response.result = self._build_response_result(
                     text=response_text,
                     error=build_llm_error(
                         message=response_text,
@@ -878,7 +887,7 @@ class APIClient:
 
             handler_error = self._get_handler_error()
             if isinstance(handler_error, LLMError):
-                self._last_error = handler_error
+                self._response.error = handler_error
                 is_error_like = isinstance(
                     response_text, str
                 ) and response_text.lstrip().startswith(
@@ -894,17 +903,17 @@ class APIClient:
                         error=handler_error,
                         diag_id=diag_id,
                     )
-                    self._last_response_result = self._build_response_result(
+                    self._response.result = self._build_response_result(
                         text=formatted_error,
                         error=handler_error,
                     )
                     return formatted_error
-                self._last_response_result = self._build_response_result(
+                self._response.result = self._build_response_result(
                     text=response_text,
                     error=handler_error,
                 )
             else:
-                self._last_response_result = self._build_response_result(
+                self._response.result = self._build_response_result(
                     text=response_text,
                 )
 
@@ -938,8 +947,8 @@ class APIClient:
                     )
             # >>>----------------------------------------------->>>
 
-            if self._last_response_result is None:
-                self._last_response_result = self._build_response_result(
+            if self._response.result is None:
+                self._response.result = self._build_response_result(
                     text=response_text,
                 )
             return response_text
@@ -950,7 +959,7 @@ class APIClient:
             upstream_diag_id = self._extract_diagnostic_id(str(e))
             diag_id = upstream_diag_id or f"llm_{os.urandom(5).hex()}"
             error_payload = self._coerce_handler_error(e)
-            self._last_error = error_payload
+            self._response.error = error_payload
 
             _log_error(
                 "[Request:%s] llm.handler.failure diag_id=%s category=%s "
@@ -968,7 +977,7 @@ class APIClient:
                 error=error_payload,
                 diag_id=diag_id,
             )
-            self._last_response_result = self._build_response_result(
+            self._response.result = self._build_response_result(
                 text=formatted_error,
                 error=error_payload,
             )
