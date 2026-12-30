@@ -15,7 +15,6 @@ from pydantic import BaseModel, Field, ValidationError
 from datetime import datetime  # type: ignore
 import asyncio
 import base64
-import copy
 import json
 import logging
 import mimetypes
@@ -57,14 +56,55 @@ from penguin import __version__
 from penguin.utils.events import EventBus as UtilsEventBus
 from penguin.cli.events import EventBus as CLIEventBus, EventType
 from penguin.web.health import get_health_monitor
-from penguin.web.services.agent_admission import (
-    AgentSpawnRequest,
-    create_agent as create_agent_service,
+from penguin.web.services.agent_admission import AgentSpawnRequest as AgentSpawnRequest
+from penguin.web.services.agent_control import AgentControlRequest as AgentControlRequest
+from penguin.web.services.agents import validate_agent_id as _validate_agent_id
+from penguin.web.services.event_stream import stream_events
+from penguin.web.agent_routes import (
+    api_conversation_history as api_conversation_history,
+    api_coord_broadcast as api_coord_broadcast,
+    api_coord_role_chain as api_coord_role_chain,
+    api_coord_rr as api_coord_rr,
+    api_coord_send_role as api_coord_send_role,
+    api_human_reply as api_human_reply,
+    api_to_agent as api_to_agent,
+    api_to_human as api_to_human,
+    control_child_agent as control_child_agent,
+    create_agent as create_agent,
+    delegate_to_agent as delegate_to_agent,
+    delete_agent as delete_agent,
+    get_agent as get_agent,
+    get_agent_current_history as get_agent_current_history,
+    get_telemetry as get_telemetry,
+    list_agent_sessions as list_agent_sessions,
+    list_agents as list_agents,
+    patch_agent as patch_agent,
+    post_message as post_message,
+    register_agent as register_agent,
+    telemetry_ws as telemetry_ws,
+    router as agent_router,
 )
-from penguin.web.services.agent_control import (
-    AgentControlRequest,
-    apply_agent_control,
-    remove_agent as remove_agent_service,
+from penguin.web.schemas.agents import (
+    AgentDelegateRequest as AgentDelegateRequest,
+    AgentPatchRequest as AgentPatchRequest,
+    AgentRegister as AgentRegister,
+    CoordBroadcast as CoordBroadcast,
+    CoordRRWorkflow as CoordRRWorkflow,
+    CoordRoleChain as CoordRoleChain,
+    CoordRoleSend as CoordRoleSend,
+    HumanReplyRequest as HumanReplyRequest,
+    MessageEnvelope as MessageEnvelope,
+    ToAgentRequest as ToAgentRequest,
+    ToHumanRequest as ToHumanRequest,
+)
+from penguin.web.skill_routes import (
+    SkillActivateRequest as SkillActivateRequest,
+    SkillDeactivateRequest as SkillDeactivateRequest,
+    activate_skill as activate_skill,
+    deactivate_skill as deactivate_skill,
+    get_skill as get_skill,
+    list_skills as list_skills,
+    router as skill_router,
 )
 from penguin.web.services.child_events import (
     child_event_capabilities,
@@ -95,7 +135,6 @@ from penguin.web.services.opencode_events import (
 )
 from penguin.system.runtime_events import wrap_opencode_event
 from penguin.web.services.conversations import (
-    conversation_history_payload,
     create_conversation_payload,
     get_conversation_payload,
     list_conversations_payload,
@@ -152,7 +191,6 @@ from penguin.security.approval_owner import (
 )
 from penguin.web.auth_routes import router as browser_auth_router
 from penguin.web.middleware.web_limits import allow_chat_turn
-from penguin.web.services.telemetry import telemetry_interval
 from penguin.web.middleware.auth import (
     AuthConfig,
     accept_websocket,
@@ -226,28 +264,10 @@ from penguin.system.execution_context import (
     execution_context_scope,
     normalize_directory,
 )
-from penguin.skills.manager import SkillManager
-from penguin.skills.renderer import list_skill_resources
-from penguin.utils.errors import AgentNotFoundError, PenguinError
 
 logger = logging.getLogger(__name__)
 
 
-def _format_error_response(error: Exception, status_code: int = 500) -> HTTPException:
-    """Format error as HTTPException with structured error detail."""
-    if isinstance(error, PenguinError):
-        return HTTPException(status_code=status_code, detail={"error": error.to_dict()})
-    else:
-        # Wrap non-Penguin errors
-        penguin_error = PenguinError(
-            message=str(error),
-            code="INTERNAL_ERROR",
-            recoverable=False,
-            suggested_action="contact_support",
-        )
-        return HTTPException(
-            status_code=status_code, detail={"error": penguin_error.to_dict()}
-        )
 
 
 MAX_IMAGES_PER_REQUEST = 10
@@ -1807,382 +1827,20 @@ def _setup_question_event_callbacks():
         logger.error("Failed to setup question callbacks: %s", e)
 
 
-class SkillDeactivateRequest(BaseModel):
-    session_id: str = "default"
-
-
 router.include_router(browser_auth_router)
 router.include_router(specification_router)
-
-
-def _get_coordinator(core: PenguinCore):
-    try:
-        return core.get_coordinator()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Coordinator not available: {e}")
-
-
-class SkillActivateRequest(BaseModel):
-    session_id: str = "default"
-    load_into_context: bool = True
-    max_resources: int = 200
-
-
-def _get_skill_manager(core: PenguinCore) -> SkillManager:
-    """Resolve the runtime skill manager shared by chat, tools, and web routes."""
-    conversation_manager = getattr(core, "conversation_manager", None)
-    manager = getattr(conversation_manager, "skill_manager", None)
-    if manager is not None:
-        return manager
-
-    tool_manager = getattr(core, "tool_manager", None)
-    manager = getattr(tool_manager, "skill_manager", None)
-    if manager is not None:
-        return manager
-
-    raise HTTPException(status_code=503, detail="Skills are not initialized")
-
-
-def _normalize_skill_activation_result(result: Any) -> Dict[str, Any]:
-    if isinstance(result, dict):
-        return result
-    if isinstance(result, str):
-        try:
-            parsed = json.loads(result)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    raise HTTPException(status_code=500, detail="Invalid skill activation response")
-
-
-async def _emit_skill_event(
-    core: PenguinCore,
-    event_type: str,
-    properties: Dict[str, Any],
-) -> None:
-    """Emit OpenCode/SSE-compatible skill lifecycle events when available."""
-    emit = getattr(getattr(core, "event_bus", None), "emit", None)
-    if not callable(emit):
-        return
-    try:
-        await emit(
-            "opencode_event",
-            wrap_opencode_event(event_type, properties),
-        )
-    except Exception:
-        logger.debug("Failed to emit %s event", event_type, exc_info=True)
-
-
-@router.get("/api/v1/skills")
-async def list_skills(
-    refresh: bool = False,
-    session_id: str = "default",
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Return compact skill catalog and diagnostics for web/TUI clients."""
-    manager = _get_skill_manager(core)
-    if refresh:
-        manager.refresh()
-
-    payload = manager.list_payload()
-    payload["count"] = len(payload.get("skills", []))
-    payload["diagnostic_count"] = len(payload.get("diagnostics", []))
-    active_names = set(manager.active_names(session_id))
-    payload["active"] = sorted(active_names)
-    payload["skills"] = [
-        {**skill, "active": skill.get("name") in active_names}
-        for skill in payload.get("skills", [])
-    ]
-
-    if refresh:
-        await _emit_skill_event(
-            core,
-            "skills.diagnostics",
-            {
-                "diagnostics": payload.get("diagnostics", []),
-                "diagnostic_count": payload["diagnostic_count"],
-            },
-        )
-
-    return payload
-
-
-@router.get("/api/v1/skills/{name}")
-async def get_skill(
-    name: str,
-    max_resources: int = 200,
-    session_id: str = "default",
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Inspect a skill's full SKILL.md content without activating it."""
-    manager = _get_skill_manager(core)
-    skill = manager.get(name)
-    if skill is None:
-        raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
-
-    return {
-        "name": skill.name,
-        "description": skill.description,
-        "source": skill.source,
-        "path": str(skill.path),
-        "skill_file": str(skill.skill_file),
-        "frontmatter": skill.frontmatter,
-        "allowed_tools": skill.allowed_tools,
-        "body": skill.body,
-        "active": manager.is_active(name, session_id),
-        "resources": list_skill_resources(skill, max_resources=max_resources),
-    }
-
-
-@router.post("/api/v1/skills/{name}/activate")
-async def activate_skill(
-    name: str,
-    request: SkillActivateRequest,
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Activate a skill and optionally inject it into session CONTEXT."""
-    manager = _get_skill_manager(core)
-    if manager.get(name) is None:
-        raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
-
-    tool_manager = getattr(core, "tool_manager", None)
-    skill_tools = getattr(tool_manager, "skill_tools", None)
-    if skill_tools is not None:
-        result = skill_tools.activate_skill(
-            name=name,
-            session_id=request.session_id,
-            load_into_context=request.load_into_context,
-        )
-    else:
-        result = manager.activate(
-            name,
-            session_id=request.session_id,
-            max_resources=request.max_resources,
-        )
-
-    result = _normalize_skill_activation_result(result)
-    await _emit_skill_event(
-        core,
-        "skill.activated",
-        {
-            "sessionID": request.session_id,
-            "skill": result.get("skill"),
-            "status": result.get("status"),
-            "duplicate": result.get("duplicate", False),
-            "load_into_context": request.load_into_context,
-        },
-    )
-
-    return result
-
-
-@router.post("/api/v1/skills/{name}/deactivate")
-async def deactivate_skill(
-    name: str,
-    request: SkillDeactivateRequest,
-    core: PenguinCore = Depends(get_core),
-) -> Dict[str, Any]:
-    """Deactivate a skill for a session and remove loaded CONTEXT when possible."""
-    manager = _get_skill_manager(core)
-    if manager.get(name) is None:
-        raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
-
-    tool_manager = getattr(core, "tool_manager", None)
-    skill_tools = getattr(tool_manager, "skill_tools", None)
-    if skill_tools is not None:
-        result = skill_tools.deactivate_skill(name=name, session_id=request.session_id)
-    else:
-        result = manager.deactivate(name, session_id=request.session_id)
-
-    result = _normalize_skill_activation_result(result)
-    await _emit_skill_event(
-        core,
-        "skill.deactivated",
-        {
-            "sessionID": request.session_id,
-            "skill": result.get("skill"),
-            "status": result.get("status"),
-            "was_active": result.get("was_active", False),
-        },
-    )
-
-    return result
-
-
-def _validate_agent_id(agent_id: str) -> None:
-    if not agent_id or len(agent_id) > 64:
-        raise HTTPException(status_code=400, detail="agent_id must be 1-64 chars")
-    if not re.fullmatch(r"[a-z0-9_-]+", agent_id):
-        raise HTTPException(status_code=400, detail="agent_id must match ^[a-z0-9_-]+$")
-
-
-class AgentRegister(BaseModel):
-    role: str
-
-
-class ToAgentRequest(BaseModel):
-    agent_id: str
-    content: Any
-    message_type: Optional[str] = "message"
-    metadata: Optional[Dict[str, Any]] = None
-    channel: Optional[str] = None
-
-
-class ToHumanRequest(BaseModel):
-    content: Any
-    message_type: Optional[str] = "status"
-    metadata: Optional[Dict[str, Any]] = None
-    channel: Optional[str] = None
-
-
-class HumanReplyRequest(BaseModel):
-    agent_id: str
-    content: Any
-    message_type: Optional[str] = "message"
-    metadata: Optional[Dict[str, Any]] = None
-    channel: Optional[str] = None
-
-
-class AgentPatchRequest(BaseModel):
-    paused: Optional[bool] = None
-
-
-class AgentDelegateRequest(BaseModel):
-    content: Any
-    channel: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
-    parent: Optional[str] = None
-
-
-class MessageEnvelope(BaseModel):
-    recipient: str
-    content: Any
-    message_type: Optional[str] = "message"
-    channel: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
-
-
-class CoordRoleSend(BaseModel):
-    role: str
-    content: Any
-    message_type: Optional[str] = "message"
-
-
-class CoordBroadcast(BaseModel):
-    roles: List[str]
-    content: Any
-    message_type: Optional[str] = "message"
-
-
-class CoordRRWorkflow(BaseModel):
-    role: str
-    prompts: List[str]
-
-
-class CoordRoleChain(BaseModel):
-    roles: List[str]
-    content: Any
+router.include_router(skill_router)
 
 
 @router.websocket("/api/v1/events/ws")
-async def events_ws(websocket: WebSocket, core: PenguinCore = Depends(get_core)):
-    """WebSocket stream forwarding bus.message and UI message events with filters.
-
-    Query params:
-      - agent_id: filter by agent id (optional)
-      - message_type: filter by message_type (message|action|status)
-      - include_ui: 'true'|'false' (default 'true')
-      - include_bus: 'true'|'false' (default 'true')
-    """
-    await require_websocket_auth(websocket)
+async def events_ws(websocket: WebSocket, core: PenguinCore = Depends(get_core)) -> None:
+    """Forward agent and UI events filtered by agent, channel and message type."""
+    auth = await require_websocket_auth(websocket)
+    owner = websocket_approval_owner(websocket, auth)
     await accept_websocket(websocket)
-    params = websocket.query_params
-    agent_filter = params.get("agent_id")
-    type_filter = params.get("message_type")
-    channel_filter = params.get("channel")
-    include_ui = params.get("include_ui", "true").lower() != "false"
-    include_bus = params.get("include_bus", "true").lower() != "false"
-
-    utils_event_bus = UtilsEventBus.get_instance()
-    cli_event_bus = CLIEventBus.get_sync()
-    handlers = []
-    ui_handlers = []
-
-    async def _send(event: str, payload: Dict[str, Any]):
-        try:
-            a_id = payload.get("agent_id") or payload.get("sender")
-            m_type = payload.get("message_type") or payload.get("type")
-            channel = payload.get("channel")
-            if agent_filter and a_id != agent_filter:
-                return
-            if type_filter and m_type != type_filter:
-                return
-            if channel_filter and channel != channel_filter:
-                return
-            await websocket.send_json({"event": event, "data": payload})
-        except Exception as e:
-            # Client closed or other transient error
-            return
-
-    # UtilsEventBus: bus.message
-    async def _on_bus_message(data):
-        if not include_bus:
-            return
-        try:
-            if isinstance(data, dict):
-                payload = dict(data)
-                if "agent_id" not in payload and "sender" in payload:
-                    payload["agent_id"] = payload.get("sender")
-                await _send("bus.message", payload)
-        except Exception:
-            pass
-
-    utils_event_bus.subscribe("bus.message", _on_bus_message)
-    handlers.append(("bus.message", _on_bus_message))
-
-    # CLI EventBus: UI events
-    async def _on_ui_event(event_type: str, data: Dict[str, Any]):
-        if not include_ui:
-            return
-        try:
-            if event_type in {"message", "stream_chunk", "human_message", "tool"}:
-                payload = dict(data or {})
-                payload.setdefault(
-                    "agent_id",
-                    getattr(core.conversation_manager, "current_agent_id", None),
-                )
-                # Don't override message_type for tool events
-                if event_type != "tool":
-                    payload.setdefault("message_type", "message")
-                await _send(event_type, payload)
-        except Exception:
-            pass
-
-    # Subscribe to all event types via CLI event bus
-    for event_type in EventType:
-        cli_event_bus.subscribe(event_type.value, _on_ui_event)
-        ui_handlers.append((event_type.value, _on_ui_event))
-
-    try:
-        # Read the socket so a disconnect is seen; client messages are ignored.
-        while (await websocket.receive()).get("type") != "websocket.disconnect":
-            pass
-    except WebSocketDisconnect:
-        pass
-    finally:
-        # Unsubscribe from CLI event bus
-        for ev, h in ui_handlers:
-            try:
-                cli_event_bus.unsubscribe(ev, h)
-            except Exception:
-                pass
-        # Unsubscribe from utils event bus
-        for ev, h in handlers:
-            try:
-                utils_event_bus.unsubscribe(ev, h)
-            except Exception:
-                pass
+    await stream_events(
+        websocket, core, owner, UtilsEventBus.get_instance(), CLIEventBus.get_sync()
+    )
 
 
 @router.websocket("/api/v1/ws/messages")
@@ -2195,480 +1853,7 @@ async def messages_ws(websocket: WebSocket, core: PenguinCore = Depends(get_core
     await events_ws(websocket, core)  # Reuse the same handler
 
 
-@router.get("/api/v1/conversations/{conversation_id}/history")
-async def api_conversation_history(
-    conversation_id: str,
-    include_system: bool = True,
-    limit: Optional[int] = None,
-    core: PenguinCore = Depends(get_core),
-    # Optional filters (kept for backwards compatibility)
-    agent_id: Optional[str] = None,
-    channel: Optional[str] = None,
-    message_type: Optional[str] = None,
-):
-    """Get conversation history with an explicit envelope and optional filters.
-
-    Returns an object with the conversation_id and filtered messages to provide a
-    stable shape for API consumers. Optional filters (agent_id, channel,
-    message_type) are supported for compatibility with earlier versions.
-    """
-    try:
-        return await asyncio.to_thread(
-            conversation_history_payload,
-            core,
-            conversation_id,
-            include_system=include_system,
-            limit=limit,
-            agent_id=agent_id,
-            channel=channel,
-            message_type=message_type,
-        )
-    except session_admission.SessionAdmissionError as exc:
-        return exc.response()
-    except Exception as e:
-        logger.error(f"conversation history error: {e}")
-        raise HTTPException(
-            status_code=500, detail="Failed to retrieve conversation history"
-        )
-
-
-@router.get("/api/v1/agents/{agent_id}/history")
-async def get_agent_current_history(
-    agent_id: str,
-    core: PenguinCore = Depends(get_core),
-    include_system: bool = True,
-    limit: Optional[int] = None,
-):
-    _validate_agent_id(agent_id)
-    try:
-        conv = core.conversation_manager.get_agent_conversation(agent_id)
-        sid = getattr(conv.session, "id", None)
-        if not sid:
-            return []
-        return core.get_conversation_history(
-            sid, include_system=include_system, limit=limit
-        )
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Agent not found")
-    except Exception as e:
-        logger.error(f"agent history error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to fetch history")
-
-
-@router.get("/api/v1/agents/{agent_id}/sessions")
-async def list_agent_sessions(agent_id: str, core: PenguinCore = Depends(get_core)):
-    _validate_agent_id(agent_id)
-    try:
-        cm = core.conversation_manager
-        cm._ensure_agent(agent_id)  # ensure structures
-        sm = cm.agent_session_managers[agent_id]
-        sessions = sm.list_sessions(limit=1000, offset=0)
-        return sessions
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Agent not found")
-    except Exception as e:
-        logger.error(f"list sessions error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to list sessions")
-
-
-async def get_agent_session_history(
-    agent_id: str,
-    session_id: str,
-    core: PenguinCore = Depends(get_core),
-    include_system: bool = True,
-    limit: Optional[int] = None,
-):
-    _validate_agent_id(agent_id)
-    try:
-        cm = core.conversation_manager
-        cm._ensure_agent(agent_id)
-        # Don't enforce ownership strictly; fetch by session id directly
-        items = cm.get_conversation_history(
-            session_id, include_system=include_system, limit=limit
-        )
-        return items
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Agent not found")
-    except Exception as e:
-        logger.error(f"agent session history error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to fetch session history")
-
-
-@router.get("/api/v1/telemetry")
-async def get_telemetry(core: PenguinCore = Depends(get_core)):
-    try:
-        data = await core.get_telemetry_summary()
-        return data
-    except Exception as e:
-        logger.error(f"telemetry error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to fetch telemetry")
-
-
-@router.websocket("/api/v1/ws/telemetry")
-async def telemetry_ws(
-    websocket: WebSocket,
-    core: PenguinCore = Depends(get_core),
-):
-    await require_websocket_auth(websocket)
-    await accept_websocket(websocket)
-    params = websocket.query_params
-    agent_filter = params.get("agent_id")
-    interval = telemetry_interval(params.get("interval"))
-    try:
-        while True:
-            data = await core.get_telemetry_summary()
-            if agent_filter:
-                data = _filter_telemetry_snapshot(data, agent_filter)
-            await websocket.send_json(data)
-            await asyncio.sleep(interval)
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        logger.debug(f"telemetry ws closed: {e}")
-
-
-def _filter_telemetry_snapshot(
-    snapshot: Dict[str, Any], agent_id: str
-) -> Dict[str, Any]:
-    """Return a filtered copy focusing on a single agent."""
-    try:
-        data = copy.deepcopy(snapshot)
-    except Exception:
-        data = snapshot
-    if not isinstance(data, dict):
-        return data
-
-    agents = data.get("agents")
-    if isinstance(agents, dict):
-        agent_stats = agents.get(agent_id)
-        data["agents"] = {agent_id: agent_stats} if agent_stats else {}
-
-    tokens = data.get("tokens")
-    if isinstance(tokens, dict):
-        per_agent = tokens.get("per_agent")
-        if isinstance(per_agent, dict):
-            tokens["per_agent"] = (
-                {agent_id: per_agent.get(agent_id)} if agent_id in per_agent else {}
-            )
-
-    return data
-
-
-@router.get("/api/v1/agents")
-async def list_agents(
-    core: PenguinCore = Depends(get_core), simple: Optional[bool] = None
-):
-    """List registered agents.
-
-    - Default: return full roster (JSON list) from core.get_agent_roster().
-    - When simple=true: return {"agents": [{agent_id, conversation_id}]} (legacy shape).
-    """
-    try:
-        if simple:
-            from penguin.multi.controller import pending_agents
-
-            cm = core.conversation_manager
-            agents = []
-            pending = pending_agents(core)
-            for aid, conv in (getattr(cm, "agent_sessions", {}) or {}).items():
-                if aid in pending:
-                    continue
-                try:
-                    agents.append(
-                        {
-                            "agent_id": aid,
-                            "conversation_id": getattr(conv.session, "id", None),
-                        }
-                    )
-                except Exception:
-                    continue
-            return {"agents": agents}
-        return core.get_agent_roster()
-    except Exception as e:
-        logger.error(f"list_agents error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to list agents")
-
-
-@router.post("/api/v1/agents")
-async def create_agent(req: AgentSpawnRequest, core: PenguinCore = Depends(get_core)):
-    _validate_agent_id(req.id)
-    try:
-        return await create_agent_service(core, req)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except HTTPException:
-        raise
-    except Exception as error:
-        logger.exception("Agent admission failed")
-        raise HTTPException(status_code=500, detail="Failed to create agent") from error
-
-
-@router.post("/api/v1/agents/{agent_id}/control")
-async def control_child_agent(
-    agent_id: str, req: AgentControlRequest, core: PenguinCore = Depends(get_core)
-) -> dict[str, Any]:
-    """Pause, resume or delete a child, or cancel or restart a specific task."""
-    _validate_agent_id(agent_id)
-    try:
-        return await apply_agent_control(core, agent_id, req)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-
-@router.delete("/api/v1/agents/{agent_id}")
-async def delete_agent(
-    agent_id: str,
-    core: PenguinCore = Depends(get_core),
-    preserve_conversation: bool = True,
-):
-    _validate_agent_id(agent_id)
-    try:
-        return await remove_agent_service(core, agent_id, preserve_conversation)
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as e:
-        logger.error(f"delete_agent error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to delete agent")
-
-
-@router.get("/api/v1/agents/{agent_id}")
-async def get_agent(agent_id: str, core: PenguinCore = Depends(get_core)):
-    _validate_agent_id(agent_id)
-    prof = core.get_agent_profile(agent_id)
-    if not prof:
-        raise _format_error_response(AgentNotFoundError(agent_id), 404)
-    return prof
-
-
-@router.patch("/api/v1/agents/{agent_id}")
-async def patch_agent(
-    agent_id: str, req: AgentPatchRequest, core: PenguinCore = Depends(get_core)
-):
-    _validate_agent_id(agent_id)
-    if req.paused is None:
-        raise HTTPException(status_code=400, detail="No changes provided")
-    try:
-        core.set_agent_paused(agent_id, bool(req.paused))
-        return core.get_agent_profile(agent_id) or {"id": agent_id}
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-    except Exception as e:
-        logger.error(f"patch_agent error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to update agent")
-
-
-@router.post("/api/v1/agents/{agent_id}/delegate")
-async def delegate_to_agent(
-    agent_id: str, req: AgentDelegateRequest, core: PenguinCore = Depends(get_core)
-):
-    """Convenience wrapper around POST /messages for parent→child delegation.
-
-    Records a delegation event on parent/child (best-effort) and routes the content to the child.
-    """
-    _validate_agent_id(agent_id)
-    if req.content is None:
-        raise HTTPException(status_code=400, detail="content is required")
-    parent = (
-        req.parent
-        or getattr(core.conversation_manager, "current_agent_id", None)
-        or "default"
-    )
-    try:
-        # Record delegation event
-        cm = core.conversation_manager
-        try:
-            import uuid as _uuid
-
-            delegation_id = _uuid.uuid4().hex[:8]
-            meta = dict(req.metadata or {})
-            if req.channel:
-                meta["channel"] = req.channel
-            cm.log_delegation_event(
-                delegation_id=delegation_id,
-                parent_agent_id=str(parent),
-                child_agent_id=agent_id,
-                event="request_sent",
-                message=str(req.content)[:140],
-                metadata=meta,
-            )
-        except Exception:
-            pass
-
-        ok = await core.send_to_agent(
-            agent_id,
-            req.content,
-            message_type="message",
-            metadata=req.metadata,
-            channel=req.channel,
-        )
-        return {"ok": bool(ok), "delegated_to": agent_id, "parent": parent}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"delegate_to_agent error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to delegate to agent")
-
-
-@router.post("/api/v1/messages")
-async def post_message(req: MessageEnvelope, core: PenguinCore = Depends(get_core)):
-    target = (req.recipient or "").strip().lower()
-    if not target:
-        raise HTTPException(status_code=400, detail="recipient is required")
-    try:
-        if target in ("human", "user"):
-            ok = await core.send_to_human(
-                req.content,
-                message_type=req.message_type or "message",
-                metadata=req.metadata,
-                channel=req.channel,
-            )
-        else:
-            _validate_agent_id(target)
-            ok = await core.send_to_agent(
-                target,
-                req.content,
-                message_type=req.message_type or "message",
-                metadata=req.metadata,
-                channel=req.channel,
-            )
-        return {"sent": bool(ok)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"post_message error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to send message")
-
-
-@router.post("/api/v1/agents/{agent_id}/register")
-async def register_agent(
-    agent_id: str, req: AgentRegister, core: PenguinCore = Depends(get_core)
-):
-    _validate_agent_id(agent_id)
-    try:
-        coord = _get_coordinator(core)
-        coord.register_existing(agent_id, role=req.role)
-        return {"ok": True}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"register_agent error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to register agent")
-
-
-@router.post("/api/v1/messages/to-agent")
-async def api_to_agent(req: ToAgentRequest, core: PenguinCore = Depends(get_core)):
-    _validate_agent_id(req.agent_id)
-    try:
-        ok = await core.send_to_agent(
-            req.agent_id,
-            req.content,
-            message_type=req.message_type or "message",
-            metadata=req.metadata,
-            channel=req.channel,
-        )
-        return {"ok": ok}
-    except Exception as e:
-        logger.error(f"to-agent error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to send to agent")
-
-
-@router.post("/api/v1/messages/to-human")
-async def api_to_human(req: ToHumanRequest, core: PenguinCore = Depends(get_core)):
-    try:
-        ok = await core.send_to_human(
-            req.content,
-            message_type=req.message_type or "status",
-            metadata=req.metadata,
-            channel=req.channel,
-        )
-        return {"ok": ok}
-    except Exception as e:
-        logger.error(f"to-human error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to send to human")
-
-
-@router.post("/api/v1/messages/human-reply")
-async def api_human_reply(
-    req: HumanReplyRequest, core: PenguinCore = Depends(get_core)
-):
-    _validate_agent_id(req.agent_id)
-    try:
-        ok = await core.human_reply(
-            req.agent_id,
-            req.content,
-            message_type=req.message_type or "message",
-            metadata=req.metadata,
-            channel=req.channel,
-        )
-        return {"ok": ok}
-    except Exception as e:
-        logger.error(f"human-reply error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to send human reply")
-
-
-@router.post("/api/v1/coord/send-role")
-async def api_coord_send_role(
-    req: CoordRoleSend, core: PenguinCore = Depends(get_core)
-):
-    try:
-        coord = _get_coordinator(core)
-        target = await coord.send_to_role(
-            req.role, req.content, message_type=req.message_type or "message"
-        )
-        return {"ok": True, "target": target}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"coord send-role error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to send to role")
-
-
-@router.post("/api/v1/coord/broadcast")
-async def api_coord_broadcast(
-    req: CoordBroadcast, core: PenguinCore = Depends(get_core)
-):
-    try:
-        coord = _get_coordinator(core)
-        sent = await coord.broadcast(
-            req.roles, req.content, message_type=req.message_type or "message"
-        )
-        return {"ok": True, "sent": sent}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"coord broadcast error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to broadcast")
-
-
-@router.post("/api/v1/coord/rr-workflow")
-async def api_coord_rr(req: CoordRRWorkflow, core: PenguinCore = Depends(get_core)):
-    try:
-        coord = _get_coordinator(core)
-        await coord.simple_round_robin_workflow(req.prompts, role=req.role)
-        return {"ok": True}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"coord rr-workflow error: {e}")
-        raise HTTPException(status_code=500, detail="Failed rr-workflow")
-
-
-@router.post("/api/v1/coord/role-chain")
-async def api_coord_role_chain(
-    req: CoordRoleChain, core: PenguinCore = Depends(get_core)
-):
-    try:
-        coord = _get_coordinator(core)
-        await coord.role_chain_workflow(req.content, roles=req.roles)
-        return {"ok": True}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"coord role-chain error: {e}")
-        raise HTTPException(status_code=500, detail="Failed role-chain")
-
-
-## (removed duplicate conversation history route; unified earlier definition)
+router.include_router(agent_router)
 
 
 @router.get("/api/v1/health")
@@ -6764,16 +5949,6 @@ async def get_memory(
     return await memory_service.get_memory(core.tool_manager, memory_id)
 
 
-class AgentPatchRequest(BaseModel):
-    paused: Optional[bool] = None
-
-
-class MessageEnvelope(BaseModel):
-    recipient: str
-    content: Any
-    message_type: Optional[str] = "message"
-    channel: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
 
 
 # ============================================================================

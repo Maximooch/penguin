@@ -1,10 +1,8 @@
 """Tests for Skills web API routes."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -77,16 +75,18 @@ def _build_manager(tmp_path: Path) -> SkillManager:
 
 def _build_client(tmp_path: Path) -> tuple[TestClient, _Core]:
     core = _Core(_build_manager(tmp_path))
-    cast(Any, routes_module.router).core = cast(Any, core)
     app = FastAPI()
+    app.state.core = core
     app.include_router(routes_module.router)
     return TestClient(app), core
 
 
-def _build_client_with_skill_tools(tmp_path: Path) -> tuple[TestClient, _CoreWithSkillTools]:
+def _build_client_with_skill_tools(
+    tmp_path: Path,
+) -> tuple[TestClient, _CoreWithSkillTools]:
     core = _CoreWithSkillTools(_build_manager(tmp_path))
-    cast(Any, routes_module.router).core = cast(Any, core)
     app = FastAPI()
+    app.state.core = core
     app.include_router(routes_module.router)
     return TestClient(app), core
 
@@ -120,9 +120,13 @@ def test_skill_routes_list_show_and_activate(tmp_path: Path) -> None:
         assert activated_data["status"] == "activated"
         assert activated_data["duplicate"] is False
 
-        active_catalog = client.get("/api/v1/skills", params={"session_id": "web-session"})
+        active_catalog = client.get(
+            "/api/v1/skills", params={"session_id": "web-session"}
+        )
         active_data = active_catalog.json()
-        active_demo = next(skill for skill in active_data["skills"] if skill["name"] == "demo")
+        active_demo = next(
+            skill for skill in active_data["skills"] if skill["name"] == "demo"
+        )
         assert active_data["active"] == ["demo"]
         assert active_demo["active"] is True
 
@@ -166,7 +170,9 @@ def test_skill_deactivation_route_toggles_active_state(tmp_path: Path) -> None:
         assert data["was_active"] is True
 
         catalog = client.get("/api/v1/skills", params={"session_id": "tool-session"})
-        active_demo = next(skill for skill in catalog.json()["skills"] if skill["name"] == "demo")
+        active_demo = next(
+            skill for skill in catalog.json()["skills"] if skill["name"] == "demo"
+        )
         assert active_demo["active"] is False
 
 
@@ -190,4 +196,53 @@ def test_skill_routes_emit_refresh_and_activation_events(tmp_path: Path) -> None
 def test_skill_routes_return_404_for_missing_skill(tmp_path: Path) -> None:
     with _build_client(tmp_path)[0] as client:
         assert client.get("/api/v1/skills/missing").status_code == 404
-        assert client.post("/api/v1/skills/missing/activate", json={}).status_code == 404
+        assert (
+            client.post("/api/v1/skills/missing/activate", json={}).status_code == 404
+        )
+
+
+def test_skills_share_tool_catalog_and_never_mutate_another_session(
+    tmp_path: Path,
+) -> None:
+    from penguin.system.execution_context import (
+        ExecutionContext,
+        execution_context_scope,
+    )
+
+    client, core = _build_client_with_skill_tools(tmp_path)
+    tools = core.tool_manager.skill_tools
+    tools.conversation_manager.conversation = SimpleNamespace(
+        session=SimpleNamespace(id="selected", messages=[])
+    )
+    core.conversation_manager.skill_manager = object()  # Stale manager after reload.
+    endpoint = "/api/v1/skills/demo"
+    with client:
+        response = client.post(
+            f"{endpoint}/activate", json={"load_into_context": False}
+        )
+        assert response.status_code == 200
+        assert client.get("/api/v1/skills").json()["active"] == ["demo"]
+        assert client.get(endpoint).json()["active"] is True
+
+        for action in ("activate", "deactivate"):
+            response = client.post(f"{endpoint}/{action}", json={"session_id": "else"})
+            assert response.status_code == 409
+            assert response.json()["detail"] == "skill_session_mismatch"
+        assert (
+            client.post(
+                f"{endpoint}/activate", json={"session_id": "../another"}
+            ).status_code
+            == 400
+        )
+        with execution_context_scope(ExecutionContext(session_id="else")):
+            assert client.post(f"{endpoint}/deactivate", json={}).status_code == 409
+            assert (
+                client.get(endpoint, params={"session_id": "selected"}).status_code
+                == 409
+            )
+
+        assert tools.manager.is_active("demo", "selected")
+        assert not tools.manager.is_active("demo", "else")
+        assert not tools.manager.is_active("demo", "default")
+        assert client.post(f"{endpoint}/deactivate", json={}).status_code == 200
+        assert not tools.manager.is_active("demo", "selected")
