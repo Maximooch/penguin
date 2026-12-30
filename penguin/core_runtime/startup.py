@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
@@ -904,34 +905,42 @@ def initialize_prompt_and_output_state(
 
     output_config = getattr(owner.config, "output", None)
     owner.show_tool_results = _resolve_show_tool_results(output_config, raw_config)
-    prompt_settings = _resolve_prompt_settings(raw_config)
-    owner.prompt_mode = prompt_settings["preset"]
-    owner.work_mode = prompt_settings["work_mode"]
-    owner.personality_profile = prompt_settings["personality_profile"]
-    owner.personality_overlay = prompt_settings["personality_overlay"]
-    owner.quality_overlays = prompt_settings["quality_overlays"]
-    owner.git_attribution_prompt = _resolve_git_attribution_prompt(raw_config)
-    owner.output_style = _apply_output_style(
+    from penguin.prompt.builder import list_output_styles
+    from penguin.prompt.schema import PromptComposition
+    from penguin.prompt.session import PromptSessions, PromptSnapshot
+
+    fields = _resolve_prompt_settings(raw_config)
+    mode = fields.pop("preset")
+    style = _apply_output_style(
         output_config,
         raw_config,
-        preset_style=prompt_settings["output_style"],
+        preset_style=fields.pop("output_style"),
         set_output_formatting=set_output_formatting,
     )
+    composition = PromptComposition(
+        **fields,
+        output_style=style if style in list_output_styles() else "steps_final",
+        git_attribution_prompt=_resolve_git_attribution_prompt(raw_config),
+    )
     try:
-        owner.system_prompt = get_system_prompt(
-            owner.prompt_mode,
-            work_mode=owner.work_mode,
-            output_style=owner.output_style,
-            personality_profile=owner.personality_profile,
-            personality_overlay=owner.personality_overlay,
-            quality_overlays=owner.quality_overlays,
-            git_attribution_prompt=owner.git_attribution_prompt,
-        )
+        text = Context().run(get_system_prompt, mode, **composition.model_dump())
     except Exception:
-        owner.system_prompt = fallback_system_prompt
+        logging.getLogger(__name__).warning(
+            "Prompt rendering failed, using the startup fallback"
+        )
+        text = fallback_system_prompt
+    install = getattr(type(owner), "_install_prompt_sessions", None)
+    if callable(install):
+        install(owner, PromptSessions(PromptSnapshot.create(mode, composition, text)))
+    else:
+        # Embedded owners may expose only the original attribute interface.
+        owner.prompt_mode = mode
+        owner.system_prompt = text
+        for key, value in composition.model_dump().items():
+            setattr(owner, key, value)
     api_client = getattr(owner, "api_client", None)
     if api_client and hasattr(api_client, "set_system_prompt"):
-        api_client.set_system_prompt(owner.system_prompt)
+        api_client.set_system_prompt(text)
 
 
 def _resolve_show_tool_results(output_config: Any, raw_config: Any) -> bool:
@@ -1071,7 +1080,7 @@ def _apply_output_style(
                 .lower()
             )
         output_style = prompt_style or "steps_final"
-        formatter(output_style)
+        Context().run(formatter, output_style)
         return output_style
     except Exception:
         return "steps_final"

@@ -139,6 +139,9 @@ Clean up old checkpoints according to retention policy.
 
 ### Model Management
 
+See [recommended models](../recommended-models.md) for the exact route IDs.
+The sample limits below illustrate local settings and can differ by account.
+
 #### `GET /api/v1/models`
 List all available models from configuration and providers.
 
@@ -147,9 +150,9 @@ List all available models from configuration and providers.
 {
     "models": [
         {
-            "id": "anthropic/claude-3-5-sonnet-20240620",
-            "name": "Claude 3.5 Sonnet",
-            "provider": "anthropic",
+            "id": "anthropic/claude-sonnet-5.6",
+            "name": "Claude Sonnet 5.6",
+            "provider": "openrouter",
             "client_preference": "openrouter",
             "vision_enabled": true,
             "max_context_window_tokens": 64000,
@@ -157,9 +160,9 @@ List all available models from configuration and providers.
             "current": true
         },
         {
-            "id": "openai/gpt-4o",
-            "name": "GPT-4o",
-            "provider": "openai", 
+            "id": "openai/gpt-5.5",
+            "name": "GPT-5.5",
+            "provider": "openrouter",
             "client_preference": "openrouter",
             "vision_enabled": true,
             "max_context_window_tokens": 16384,
@@ -176,7 +179,7 @@ Switch to a different model at runtime.
 **Request Body:**
 ```json
 {
-    "model_id": "google/gemini-2.5-pro-preview"
+    "model_id": "openai/gpt-5.5"
 }
 ```
 
@@ -184,9 +187,9 @@ Switch to a different model at runtime.
 ```json
 {
     "status": "success",
-    "model_id": "google/gemini-2.5-pro-preview",
-    "current_model": "google/gemini-2.5-pro-preview",
-    "message": "Successfully loaded model: google/gemini-2.5-pro-preview"
+    "model_id": "openai/gpt-5.5",
+    "current_model": "openai/gpt-5.5",
+    "message": "Successfully loaded model: openai/gpt-5.5"
 }
 ```
 
@@ -196,8 +199,8 @@ Get information about the currently loaded model.
 **Response:**
 ```json
 {
-    "model": "anthropic/claude-3-5-sonnet-20240620",
-    "provider": "anthropic",
+    "model": "anthropic/claude-sonnet-5.6",
+    "provider": "openrouter",
     "client_preference": "openrouter",
     "max_context_window_tokens": 64000,
     "temperature": 0.7,
@@ -264,8 +267,8 @@ Get comprehensive system information.
     "engine_available": true,
     "checkpoints_enabled": true,
     "current_model": {
-        "model": "anthropic/claude-3-5-sonnet-20240620",
-        "provider": "anthropic",
+        "model": "anthropic/claude-sonnet-5.6",
+        "provider": "openrouter",
         "streaming_enabled": true,
         "vision_enabled": true
     },
@@ -383,7 +386,7 @@ curl /api/v1/models
 # Switch to different model
 curl -X POST /api/v1/models/load \
   -H "Content-Type: application/json" \
-  -d '{"model_id": "google/gemini-2.5-pro-preview"}'
+  -d '{"model_id": "openai/gpt-5.5"}'
 
 # Verify switch
 curl /api/v1/models/current
@@ -402,4 +405,4 @@ curl -X POST /api/v1/tasks/execute-sync \
 
 # Monitor system status during execution
 curl /api/v1/system/status
-``` 
+```

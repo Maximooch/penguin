@@ -114,6 +114,9 @@ Cleanup continues on a best-effort basis in the background. Repeatedly pressing 
 
 ## 5. Provider Configuration
 
+Choose a single model or a team from the [recommended models](./recommended-models.md).
+Use the exact model ID, provider and client preference together.
+
 Provider credentials may be supplied with environment variables:
 
 ```bash
@@ -127,7 +130,7 @@ Local Ollama models do not require an API key.
 Model routing can also be configured explicitly:
 
 ```bash
-PENGUIN_DEFAULT_MODEL=openai/gpt-5.2
+PENGUIN_DEFAULT_MODEL=openai/gpt-5.5
 PENGUIN_DEFAULT_PROVIDER=openrouter
 PENGUIN_CLIENT_PREFERENCE=openrouter
 ```
@@ -146,7 +149,7 @@ A connected model configuration looks like:
 workspace:
   path: ~/penguin_workspace
 model:
-  default: gpt-5.2
+  default: gpt-5.5
   provider: openai
   client_preference: native
   streaming_enabled: true

@@ -182,6 +182,21 @@ def project_settings(
     if isinstance(diagnostics, dict) and diagnostics.get("enabled") is False:
         settings["diagnostics"] = {"enabled": False}
     _restrict_project_roots(settings, user, project_root)
+    context = settings.get("context")
+    if isinstance(context, dict):
+        # Only operator settings may opt into background reads or model calls.
+        for key in ("autoload_project_docs", "load_from_project"):
+            if context.get(key) is not False:
+                context.pop(key, None)
+        project_context = context.pop("project_context", None)
+        if (
+            isinstance(project_context, dict)
+            and project_context.get("retrieval") == "off"
+        ):
+            context["project_context"] = {"retrieval": "off"}
+        summary = context.pop("summarize", None)
+        if isinstance(summary, dict) and summary.get("enabled") is False:
+            context["summarize"] = {"enabled": False}
     if _user_trust(user, "mcp", "trust_project_mcp"):
         mcp = settings.get("mcp")
         if isinstance(mcp, dict):

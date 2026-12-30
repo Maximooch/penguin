@@ -282,6 +282,12 @@ unless they are informational snapshots supplied by the runtime.
 
 ## Follow-Up Phase 1: Typed Prompt Composition Service
 
+The implementation lives in `penguin/prompt/{schema,builder,session}.py`.
+`tests/prompt/test_prompt_composition.py` exercises presets, section hashes,
+frozen preferences, and independent task-local builders.
+`tests/prompt/test_session_prompts.py` covers the Engine path with one scoped
+snapshot per conversation, caller and agent.
+
 ### Objective
 
 Turn the builder refactor into a stable internal/public contract that is safe
@@ -289,21 +295,21 @@ for concurrent sessions and reusable by CLI, TUI, Web API, and Python API.
 
 ### Work
 
-- [ ] Add `PromptComposition` and validation schemas in a dedicated prompt
+- [x] Add `PromptComposition` and validation schemas in a dedicated prompt
   schema module.
-- [ ] Add a pure renderer that accepts composition plus runtime-supplied
+- [x] Add a pure renderer that accepts composition plus runtime-supplied
   sections and returns both text and structured diagnostics.
-- [ ] Remove hidden dependence on mutable process-global settings from the
+- [x] Remove hidden dependence on mutable process-global settings from the
   canonical path.
-- [ ] Add deterministic composition fingerprints for caching and diagnostics.
-- [ ] Return section metadata:
+- [x] Add deterministic composition fingerprints for caching and diagnostics.
+- [x] Return section metadata:
   - section name
   - source/provenance
   - character count
   - estimated tokens
   - stable/dynamic classification
   - content hash
-- [ ] Keep compatibility wrappers around current `get_system_prompt(...)`,
+- [x] Keep compatibility wrappers around current `get_system_prompt(...)`,
   `set_prompt_mode(...)`, and `set_output_style(...)` until clients migrate.
 
 ### Acceptance Criteria
@@ -369,6 +375,16 @@ for concurrent sessions and reusable by CLI, TUI, Web API, and Python API.
 
 ## Follow-Up Phase 3: Runtime Envelope
 
+The provider-visible and model-visible fields are the local time with UTC
+offset, OS, architecture, Penguin version, recognized model and provider names,
+and known token limits. `penguin/prompt/runtime.py` validates this allowlist.
+`penguin/prompt/request.py` places the facts before the latest user content
+in a detached copy and keeps them fixed across each turn's tool calls.
+Paths, identifiers, goals, permissions and capabilities remain runtime-owned
+and excluded from this block. Section counts and hashes are diagnostics only.
+The rollover, redaction, native adjacency and stale callback tests live in
+`tests/prompt/test_session_prompts.py`.
+
 ### Objective
 
 Supply accurate, typed, dynamic facts without polluting the stable Soul or
@@ -390,16 +406,16 @@ turning environment metadata into informal prose scattered through prompts.
 
 ### Design Rules
 
-- [ ] Classify each field as provider-visible, model-visible, UI-only, or
+- [x] Classify each field as provider-visible, model-visible, UI-only, or
   diagnostics-only.
-- [ ] Avoid exposing secrets, credentials, unrelated absolute paths, usernames,
+- [x] Avoid exposing secrets, credentials, unrelated absolute paths, usernames,
   or host details without a concrete need.
-- [ ] Refresh volatile fields at a defined per-request/session boundary.
-- [ ] Keep stable fields cache-friendly and volatile fields near the tail.
-- [ ] Represent “no configured limit” as `None`/absent, never as an arbitrary
+- [x] Refresh volatile fields at a defined per-request/session boundary.
+- [x] Keep stable fields cache-friendly and volatile fields near the tail.
+- [x] Represent “no configured limit” as `None`/absent, never as an arbitrary
   large number.
-- [ ] Treat runtime state as authoritative over prompt prose.
-- [ ] Add tests for timezone/date rollover and multi-day sessions.
+- [x] Treat runtime state as authoritative over prompt prose.
+- [x] Add tests for timezone/date rollover and multi-day sessions.
 
 ### Acceptance Criteria
 

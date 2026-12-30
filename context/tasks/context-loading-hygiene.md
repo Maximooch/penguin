@@ -20,13 +20,28 @@
 - search results during context reorg and tool/LLM audit
 - prompt/context-loading references in `penguin/prompt_workflow.py` and related loaders
 
+## Implemented paths and evidence
+
+`penguin/system/context_hygiene.py` owns exclusions and tie-breaking priorities.
+The active readers are the turn-level reference selector, context listing,
+grep, project analysis, memory indexing and the web file search index and
+watcher. The disabled legacy workspace search does not participate.
+
+Selecting a specific historical directory as the scan root allows deliberate
+search. An explicitly named attachment still goes through approved roots,
+the live read policy and bounded no-follow file reads. Nothing is deleted or
+moved. Cached documentation and journals require deliberate selection.
+`tests/system/test_context_hygiene.py` and
+`tests/system/test_conversation_manager_autoload.py` exercise those paths
+offline, including application source directories named `archive`.
+
 ## Progress Snapshot
 
-- [ ] Identify where default context loading/search includes archived noise
-- [ ] Define a default include/exclude policy for `context/`
-- [ ] Exclude backups, logs, sessions, and archived docs from default ingestion
-- [ ] Keep explicit opt-in access to archived material
-- [ ] Add tests/docs for the new default behavior
+- [x] Identify where default context loading/search includes archived noise
+- [x] Define a default include/exclude policy for `context/`
+- [x] Exclude backups, logs, sessions, and archived docs from default ingestion
+- [x] Keep explicit opt-in access to archived material
+- [x] Add tests/docs for the new default behavior
 
 ## Proposed Default Policy
 
@@ -49,19 +64,19 @@
 ## Checklist
 
 ### Phase 1 - Discovery
-- [ ] Trace the code paths that load/search project context
-- [ ] Identify all default inclusions that should become opt-in
-- [ ] Confirm whether docs cache should ever auto-load
+- [x] Trace the code paths that load/search project context
+- [x] Identify all default inclusions that should become opt-in
+- [x] Confirm whether docs cache should ever auto-load
 
 ### Phase 2 - Policy
-- [ ] Define centralized ignore/include rules
-- [ ] Apply the same rules to search, context ingestion, and any auto-discovery helpers
-- [ ] Document override paths for deliberate archival lookup
+- [x] Define centralized ignore/include rules
+- [x] Apply the same rules to search, context ingestion, and any auto-discovery helpers
+- [x] Document override paths for deliberate archival lookup
 
 ### Phase 3 - Verification
-- [ ] Add regression tests for ignored paths
-- [ ] Verify current-task docs remain discoverable
-- [ ] Verify archived docs are still searchable when explicitly targeted
+- [x] Add regression tests for ignored paths
+- [x] Verify current-task docs remain discoverable
+- [x] Verify archived docs are still searchable when explicitly targeted
 
 ## Verification Targets
 

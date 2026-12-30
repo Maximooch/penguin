@@ -6,6 +6,11 @@ sidebar_position: 7
 
 Penguin can coordinate multiple high-level agents within the same runtime so each persona, integration, or automation surface can maintain its own identity while sharing platform capabilities.
 
+Start with a [multi-agent team configuration](../recommended-models.md#multi-agent-teams)
+to give research and review separate model settings and read-only tools.
+Each team uses one explicit billing provider. The examples leave registration
+and task submission to the operator.
+
 ## Why Multi-Agent?
 
 - **Persona separation**: Keep product, support, and engineering assistants isolated while reusing the same deployment.
@@ -20,13 +25,10 @@ Every API call accepts an optional `agent_id`. When provided, Penguin binds the 
 
 ### Shared Infrastructure
 
-All agents share:
-
-- The same persistent memory store (vector search + summaries)
-- Workspace artifacts (projects, checkpoints, context files)
-- Core diagnostics and logging pipelines
-
-This allows cross-agent recall and governance while still keeping per-agent execution state isolated.
+Agents can share a runtime and a workspace. Access to files, memory and
+conversation state depends on the agent's permissions and session scope.
+The [subagent example](../recommended-models.md#subagents) uses isolated
+sessions and task-specific context.
 
 ### Isolation Boundaries
 
