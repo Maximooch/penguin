@@ -125,6 +125,7 @@ PyDollBrowserScreenshotTool = None
 PyDollBrowserScrollTool = None
 # from penguin.llm.model_manager import ModelManager
 from penguin.memory.provider import MemoryProvider
+from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
 from penguin.multi.policy import (
     AGENT_CONTROL_TOOLS,
     SUBAGENT_TOOL_NAMES,
@@ -3374,9 +3375,11 @@ class ToolManager:
                 ),
             }
 
-            diagnostic_tool_input = self._redact_tool_input_for_diagnostics(
-                tool_name,
-                tool_input,
+            private = private_tool_diagnostics(tool_name)
+            diagnostic_tool_input = (
+                {"child": "<private>"}
+                if private
+                else self._redact_tool_input_for_diagnostics(tool_name, tool_input)
             )
             logging.info(
                 "Executing tool: %s (canonical=%s) with input: %s",
@@ -3406,6 +3409,9 @@ class ToolManager:
                     result = tool_map[tool_name]()
                 if result is None or (isinstance(result, list) and len(result) == 0):
                     result = {"result": "No results found or empty directory."}
+                if private:
+                    logger.info("Child tool %s completed (content omitted)", tool_name)
+                    return result
                 if tool_name not in {"conversation_search", "conversation_open"}:
                     self.schedule_search_indexing(tool_name, result)
                     result_text = str(result if result is not None else "")
@@ -3425,6 +3431,11 @@ class ToolManager:
 
                 return result
             except Exception as e:
+                if private:
+                    logger.warning(
+                        "Child tool failed tool=%s cause=%s", tool_name, type(e).__name__
+                    )
+                    return {"error": f"Error executing tool {tool_name}"}
                 error_message = f"Error executing tool {tool_name}: {str(e)}"
                 logging.error(error_message)
                 self.log_error(e, f"Error occurred while executing tool: {tool_name}")
@@ -4970,60 +4981,7 @@ class ToolManager:
 
         return await shutdown_agent_trees(self._core)
 
-    def _resolve_subagent_tool_call_id(
-        self, tool_input: Optional[Dict[str, Any]]
-    ) -> str:
-        """Resolve best-effort tool call identifier for sub-agent logs."""
-        payload = tool_input or {}
-        explicit = payload.get("tool_call_id") or payload.get("call_id")
-        if isinstance(explicit, str) and explicit.strip():
-            return explicit.strip()
-
-        context = get_current_execution_context_dict()
-        request_id = context.get("request_id")
-        if isinstance(request_id, str) and request_id:
-            return request_id
-        return "-"
-
-    def _log_subagent_event(
-        self,
-        event: str,
-        *,
-        status: str,
-        elapsed_ms: Optional[float] = None,
-        tool_input: Optional[Dict[str, Any]] = None,
-        target_agent: Optional[str] = None,
-        parent_agent: Optional[str] = None,
-        level: int = logging.INFO,
-        **fields: Any,
-    ) -> None:
-        """Emit sub-agent logs to both module and uvicorn loggers."""
-        context = get_current_execution_context_dict()
-        session_id = context.get("session_id") or "-"
-        agent_id = context.get("agent_id") or "default"
-        tool_call_id = self._resolve_subagent_tool_call_id(tool_input)
-
-        parts = [
-            f"subagent.{event}",
-            f"status={status}",
-            f"session={session_id}",
-            f"agent={agent_id}",
-            f"tool_call_id={tool_call_id}",
-            f"elapsed_ms={0.0 if elapsed_ms is None else round(float(elapsed_ms), 1)}",
-        ]
-        if target_agent:
-            parts.append(f"target_agent={target_agent}")
-        if parent_agent:
-            parts.append(f"parent_agent={parent_agent}")
-
-        for key, value in fields.items():
-            if value is None:
-                continue
-            parts.append(f"{key}={value}")
-
-        message = " ".join(parts)
-        logger.log(level, message)
-        logging.getLogger("uvicorn.error").log(level, message)
+    _log_subagent_event = staticmethod(log_subagent_event)
 
     async def _execute_send_message(self, tool_input: Dict[str, Any]) -> str:
         """Execute send_message tool via MessageBus.
@@ -5107,8 +5065,8 @@ class ToolManager:
             receipt = await AgentAdmissionService(self._core).spawn(tool_input)
         except ValueError as error:
             return json.dumps({"error": "invalid_spawn_request", "details": str(error)})
-        except Exception:
-            logger.exception("Child admission failed")
+        except Exception as exc:
+            logger.warning("Child admission failed cause=%s", type(exc).__name__)
             return json.dumps({"error": "child_admission_failed"})
         return json.dumps(receipt.payload())
 

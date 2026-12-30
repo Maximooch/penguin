@@ -27,6 +27,7 @@ __all__ = [
     "announce_child",
     "child_feed_scope",
     "create_progress_table",
+    "execution_ids",
     "read_progress",
     "record_observation",
     "transition_child",
@@ -56,6 +57,19 @@ class ProgressPage:
 
 
 _CURRENT_FEED: ContextVar[ChildFeed | None] = ContextVar("child_feed", default=None)
+
+
+def execution_ids() -> tuple[str | None, str | None]:
+    """Return only safe server-generated execution identifiers for diagnostics."""
+    feed = _CURRENT_FEED.get()
+    return (
+        (feed.parent_execution_id, feed.provider_execution_id)
+        if feed
+        else (
+            None,
+            None,
+        )
+    )
 
 
 @contextmanager

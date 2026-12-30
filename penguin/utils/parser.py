@@ -21,6 +21,7 @@ import base64
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.local_task.manager import ProjectManager
+from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
 from penguin.multi.policy import (
     AGENT_CONTROL_TOOLS,
     SUBAGENT_TOOL_NAMES,
@@ -1243,45 +1244,7 @@ class ActionExecutor:
             return context.request_id
         return "-"
 
-    def _log_subagent_event(
-        self,
-        event: str,
-        *,
-        status: str,
-        elapsed_ms: Optional[float] = None,
-        target_agent: Optional[str] = None,
-        parent_agent: Optional[str] = None,
-        tool_call_id: Optional[str] = None,
-        level: int = logging.INFO,
-        **fields: Any,
-    ) -> None:
-        """Emit sub-agent logs to both module and uvicorn loggers."""
-        context = get_current_execution_context()
-        session_id = context.session_id if context and context.session_id else "-"
-        agent_id = context.agent_id if context and context.agent_id else "default"
-        call_id = tool_call_id or "-"
-
-        parts = [
-            f"subagent.{event}",
-            f"status={status}",
-            f"session={session_id}",
-            f"agent={agent_id}",
-            f"tool_call_id={call_id}",
-            f"elapsed_ms={0.0 if elapsed_ms is None else round(float(elapsed_ms), 1)}",
-        ]
-        if target_agent:
-            parts.append(f"target_agent={target_agent}")
-        if parent_agent:
-            parts.append(f"parent_agent={parent_agent}")
-
-        for key, value in fields.items():
-            if value is None:
-                continue
-            parts.append(f"{key}={value}")
-
-        message = " ".join(parts)
-        logger.log(level, message)
-        logging.getLogger("uvicorn.error").log(level, message)
+    _log_subagent_event = staticmethod(log_subagent_event)
 
     def _is_lsp_refresh_action(self, action_type: ActionType) -> bool:
         """Return True if action can modify files and should refresh LSP state."""
@@ -1961,7 +1924,15 @@ class ActionExecutor:
             error_message = (
                 f"Error executing action {action.action_type.value}: {str(e)}"
             )
-            logger.error(error_message, exc_info=True)
+            if private_tool_diagnostics(action.action_type.value):
+                logger.warning(
+                    "Child action failed action=%s cause=%s",
+                    action.action_type.value,
+                    type(e).__name__,
+                )
+                error_message = f"Error executing action {action.action_type.value}"
+            else:
+                logger.error(error_message, exc_info=True)
             if self._ui_event_cb:
                 try:
                     logger.debug(f"UI-emit error action_result id={action_id}")
@@ -1991,12 +1962,12 @@ class ActionExecutor:
     #     return self.tool_manager.execute_tool("create_file", {"path": path.strip(), "content": content.strip()})
 
     def _execute_code(self, params: str) -> str:
-        logger.debug(f"Executing code: {params}")
+        logger.debug("Executing code (source omitted)")
         return self.tool_manager.execute_tool("code_execution", {"code": params})
 
     def _execute_command(self, params: str) -> str:
         """Execute a shell command using the tool manager."""
-        logger.debug(f"Executing command: {params}")
+        logger.debug("Executing command (arguments omitted)")
         return self.tool_manager.execute_tool("execute_command", {"command": params})
 
     # def _lint_python(self, params: str) -> str:
@@ -2213,7 +2184,8 @@ class ActionExecutor:
                         )
                     except Exception as exc:  # pragma: no cover - defensive logging
                         logger.warning(
-                            "send_message core send_to_human failed: %s", exc
+                            "send_message core send_to_human failed cause=%s",
+                            type(exc).__name__,
                         )
                         delivered = False
                 if not delivered and add_message_fn is not None:
@@ -2257,7 +2229,8 @@ class ActionExecutor:
                         )
                     except Exception as exc:  # pragma: no cover - defensive logging
                         logger.warning(
-                            "send_message core route_message failed: %s", exc
+                            "send_message core route_message failed cause=%s",
+                            type(exc).__name__,
                         )
                         delivered = False
                 if not delivered and add_message_fn is not None:
@@ -2321,8 +2294,8 @@ class ActionExecutor:
             )
         except ValueError as error:
             return f"Invalid spawn_sub_agent request: {error}"
-        except Exception:
-            logger.exception("Child admission failed")
+        except Exception as exc:
+            logger.warning("Child admission failed cause=%s", type(exc).__name__)
             return "Failed to spawn sub-agent"
         result = receipt.payload()
         agent_id = receipt.spec.agent_id
@@ -2606,7 +2579,7 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
                         tool_name = tool_json.get("tool")
                         tool_args = tool_json.get("args", {})
 
-                        _logger.info(f"[DELEGATE] Tool call: {tool_name}({tool_args})")
+                        _logger.info("Delegate requested a tool (arguments omitted)")
 
                         # Execute tool
                         result = execute_tool(tool_name, tool_args)
@@ -2618,7 +2591,9 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
                         )
 
                     except json.JSONDecodeError as e:
-                        _logger.warning(f"[DELEGATE] Failed to parse tool call: {e}")
+                        _logger.warning(
+                            "Delegate tool syntax invalid at offset=%d", e.pos
+                        )
                         # Treat as final response
                         return f"[Haiku Explorer]:\n{content}"
                 else:
@@ -2629,7 +2604,7 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
             return f"[Haiku Explorer] (configured max iterations reached):\n{final_content}"
 
         except Exception as e:
-            _logger.error(f"delegate_explore_task failed: {e}", exc_info=True)
+            _logger.warning("delegate_explore_task failed cause=%s", type(e).__name__)
             return f"delegate_explore_task failed: {e}"
 
     async def _control_agent(self, operation: str, params: str) -> str:
@@ -2732,11 +2707,7 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
         if timeout is not None:
             tool_input["timeout"] = timeout
 
-        logger.info(
-            "subagent.wait.request ids=%s timeout=%s",
-            normalized_ids if normalized_ids is not None else "all",
-            timeout,
-        )
+        log_subagent_event("wait.request", status="started")
 
         async_wait_handler = getattr(
             self.tool_manager,
@@ -2746,20 +2717,7 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
         if callable(async_wait_handler) and asyncio.iscoroutinefunction(
             async_wait_handler
         ):
-            raw_result = await async_wait_handler(tool_input)
-            try:
-                parsed = json.loads(raw_result) if isinstance(raw_result, str) else {}
-                if isinstance(parsed, dict):
-                    logger.info(
-                        "subagent.wait.result status=%s elapsed=%s polls=%s ids=%s",
-                        parsed.get("status"),
-                        parsed.get("elapsed_seconds"),
-                        parsed.get("poll_count"),
-                        parsed.get("waited_agent_ids"),
-                    )
-            except Exception:
-                pass
-            return raw_result
+            return await async_wait_handler(tool_input)
 
         return self.tool_manager.execute_tool("wait_for_agents", tool_input)
 
@@ -2776,11 +2734,6 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
         if agent_id:
             tool_input["id"] = agent_id
 
-        logger.info(
-            "subagent.context_info.request agent=%s include_stats=%s",
-            agent_id or "default",
-            include_stats,
-        )
         return self.tool_manager.execute_tool("get_context_info", tool_input)
 
     async def _sync_context(self, params: str) -> str:
@@ -2798,12 +2751,6 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
         if not parent or not child:
             return "sync_context requires 'parent' and 'child'"
 
-        logger.info(
-            "subagent.context_sync.request parent=%s child=%s replace=%s",
-            parent,
-            child,
-            replace,
-        )
         return self.tool_manager.execute_tool(
             "sync_context",
             {

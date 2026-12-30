@@ -2945,6 +2945,9 @@ class Engine:
         if lifecycle is None:
             return
 
+        from penguin.multi.diagnostics import observe_provider_attempt
+
+        observe_provider_attempt(lifecycle)
         session = None
         session_getter = getattr(cm, "get_current_session", None)
         if callable(session_getter):
