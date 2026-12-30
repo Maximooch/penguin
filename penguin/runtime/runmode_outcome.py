@@ -23,6 +23,16 @@ _ENDINGS = {
         "time_limit_reached",
         "The explicit run time limit was reached.",
     ),
+    "project_budget_reached": (
+        "stopped",
+        "time_limit_reached",
+        "The project time budget was reached.",
+    ),
+    "timed_out": (
+        "timed_out",
+        "time_limit_reached",
+        "The task execution budget was reached.",
+    ),
     "waiting_input": (
         "waiting_input",
         "clarification_needed",

@@ -47,6 +47,7 @@ from penguin.llm.runtime import (
     resolve_reasoning_payload,
 )
 from penguin.run_mode import RunMode
+from penguin.runtime.time_limits import MAX_MINUTES
 from penguin.core_runtime.session_goals import (
     GoalConflictError,
     GoalNotFoundError,
@@ -172,6 +173,7 @@ from penguin.web.services.system_status import (
 )
 from penguin.web.services.project_payloads import serialize_task_payload
 from penguin.web.services.project_execution import bound_task
+from penguin.web.services.task_execution import execute_task_sync as run_sync_task
 from penguin.web.services.projects import (
     delete_project_with_tasks,
     initialize_project_from_blueprint,
@@ -1607,10 +1609,10 @@ class ProjectRequest(BaseModel):
 
 
 class TaskRequest(BaseModel):
-    name: str
+    name: str = Field(min_length=1)
     description: Optional[str] = None
-    continuous: bool = False
-    time_limit: Optional[int] = None
+    continuous: bool = Field(False, strict=True)
+    time_limit: Optional[int] = Field(None, strict=True, ge=1, le=MAX_MINUTES)
 
 
 class ContextFileRequest(BaseModel):
@@ -4993,7 +4995,7 @@ class ProjectInitRequest(BaseModel):
 class ProjectStartRequest(BaseModel):
     project_identifier: str
     continuous: bool = Field(True, strict=True)
-    time_limit: Optional[int] = Field(None, strict=True, ge=1)
+    time_limit: Optional[int] = Field(None, strict=True, ge=1, le=MAX_MINUTES)
     session_id: Optional[str] = None
     directory: Optional[str] = None
 
@@ -5002,7 +5004,7 @@ class ProjectRunRequest(BaseModel):
     spec_path: Optional[str] = None
     markdown_content: Optional[str] = None
     continuous: bool = Field(True, strict=True)
-    time_limit: Optional[int] = Field(None, strict=True, ge=1)
+    time_limit: Optional[int] = Field(None, strict=True, ge=1, le=MAX_MINUTES)
     session_id: Optional[str] = None
     directory: Optional[str] = None
 
@@ -5462,60 +5464,8 @@ async def execute_task(
 async def execute_task_sync(
     request: TaskRequest, core: PenguinCore = Depends(get_core)
 ):
-    """Execute a task synchronously using the Engine layer."""
-    try:
-        # Check if Engine is available
-        if not hasattr(core, "engine") or not core.engine:
-            # Fallback to RunMode
-            return await execute_task_via_runmode(request, core)
-
-        # Use Engine for task execution
-        task_prompt = f"Task: {request.name}"
-        if request.description:
-            task_prompt += f"\nDescription: {request.description}"
-
-        # Execute task using Engine
-        result = await core.engine.run_task(
-            task_prompt=task_prompt,
-            max_iterations=None,
-            task_name=request.name,
-            task_context={
-                "continuous": request.continuous,
-                "time_limit": request.time_limit,
-            },
-            enable_events=True,
-        )
-
-        return {
-            "status": result.get("status", "completed"),
-            "response": result.get("assistant_response", ""),
-            "iterations": result.get("iterations", 0),
-            "execution_time": result.get("execution_time", 0),
-            "action_results": result.get("action_results", []),
-            "task_metadata": result.get("task", {}),
-        }
-
-    except Exception as e:
-        logger.error(f"Error executing task synchronously: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error executing task: {str(e)}")
-
-
-async def execute_task_via_runmode(
-    request: TaskRequest, core: PenguinCore
-) -> Dict[str, Any]:
-    """Fallback method using RunMode when Engine is not available."""
-    try:
-        # This would need to be modified to return result instead of running in background
-        # For now, return an error indicating Engine is required
-        raise HTTPException(
-            status_code=503,
-            detail="Engine layer not available. Use /api/v1/tasks/execute for background execution via RunMode.",
-        )
-    except Exception as e:
-        logger.error(f"Error in RunMode fallback: {str(e)}")
-        raise HTTPException(
-            status_code=500, detail=f"Error in fallback execution: {str(e)}"
-        )
+    """Await a bounded Engine task or continuous RunMode execution."""
+    return await run_sync_task(core, **request.model_dump())
 
 
 @router.get("/api/v1/token-usage")
@@ -6636,24 +6586,25 @@ async def stream_task(websocket: WebSocket, core: PenguinCore = Depends(get_core
             # Or expect one task request per connection?
             # Let's assume one task per connection for simplicity now.
             data = await websocket.receive_json()
-            logger.info(f"Received run mode request: {data}")
+            logger.info("Received RunMode request")
 
             # Extract task parameters from the received data
-            name = data.get("name")
-            description = data.get("description")
-            continuous = data.get("continuous", False)
-            time_limit = data.get("time_limit")
+            try:
+                launch = TaskRequest.model_validate(data)
+            except ValidationError:
+                await websocket.send_json(
+                    {"event": "error", "data": {"message": "Invalid RunMode request."}}
+                )
+                await websocket.close(code=1008)
+                return
+            name = launch.name
+            description = launch.description
+            continuous = launch.continuous
+            time_limit = launch.time_limit
             context = data.get("context")  # Allow passing context
             conversation_id = data.get(
                 "conversation_id"
             )  # Get conversation ID from client
-
-            if not name:
-                await websocket.send_json(
-                    {"event": "error", "data": {"message": "Task name is required."}}
-                )
-                await websocket.close(code=1008)  # Policy violation
-                return  # Exit after closing
 
             # Load or create the session if conversation_id is provided
             if conversation_id and hasattr(core, "conversation_manager"):

@@ -18,6 +18,7 @@ __all__ = [
     "evaluate_run_staleness",
     "evaluate_run_timeout",
     "next_heartbeat",
+    "remaining_budget",
 ]
 
 
@@ -81,11 +82,7 @@ def evaluate_run_timeout(
     run: _State, policy: LifecyclePolicy, now: datetime
 ) -> Decision | None:
     """Only charge an active attempt with an explicit limit."""
-    limit = run.timeout_seconds or policy.timeout_seconds
-    if not limit or run.status not in _ACTIVE:
-        return None
-    age = active_seconds(run, now)
-    if age is not None and age >= limit:
+    if run.status in _ACTIVE and remaining_budget(run, policy, now) == 0:
         return Decision("timed_out", "execution_deadline")
     return None
 
@@ -101,13 +98,28 @@ def active_seconds(run: _State, now: datetime) -> float | None:
     return max(0.0, elapsed - waited)
 
 
-def next_heartbeat(run: _State, policy: LifecyclePolicy, now: datetime) -> float:
-    """Bound polling by the unspent portion of the task's active budget."""
-    limit = run.timeout_seconds or policy.timeout_seconds
+def remaining_budget(
+    run: _State, policy: LifecyclePolicy, now: datetime
+) -> float | None:
+    """Resolve persisted active time before switching to the process clock."""
+    limit = min(
+        (value for value in (run.timeout_seconds, policy.timeout_seconds) if value),
+        default=None,
+    )
     age = active_seconds(run, now)
     if not limit or age is None:
-        return policy.heartbeat_seconds
-    return min(policy.heartbeat_seconds, max(0.0, limit - age))
+        return None
+    return max(0.0, limit - age)
+
+
+def next_heartbeat(run: _State, policy: LifecyclePolicy, now: datetime) -> float:
+    """Bound polling by the unspent portion of the task's active budget."""
+    left = remaining_budget(run, policy, now)
+    return (
+        policy.heartbeat_seconds
+        if left is None
+        else min(policy.heartbeat_seconds, left)
+    )
 
 
 def evaluate_cancel_request(

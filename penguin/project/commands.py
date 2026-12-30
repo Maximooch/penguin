@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from penguin.runtime.time_limits import validate_minutes
 from penguin.security.scoped_paths import execution_roots
 from penguin.system.execution_context import (
     ExecutionContext,
@@ -57,11 +58,9 @@ class ProjectCommand:
     verify_turn: Callable[[ExecutionContext], None] | None = None
 
     def _preflight(self) -> None:
-        if type(self.continuous) is not bool or (
-            self.time_limit is not None
-            and (type(self.time_limit) is not int or self.time_limit < 1)
-        ):
-            raise ValidationError("Expected a positive whole number of minutes")
+        validate_minutes(self.time_limit)
+        if type(self.continuous) is not bool:
+            raise ValidationError("Expected continuous to be a boolean")
         if getattr(self.core, "_runmode_active", False):
             raise RunModeBusyError("RunMode is already running")
 

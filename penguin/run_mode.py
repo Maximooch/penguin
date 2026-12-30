@@ -24,6 +24,13 @@ from penguin.runtime.clarifications import record_question
 from penguin.runtime.evidence import observed_changes
 from penguin.runtime.execution import RunStopped, execute_attempt, execute_claim, ready_for_review
 from penguin.runtime.runmode_outcome import RunModeOutcome
+from penguin.runtime.time_limits import (
+    InvocationExpired,
+    InvocationLimit,
+    invocation,
+    remaining_seconds,
+    validate_minutes,
+)
 from penguin.system.state import MessageCategory
 
 logger = logging.getLogger(__name__)
@@ -92,7 +99,7 @@ class RunMode:
             core: PenguinCore instance to use
             max_iterations: Optional explicit iteration limit per task. ``None``
                 means no Penguin-local iteration limit.
-            time_limit: Optional time limit in minutes for continuous mode
+            time_limit: Optional invocation time limit in positive whole minutes
             event_callback: Optional callback for emitting events to UI
             api_client_override: Optional request-scoped API client.
             model_config_override: Optional request-scoped model configuration.
@@ -112,6 +119,7 @@ class RunMode:
         self.start_time = datetime.now()
         self.last_health_check = datetime.now()
         self.health_check_interval = timedelta(seconds=30)
+        validate_minutes(time_limit)
         self.time_limit = timedelta(minutes=time_limit) if time_limit else None
 
         # Task completion settings from config
@@ -353,8 +361,41 @@ class RunMode:
         Returns:
             Dictionary with task execution results
         """
-        self.current_task_name = name
+        project_id = (context or {}).get("project_id")
+        try:
+            async with invocation(
+                getattr(self.core, "project_manager", None), project_id, self.time_limit
+            ) as limit:
+                return await self._start_one(name, description, context, limit)
+        except InvocationExpired as exc:
+            outcome = RunModeOutcome(
+                project_id, reason=str(exc), task_id=(context or {}).get("task_id")
+            )
+            await self._report_time_limit(outcome)
+            return outcome.view()
 
+    async def _report_time_limit(self, outcome: RunModeOutcome) -> None:
+        await self._emit_event(
+            {
+                "type": "status",
+                "status_type": "time_limit_reached",
+                "data": {
+                    "summary": outcome.view()["message"],
+                    "reason": outcome.reason,
+                    "task_id": outcome.task_id,
+                    "project_id": outcome.project_id,
+                },
+            }
+        )
+
+    async def _start_one(
+        self,
+        name: str,
+        description: str | None,
+        context: dict[str, Any] | None,
+        limit: InvocationLimit,
+    ) -> dict[str, Any]:
+        self.current_task_name = name
         try:
             if not self._is_session_goal_context(context):
                 self._setup_event_handlers()
@@ -441,6 +482,8 @@ class RunMode:
                 }
 
             # Use task description if found and none was provided
+            if task and not project_id:
+                await limit.include_project(project_manager, getattr(task, "project_id", None))
             if task and not description:
                 description = task.description
 
@@ -550,17 +593,12 @@ class RunMode:
         if not task_id or task_id == "user_specified":
             return None
 
-        remaining_seconds = None
-        if self.continuous_mode and self.time_limit is not None:
-            remaining_seconds = (
-                self.time_limit - (datetime.now() - self.start_time)
-            ).total_seconds()
         return await asyncio.to_thread(
             record_question,
             project_manager.storage,
             task_id,
             prompt,
-            remaining_seconds=remaining_seconds,
+            remaining_seconds=remaining_seconds(),
         )
 
     async def resume_with_clarification(
@@ -707,6 +745,32 @@ class RunMode:
             raise ValueError("Single project selection requires a project ID")
         outcome = RunModeOutcome(project_id)
         try:
+            async with invocation(
+                getattr(self.core, "project_manager", None), project_id, self.time_limit
+            ) as limit:
+                await self._select_tasks(
+                    specified_task_name, task_description, project_id, use_dag,
+                    single_selection, outcome, limit,
+                )
+        except InvocationExpired as exc:
+            outcome.reason = str(exc)
+            await self._report_time_limit(outcome)
+        finally:
+            logger.debug("RunMode: Entering graceful shutdown for continuous mode.")
+            await self._graceful_shutdown(outcome.view())
+        return outcome.view()
+
+    async def _select_tasks(
+        self,
+        specified_task_name: str | None,
+        task_description: str | None,
+        project_id: str | None,
+        use_dag: bool,
+        single_selection: bool,
+        outcome: RunModeOutcome,
+        limit: InvocationLimit,
+    ) -> None:
+        try:
             self._setup_event_handlers()
             self.continuous_mode = True
             self._active_project_id = project_id
@@ -721,8 +785,8 @@ class RunMode:
                     f"DAG scheduling: {'enabled' if use_dag and project_id else 'disabled'}\n"
                 )
                 + (
-                    f"Time limit: {self.time_limit.total_seconds() / 60:.1f} minutes\n"
-                    if self.time_limit
+                    f"Time remaining: {limit.remaining() / 60:.1f} minutes\n"
+                    if limit.end is not None
                     else ""
                 )
                 + "Press Ctrl+C to initiate graceful shutdown"
@@ -757,6 +821,9 @@ class RunMode:
                 except Exception as e:
                     logger.debug(f"Could not find task '{specified_task_name}': {e}")
 
+            if project_id and specified_task_name:
+                await limit.include_project(self.core.project_manager, project_id)
+
             # If user specified a description but no task name, create a temporary task
             if task_description and not specified_task_name:
                 specified_task_name = "user_specified_task"
@@ -769,29 +836,9 @@ class RunMode:
                     f"RunMode: Continuous mode loop - shutdown_requested: {self._shutdown_requested}"
                 )
 
-                # Check time limit
-                if (
-                    self.time_limit
-                    and (datetime.now() - self.start_time) >= self.time_limit
-                ):
-                    logger.debug("RunMode: Time limit reached")
-                    outcome.reason = "time_limit_reached"
-                    await self._emit_event(
-                        {
-                            "type": "message",
-                            "role": "system",
-                            "content": "RunMode: Time limit reached, initiating shutdown...",
-                            "category": MessageCategory.SYSTEM,
-                        }
-                    )
-                    await self._emit_event(
-                        {
-                            "type": "status",
-                            "status_type": "time_limit_reached",
-                            "data": {"mode": "continuous"},
-                        }
-                    )
-                    self._shutdown_requested = True
+                if limit.remaining() <= 0:
+                    outcome.reason = limit.source
+                    await self._report_time_limit(outcome)
                     break
 
                 # Check for interrupts using Core's state
@@ -1152,10 +1199,6 @@ class RunMode:
                 }
             )
             raise
-        finally:
-            logger.debug("RunMode: Entering graceful shutdown for continuous mode.")
-            await self._graceful_shutdown(outcome.view())
-        return outcome.view()
 
     async def _get_next_task_data(
         self,

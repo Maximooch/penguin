@@ -1193,18 +1193,19 @@ def main_entry(
         None, "--resume", help="Resume a specific conversation by its session ID."
     ),
     run_task: Optional[str] = typer.Option(
-        None, "--run", help="Start autonomous execution for a specific task or project target."
+        None, "--run", help="Run a task by name. Use project start for an existing project."
     ),
     continuous: bool = typer.Option(
         False,
         "--247",
         "--continuous",
-        help="Run continuously (24/7 mode). Project-scoped runs work the ready frontier and may stop honestly when no tasks are ready; non-project runs may continue exploratorily by determining next steps.",
+        help="Process ready tasks until blocked or idle. Without a project, Penguin may choose new work.",
     ),
     time_limit: Optional[int] = typer.Option(
         None,
         "--time-limit",
-        help="Cap run duration in minutes when explicitly provided here. This does not imply blueprint/task-defined time limits are surfaced in the CLI yet.",
+        min=1,
+        help="Limit this run in whole minutes, including retries. A shorter task or project budget still applies.",
     ),
     task_description: Optional[str] = typer.Option(
         None,
@@ -1639,7 +1640,7 @@ async def _handle_run_mode(
             """Handle UI updates during run mode."""
             pass
 
-        # Use core.start_run_mode to execute the task
+        result = None
         if continuous:
             console.print(
                 f"[bold blue]Starting continuous mode{' for task: ' + task_name if task_name else ''}[/bold blue]"
@@ -1650,7 +1651,7 @@ async def _handle_run_mode(
 
             try:
                 # For continuous mode, we use the same method but with continuous=True
-                await _core.start_run_mode(
+                result = await _core.start_run_mode(
                     name=task_name,
                     description=description,
                     continuous=True,
@@ -1677,7 +1678,7 @@ async def _handle_run_mode(
             if time_limit:
                 console.print(f"[blue]Time limit: {time_limit} minutes[/blue]")
 
-            await _core.start_run_mode(
+            result = await _core.start_run_mode(
                 name=task_name,
                 description=description,
                 continuous=False,
@@ -1685,6 +1686,12 @@ async def _handle_run_mode(
                 stream_callback_for_cli=runmode_stream_callback,
                 ui_update_callback_for_cli=ui_update_callback,
             )
+
+        if isinstance(result, dict):
+            from penguin.cli.project_execution import display_run_outcome
+
+            display_run_outcome(console, result)
+            return
 
         status_summary = getattr(_core, "current_runmode_status_summary", "") or ""
         status_summary_lower = status_summary.lower()
@@ -1709,10 +1716,12 @@ async def _handle_run_mode(
         else:
             console.print("[green]Run mode finished.[/green]")
 
+    except typer.Exit:
+        raise
     except Exception as e:
         logger.error(f"Error in run mode execution: {e}", exc_info=True)
-        console.print(f"[red]Error running task: {e!s}[/red]")
-        console.print(traceback.format_exc())
+        console.print("Run mode failed. Check the server log for details.", style="red")
+        raise typer.Exit(1) from e
 
 
 @config_app.command("setup")
@@ -2661,7 +2670,8 @@ def project_start(
         help="Run ready tasks continuously or select one ready task.",
     ),
     time_limit: Optional[int] = typer.Option(
-        None, "--time-limit", min=1, help="Wall-clock limit in minutes for this invocation."
+        None, "--time-limit", min=1,
+        help="Wall-clock limit in positive whole minutes for this invocation."
     ),
 ) -> None:
     """Execute ready work in an existing project, including a Blueprint import."""
@@ -2682,7 +2692,8 @@ def project_run(
         help="Run ready tasks continuously or select one ready task.",
     ),
     time_limit: Optional[int] = typer.Option(
-        None, "--time-limit", min=1, help="Wall-clock limit in minutes for this invocation."
+        None, "--time-limit", min=1,
+        help="Wall-clock limit in positive whole minutes for this invocation."
     ),
 ) -> None:
     """Import a new Markdown project and run its ready tasks. No automatic PRs."""

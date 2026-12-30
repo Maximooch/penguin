@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 from penguin.runtime import Runs
 from penguin.runtime.attempts import claim_attempt
 from penguin.runtime.automations import Automations
+from penguin.runtime.time_limits import validate_minutes
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -161,6 +162,7 @@ class ProjectManager:
         Raises:
             ValidationError: If name is invalid or already exists
         """
+        validate_minutes(budget_minutes)
         if not name or not name.strip():
             raise ValidationError("Project name cannot be empty", field="name")
         
@@ -318,6 +320,7 @@ class ProjectManager:
             TaskNotFoundError: If parent_task_id doesn't exist
             DependencyError: If dependencies create cycles
         """
+        validate_minutes(budget_minutes)
         if not title or not title.strip():
             raise ValidationError("Task title cannot be empty", field="title")
         

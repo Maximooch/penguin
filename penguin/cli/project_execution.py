@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from rich.console import Console
 
-__all__ = ["execute_project"]
+__all__ = ["display_run_outcome", "execute_project"]
 
 
 def _text(value: str) -> Text:
@@ -61,6 +61,11 @@ async def execute_project(
     console.print(
         _text(f"Mode: {execution['mode']}. Ready at start: {execution['ready_tasks']}.")
     )
+    display_run_outcome(console, result)
+
+
+def display_run_outcome(console: Console, result: dict[str, Any]) -> None:
+    """Report RunMode's returned status without replaying raw model output."""
     status = result.get("status") or "unknown"
     reason = result.get("reason") or result.get("completion_type")
     console.print(
@@ -69,7 +74,9 @@ async def execute_project(
             + (f" ({reason})" if reason and reason != status else "")
         )
     )
-    if result.get("message"):
+    if result.get("message") and (
+        "submitted_for_review" in result or status in {"waiting_input", "timed_out"}
+    ):
         console.print(_text(str(result["message"])))
     if task_id := result.get("task_id"):
         console.print(_text(f"Task: {task_id}"))
@@ -77,5 +84,12 @@ async def execute_project(
             console.print(
                 _text(f"To answer, use penguin project task answer {task_id}.")
             )
-    if status not in {"pending_review", "waiting_input", "idle", "completed"}:
+    if status not in {
+        "pending_review",
+        "waiting_input",
+        "idle",
+        "completed",
+        "succeeded",
+        "success",
+    }:
         raise typer.Exit(1)

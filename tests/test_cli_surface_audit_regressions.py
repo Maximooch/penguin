@@ -448,12 +448,10 @@ def test_runmode_help_text_reflects_continuous_mode_truth():
     result = runner.invoke(get_command(app), ["--help"], prog_name="penguin")
 
     assert result.exit_code == 0
-    assert "24/7 mode" in result.stdout
-    assert "ready" in result.stdout and "frontier" in result.stdout
-    assert "determining" in result.stdout
-    assert "next" in result.stdout and "steps" in result.stdout
-    assert "blueprint/task-defined time" in result.stdout
-    assert "limits" in result.stdout and "CLI" in result.stdout
+    assert "ready" in result.stdout and "idle" in result.stdout
+    assert "choose" in result.stdout and "work" in result.stdout
+    assert "minutes" in result.stdout and "retries" in result.stdout
+    assert "shorter" in result.stdout and "budget" in result.stdout
 
 
 def test_handle_run_mode_reports_waiting_input_honestly():

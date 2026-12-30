@@ -108,6 +108,26 @@ Use `project init --blueprint` for dependency policies, acceptance criteria,
 and recipes. A failed Markdown import leaves no partial task list. After
 a successful import, use `project start` to retry execution.
 
+### Time limits
+
+The shortest configured limit applies. Use positive whole minutes for all
+three settings. Leaving a setting unset adds no limit at that level.
+
+| Setting | What it limits |
+| --- | --- |
+| CLI `--time-limit` or HTTP `time_limit` | One invocation, including selection, provider calls and retry delays |
+| Project `budget_minutes` | Each invocation in the project, across the ready tasks it selects |
+| Task `budget_minutes` | One task attempt, including all turns after a clarification |
+
+Use the Python project manager to set project and task budgets at creation.
+A new invocation gets a new project budget. Answering a clarification
+resumes the same attempt with its remaining allowance, excluding time spent
+waiting for input. The local timer uses a monotonic clock. A timeout requests
+cancellation and waits for cleanup. Any external effects already produced
+may still be present. A timed-out scheduler claim requires review before
+another attempt. A one-shot execution records the outcome without changing
+the task's ownership.
+
 ### Project HTTP requests
 
 `POST /api/v1/projects/run` accepts exactly one of `markdown_content` or
