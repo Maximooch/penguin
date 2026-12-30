@@ -25,21 +25,20 @@ from penguin.daemon.state import (
 _HOST = "127.0.0.1"
 
 
-def _crashing_owner(layout: Layout, ready: Any) -> None:
+def _crashing_owner(layout: Layout) -> None:
     with claim(layout, _HOST, DEFAULT_PORT):
-        ready.set()
         # A real process exit, with no chance to run the claim's finally block.
         os._exit(17)
 
 
 def test_real_process_crash_leaves_no_live_lease(layout: Layout) -> None:
     context = multiprocessing.get_context("spawn")
-    ready = context.Event()
-    process = context.Process(target=_crashing_owner, args=(layout, ready))
+    process = context.Process(target=_crashing_owner, args=(layout,))
     process.start()
     try:
-        assert ready.wait(15)
-        process.join(5)
+        # Exit 17 is only reachable inside the claim. A second semaphore
+        # introduces a Windows handle lifetime unrelated to the lease.
+        process.join(30)
         assert process.exitcode == 17
         assert layout.pid.is_file()
         assert control.status(layout)["status"] == "stopped"
