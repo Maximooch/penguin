@@ -7,12 +7,17 @@ Penguin TUI while preserving explicit routes for headless CLI workflows.
 from __future__ import annotations
 
 import sys
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _FORCE_TUI_ALIASES = {"tui", "ptui"}
 _FORCE_CLI_ALIASES = {"cli", "headless"}
+_DAEMON_COMMANDS = {"daemon", "maintenance", "schedule", "service"}
 
 _CLI_COMMANDS = {
+    *_DAEMON_COMMANDS,
     "agent",
     "chat",
     "config",
@@ -128,6 +133,10 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
 
         if args[1] in AGENT_RUNTIME_COMMANDS:
             return agent_main(args[1:])
+    if _first_arg(args) in _DAEMON_COMMANDS:
+        from penguin.daemon.cli import main as daemon_main
+
+        return daemon_main(args)
 
     from .cli import app as cli_app
 
@@ -195,7 +204,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from penguin.integrations.acp.server import main as acp_main
         except ImportError as exc:
             if exc.name == "acp" or (exc.name or "").startswith("acp."):
-                print("ACP requires the optional extra: pip install 'penguin-ai[acp]'", file=sys.stderr)
+                print(
+                    "ACP requires the optional extra: pip install 'penguin-ai[acp]'",
+                    file=sys.stderr,
+                )
                 return 2
             raise
         return acp_main()

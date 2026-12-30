@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import builtins
 import errno
+import os
 import shlex
+import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -43,19 +44,18 @@ class _FaultingLog:
 
 
 def _python_command(source: str) -> str:
-    return " ".join((shlex.quote(sys.executable), "-c", shlex.quote(source)))
+    args = [sys.executable, "-c", source]
+    return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
 
 
 def _wait_for_reader(runtime: ProcessRuntime, process_id: str) -> dict[str, Any]:
-    deadline = time.monotonic() + 3
-    snapshot: dict[str, Any] = {}
-    while time.monotonic() < deadline:
-        snapshot = runtime.poll(process_id)
-        record = runtime._processes[process_id]
-        if record.reader_done and record.process.poll() is not None:
-            return snapshot
-        time.sleep(0.01)
-    pytest.fail(f"reader/process did not finish: {snapshot}")
+    # reader_done is set before the completion callback. Observe both the
+    # callback and the final snapshot only after the reader has exited.
+    record = runtime._processes[process_id]
+    assert record.reader is not None
+    record.reader.join(timeout=5)
+    assert not record.reader.is_alive()
+    return runtime.poll(process_id)
 
 
 def _assert_reaped(runtime: ProcessRuntime, process_id: str) -> None:
@@ -123,7 +123,7 @@ def test_capture_log_fault_is_surfaced_reaps_child_and_runtime_recovers(
         _assert_reaped(runtime, process_id)
 
         fault_enabled = False
-        fresh_id = runtime.start("printf 'fresh-process-ok\\n'")["process_id"]
+        fresh_id = runtime.start("echo fresh-process-ok")["process_id"]
         process_ids.append(fresh_id)
         recovered = _wait_for_reader(runtime, fresh_id)
 
@@ -150,7 +150,7 @@ def test_callback_exceptions_do_not_fake_failure_or_leak_child(tmp_path: Path) -
     process_id = ""
     try:
         started = runtime.start(
-            "printf 'callback-safe\\n'",
+            "echo callback-safe",
             on_event=broken_callback,
             notify_on_complete=True,
         )

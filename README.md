@@ -57,10 +57,16 @@ Other entrypoints:
 - `ptui` - direct TUI alias
 - `penguin-cli` - headless CLI for automation and scripts
 - `penguin-web` - FastAPI server for web/API usage
+- [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
+  optional per-user supervision on Linux and macOS
+- [`penguin schedule`](docs/docs/usage/daemon.md#scheduled-reports) - finite UTC
+  schedules and project heartbeats that run inside the local daemon
 
 ### Web Server Logs
 
 `penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Check `GET /api/v1/health` for `ready: true` before submitting work. The
+[web interface guide](docs/docs/usage/web_interface.md) describes startup responses.
 Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
@@ -113,6 +119,7 @@ Penguin exposes the same runtime through several surfaces:
 - `penguin-cli` - scriptable CLI interface for prompts, tasks, config, and automation.
 - `penguin-web` - REST + WebSocket/SSE backend for the TUI and custom integrations.
 - Python API - `PenguinAgent`, `PenguinClient`, and `PenguinAPI` for embedding Penguin in code.
+- [Workspace notes](docs/docs/usage/workspace_notes.md) can supply a persona and private context for an approved local session and model.
 
 ### Web/API Surface Notes
 
@@ -279,13 +286,14 @@ You can also override the release endpoint for staging/testing with `PENGUIN_TUI
 
 Session goals require a persisted session. `/goal <objective>` stores durable
 lifecycle state, then starts RunMode execution. With no user-configured
-`max_iterations`, `timeout_seconds`, or goal `token_budget`, Penguin adds no
+`max_iterations`, `timeout_seconds`, `time_budget_seconds` or goal `token_budget`, Penguin adds no
 local iteration, wall-clock, or token stop. Replacing an unfinished goal requires
 `--replace`. `/247` is only a slash-command alias for `/goal`; the headless
 `--247` / `--continuous` flag still means continuous RunMode and is a different
-interface. Session-goal run ownership is process-local in this release, so a
-shared conversation store must be served by one Penguin web process rather than
-multiple workers.
+interface. To continue work across daemon restarts, attach an explicit
+[wall-clock budget](docs/docs/usage/daemon.md#timed-session-goals) through
+the goal API or send `/time 5h` through HTTP chat. A single daemon owns the
+workspace. Pauses and downtime count against the deadline.
 
 Penguin prompts for
 `Co-authored-by: penguin-agent[bot] <penguin-agent[bot]@users.noreply.github.com>`

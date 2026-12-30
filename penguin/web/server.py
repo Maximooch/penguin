@@ -8,7 +8,7 @@ import argparse
 import logging
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from ipaddress import ip_address
 from logging.handlers import RotatingFileHandler
@@ -329,17 +329,15 @@ def _print_no_auth_warning(host: str, port: int) -> None:
     )
 
 
-def _print_local_auth_bootstrap_banner(host: str, port: int) -> None:
-    """Print startup guidance when local web auth is enabled."""
+def _cache_local_auth_token(host: str, port: int) -> str | None:
+    """Publish local credentials separately from interactive startup guidance."""
     try:
         from .middleware.auth import AuthConfig, get_startup_auth_token
     except ImportError:
-        return
+        return None
 
     auth_config = AuthConfig()
     startup_token = get_startup_auth_token(auth_config)
-    display_host = _display_host(host)
-    print("\033[93mPenguin local web auth is enabled.\033[0m")
     if startup_token:
         try:
             write_local_auth_token(startup_token, host=host, port=port)
@@ -350,6 +348,15 @@ def _print_local_auth_bootstrap_banner(host: str, port: int) -> None:
                 port,
                 exc,
             )
+    return startup_token
+
+
+def _print_local_auth_bootstrap_banner(host: str, port: int) -> None:
+    """Print startup guidance when local web auth is enabled."""
+    startup_token = _cache_local_auth_token(host, port)
+    display_host = _display_host(host)
+    print("\033[93mPenguin local web auth is enabled.\033[0m")
+    if startup_token:
         encoded_token = quote(startup_token, safe="")
         bootstrap_url = (
             f"http://{display_host}:{port}/authorize#local_token={encoded_token}"
@@ -387,7 +394,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def start_server(
-    host: str = DEFAULT_HOST, port: int = DEFAULT_WEB_PORT, debug: bool = False
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_WEB_PORT,
+    debug: bool = False,
+    *,
+    configure_gateway: Callable[[Any, Any], None] | None = None,
 ) -> None:
     """Start Penguin, reserving its socket before publishing local credentials.
 
@@ -395,7 +406,10 @@ def start_server(
         host: Host to bind the server to.
         port: Port to bind the server to.
         debug: Enable debug mode with auto-reload.
+        configure_gateway: Bind the supervised gateway to this app and server.
     """
+    if configure_gateway is not None and debug:
+        raise ValueError("A supervised gateway cannot use automatic reload")
     try:
         import uvicorn
     except ImportError as exc:
@@ -424,14 +438,23 @@ def start_server(
         if not debug:
             config.app = app
         port = sock.getsockname()[1]
-        _print_startup_banner(host, port)
-        if is_web_auth_enabled():
-            _print_local_auth_bootstrap_banner(host, port)
+        if configure_gateway is not None:
+            # A supervisor can persist stdout. Never print a bootstrap secret.
+            if is_web_auth_enabled():
+                _cache_local_auth_token(host, port)
+            else:
+                _print_no_auth_warning(host, port)
         else:
-            _print_no_auth_warning(host, port)
+            _print_startup_banner(host, port)
+            if is_web_auth_enabled():
+                _print_local_auth_bootstrap_banner(host, port)
+            else:
+                _print_no_auth_warning(host, port)
 
         try:
             server = uvicorn.Server(config)
+            if configure_gateway is not None:
+                configure_gateway(app, server)
             if debug:
                 from uvicorn.supervisors import ChangeReload
 
