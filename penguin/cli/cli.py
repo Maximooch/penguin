@@ -233,6 +233,7 @@ from penguin.cli.model_runtime import (
     project_reasoning_config as _project_reasoning_config,
     resolve_cli_reasoning_config as _resolve_cli_reasoning_config,
 )
+from penguin.cli.environment import bind_roots, configure_roots, set_workspace
 from penguin.cli.interface import PenguinInterface
 from penguin.config import (
     DEFAULT_MODEL,
@@ -875,69 +876,26 @@ async def _run_interactive_chat():
 _previous_main_callback = app.registered_callback
 
 
-def _set_cli_workspace_path(workspace_path: Union[str, Path]) -> Path:
-    """Normalize and propagate a CLI workspace override before core initialization."""
+def _set_cli_workspace_path(workspace_path: str | Path) -> Path:
+    """Keep the module's legacy workspace value synchronized."""
     global WORKSPACE_PATH
-
-    resolved_workspace = Path(workspace_path).expanduser().resolve()
-    os.environ["PENGUIN_WORKSPACE"] = str(resolved_workspace)
-    WORKSPACE_PATH = resolved_workspace
-
-    try:
-        import importlib
-
-        config_module = importlib.import_module("penguin.config")
-        config_module.WORKSPACE_PATH = resolved_workspace
-    except Exception:
-        logger.debug("Unable to sync workspace override into penguin.config", exc_info=True)
-
-    return resolved_workspace
+    WORKSPACE_PATH = set_workspace(workspace_path)
+    return WORKSPACE_PATH
 
 
 def _preconfigure_cli_environment(
-    workspace: Optional[Path],
-    project: Optional[str],
-    root: Optional[str],
-) -> Tuple[Optional[Path], Path]:
-    """Normalize root/workspace env hints before config- and core-level initialization."""
-    workspace_source: Union[str, Path] = workspace or os.environ.get(
-        "PENGUIN_WORKSPACE", WORKSPACE_PATH
+    workspace: Path | None,
+    project: str | None,
+    root: str | None,
+) -> tuple[Path | None, Path]:
+    """Resolve the CLI workspace before configuration and core initialization."""
+    global WORKSPACE_PATH
+    selected, WORKSPACE_PATH = configure_roots(
+        workspace or os.environ.get("PENGUIN_WORKSPACE") or WORKSPACE_PATH,
+        project,
+        root,
     )
-    resolved_workspace = _set_cli_workspace_path(workspace_source)
-
-    current_cwd = Path.cwd().resolve()
-    os.environ["PENGUIN_CWD"] = str(current_cwd)
-    os.environ.pop("PENGUIN_PROJECT_ROOT", None)
-
-    resolved_project_path: Optional[Path] = None
-    if project:
-        candidates = []
-        try:
-            candidates.append(Path(project).expanduser())
-        except Exception:
-            pass
-        candidates.append(resolved_workspace / "projects" / project)
-
-        for candidate in candidates:
-            try:
-                if candidate.exists() and candidate.is_dir():
-                    resolved_project_path = candidate.resolve()
-                    os.environ["PENGUIN_PROJECT_ROOT"] = str(resolved_project_path)
-                    os.environ["PENGUIN_CWD"] = str(resolved_project_path)
-                    logger.info("CLI env: PENGUIN_PROJECT_ROOT=%s", resolved_project_path)
-                    break
-            except Exception:
-                continue
-
-    root_mode = (root or "project").lower()
-    if root_mode in ("project", "workspace"):
-        os.environ["PENGUIN_WRITE_ROOT"] = root_mode
-        if root_mode == "workspace":
-            os.environ["PENGUIN_CWD"] = str(resolved_workspace)
-        elif resolved_project_path is not None:
-            os.environ["PENGUIN_CWD"] = str(resolved_project_path)
-
-    return resolved_project_path, resolved_workspace
+    return selected, WORKSPACE_PATH
 
 
 @app.callback(invoke_without_command=True)
@@ -1023,20 +981,12 @@ def main_entry(
         console.print(f"Penguin {__version__}")
         raise typer.Exit()
 
-    # Preconfigure environment for root/project overrides so that even
-    # early-return paths (e.g. launching the TUI) honour the requested roots.
-    resolved_project_path, _resolved_workspace = _preconfigure_cli_environment(
-        workspace=workspace,
-        project=project,
-        root=root,
-    )
-
-    if root:
-        root_mode = root.lower()
-        if root_mode not in ("project", "workspace"):
-            console.print(
-                f"[yellow]Warning: unknown root '{root}'. Expected 'project' or 'workspace'.[/yellow]"
-            )
+    try:
+        resolved_project_path, _ = _preconfigure_cli_environment(
+            workspace=workspace, project=project, root=root
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     # Skip heavy initialization for config commands and certain lightweight commands
     if ctx.invoked_subcommand in ["config", "agent"]:
@@ -1122,109 +1072,24 @@ def main_entry(
         if isinstance(output_format, str) and output_format.lower() == "text":
             _print_ascii_banner(console)
 
-        logger.info(
-            "CLI args resolved: root=%s project=%s prompt=%s run_task=%s",
-            root,
-            project,
-            bool(prompt),
-            run_task,
-        )
         try:
-            console.print(
-                f"[dim]CLI args resolved root={root} project={project} prompt={'set' if prompt else 'none'} run={run_task}[/dim]"
+            await bind_roots(
+                _core, _tool_manager, project, resolved_project_path, root
             )
-        except Exception:
-            pass
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--project/--root") from exc
 
-        # Bind tool manager to the requested project workspace, if provided
-        if project:
-            try:
-                project_path_override: Optional[Path] = None
-                pm = getattr(_core, "project_manager", None)
-                if pm:
-                    try:
-                        project_obj = await pm.get_project_async(project)
-                    except Exception:
-                        project_obj = None
-                    if not project_obj:
-                        loop = asyncio.get_running_loop()
-                        project_obj = await loop.run_in_executor(
-                            None, pm.get_project_by_name, project
-                        )
-                    if not project_obj:
-                        loop = asyncio.get_running_loop()
-                        project_obj = await loop.run_in_executor(
-                            None, pm.get_project, project
-                        )
-                    if project_obj and getattr(project_obj, "workspace_path", None):
-                        project_path_override = Path(project_obj.workspace_path)
-
-                if project_path_override is None:
-                    candidate = (
-                        Path(_tool_manager.workspace_root) / "projects" / project
-                    )
-                    if candidate.exists():
-                        project_path_override = candidate
-                    else:
-                        direct = Path(project).expanduser()
-                        if direct.exists():
-                            project_path_override = direct
-
-                if project_path_override is not None:
-                    msg = _tool_manager.set_project_root(project_path_override)
-                    console.print(f"[dim]{msg}[/dim]")
-                else:
-                    console.print(
-                        f"[yellow]Warning: could not resolve project '{project}' workspace; using default root.[/yellow]"
-                    )
-            except Exception as e:
-                console.print(
-                    f"[yellow]Warning: failed to configure project root '{project}': {e}[/yellow]"
+        if output_format == "text":
+            if _tool_manager is not None:
+                logger.debug(
+                    "Execution root mode is %s",
+                    getattr(_tool_manager, "file_root_mode", None),
                 )
-
-        # Apply execution root toggle if requested
-        if root:
-            try:
-                msg = _tool_manager.set_execution_root(root)
-                console.print(f"[dim]{msg}[/dim]")
-            except Exception as e:
+            if _model_config is not None:
                 console.print(
-                    f"[yellow]Warning: failed to set execution root: {e}[/yellow]"
+                    f"[dim]Model: {_model_config.provider}/{_model_config.model} "
+                    f"via {_model_config.client_preference}[/dim]"
                 )
-
-        # Log the resolved roots for diagnostics
-        try:
-            logger.info(
-                "CLI ToolManager id=%s mode=%s file_root=%s project_root=%s workspace_root=%s",
-                hex(id(_tool_manager)) if _tool_manager else None,
-                getattr(_tool_manager, "file_root_mode", None),
-                getattr(_tool_manager, "_file_root", None),
-                getattr(_tool_manager, "project_root", None),
-                getattr(_tool_manager, "workspace_root", None),
-            )
-        except Exception:
-            pass
-
-        # Always show the current execution root for clarity
-        try:
-            console.print(
-                f"[dim]Execution root: {_tool_manager.file_root_mode} ({_tool_manager._file_root})[/dim]"
-            )
-        except Exception:
-            pass
-
-        # Show current model/provider/adapter for visibility
-        try:
-            adapter_name = (
-                _api_client.client_handler.__class__.__name__
-                if _api_client and getattr(_api_client, "client_handler", None)
-                else "unknown"
-            )
-            console.print(
-                f"[dim]Model: {_model_config.provider}/{_model_config.model} via {_model_config.client_preference} ({adapter_name})[/dim]"
-            )
-        except Exception:
-            logger.debug("Unable to display model/adapter info", exc_info=True)
 
         # Record project flag for downstream commands
         ctx.obj = ctx.obj or {}

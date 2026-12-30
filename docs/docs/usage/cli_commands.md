@@ -118,8 +118,10 @@ The following global flags can be combined with either interactive or non-intera
 
 | Flag | Description |
 |------|-------------|
-| `--model/-m <MODEL_ID>` | Override the model configured in *penguin.yml* |
+| `--model/-m <MODEL_ID>` | Select the target model and its capabilities for this invocation |
 | `--workspace/-w <PATH>` | Use a different workspace directory |
+| `--project <PATH_OR_ID>` | Use an existing directory, workspace project, saved ID or unique exact name |
+| `--root project\|workspace` | Choose where file operations and commands run |
 | `--no-streaming`        | Disable token-by-token streaming output |
 | `--fast-startup`        | Skip memory indexing for faster launch |
 | `--continue/-c`         | Continue the most recent conversation in interactive mode |
@@ -128,6 +130,16 @@ The following global flags can be combined with either interactive or non-intera
 | `--247 / --continuous`  | Run continuously (24/7 mode); project-scoped runs work the ready frontier, while non-project runs may continue exploratorily |
 | `--time-limit <MIN>`    | Set an explicit CLI-supplied cap on RunMode duration |
 | `--version/-V`          | Print Penguin version and exit |
+
+A model override looks up the target in `model_configs`. A named provider
+or local selector can change the route. The original model's private key and
+endpoint stay on their original route. Reusing the current model preserves
+explicit reasoning and streaming settings.
+
+Penguin resolves an explicit project directory from your shell before
+looking for an alias under the workspace's `projects` directory. If neither
+exists, a saved project must resolve to one accessible workspace. Missing or
+ambiguous selections stop the command before it can write to a fallback root.
 
 `/247` and `--247` are intentionally different. `/247` is an in-session alias
 for the durable `/goal` lifecycle described below. `--247` (also
