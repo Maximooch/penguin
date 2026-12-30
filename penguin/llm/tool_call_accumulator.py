@@ -14,8 +14,8 @@ streaming apart from calls that are complete. The rule every adapter follows:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable
 import json
+from collections.abc import Callable, Hashable
 from typing import Any, Optional
 
 __all__ = ["ToolCallAccumulator"]
@@ -41,6 +41,17 @@ class ToolCallAccumulator:
         self._open: dict[Hashable, dict[str, Any]] = {}
         self._pending: list[dict[str, Any]] = []
         self._on_call_ready = on_call_ready
+        self._observed = False
+
+    @property
+    def observed(self) -> bool:
+        """Whether any call began this attempt, even if later discarded."""
+        return self._observed
+
+    def begin_attempt(self) -> None:
+        """Reset a request while preserving any registered eager read hook."""
+        self.discard()
+        self._observed = False
 
     def set_on_call_ready(
         self,
@@ -61,6 +72,7 @@ class ToolCallAccumulator:
         arguments: Optional[str] = None,
     ) -> None:
         """Start a streamed call, or fill in fields of one already started."""
+        self._observed = True
         call = self._open.setdefault(
             key, {"item_id": None, "call_id": None, "name": None, "arguments": ""}
         )
@@ -148,6 +160,7 @@ class ToolCallAccumulator:
         Returns:
             The pending call, or ``None`` when it has no name.
         """
+        self._observed = True
         incoming = {
             "item_id": _text(call.get("item_id")),
             "call_id": _text(call.get("call_id")),

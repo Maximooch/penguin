@@ -11,8 +11,10 @@ from typing import Any, cast
 
 import pytest
 
-from penguin.llm.adapters import anthropic as anthropic_adapter
-from penguin.llm.adapters import openai as openai_adapter
+from penguin.llm.adapters import (
+    anthropic as anthropic_adapter,
+    openai as openai_adapter,
+)
 from penguin.llm.adapters.litellm import LiteLLMGateway
 from penguin.llm.adapters.openai import OpenAIAdapter
 from penguin.llm.contracts import ErrorCategory, FinishReason, LLMProviderError
@@ -367,8 +369,9 @@ async def test_anthropic_stream_exception_is_not_streamed_as_assistant_text() ->
     async def callback(chunk: str, message_type: str) -> None:
         received.append((chunk, message_type))
 
-    await adapter._handle_streaming({"stream": True}, callback)
-
+    with pytest.raises(LLMProviderError, match="read timed out") as raised:
+        await adapter._handle_streaming({"stream": True}, callback)
+    assert raised.value.error is adapter.get_last_error()
     assert received == [("partial", "assistant")]
     error = adapter.get_last_error()
     assert error is not None

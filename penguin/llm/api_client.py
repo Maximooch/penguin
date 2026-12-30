@@ -3,7 +3,8 @@ import base64
 import io
 import logging
 import os
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -25,6 +26,7 @@ from .contracts import (
     ErrorCategory,
     FinishReason,
     LLMCallResult,
+    LLMCallStatus,
     LLMError,
     LLMPreparedRequest,
     LLMProviderCapabilities,
@@ -36,7 +38,7 @@ from .contracts import (
 from .litellm_support import load_litellm_gateway_class, load_litellm_module
 from .model_config import ModelConfig
 from .provider_registry import ProviderRegistry
-from .provider_transform import build_llm_error
+from .provider_transform import build_llm_error, extract_retry_after_seconds
 from .providers.link.context import LinkInferenceContext
 from .request_state import RequestStateOwner, scoped_request
 
@@ -428,7 +430,7 @@ class APIClient(RequestStateOwner):
             break
 
         value = "".join(chars).strip()
-        return value or None
+        return value[:64] or None
 
     def _classify_handler_exception(self, error: Exception) -> str:
         if isinstance(error, LLMProviderError):
@@ -453,6 +455,12 @@ class APIClient(RequestStateOwner):
             return "upstream_request"
         if "maximum context length" in detail or "requested about" in detail:
             return "upstream_request"
+        if (
+            "status=402" in detail
+            or "insufficient_quota" in detail
+            or "insufficient credits" in detail
+        ):
+            return "billing"
         if "status=429" in detail:
             return "rate_limit"
         if any(
@@ -472,11 +480,17 @@ class APIClient(RequestStateOwner):
         if isinstance(error, LLMProviderError):
             return error.error
 
+        response = getattr(error, "response", None)
+        status = getattr(error, "status_code", None) or getattr(
+            response, "status_code", None
+        )
         return build_llm_error(
-            message=str(error),
+            message=str(error) or type(error).__name__,
             provider=getattr(self.model_config, "provider", None),
             model=getattr(self.model_config, "model", None),
-            category=self._classify_handler_exception(error),
+            status_code=status,
+            retry_after_seconds=extract_retry_after_seconds(response),
+            category=None if status else self._classify_handler_exception(error),
         )
 
     def _get_handler_error(self) -> Optional[LLMError]:
@@ -503,14 +517,15 @@ class APIClient(RequestStateOwner):
 
         handler = getattr(self, "client_handler", None)
         getter = getattr(handler, "get_last_request_lifecycle", None)
-        if not callable(getter):
-            return None
-        try:
-            lifecycle = getter()
-        except Exception:
-            self.logger.debug("Failed to get handler request lifecycle", exc_info=True)
-            return None
-        return lifecycle if isinstance(lifecycle, LLMRequestLifecycle) else None
+        if callable(getter):
+            try:
+                lifecycle = getter()
+            except Exception:
+                self.logger.debug("Failed to get handler lifecycle", exc_info=True)
+            else:
+                if isinstance(lifecycle, LLMRequestLifecycle):
+                    return lifecycle
+        return self._response.lifecycle
 
     def get_last_response_result(self) -> Optional[LLMCallResult]:
         """Return the latest typed provider attempt result."""
@@ -541,6 +556,7 @@ class APIClient(RequestStateOwner):
         completed_event_seen = (
             isinstance(lifecycle, LLMRequestLifecycle)
             and lifecycle.status == ProviderRequestStatus.COMPLETED
+            and (not lifecycle.stream or lifecycle.terminal_event is not None)
         )
         resolved_error = error
         if resolved_error is None and isinstance(lifecycle, LLMRequestLifecycle):
@@ -556,13 +572,21 @@ class APIClient(RequestStateOwner):
         handler = self.client_handler
         attempt = handler._response if isinstance(handler, RequestStateOwner) else None
         metadata = dict(provider_data or {})
+        if status is not LLMCallStatus.COMPLETED and resolved_error is None:
+            resolved_error = build_llm_error(
+                message="Provider request did not complete",
+                provider=self.model_config.provider,
+                model=self.model_config.model,
+                retryable=False,
+            )
         if attempt is not None and not resolved_error:
             details = attempt.provider_data.get("reasoning_details")
             if details:
                 metadata["reasoning_details"] = deepcopy(details)
         return LLMCallResult(
-            text=str(text or ""),
+            text="" if resolved_error else str(text or ""),
             usage=dict(attempt.usage) if attempt else {},
+            tool_call_started=bool(attempt and attempt.tools.observed),
             finish_reason=(
                 attempt.finish_reason
                 if attempt
@@ -680,6 +704,10 @@ class APIClient(RequestStateOwner):
 
         if category == ErrorCategory.AUTH.value:
             reason = "Provider authentication failed. Reconnect and retry"
+        elif category == ErrorCategory.BILLING.value:
+            reason = "Provider quota exhausted. Add credits or check the spending limit"
+        elif error.finish_reason is FinishReason.LENGTH:
+            reason = "Response truncated at the output token limit"
         elif category == ErrorCategory.TIMEOUT.value:
             reason = "LLM request timed out"
         elif category == ErrorCategory.NETWORK.value:
@@ -707,303 +735,25 @@ class APIClient(RequestStateOwner):
         else:
             reason = "LLM request failed"
 
-        if error.retry_after_seconds and error.retry_after_seconds > 0:
-            reason = f"{reason}. Retry after {int(error.retry_after_seconds)}s"
+        delay = extract_retry_after_seconds(
+            {"retry_after_seconds": error.retry_after_seconds}
+        )
+        if delay:
+            reason = f"{reason}. Retry after {delay:g}s"
 
         return f"Error: {reason}. Diagnostic ID: {diag_id}."
 
-    @scoped_request
     async def get_response(
         self,
-        messages: List[Dict[str, Any]],
-        max_output_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        stream: Optional[bool] = None,
-        stream_callback: Optional[Callable[[str, str], None]] = None,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        stream: bool | None = None,
+        stream_callback: Callable[..., Any] | None = None,
         **kwargs: Any,
     ) -> str:
-        """
-        Get a response from the configured AI model, using the chosen client handler.
-
-        Args:
-            messages: List of message dictionaries (OpenAI format).
-            max_output_tokens: Optional max output tokens to generate.
-            temperature: Optional temperature parameter.
-            stream: Optional override for streaming preference.
-            stream_callback: Callback for handling streaming chunks. Should accept (chunk: str, message_type: str).
-            **kwargs: Additional parameters to pass to the handler (e.g., reasoning config).
-
-        Returns:
-            The complete response text from the model.
-        """
-        if not self.client_handler:
-            raise RuntimeError("APIClient handler not initialized.")
-
-        legacy_max_tokens = kwargs.pop("max_tokens", None)
-        if max_output_tokens is None and legacy_max_tokens is not None:
-            max_output_tokens = legacy_max_tokens
-
-        use_streaming = (
-            stream if stream is not None else self.model_config.streaming_enabled
-        )
-        prepared_messages = self._prepare_messages_with_system_prompt(messages)
-        estimated_input_tokens: Optional[int] = None
-
-        try:
-            from penguin.system.execution_context import get_current_execution_context
-
-            execution_context = get_current_execution_context()
-            request_id_ctx = execution_context.request_id if execution_context else None
-            session_id_ctx = (
-                execution_context.session_id or execution_context.conversation_id
-                if execution_context
-                else None
-            )
-        except Exception:
-            request_id_ctx = None
-            session_id_ctx = None
-
-        request_id_api = request_id_ctx or os.urandom(4).hex()
-        self.logger.info(
-            f"[Request:{request_id_api}] APIClient calling handler {type(self.client_handler).__name__}.get_response session={session_id_ctx} model={getattr(self.model_config, 'model', None)} stream={use_streaming}"
-        )
-        try:
-            safe_msgs_for_log = []
-            for msg in prepared_messages:
-                role = msg.get("role", "unknown")
-                content_log = "[omitted]"
-                if isinstance(msg.get("content"), str):
-                    content_log = msg["content"][:100] + (
-                        "..." if len(msg["content"]) > 100 else ""
-                    )
-                elif isinstance(msg.get("content"), list):
-                    content_log = (
-                        f"[{len(msg['content'])} parts: "
-                        + ", ".join([p.get("type", "unknown") for p in msg["content"]])
-                        + "]"
-                    )
-                safe_msgs_for_log.append({"role": role, "content": content_log})
-            self.logger.debug(
-                f"[Request:{request_id_api}] Messages passed to handler (summary): {safe_msgs_for_log}"
-            )
-
-            # <<<--- Add Token Count Logging ---<<<
-            try:
-                final_token_count = self.count_tokens(prepared_messages)
-                estimated_input_tokens = final_token_count
-                self.logger.info(
-                    f"[Request:{request_id_api}] Estimated token count for prepared messages: {final_token_count}"
-                )
-                if final_token_count > (
-                    self.max_history_tokens * 0.95
-                ):  # Warn if close to limit
-                    self.logger.warning(
-                        f"[Request:{request_id_api}] Prepared message token count ({final_token_count}) is close to limit ({self.max_history_tokens})."
-                    )
-            except Exception as count_err:
-                self.logger.warning(
-                    f"[Request:{request_id_api}] Failed to count tokens for prepared messages: {count_err}"
-                )
-            # >>> --- End Token Count Logging --- >>>
-
-        except Exception as log_err:
-            self.logger.warning(
-                f"[Request:{request_id_api}] Error creating safe log/counting tokens for prepared_messages: {log_err}"
-            )
-        # >>>------------------------------------------- >>>
-
-        try:
-            # --- Ideal Flow (Enforce Interface - See Step 2) ---
-            if not hasattr(self.client_handler, "get_response"):
-                # This should ideally not happen if Step 2 is done.
-                self.logger.error(
-                    f"CRITICAL: Client handler {type(self.client_handler).__name__} missing required 'get_response' method!"
-                )
-                response_text = (
-                    f"[Error: Handler {type(self.client_handler).__name__} "
-                    "interface mismatch]"
-                )
-                self._response.result = self._build_response_result(
-                    text=response_text,
-                    error=build_llm_error(
-                        message=response_text,
-                        provider=getattr(self.model_config, "provider", None),
-                        model=getattr(self.model_config, "model", None),
-                        category=ErrorCategory.RUNTIME,
-                        retryable=False,
-                    ),
-                )
-                return response_text
-
-            # Normalize callback to async (chunk, message_type) signature
-            effective_callback = (
-                adapt_stream_callback(stream_callback) if use_streaming else None
-            )
-            self.logger.debug(
-                f"[APIClient:{request_id_api}] Calling {type(self.client_handler).__name__}.get_response. Streaming: {use_streaming}. Callback: {effective_callback is not None}"
-            )
-
-            self.logger.info(
-                f"[APIClient:{request_id_api}] PRE-CALL TO HANDLER: use_streaming={use_streaming}, effective_callback is {effective_callback}"
-            )
-
-            effective_max_output_tokens = (
-                max_output_tokens or self.model_config.max_output_tokens
-            )
-            raw_context_limit = getattr(
-                self.model_config, "max_context_window_tokens", None
-            )
-            try:
-                context_limit_int = (
-                    int(raw_context_limit)
-                    if raw_context_limit is not None and int(raw_context_limit) > 0
-                    else None
-                )
-            except Exception:
-                context_limit_int = None
-            if (
-                context_limit_int is not None
-                and estimated_input_tokens is not None
-                and estimated_input_tokens > 0
-                and effective_max_output_tokens is not None
-            ):
-                available_output_tokens = max(
-                    context_limit_int - estimated_input_tokens - 512,
-                    1,
-                )
-                if effective_max_output_tokens > available_output_tokens:
-                    self.logger.warning(
-                        "[APIClient:%s] Clamping max_output_tokens from %s to %s "
-                        "based on context_limit=%s estimated_input_tokens=%s",
-                        request_id_api,
-                        effective_max_output_tokens,
-                        available_output_tokens,
-                        context_limit_int,
-                        estimated_input_tokens,
-                    )
-                    effective_max_output_tokens = available_output_tokens
-
-            response_text = await self.client_handler.get_response(
-                messages=prepared_messages,
-                max_output_tokens=effective_max_output_tokens,
-                temperature=temperature
-                if temperature is not None
-                else self.model_config.temperature,
-                stream=use_streaming,
-                stream_callback=effective_callback,  # Pass the potentially wrapped async callback
-                **kwargs,  # Pass through additional parameters like reasoning config
-            )
-
-            handler_error = self._get_handler_error()
-            if isinstance(handler_error, LLMError):
-                self._response.error = handler_error
-                is_error_like = isinstance(
-                    response_text, str
-                ) and response_text.lstrip().startswith(
-                    ("[Error:", "Error:", "[Model finished")
-                )
-                if is_error_like or not str(response_text or "").strip():
-                    diag_id = (
-                        self._extract_diagnostic_id(response_text or "")
-                        or self._extract_diagnostic_id(handler_error.message)
-                        or f"llm_{os.urandom(5).hex()}"
-                    )
-                    formatted_error = self._format_user_error_message(
-                        error=handler_error,
-                        diag_id=diag_id,
-                    )
-                    self._response.result = self._build_response_result(
-                        text=formatted_error,
-                        error=handler_error,
-                    )
-                    return formatted_error
-                self._response.result = self._build_response_result(
-                    text=response_text,
-                    error=handler_error,
-                )
-            else:
-                self._response.result = self._build_response_result(
-                    text=response_text,
-                )
-
-            # If streaming, the callback handled output. Return minimal response.
-            # The response_text here is the final accumulated text from the gateway.
-            if use_streaming:
-                logger.info(
-                    f"[APIClient:{request_id_api}] Stream finished. Returning accumulated text (length: {len(response_text or '')})."
-                )
-                # In streaming mode, we rely on the callback for output.
-                # We return the final accumulated text, but core.py might ignore it.
-                return response_text or ""  # Return accumulated string
-
-            # <<<--- ADD Check for Error/Placeholder Strings ---<<<
-            if isinstance(response_text, str):
-                if response_text.startswith("[Error:") or response_text.startswith(
-                    "[Model finished"
-                ):
-                    self.logger.warning(
-                        f"[Request:{request_id_api}] Handler returned non-content string: {response_text}"
-                    )
-                    # Propagate this specific info instead of just empty?
-                    # Maybe core.py needs to check for these specific strings too.
-                    # For now, returning it might still trigger core's retry loop if core only checks for "" or None.
-                    # Let's return it as is for now, core needs adjustment later if this is the case.
-
-                elif not response_text.strip() and not use_streaming:
-                    # Log if we get an empty string in non-streaming mode
-                    self.logger.warning(
-                        f"[Request:{request_id_api}] Handler returned empty string in non-streaming mode."
-                    )
-            # >>>----------------------------------------------->>>
-
-            if self._response.result is None:
-                self._response.result = self._build_response_result(
-                    text=response_text,
-                )
-            return response_text
-            # --- End Ideal Flow ---
-
-        except Exception as e:
-            handler_name = type(self.client_handler).__name__
-            upstream_diag_id = self._extract_diagnostic_id(str(e))
-            diag_id = upstream_diag_id or f"llm_{os.urandom(5).hex()}"
-            error_payload = self._coerce_handler_error(e)
-            self._response.error = error_payload
-
-            _log_error(
-                "[Request:%s] llm.handler.failure diag_id=%s category=%s "
-                "handler=%s provider=%s model=%s detail=%s",
-                request_id_api,
-                diag_id,
-                error_payload.category.value,
-                handler_name,
-                getattr(self.model_config, "provider", "unknown"),
-                getattr(self.model_config, "model", "unknown"),
-                str(e),
-                exc_info=True,
-            )
-            formatted_error = self._format_user_error_message(
-                error=error_payload,
-                diag_id=diag_id,
-            )
-            self._response.result = self._build_response_result(
-                text=formatted_error,
-                error=error_payload,
-            )
-            return formatted_error
-
-    async def get_response_result(
-        self,
-        messages: List[Dict[str, Any]],
-        max_output_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        stream: Optional[bool] = None,
-        stream_callback: Optional[Callable[[str, str], None]] = None,
-        **kwargs: Any,
-    ) -> LLMCallResult:
-        """Get a typed provider attempt result for loop control."""
-
-        text = await self.get_response(
+        """Compatibility text interface. Engine uses get_response_result directly."""
+        result = await self.get_response_result(
             messages,
             max_output_tokens=max_output_tokens,
             temperature=temperature,
@@ -1011,74 +761,157 @@ class APIClient(RequestStateOwner):
             stream_callback=stream_callback,
             **kwargs,
         )
-        result = self.get_last_response_result()
-        if result is not None:
+        if result.error is not None:
+            return self._format_user_error_message(
+                error=result.error,
+                diag_id=result.diagnostic_id or f"llm_{os.urandom(5).hex()}",
+            )
+        return result.text
+
+    def _output_allowance(
+        self, messages: list[dict[str, Any]], requested: int | None
+    ) -> int | None:
+        """Clamp only an explicit output allowance to available context."""
+        allowance = requested or self.model_config.max_output_tokens
+        try:
+            estimate = self.count_tokens(messages)
+        except Exception:
+            self.logger.warning("Could not estimate request tokens", exc_info=True)
+            return allowance
+        if not isinstance(estimate, int):
+            return allowance
+        history_limit = getattr(self, "max_history_tokens", None)
+        if history_limit and estimate > history_limit * 0.95:
+            self.logger.warning(
+                "Prepared request near history limit: tokens=%s limit=%s",
+                estimate,
+                history_limit,
+            )
+        try:
+            limit = int(getattr(self.model_config, "max_context_window_tokens", 0))
+        except (TypeError, ValueError, OverflowError):
+            return allowance
+        if limit <= 0 or estimate <= 0 or allowance is None:
+            return allowance
+        return min(allowance, max(1, limit - estimate - 512))
+
+    @scoped_request
+    async def get_response_result(
+        self,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
+        stream: bool | None = None,
+        stream_callback: Callable[..., Any] | None = None,
+        **kwargs: Any,
+    ) -> LLMCallResult:
+        """Return one canonical attempt without putting diagnostics into text."""
+        handler = self.client_handler
+        if not handler:
+            raise RuntimeError("APIClient handler not initialized.")
+        legacy_max_tokens = kwargs.pop("max_tokens", None)
+        if max_output_tokens is None:
+            max_output_tokens = legacy_max_tokens
+        if stream is None:
+            stream = self.model_config.streaming_enabled
+        prepared_messages = self._prepare_messages_with_system_prompt(messages)
+        allowance = self._output_allowance(prepared_messages, max_output_tokens)
+        callback = adapt_stream_callback(stream_callback) if stream else None
+        visible = False
+        fallback = None
+        if not callable(getattr(handler, "get_last_request_lifecycle", None)):
+            now = time.time()
+            fallback = LLMRequestLifecycle(
+                request_id=f"llm-{os.urandom(16).hex()}",
+                provider=self.model_config.provider,
+                model=self.model_config.model,
+                status=ProviderRequestStatus.RUNNING,
+                stream=bool(stream),
+                started_at=now,
+                last_event_at=now,
+            )
+            self._response.lifecycle = fallback
+
+        async def collect(chunk: str, message_type: str = "assistant") -> None:
+            nonlocal visible
+            if fallback is not None:
+                fallback.advance(
+                    ProviderRequestStatus.STREAMING, event_type=message_type
+                )
+            if chunk and message_type == "assistant":
+                visible = True
+            if callback is not None:
+                await callback(chunk, message_type)
+
+        scope = (
+            handler.independent_request()
+            if isinstance(handler, RequestStateOwner)
+            else nullcontext()
+        )
+        with scope:
+            try:
+                text = await handler.get_response(
+                    messages=prepared_messages,
+                    max_output_tokens=allowance,
+                    temperature=temperature
+                    if temperature is not None
+                    else self.model_config.temperature,
+                    stream=stream,
+                    stream_callback=collect if callback is not None else None,
+                    **kwargs,
+                )
+                error = self._get_handler_error()
+            except asyncio.CancelledError:
+                # Preserve the terminal state for cleanup without converting
+                # cancellation into a retryable result or a normal response.
+                error = self._get_handler_error() or build_llm_error(
+                    message="Provider request cancelled",
+                    provider=self.model_config.provider,
+                    model=self.model_config.model,
+                    category=ErrorCategory.RUNTIME,
+                    retryable=False,
+                )
+                if fallback is not None:
+                    fallback.advance(ProviderRequestStatus.CANCELLED, error=error)
+                result = self._build_response_result(text="", error=error)
+                result.status = LLMCallStatus.CANCELLED
+                result.streamed_assistant_chunks = visible
+                self._response.error = error
+                self._response.result = result
+                raise
+            except Exception as exc:
+                error = self._get_handler_error() or self._coerce_handler_error(exc)
+                text = ""
+            if fallback is not None:
+                finish_reason = (
+                    handler._response.finish_reason
+                    if isinstance(handler, RequestStateOwner)
+                    else FinishReason.UNKNOWN
+                )
+                if error is None and not stream:
+                    fallback.terminal_event = "completion"
+                fallback.finish(error=error, finish_reason=finish_reason)
+            result = self._build_response_result(text=text, error=error)
+            result.streamed_assistant_chunks = visible
+            if result.error is not None:
+                result.diagnostic_id = (
+                    self._extract_diagnostic_id(result.error.message)
+                    or f"llm_{os.urandom(5).hex()}"
+                )
+                _log_error(
+                    "llm.handler.failure diag_id=%s category=%s handler=%s "
+                    "provider=%s model=%s status=%s",
+                    result.diagnostic_id,
+                    result.error.category.value,
+                    type(handler).__name__,
+                    self.model_config.provider,
+                    self.model_config.model,
+                    result.error.status_code,
+                )
+            self._response.error = result.error
+            self._response.result = result
             return result
-        return self._build_response_result(text=text)
 
-    # --- Methods below might be simplified or removed if get_response handles all ---
-
-    # process_response is likely no longer needed here, as the handler should return processed text
-    # def process_response(self, response: Any) -> tuple[str, List[Any]]:
-    #     """Process the raw response (delegated to handler if possible)."""
-    #     # This logic is now likely within the handler's get_response or internal methods
-    #     logger.warning("APIClient.process_response called - this might be deprecated.")
-    #     if hasattr(self.client_handler, 'process_response'):
-    #         try:
-    #              # Assuming native adapter style response processing
-    #              content, tool_uses = self.client_handler.process_response(response)
-    #              return content, tool_uses
-    #         except Exception as e:
-    #              logger.error(f"Error in handler's process_response: {e}", exc_info=True)
-    #              return f"[Error processing response: {e}]", []
-    #     else:
-    #          # LiteLLM gateway handles processing internally in its get_response
-    #          logger.info("Handler does not have process_response, assuming processed result already handled.")
-    #          # We expect get_response to return the final string now
-    #          if isinstance(response, str):
-    #               return response, [] # Assume response *is* the content string
-    #          else:
-    #               return "[Error: Unexpected response type after handler call]", []
-
-    # create_message might be replaced by get_response logic
-    # async def create_message(
-    #     self,
-    #     messages: List[Dict[str, Any]],
-    #     max_tokens: Optional[int] = None,
-    #     temperature: Optional[float] = None,
-    # ) -> Any:
-    #     """ Deprecated: Use get_response instead """
-    #     logger.warning("APIClient.create_message called - this is likely deprecated. Use get_response.")
-    #     # This logic should be part of the get_response implementation or the handler itself
-    #     response_text = await self.get_response(
-    #         messages=messages,
-    #         max_tokens=max_tokens,
-    #         temperature=temperature,
-    #         stream=False # create_message implies non-streaming
-    #     )
-    #     # Need to return something compatible with old flow if called?
-    #     # This is problematic. Better to refactor callers to use get_response.
-    #     return {"choices": [{"message": {"content": response_text}}]} # Simulate OpenAI structure
-
-    # create_streaming_completion might be replaced by get_response logic
-    # async def create_streaming_completion(
-    #     self,
-    #     messages: List[Dict[str, Any]],
-    #     max_tokens: Optional[int] = None,
-    #     temperature: Optional[float] = None,
-    #     stream_callback: Optional[Callable[[str], None]] = None
-    # ) -> str:
-    #     """ Deprecated: Use get_response with stream=True instead """
-    #     logger.warning("APIClient.create_streaming_completion called - this is likely deprecated. Use get_response.")
-    #     return await self.get_response(
-    #          messages=messages,
-    #          max_tokens=max_tokens,
-    #          temperature=temperature,
-    #          stream=True,
-    #          stream_callback=stream_callback
-    #     )
-
-    # Token counting delegated
     def count_tokens(self, content: Union[str, List, Dict]) -> int:
         """
         Count tokens for content, using the chosen client handler.

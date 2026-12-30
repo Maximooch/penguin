@@ -255,6 +255,9 @@ class LLMRequestLifecycle:
     error: Optional[LLMError] = None
     provider_data: Dict[str, Any] = field(default_factory=dict)
     terminal_event: str | None = None
+    attempt_group_id: str | None = None
+    previous_request_id: str | None = None
+    previous_error_category: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize lifecycle metadata for session storage."""
@@ -268,6 +271,9 @@ class LLMRequestLifecycle:
             "transport": self.transport,
             "request_payload_hash": self.request_payload_hash,
             "attempt": self.attempt,
+            "attempt_group_id": self.attempt_group_id,
+            "previous_request_id": self.previous_request_id,
+            "previous_error_category": self.previous_error_category,
             "started_at": self.started_at,
             "last_event_at": self.last_event_at,
             "ended_at": self.ended_at,
@@ -315,6 +321,15 @@ class LLMRequestLifecycle:
         self.last_event_at = timestamp
         if event_type:
             self.last_event_type = event_type
+            if self.terminal_event is None and event_type in {
+                "response.completed",
+                "response.incomplete",
+                "response.failed",
+                "response.cancelled",
+                "message_stop",
+                "error",
+            }:
+                self.terminal_event = event_type
         if provider_response_id:
             self.provider_response_id = provider_response_id
         if finish_reason is not None:
@@ -389,6 +404,9 @@ class LLMRequestLifecycle:
             provider_response_id=payload.get("provider_response_id"),
             last_event_type=payload.get("last_event_type"),
             terminal_event=payload.get("terminal_event"),
+            attempt_group_id=payload.get("attempt_group_id"),
+            previous_request_id=payload.get("previous_request_id"),
+            previous_error_category=payload.get("previous_error_category"),
             finish_reason=finish_reason,
             error=error,
             provider_data=dict(payload.get("provider_data") or {}),
@@ -639,6 +657,8 @@ class LLMCallResult:
     usage: dict[str, Any] = field(default_factory=dict)
     reasoning: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_call_started: bool = False
+    diagnostic_id: str | None = None
 
     @property
     def succeeded(self) -> bool:

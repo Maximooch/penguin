@@ -110,7 +110,9 @@ def normalize_finish_reason(finish_reason: Any) -> FinishReason:
     value = str(finish_reason or "").strip().lower().replace("-", "_")
     if not value:
         return FinishReason.UNKNOWN
-    if value in {"stop", "end_turn", "end", "completed", "message_stop"}:
+    if value in {
+        "stop", "end_turn", "end", "completed", "message_stop", "stop_sequence"
+    }:
         return FinishReason.STOP
     if value in {
         "length",
@@ -183,7 +185,10 @@ def normalize_error_category(
         return ErrorCategory.BAD_REQUEST
     if status_code in {500, 502, 503, 520, 521, 523, 525, 526, 527, 529}:
         return ErrorCategory.PROVIDER_UNAVAILABLE
-    if "server_error" in detail_lower or "service_unavailable_error" in detail_lower:
+    if any(
+        code in detail_lower
+        for code in ("server_error", "service_unavailable_error", "overloaded_error")
+    ):
         return ErrorCategory.PROVIDER_UNAVAILABLE
 
     if any(
@@ -194,7 +199,7 @@ def normalize_error_category(
         return ErrorCategory.AUTH
     if any(
         token in detail_lower
-        for token in {"rate limit", "rate-limited", "too many requests"}
+        for token in {"rate limit", "rate_limit", "rate-limited", "too many requests"}
     ):
         return ErrorCategory.RATE_LIMIT
     if "request_timeout" in detail_lower or "stream_timeout" in detail_lower:
