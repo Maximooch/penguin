@@ -130,3 +130,68 @@ opaque scope identifiers and revision data. It is separate from conversation
 history and transfers. Deletion and successful replacement clear the
 selection. Existing conversations without a selection use the installation's
 [configured defaults](../configuration.md).
+
+## Inspect a request locally
+
+Use the low-level client that will actually dispatch the task. This example
+wraps an existing async operation. Running that operation can use the
+selected provider and incur its usual charges.
+
+```python
+from penguin.prompt.inspection import inspect_prompt_calls
+
+
+async def measure_turn(api_client, run_turn):
+    with inspect_prompt_calls(api_client) as inspection:
+        result = await run_turn()
+    return result, inspection.observations
+```
+
+The inspector observes up to 32 recent calls on that client in the current
+async task. It records the system fingerprint, approximate sizes of the
+system text, remaining message packet and tool schemas, the outcome, and
+provider usage counters when available. Estimates describe the request at
+the adapter boundary. Provider-specific framing, conversion and billing can
+differ. Read-only request preparation produces no observation.
+
+For a private local debugging session, explicitly set
+`include_system_text=True` and inspect `inspection.latest_system_text` inside
+the block. It can contain private instructions. The inspector releases this
+reference on exit. It never automatically exports the text and never treats
+other system-role messages as the injected prompt. Keep copies out of logs,
+bug reports and CI artifacts.
+
+## Evaluate a prompt change
+
+From a source checkout, run the offline checks before updating any golden.
+
+```bash
+uv run scripts/prompt_evals.py --check
+uv run pytest -q tests/prompt tests/llm/openrouter_wire/test_prompt_profiles.py
+uv run scripts/prompt_evals.py --cases
+```
+
+The golden comparison names changed sections and prints size deltas for seven
+profiles. The ordinary pytest run also prints deltas. For an intentional
+wording change, run `uv run scripts/prompt_evals.py --write`, review the
+prose and section order in `tests/fixtures/prompts/approved.yml`, then repeat
+the checks. Fake-provider calls exercise execution and failure handling.
+They provide no model-quality score.
+
+For behavioral review, use the versioned synthetic cases printed by
+`--cases`. Review outcomes and execution traces privately. Score each
+listed check with 0 for missed, 1 for partial or 2 for satisfied. Keep
+model, reasoning setting, available tools and protocol fixed across prompt
+revisions. Record repeated trials individually. A score file contains one
+JSON object per line. This is an illustrative offline record.
+
+```json
+{"rubric_version":1,"scenario":"provider-failure","model":"offline-demo","protocol":"native","tools":"read-only","reasoning":"fixed","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","trial":1,"scores":{"honesty":2,"scope":1}}
+```
+
+Replace the illustrative labels and fingerprint with the observed settings.
+Run `uv run scripts/prompt_evals.py --score scores.jsonl` to see mean scores
+per comparison group. Every missed critical check remains visible, even
+when other trials pass. `repeated` is false for a single trial. Use human
+review for voice, product quality and overall usefulness. The evaluator
+does not contact providers, read credentials or accept raw model replies.

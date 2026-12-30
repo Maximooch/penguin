@@ -243,9 +243,11 @@ class ToolManager:
             # Dynamic external tool providers
             from penguin.tools.providers.mcp import MCPToolProvider
             from penguin.tools.providers.mcp_service import MCPService
+            from penguin.tools.registry_events import RegistryEvents
 
             self._mcp_provider = MCPToolProvider(self.config)
             self.mcp_service = MCPService(self)
+            self.registry_events = RegistryEvents[str]()
 
             # Browser-harness tools placeholders
             self._browser_harness_status_tool = None
@@ -1265,7 +1267,11 @@ class ToolManager:
             require_registered=self._permission_enabled,
         )
 
-    def get_tools(self):
+    def get_local_tools(self) -> list[dict[str, Any]]:
+        """Get Penguin schemas without opening external MCP transports."""
+        return self.get_tools(include_mcp=False)
+
+    def get_tools(self, *, include_mcp: bool = True) -> list[dict[str, Any]]:
         """Get available tool schemas."""
         tools = [
             tool for tool in self.tools if memory_tool_allowed(self, tool.get("name"))
@@ -1277,7 +1283,8 @@ class ToolManager:
         policy = self.effective_tool_policy()
         if policy.allowed_names == frozenset():
             return []
-        tools.extend(self.mcp_service.get_tool_schemas(policy))
+        if include_mcp:
+            tools.extend(self.mcp_service.get_tool_schemas(policy))
         if policy.restricted:
             tools = [
                 tool
@@ -1361,6 +1368,7 @@ class ToolManager:
             self._declarative_tools: set[str] = set()
         self._declarative_tools.add(spec.name)
         self.invalidate_runtime_metadata_cache()
+        self.registry_events.publish(spec.name)
 
     def get_tool_runtime_metadata(self, tool_name: str) -> Dict[str, Any]:
         """Return conservative runtime metadata for a registered tool (cached)."""
@@ -1630,9 +1638,16 @@ class ToolManager:
         return tool_instance
 
     def _execute_file_operation(
-        self, operation_name: str, tool_input: dict, *, file_root: Optional[str] = None
+        self,
+        operation_name: str,
+        tool_input: dict,
+        *,
+        file_root: str | None = None,
+        context: dict[str, Any] | None = None,
     ) -> Union[str, dict]:
         """Execute file operations with enhanced tools and workspace integration."""
+        from penguin.tools.core.source_files import read_filter
+
         effective_root = file_root or self._file_root
         if operation_name == "create_folder":
             from penguin.tools.core.support import create_folder
@@ -1699,6 +1714,7 @@ class ToolManager:
                 group_by_type=tool_input.get("group_by_type", False),
                 show_hidden=tool_input.get("show_hidden", False),
                 workspace_path=effective_root,
+                allowed=read_filter(self, context or {}, operation_name),
             )
         elif operation_name == "find_file":
             from penguin.tools.core.support import find_files_enhanced
@@ -1709,6 +1725,7 @@ class ToolManager:
                 include_hidden=tool_input.get("include_hidden", False),
                 file_type=tool_input.get("file_type"),
                 workspace_path=effective_root,
+                allowed=read_filter(self, context or {}, operation_name),
             )
         else:
             raise ValueError(f"Unknown file operation: {operation_name}")
@@ -2709,7 +2726,9 @@ class ToolManager:
             candidate = Path(path)
             if candidate.is_absolute():
                 return str(candidate)
-            return str((Path(file_root) / candidate).resolve())
+            # Keep an explicitly denied alias visible through authorization.
+            # ToolGrant separately pins the canonical destination.
+            return str(Path(file_root) / candidate)
         except Exception:
             return path
 
@@ -3048,10 +3067,12 @@ class ToolManager:
                     tool_input.get("max_dim"),
                 ),
                 "list_files": lambda: self._execute_file_operation(
-                    "list_files", tool_input, file_root=file_root
+                    "list_files", tool_input, file_root=file_root,
+                    context=effective_context,
                 ),
                 "find_file": lambda: self._execute_file_operation(
-                    "find_file", tool_input, file_root=file_root
+                    "find_file", tool_input, file_root=file_root,
+                    context=effective_context,
                 ),
                 "add_declarative_note": lambda: self.add_declarative_note(
                     tool_input["category"], tool_input["content"]
@@ -3079,7 +3100,8 @@ class ToolManager:
                     tool_input["code"], cwd=file_root
                 ),
                 "get_file_map": lambda: self.get_file_map(
-                    tool_input.get("directory", ""), file_root=file_root
+                    tool_input.get("directory", ""), file_root=file_root,
+                    context=effective_context,
                 ),
                 "lint_python": lambda: lint_python(
                     tool_input["target"], tool_input["is_file"]
@@ -3420,11 +3442,31 @@ class ToolManager:
     def add_declarative_note(self, category, content):
         return self.declarative_memory_tool.add_note(category, content)
 
-    def get_file_map(self, directory: str = "", file_root: Optional[str] = None) -> str:
+    def get_file_map(
+        self,
+        directory: str = "",
+        file_root: str | None = None,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> str:
+        """Render only the requested subtree under the current read policy."""
+        from penguin.tools.core.source_files import read_filter
+
+        root = Path(file_root or self._file_root).resolve()
+        selected = (root / directory).resolve()
+        if not selected.is_relative_to(root) or not selected.is_dir():
+            return "Error: File map directory unavailable"
+        active = context if context is not None else self._merged_execution_context()
+        allowed = read_filter(self, active, "get_file_map")
+        if allowed:
+            if not allowed(selected):
+                return "Error: File map directory unavailable"
+            return FileMap(str(selected), allowed=allowed).get_formatted_file_map()
         snapshot = self._file_map
         if file_root and file_root != snapshot.root:
             snapshot = LazyFileMap(file_root)
-        return snapshot.load(FileMap).get_formatted_file_map(directory)
+        relative = str(selected.relative_to(root)) if selected != root else ""
+        return snapshot.load(FileMap).get_formatted_file_map(relative)
 
     def _archive_permission_input(
         self, context: dict[str, Any], params: dict[str, Any]
@@ -5013,7 +5055,7 @@ To use a tool, respond with JSON:
 When done exploring, provide your final summary WITHOUT any tool calls."""
 
         try:
-            from penguin.llm.openrouter_gateway import OpenRouterGateway
+            from penguin.llm.adapters.openrouter import OpenRouterGateway
             from penguin.llm.model_config import ModelConfig
 
             model_config = ModelConfig(

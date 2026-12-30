@@ -15,6 +15,7 @@ streaming apart from calls that are complete. The rule every adapter follows:
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Hashable
 from typing import Any, Optional
 
@@ -28,6 +29,43 @@ def _text(value: Any) -> Optional[str]:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject a key repeated at any depth, including escaped equivalents."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Repeated tool argument")
+        result[key] = value
+    return result
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite tool argument")
+    return value
+
+
+def _complete_arguments(raw: Any) -> str:
+    """Verify that execution can read the same unambiguous JSON object."""
+    try:
+        if isinstance(raw, dict):
+            raw = json.dumps(raw, separators=(",", ":"), allow_nan=False)
+        if isinstance(raw, str):
+            parsed = json.loads(
+                raw,
+                object_pairs_hook=_unique_keys,
+                parse_constant=_finite_number,
+                parse_float=_finite_number,
+            )
+            if isinstance(parsed, dict):
+                return raw
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # A parser error can include the raw arguments. Use a fixed diagnostic.
+        raise ValueError("Invalid JSON object in tool completion") from None
+    raise ValueError("Tool completion requires JSON object arguments")
 
 
 class ToolCallAccumulator:
@@ -153,6 +191,45 @@ class ToolCallAccumulator:
             self.close_call(key)
 
     # --- complete calls ---------------------------------------------------
+
+    def add_complete_batch(self, calls: list[dict[str, Any]]) -> None:
+        """Validate a whole completion before the first eager read can start.
+
+        Unlike streaming fragments, each entry here must already contain its
+        exact identity and complete arguments. A second occurrence of an ID
+        cannot be interpreted as a continuation.
+        """
+        if not calls:
+            return
+        self._observed = True
+        if self._open or self._pending:
+            raise ValueError("Tool completion overlaps a previous group")
+        validated: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for call in calls:
+            call_id = call.get("call_id")
+            name = call.get("name")
+            if (
+                not isinstance(call_id, str)
+                or not call_id
+                or call_id != call_id.strip()
+                or call_id in seen
+                or not isinstance(name, str)
+                or not name
+                or name != name.strip()
+            ):
+                raise ValueError("Tool completion has a missing or ambiguous identity")
+            seen.add(call_id)
+            validated.append(
+                {
+                    "item_id": call_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": _complete_arguments(call.get("arguments")),
+                }
+            )
+        for call in validated:
+            self.add(call)
 
     def add(self, call: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Record a complete call, merging it with a pending call of the same id.

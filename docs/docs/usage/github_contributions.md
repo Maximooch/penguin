@@ -107,6 +107,14 @@ test checkout. Both confirm the actual draft and commit through GitHub.
 
 ## Webhook commands
 
+Set the GitHub integration variables in the server process or its secret
+manager before launching Penguin. Move `GITHUB_WEBHOOK_SECRET`,
+`GITHUB_REPOSITORY`, `GITHUB_TOKEN`, `GITHUB_APP_*` and `PENGUIN_GITHUB_*`
+out of automatically discovered project and user `.env` files. Penguin
+ignores those assignments and skips any dotenv setting that tries to
+expand a protected credential. The same rule applies to the launcher and
+the GitHub draft tools. Explicit process settings take precedence.
+
 Configure the managed web application with `GITHUB_WEBHOOK_SECRET` and a
 single `GITHUB_REPOSITORY` such as `owner/project`. Pin the numeric
 `PENGUIN_GITHUB_REPOSITORY_ID` and `GITHUB_APP_INSTALLATION_ID` where available.

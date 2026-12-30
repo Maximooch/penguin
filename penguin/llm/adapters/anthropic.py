@@ -449,24 +449,6 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
     def get_and_clear_pending_tool_calls(self) -> List[Dict[str, Any]]:
         return self._tool_calls.drain()
 
-    def _remember_tool_use(
-        self,
-        *,
-        tool_id: Optional[str],
-        name: Optional[str],
-        arguments: str,
-    ) -> None:
-        """Record a complete tool_use block from a non-streaming response."""
-        if self._tool_calls.add(
-            {
-                "item_id": tool_id,
-                "call_id": tool_id,
-                "name": name,
-                "arguments": arguments or "{}",
-            }
-        ):
-            self._set_last_finish_reason(FinishReason.TOOL_CALLS)
-
     def _record_tool_use_start(self, chunk: Any) -> None:
         content_block = getattr(chunk, "content_block", None)
         if content_block is None:
@@ -667,10 +649,30 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
         self._finish_request_lifecycle_from_state()
         return text or ""
 
-    def _settle_message(self, text: str, stop_reason: Any) -> str:
+    def _settle_message(
+        self,
+        text: str,
+        stop_reason: Any,
+        *,
+        complete_calls: list[dict[str, Any]] | None = None,
+    ) -> str:
         """A cut-off tool call never becomes an executable result."""
         reason = normalize_finish_reason(stop_reason or FinishReason.STOP)
-        pending = self._tool_calls.has_pending() or self._tool_calls.has_open()
+        pending = (
+            bool(complete_calls)
+            or self._tool_calls.has_pending()
+            or self._tool_calls.has_open()
+        )
+        if reason is FinishReason.ERROR:
+            raise LLMProviderError(
+                build_llm_error(
+                    message="Anthropic response ended in error",
+                    provider=self.provider,
+                    model=self.model_config.model,
+                    finish_reason=reason,
+                    provider_data={"tool_call_started": pending},
+                )
+            )
         if reason in {FinishReason.LENGTH, FinishReason.CONTENT_FILTER}:
             if pending or not text.strip():
                 raise LLMProviderError(
@@ -684,9 +686,12 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
                         model=self.model_config.model,
                         category=ErrorCategory.BAD_REQUEST,
                         finish_reason=reason,
+                        provider_data={"tool_call_started": pending},
                     )
                 )
         elif pending:
+            if complete_calls:
+                self._tool_calls.add_complete_batch(complete_calls)
             for key in self._tool_calls.open_keys():
                 self._record_tool_use_stop(SimpleNamespace(index=key))
             for call in self._tool_calls.snapshot():
@@ -695,7 +700,7 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             if not self._tool_calls.has_pending():
                 raise ValueError("Anthropic response omitted a tool name")
             reason = FinishReason.TOOL_CALLS
-        elif reason in {FinishReason.TOOL_CALLS, FinishReason.ERROR}:
+        elif reason is FinishReason.TOOL_CALLS:
             raise ValueError("Anthropic response ended without a valid result")
         self._set_last_finish_reason(reason)
         return text
@@ -877,6 +882,8 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
         """Extract text and native calls. Empty responses stay empty for recovery."""
         if isinstance(response, str):
             return response, []
+        if isinstance(response, dict):
+            response = SimpleNamespace(**response)
         if not hasattr(response, "content") or not hasattr(response, "stop_reason"):
             raise ValueError("Anthropic response has no content or stop reason")
         self._set_last_usage(getattr(response, "usage", None))
@@ -888,6 +895,7 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
                 provider_response_id=getattr(response, "id", None),
             )
         parts = []
+        calls: list[dict[str, Any]] = []
         for block in response.content or []:
             def get(key: str) -> Any:
                 if isinstance(block, dict):
@@ -900,12 +908,20 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
             elif kind == "thinking" and get("thinking"):
                 self._append_reasoning(get("thinking"))
             elif kind == "tool_use":
-                self._remember_tool_use(
-                    tool_id=get("id"),
-                    name=get("name"),
-                    arguments=json.dumps(get("input") or {}, separators=(",", ":")),
+                tool_input = get("input")
+                calls.append(
+                    {
+                        "call_id": get("id"),
+                        "name": get("name"),
+                        "arguments": (
+                            tool_input if isinstance(tool_input, dict) else None
+                        ),
+                    }
                 )
-        return self._settle_message("\n".join(parts), response.stop_reason), []
+        text = self._settle_message(
+            "\n".join(parts), response.stop_reason, complete_calls=calls
+        )
+        return text, self.snapshot_tool_calls()
 
     def _parse_tool_input(self, raw_arguments: Any) -> Dict[str, Any]:
         if isinstance(raw_arguments, dict):

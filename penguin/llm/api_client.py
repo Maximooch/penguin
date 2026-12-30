@@ -19,6 +19,7 @@ import httpx
 from PIL import Image  # type: ignore
 
 from penguin.constants import get_default_max_history_tokens
+from penguin.prompt.inspection import begin_observation
 from penguin.prompt.workspace import add_workspace_context
 from penguin.utils.callbacks import adapt_stream_callback
 
@@ -43,11 +44,6 @@ from .provider_registry import ProviderRegistry
 from .provider_transform import build_llm_error, extract_retry_after_seconds
 from .providers.link.context import LinkInferenceContext
 from .request_state import RequestStateOwner, scoped_request
-
-# Lazy import gateways to avoid import overhead
-# from .litellm_gateway import LiteLLMGateway
-# from .openrouter_gateway import OpenRouterGateway
-# from penguin.llm.provider_adapters import get_provider_adapter # Seems unused
 
 logger = logging.getLogger(__name__)
 
@@ -379,9 +375,6 @@ class APIClient(RequestStateOwner):
         # LiteLLM expects it in the messages list.
         # We might need to handle this within get_response based on handler type.
         self.logger.debug(f"System prompt set. Length: {len(prompt)}")
-        # Commenting out assistant-specific update for now
-        # if self.model_config.use_assistants_api and hasattr(self.client_handler, 'assistant_manager'):
-        #     self.client_handler.assistant_manager.update_system_prompt(prompt)
 
     def _prepare_messages_with_system_prompt(
         self, messages: List[Dict[str, Any]]
@@ -847,6 +840,9 @@ class APIClient(RequestStateOwner):
             else nullcontext()
         )
         with scope:
+            observation = begin_observation(
+                self, prepared_messages, kwargs.get("tools"), streaming=stream
+            )
             try:
                 text = await handler.get_response(
                     messages=prepared_messages,
@@ -876,6 +872,8 @@ class APIClient(RequestStateOwner):
                 result.streamed_assistant_chunks = visible
                 self._response.error = error
                 self._response.result = result
+                if observation:
+                    observation.finish(result)
                 raise
             except Exception as exc:
                 error = self._get_handler_error() or self._coerce_handler_error(exc)
@@ -914,6 +912,8 @@ class APIClient(RequestStateOwner):
                 )
             self._response.error = result.error
             self._response.result = result
+            if observation:
+                observation.finish(result)
             return result
 
     def count_tokens(self, content: Union[str, List, Dict]) -> int:

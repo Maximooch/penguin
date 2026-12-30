@@ -55,7 +55,7 @@ def test_provider_registry_routes_openai_compatible_native_adapter(
 def test_provider_registry_routes_openrouter_gateway_with_context(
     monkeypatch,
 ) -> None:
-    from penguin.llm import openrouter_gateway as gateway_module
+    from penguin.llm.adapters import openrouter as gateway_module
 
     captured: dict[str, Any] = {}
 
@@ -86,16 +86,16 @@ def test_provider_registry_routes_openrouter_gateway_with_context(
 
     handler = registry.create_handler(
         config,
-        base_url="http://localhost:3001/api/v1",
-        extra_headers={"X-Link-User-Id": "user-123"},
+        base_url="https://proxy.example.org/v1",
+        extra_headers={"X-Test-Correlation": "user-123"},
     )
 
     assert isinstance(handler, _Gateway)
     assert captured == {
         "provider": "openrouter",
         "model": "openai/gpt-5.4-nano",
-        "base_url": "http://localhost:3001/api/v1",
-        "extra_headers": {"X-Link-User-Id": "user-123"},
+        "base_url": "https://proxy.example.org/v1",
+        "extra_headers": {"X-Test-Correlation": "user-123"},
     }
 
 

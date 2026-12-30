@@ -341,6 +341,8 @@ class ProjectManager:
         acceptance_criteria: Optional[List[str]] = None,
         recipe: Optional[str] = None,
         blueprint_source: Optional[str] = None,
+        blueprint_id: str | None = None,
+        definition_of_done: str | None = None,
         **metadata
     ) -> Task:
         """Create a new task.
@@ -360,6 +362,8 @@ class ProjectManager:
             acceptance_criteria: Optional list of acceptance criteria
             recipe: Optional recipe name from the task's Blueprint
             blueprint_source: Workspace-relative Blueprint path for usage checks
+            blueprint_id: Original task ID within a Blueprint.
+            definition_of_done: Human-readable completion requirements.
             **metadata: Additional task metadata
             
         Returns:
@@ -432,6 +436,8 @@ class ProjectManager:
             acceptance_criteria=acceptance_criteria or [],
             recipe=recipe,
             blueprint_source=blueprint_source,
+            blueprint_id=blueprint_id,
+            definition_of_done=definition_of_done,
         )
         
         # Validate the waiting policy before creating an executable task.
@@ -964,12 +970,35 @@ class ProjectManager:
             self.update_task_phase, task_id, new_phase, reason, claim_id=claim_id
         )
     
+    def edit_task(
+        self,
+        task_id: str,
+        changes: dict[str, Any],
+        *,
+        expected_updated_at: str | None = None,
+        dry_run: bool = True,
+    ) -> Task:
+        """Preview or apply validated edits to one exact task generation."""
+        from .task_edits import edit_task
+
+        return edit_task(
+            self,
+            task_id,
+            changes,
+            expected_updated_at=expected_updated_at,
+            dry_run=dry_run,
+        )
+
     def resolve_task_recipe(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Resolve a task's declared usage recipe from its blueprint source."""
         task = self.storage.get_task(task_id)
         if not task:
             raise TaskNotFoundError(f"Task '{task_id}' not found", task_id)
 
+        return self._resolve_recipe_for(task)
+
+    def _resolve_recipe_for(self, task: Task) -> dict[str, Any] | None:
+        """Validate a proposed recipe before publishing a task edit."""
         if not task.recipe:
             return None
 

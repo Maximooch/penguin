@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from collections import ChainMap
 from pathlib import Path
 from typing import Any
 
 from dotenv import dotenv_values
+from dotenv.variables import Variable, parse_variables
 
 from penguin.config_mcp import filter_project_mcp
 
@@ -23,7 +26,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_RESTRICTIONS = {
     "denied_paths": (
         ".env",
-        ".env.*",
+        # Versioned templates such as .env.example remain readable. The
+        # built-in path policy denies all other .env.* names independently.
         "**/*.pem",
         "**/*.key",
         "**/*secret*",
@@ -37,8 +41,13 @@ DEFAULT_RESTRICTIONS = {
 _PROCESS_ONLY = frozenset(
     {
         "APPDATA",
+        "GITHUB_REPOSITORY",
+        "GITHUB_TOKEN",
+        "GITHUB_WEBHOOK_SECRET",
         "HOME",
         "LINK_API_KEY",
+        "OPENROUTER_BASE_URL",
+        "PENGUIN_API_BASE",
         "PENGUIN_A2A_API_KEY",
         "PENGUIN_ALLOW_INSECURE_NO_AUTH",
         "PENGUIN_API_KEYS",
@@ -47,7 +56,10 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_CWD",
         "PENGUIN_LINK_AUTH_REQUIRED",
         "PENGUIN_LOCAL_AUTH_CACHE_DIR",
+        "PENGUIN_MCP_HTTP_TOKEN",
+        "PENGUIN_MCP_SERVERS_JSON",
         "PENGUIN_OPENCODE_DIR",
+        "PENGUIN_OPENROUTER_BASE_URL",
         "PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION",
         "PENGUIN_PROJECT_ROOT",
         "PENGUIN_PROVIDER_AUTH_STORE",
@@ -55,6 +67,8 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_PUBLIC_ENDPOINTS",
         "PENGUIN_ROOT",
         "PENGUIN_RUNTIME_EVENT_LEDGER_PATH",
+        "PENGUIN_TOOL_ALLOWLIST_JSON",
+        "PENGUIN_TOOL_ENVIRONMENT",
         "PENGUIN_TUI_BIN_PATH",
         "PENGUIN_TUI_CACHE_DIR",
         "PENGUIN_WEB_LOG_DIR",
@@ -62,19 +76,45 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_WORKSPACE",
         "PENGUIN_WRITE_ROOT",
         "PENGUIN_YOLO",
+        "PYTHON_DOTENV_DISABLED",
         "USERPROFILE",
         "XDG_CONFIG_HOME",
     }
 )
 _AUTH_PREFIXES = (
+    "LINK_INFERENCE_",
+    "LINK_INTERNAL_",
+    "MODAL_",
     "PENGUIN_AUTH_",
     "PENGUIN_JWT_",
     "PENGUIN_SESSION_",
     "PENGUIN_BROWSER_",
+    "GITHUB_APP_",
+    "PENGUIN_GITHUB_",
     "BU_",
     "BH_",
     "BROWSER_USE_",
 )
+
+# Do not make process credentials available to arbitrary project settings via
+# ${...}. Keep ordinary directory references usable in existing .env files.
+_PATH_VARIABLES = frozenset({"APPDATA", "HOME", "USERPROFILE", "XDG_CONFIG_HOME"})
+_CREDENTIAL_NAME = re.compile(
+    r"(?:^|_)(?:API_?KEYS?|ACCESS_KEY|PRIVATE_KEY|AUTH|JWT|SECRET|PASSWORD|PASSWD|"
+    r"TOKEN|CREDENTIALS?)(?:_|$)"
+)
+
+
+def _process_only(key: str) -> bool:
+    name = key.upper()
+    return name in _PROCESS_ONLY or name.startswith(_AUTH_PREFIXES)
+
+
+def _can_expand(key: str) -> bool:
+    name = key.upper()
+    return name in _PATH_VARIABLES or (
+        not _process_only(name) and _CREDENTIAL_NAME.search(name) is None
+    )
 
 
 def security_enabled() -> bool:
@@ -92,12 +132,21 @@ def load_env_defaults(path: str) -> None:
         "y",
     }:
         return
-    for key, value in dotenv_values(path).items():
-        name = key.upper()
-        if name in _PROCESS_ONLY or name.startswith(_AUTH_PREFIXES):
+    # python-dotenv normally interpolates the process environment and earlier
+    # assignments before returning. Filter the source and destination first.
+    defaults: dict[str, str] = {}
+    available = ChainMap(defaults, os.environ)
+    for key, value in dotenv_values(path, interpolate=False).items():
+        if value is None or _process_only(key):
             continue
-        if value is not None:
-            os.environ.setdefault(key, value)
+        parts = tuple(parse_variables(value))
+        if any(
+            isinstance(part, Variable) and not _can_expand(part.name) for part in parts
+        ):
+            continue
+        resolved = "".join(part.resolve(available) for part in parts)
+        defaults[key] = resolved
+        os.environ.setdefault(key, resolved)
 
 
 def _user_trust(user: dict[str, Any], section: str, key: str) -> bool:

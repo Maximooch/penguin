@@ -19,6 +19,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+from penguin.system.atomic_storage import atomic_write_text
 from penguin.system.state import Message, MessageCategory, Session
 
 __all__ = [
@@ -742,13 +743,7 @@ class CheckpointManager:
                 for cp_id, metadata in self.checkpoint_index.items()
             }
 
-            # Write to temp file first for atomic operation
-            temp_path = self.index_path.with_suffix(".tmp")
-            with open(temp_path, "w") as f:
-                json.dump(index_data, f, indent=2)
-
-            # Atomic rename
-            temp_path.replace(self.index_path)
+            atomic_write_text(self.index_path, json.dumps(index_data, indent=2))
 
         except Exception as e:
             logger.error(f"Error saving checkpoint index: {e}")

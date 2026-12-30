@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from .link_boundary import reject_link_credentials
 from .model_config import ModelConfig
 from .provider_transform import (
     apply_model_config_transforms,
@@ -84,6 +85,14 @@ class ProviderRegistry:
         )
         preference = normalize_client_preference(prepared.client_preference)
 
+        if preference != "link":
+            if context.link_context is not None:
+                raise ValueError("A Link inference context requires the Link provider.")
+            reject_link_credentials(
+                endpoint=context.base_url or prepared.api_base,
+                api_key=prepared.api_key,
+                headers=context.extra_headers,
+            )
         if preference == "link":
             handler = self._create_link_handler(prepared, context)
         elif preference == "openrouter":
@@ -125,7 +134,7 @@ class ProviderRegistry:
         model_config: ModelConfig,
         context: ProviderContext,
     ) -> Any:
-        from .openrouter_gateway import OpenRouterGateway
+        from .adapters.openrouter import OpenRouterGateway
 
         return OpenRouterGateway(
             model_config,

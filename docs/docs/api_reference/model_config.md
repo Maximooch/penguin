@@ -48,7 +48,7 @@ classDiagram
 | `max_context_window_tokens` | `Optional[int]` | `None` | Maximum context window capacity |
 | `max_history_tokens` | `Optional[int]` | `None` | Maximum tokens to retain in history |
 | `temperature` | `float` | `0.7` | Temperature for sampling (0.0-1.0) |
-| `use_assistants_api` | `bool` | `False` | Whether to use OpenAI Assistants API |
+| `use_assistants_api` | `bool` | `False` | Legacy configuration field. No active adapter starts an Assistants thread. Use `use_responses_api` for the Responses protocol. |
 | `streaming_enabled` | `bool` | `False` | Whether to enable streaming responses |
 | `enable_token_counting` | `bool` | `True` | Whether to track token usage |
 | `vision_enabled` | `Optional[bool]` | `None` | Whether to enable vision capabilities (auto-detected) |

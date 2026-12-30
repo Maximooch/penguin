@@ -61,12 +61,12 @@ def test_environment_and_constructor_overrides(gateway_factory, monkeypatch):
 def test_extra_headers_override_and_preserve_proxy_billing(gateway_factory):
     gateway = gateway_factory(
         base_url="https://proxy.example.org/v1",
-        extra_headers={"HTTP-Referer": "https://custom.org", "X-Link-Test": "billing"},
+        extra_headers={"HTTP-Referer": "https://custom.org", "X-Test-Billing": "billing"},
     )
     assert gateway.extra_headers == {
         "HTTP-Referer": "https://custom.org",
         "X-Title": "Penguin",
-        "X-Link-Test": "billing",
+        "X-Test-Billing": "billing",
     }
 
 
