@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -68,8 +69,10 @@ class SDKStorage:
         return self.tokens
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
-        if not tokens.access_token or (
-            tokens.expires_in is not None and tokens.expires_in <= 0
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._~+/\-]+=*", tokens.access_token)
+            or (tokens.expires_in is not None and tokens.expires_in <= 0)
+            or (tokens.refresh_token is not None and not tokens.refresh_token)
         ):
             raise OAuthRequired("Invalid OAuth token")
         if tokens.scope is not None:

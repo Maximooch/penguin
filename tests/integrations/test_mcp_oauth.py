@@ -10,23 +10,31 @@ import logging
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 
+from penguin.cli import entrypoint
 from penguin.config_mcp import filter_project_mcp
 from penguin.integrations.mcp import login
 from penguin.integrations.mcp.config import MCPServerConfig
+from penguin.integrations.mcp.manager import MCPClientManager
 from penguin.integrations.mcp.oauth_config import OAuthConfig, OAuthRequired
+from penguin.integrations.mcp.operator import mcp_operator_scope, operator_access
+from penguin.security.approval_owner import approval_owner_scope
+from penguin.system.execution_context import ExecutionContext, execution_context_scope
+from penguin.tools.providers.mcp import MCPToolProvider
+from penguin.tools.providers.mcp_service import MCPService, mcp_web_scope
 from tests.multi.responses_wire import block_network
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 pytest.importorskip("mcp.client.auth.oauth2")
-from penguin.integrations.mcp import oauth_storage
+from penguin.integrations.mcp import oauth_client, oauth_storage
 from penguin.integrations.mcp.oauth_flow import authorize
 from penguin.integrations.mcp.oauth_storage import GrantStore, SDKStorage
 
@@ -238,6 +246,7 @@ async def test_interactive_pkce_grant_and_policy_binding(wire: Wire) -> None:
         ("issuer", "code_challenge_methods_supported", ["plain"], 3),
         ("token", "scope", "files.read files.write", 5),
         ("token", "expires_in", 0, 5),
+        ("token", "access_token", "synthetic\r\nOther: invalid", 5),
     ],
 )
 async def test_untrusted_exchange_stops_before_follow_up_request(
@@ -415,3 +424,263 @@ async def test_desktop_store_encrypts_even_large_tokens_and_forgets_keys(
     assert "synthetic" not in repr(keys)
     await login._run(SERVER, logout=True)
     assert not files[0].exists() and not keys
+
+
+@pytest.mark.asyncio
+async def test_runtime_uses_stored_access_then_rejects_logout_and_relogin(
+    wire: Wire,
+) -> None:
+    await authorize(SERVER, wire, transport=wire.transport)
+    async with await oauth_client.resource_client(
+        SERVER, transport=wire.transport
+    ) as client:
+        wire.calls.clear()
+        response = await client.post(RESOURCE)
+        assert response.json() == {"ok": True}
+        assert wire.calls == [RESOURCE]
+        GrantStore(SERVER).delete()
+        with pytest.raises(OAuthRequired):
+            await client.get(RESOURCE)
+        assert wire.calls == [RESOURCE]
+    await authorize(SERVER, wire, transport=wire.transport)
+    async with await oauth_client.resource_client(
+        SERVER, transport=wire.transport
+    ) as old:
+        await authorize(SERVER, wire, transport=wire.transport)
+        wire.calls.clear()
+        with pytest.raises(OAuthRequired):
+            await old.post(RESOURCE)
+        assert not wire.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_expired_grant_refreshes_once_and_keeps_original_expiry(
+    wire: Wire,
+    rotate: bool,
+) -> None:
+    await authorize(SERVER, wire, transport=wire.transport)
+    store = GrantStore(SERVER)
+    previous = store.read()
+    store.save({**previous, "expires_at": 1}, previous)
+    wire.token["access_token"] = "new-access"
+    if rotate:
+        wire.token["refresh_token"] = "new-refresh"
+    else:
+        wire.token.pop("refresh_token")
+    wire.calls.clear()
+    async with await oauth_client.resource_client(
+        SERVER, transport=wire.transport
+    ) as client:
+        await asyncio.gather(client.get(RESOURCE), client.post(RESOURCE))
+    row = store.read()
+    assert row["tokens"]["refresh_token"] == (
+        "new-refresh" if rotate else "synthetic-refresh"
+    )
+    assert row["tokens"]["access_token"] == "new-access"
+    assert row["grant_id"] == previous["grant_id"]
+    assert row["revision"] != previous["revision"]
+    assert wire.calls == [f"{ISSUER}/token", RESOURCE, RESOURCE]
+    assert wire.grant_type == "refresh_token"
+    async with await oauth_client.resource_client(
+        SERVER, transport=wire.transport
+    ) as client:
+        await client.post(RESOURCE)
+    assert store.read()["expires_at"] == row["expires_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 302])
+async def test_rejection_never_triggers_browser_or_registration(
+    wire: Wire, status: int
+) -> None:
+    await authorize(SERVER, wire, transport=wire.transport)
+    wire.calls.clear()
+    wire.status = status
+    async with await oauth_client.resource_client(
+        SERVER, transport=wire.transport
+    ) as client:
+        for _ in range(2):
+            with pytest.raises(OAuthRequired):
+                await client.post(RESOURCE)
+    assert wire.calls == [RESOURCE]
+
+
+@pytest.mark.asyncio
+async def test_wrong_target_and_modified_metadata_never_receive_bearers(
+    wire: Wire,
+) -> None:
+    await authorize(SERVER, wire, transport=wire.transport)
+    wire.calls.clear()
+    for url in (
+        "https://elsewhere.test",
+        f"{RESOURCE}/sibling",
+        f"{RESOURCE}?action=other",
+    ):
+        async with await oauth_client.resource_client(
+            SERVER, transport=wire.transport
+        ) as client:
+            with pytest.raises(OAuthRequired):
+                await client.post(url)
+    store = GrantStore(SERVER)
+    row = store.read()
+    row["metadata"]["token_endpoint"] = "https://elsewhere.test/token"
+    store.save({**row, "expires_at": 1}, row)
+    async with await oauth_client.resource_client(
+        SERVER, transport=wire.transport
+    ) as client:
+        with pytest.raises(OAuthRequired):
+            await client.post(RESOURCE)
+    assert not wire.calls
+
+
+@pytest.mark.asyncio
+async def test_manager_needs_auth_no_unattended_retries_or_discovery(
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = MCPClientManager([SERVER])
+    assert await manager.discover() == []
+    status = manager.status()["servers"]["files"]
+    assert status["status"] == "needs_auth" and status["retry_in_seconds"] is None
+    assert "penguin mcp login" in status["error"]
+    assert not wire.calls
+    await authorize(SERVER, wire, transport=wire.transport)
+    wire.calls.clear()
+    assert await manager.discover() == [] and not wire.calls
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_sdk_transport_initializes_and_lists_without_interactive_fallback(
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await authorize(SERVER, wire, transport=wire.transport)
+    wire.calls.clear()
+    methods = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == RESOURCE
+        assert request.headers.get("authorization") == "Bearer synthetic-access"
+        rpc = json.loads(request.content)
+        methods.append(rpc["method"])
+        if wire.status != 200:
+            return httpx.Response(wire.status)
+        if rpc["method"] == "initialize":
+            result = {
+                "protocolVersion": rpc["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "test", "version": "1"},
+            }
+        elif rpc["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        elif rpc["method"] == "tools/list":
+            result = {"tools": [{"name": "inspect", "inputSchema": {"type": "object"}}]}
+        else:
+            pytest.fail("No other MCP operation was requested")
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result}
+        )
+
+    factory = oauth_client.resource_client
+
+    async def locally(server: MCPServerConfig) -> httpx.AsyncClient:
+        return await factory(server, transport=httpx.MockTransport(dispatch))
+
+    monkeypatch.setattr(oauth_client, "resource_client", locally)
+    manager = MCPClientManager([replace(SERVER, startup_timeout_sec=2)])
+    try:
+        tools = await manager.discover()
+        assert [item.raw_name for item in tools] == ["inspect"]
+        assert methods == ["initialize", "notifications/initialized", "tools/list"]
+        methods.clear()
+        wire.status = 401
+        await manager.reconnect("files")
+        status = manager.status()["servers"]["files"]
+        assert status["status"] == "needs_auth"
+        assert not status["tools"]
+        assert methods == ["initialize"]
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_only_active_operator_can_use_a_grant_even_in_nested_scopes(
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.multi import executor
+
+    monkeypatch.delenv("PENGUIN_MCP_SERVERS_JSON", raising=False)
+    config = {"mcp": {"servers": {"files": SETTINGS, "other": {"command": "unused"}}}}
+    default = MCPToolProvider(config)
+    service = MCPService(SimpleNamespace(config=config, _mcp_provider=default))
+    assert [s.name for s in service.provider().servers()] == ["other"]
+    expired = asyncio.Event()
+
+    async def after_close() -> list[str]:
+        await expired.wait()
+        return [s.name for s in service.provider().servers()]
+
+    with mcp_operator_scope():
+        operator = service.provider()
+        assert [s.name for s in operator.servers()] == ["files", "other"]
+        assert operator.status()["server_count"] == 2
+        for method, key in (
+            ("api_key", "owner"),
+            ("anonymous", None),
+            ("link_service", "key"),
+        ):
+            with approval_owner_scope(key), mcp_web_scope(method):
+                assert all(s.oauth is None for s in service.provider().servers())
+                assert not operator.enabled and not operator.servers()
+                with pytest.raises(RuntimeError):
+                    _ = operator.manager
+        with execution_context_scope(ExecutionContext(agent_id="other")):
+            assert service.provider() is default and not operator.enabled
+        with monkeypatch.context() as m:
+            m.setattr(executor, "current_agent_task", lambda: object())
+            with execution_context_scope(ExecutionContext(agent_id="default")):
+                assert service.provider() is default and not operator.enabled
+        assert service.provider() is operator
+        inherited = asyncio.create_task(after_close())
+    expired.set()
+    assert await inherited == ["other"]
+    assert operator.closed and not operator.enabled
+    await service.shutdown()
+
+
+def test_acp_config_never_inherits_operator_oauth(tmp_path: Path) -> None:
+    pytest.importorskip("acp")
+    from penguin.integrations.acp.mcp import session_provider
+
+    config = {"mcp": {"servers": {"files": SETTINGS, "other": {"command": "unused"}}}}
+    with mcp_operator_scope():
+        provider = session_provider([], tmp_path, config)
+        assert [item.name for item in provider.configs] == ["other"]
+
+
+def test_mcp_cli_login_logout_and_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    calls: list[Any] = []
+    monkeypatch.setattr(login, "main", lambda args: calls.append(args) or 0)
+
+    def cli(*, args: list[str], prog_name: str) -> None:
+        calls.append((args, operator_access() is not None))
+
+    monkeypatch.setitem(sys.modules, "penguin.cli.cli", SimpleNamespace(app=cli))
+    assert entrypoint.main(["mcp", "login", "files"]) == 0
+    assert entrypoint.main(["mcp", "logout", "files"]) == 0
+    assert entrypoint.main(["mcp", "status"]) == 0
+    assert entrypoint.main(["--prompt", "hello"]) == 0
+    assert entrypoint.main(["config", "check"]) == 0
+    assert calls == [
+        ["files"],
+        ["--logout", "files"],
+        (["mcp", "status"], True),
+        (["--prompt", "hello"], True),
+        (["config", "check"], False),
+    ]
+    assert operator_access() is None

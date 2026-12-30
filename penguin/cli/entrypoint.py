@@ -25,6 +25,7 @@ _CLI_COMMANDS = {
     "coord",
     "environment",
     "help",
+    "mcp",
     "msg",
     "permissions",
     "perf-test",
@@ -130,6 +131,11 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         return environment_main(argv[1:])
 
     args = _normalize_argv(argv)
+    if args[:2] in (["mcp", "login"], ["mcp", "logout"]):
+        from penguin.integrations.mcp.login import main as login_main
+
+        options = ["--logout"] if args[1] == "logout" else []
+        return login_main([*options, *args[2:]])
     if args[:2] == ["project", "list"]:
         from penguin.cli.project_list import main as project_list_main
 
@@ -154,7 +160,17 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         from .cli import app as cli_app
 
     try:
-        cli_app(args=list(args), prog_name="penguin-cli")
+        first = _first_arg(args)
+        local_prompt = first.startswith("-") and any(
+            arg.partition("=")[0] in ("-p", "--prompt", "--run") for arg in args
+        )
+        if first == "mcp" or local_prompt:
+            from penguin.integrations.mcp.operator import mcp_operator_scope
+
+            with mcp_operator_scope():
+                cli_app(args=list(args), prog_name="penguin-cli")
+        else:
+            cli_app(args=list(args), prog_name="penguin-cli")
     except SystemExit as exc:
         return _to_exit_code(exc.code)
     return 0
