@@ -13,19 +13,15 @@ workspace:
     - projects
     - context
 
+# Optional model examples from recommended-models.yml. Select a route you
+# can access. Use model.default for startup and model.id for a persona.
 model:
-  model: anthropic/claude-sonnet-4
+  default: anthropic/claude-sonnet-5.6
   provider: openrouter
   client_preference: openrouter
   streaming_enabled: true
   temperature: 0.5
-  context_window: 200000
-  max_output_tokens: 64000
-  # If it's GPT-5, you can uncomment this and set the reasoning effort.
-  # reasoning: 
-  #   enabled: true
-  #   effort: low  # options: low | medium | high (if supported by model)
-  #   exclude: false  # if true, do not include internal reasoning in final content
+  max_output_tokens: 8192
 api:
   base_url: null
 
@@ -148,9 +144,7 @@ agents:
       Focus on thoroughness and accuracy over speed.
 
     model:
-      model: anthropic/claude-haiku-4.5
-      provider: openrouter
-      max_output_tokens: 64000
+      id: anthropic/claude-haiku-5.5
 
     default_tools:
       - enhanced_read
@@ -184,9 +178,7 @@ agents:
       Always verify your changes compile/run before finishing.
 
     model:
-      model: anthropic/claude-sonnet-4
-      provider: openrouter
-      max_output_tokens: 64000
+      id: anthropic/claude-sonnet-5.6
 
     default_tools:
       - enhanced_read
@@ -226,9 +218,7 @@ agents:
       not just WHAT the issue is. Provide actionable recommendations.
 
     model:
-      model: anthropic/claude-haiku-4.5
-      provider: openrouter
-      max_output_tokens: 90000
+      id: anthropic/claude-sonnet-5.6
 
     default_tools:
       - enhanced_read
@@ -245,25 +235,13 @@ agents:
     shared_context_window_max_tokens: 60000
 
 
-# Model configurations for different use cases
+# The model IDs here match the router-team example in recommended-models.yml.
 model_configs:
-  # Fast/cheap model for simple tasks
-  haiku-4.5:
+  anthropic/claude-sonnet-5.6:
     provider: openrouter
-    context_window: 200000
-    max_output_tokens: 64000
-    temperature: 0.3
-
-  # Balanced model for most tasks  
-  sonnet-4.5:
+    client_preference: openrouter
+    max_output_tokens: 8192
+  anthropic/claude-haiku-5.5:
     provider: openrouter
-    context_window: 200000
-    max_output_tokens: 16000
-    temperature: 0.5
-
-  # Powerful model for complex reasoning
-  opus-4.5:
-    provider: openrouter
-    context_window: 200000
-    max_output_tokens: 32000
-    temperature: 0.5
+    client_preference: openrouter
+    max_output_tokens: 4096

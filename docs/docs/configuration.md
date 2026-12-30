@@ -197,10 +197,10 @@ supported set.
 **Model selection and behavior:**
 
 ```bash
-PENGUIN_DEFAULT_MODEL=openai/gpt-5          # Default model id
+PENGUIN_DEFAULT_MODEL=openai/gpt-5.5        # Default model id
 PENGUIN_DEFAULT_PROVIDER=openrouter          # Default provider
 PENGUIN_CLIENT_PREFERENCE=openrouter         # native | litellm | openrouter | link
-PENGUIN_MODEL=openai/gpt-5                   # Legacy fallback model id
+PENGUIN_MODEL=openai/gpt-5.5                 # Legacy fallback model id
 PENGUIN_PROVIDER=openrouter                  # Legacy fallback provider
 PENGUIN_TEMPERATURE=0.7
 PENGUIN_MAX_OUTPUT_TOKENS=4000
@@ -271,33 +271,26 @@ GITHUB_WEBHOOK_SECRET=replace-me
 
 ### 2. YAML Configuration File
 
-Create a `config.yml` for advanced configuration. The full schema below
-matches what `penguin/config.py` and the package default
-(`penguin/config.yml`) actually read.
+Create a `config.yml` for advanced configuration. The following example
+shows the main settings. For smaller, tested fragments, see the
+[recommended models](./recommended-models.md).
 
 ```yaml
 # --- Model ---
 model:
-  default: openai/gpt-5          # Default model id
+  default: openai/gpt-5.5        # Default model id
   provider: openrouter           # openai | anthropic | openrouter | google | ...
   client_preference: openrouter  # native | litellm | openrouter | link
-  temperature: 0.3
-  max_output_tokens: 50000
-  context_window: 170000
+  max_output_tokens: 8192
   streaming_enabled: true
   vision_enabled: true
-  service_tier: auto             # OpenAI only: auto | default | flex | priority | ultrafast
 
 # --- Per-model overrides (resolved by LLMModelConfig.for_model) ---
 model_configs:
-  openai/gpt-5:
-    context_window: 390000
-    max_output_tokens: 120000
+  openai/gpt-5.5:
+    max_output_tokens: 8192
     provider: openrouter
-    temperature: 0.5
-    reasoning:
-      enabled: true
-      effort: high
+    client_preference: openrouter
 
 # --- Provider base URL ---
 api:
@@ -371,9 +364,10 @@ agents:
     description: Code reviewer - read-only quality and security analysis
     system_prompt: '...'
     model:
-      model: anthropic/claude-haiku-4.5
+      model: anthropic/claude-haiku-5.5
       provider: openrouter
-      max_output_tokens: 100000
+      client_preference: openrouter
+      max_output_tokens: 4096
     permissions:
       mode: read_only
     default_tools:
@@ -668,23 +662,23 @@ penguin -p "…" --output-format text|json|stream-json
 
 ## Model Provider Configuration
 
-Model providers are configured with the `model:` block plus per-model
-overrides in `model_configs:`. Provider credentials always come from
-environment variables (`<PROVIDER>_API_KEY`); the wizard (`penguin config
-setup`) writes them to the user-level `.env`.
+Select a startup route with `model.default`, `model.provider` and
+`model.client_preference`. A named `model_configs` entry can supply limits
+for that model or serve as a persona's `model.id`. Set up credentials
+separately. The [model catalog](./recommended-models.md) includes complete
+single-model and team fragments.
 
 ```yaml
 model:
-  default: openai/gpt-5
+  default: openai/gpt-5.5
   provider: openrouter
   client_preference: openrouter
 
 model_configs:
-  anthropic/claude-sonnet-4.5:
+  anthropic/claude-sonnet-5.6:
     provider: openrouter
-    context_window: 990000
-    max_output_tokens: 63000
-    temperature: 0.5
+    client_preference: openrouter
+    max_output_tokens: 8192
 ```
 
 The resolved model config is produced by
@@ -707,7 +701,7 @@ these flags for subscription models.
 
 ```yaml
 model_configs:
-  gpt-5.2:
+  gpt-5.5:
     provider: openai
     client_preference: native
     verbosity: medium

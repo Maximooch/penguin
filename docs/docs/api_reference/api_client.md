@@ -412,11 +412,11 @@ The client preference controls which handler implementation is used, with automa
 from penguin.llm.model_config import ModelConfig
 from penguin.llm.api_client import APIClient
 
-# Initialize with OpenRouter gateway for automatic model discovery
+# Explicit OpenRouter route
 model_config = ModelConfig(
-    model="openai/gpt-5",
-    provider="openai",
-    client_preference="openrouter",  # Automatic model specs fetching
+    model="openai/gpt-5.5",
+    provider="openrouter",
+    client_preference="openrouter",
     streaming_enabled=True
 )
 
@@ -451,18 +451,20 @@ response = await api_client.get_response(
 print(f"\n\nFinal response: {response}")
 ```
 
-### Model Switching with Automatic Configuration
+### Switching models
+
+Use one of the [documented routes](../recommended-models.md) available to
+your account. This example keeps the same billing provider.
 
 ```python
 # Switch to a different model at runtime
 new_config = ModelConfig(
-    model="anthropic/claude-sonnet-4",
-    provider="anthropic",
-    client_preference="openrouter"  # Will fetch latest specs automatically
+    model="anthropic/claude-sonnet-5.6",
+    provider="openrouter",
+    client_preference="openrouter",
 )
 
 new_api_client = APIClient(new_config)
-# Automatically fetches context window, pricing, and capabilities from OpenRouter
 ```
 
 ### Enhanced Error Handling and Retry Logic
