@@ -64,6 +64,9 @@ async def test_owned_memory_provider_closes_once_after_agents(
     manager.shutdown_background_agents = AsyncMock(
         side_effect=lambda: calls.append("agents")
     )
+    manager.mcp_service = SimpleNamespace(
+        shutdown=AsyncMock(side_effect=lambda: calls.append("mcp"))
+    )
     manager.stop_memory_indexing = AsyncMock(side_effect=lambda: calls.append("stop"))
     if supports_close:
         manager.close_memory_provider = AsyncMock(
@@ -74,7 +77,7 @@ async def test_owned_memory_provider_closes_once_after_agents(
         assert client.core is client_core
     await client.close()
 
-    assert calls == ["agents", "close" if supports_close else "stop"]
+    assert calls == ["agents", "mcp", "close" if supports_close else "stop"]
 
 
 @pytest.mark.asyncio

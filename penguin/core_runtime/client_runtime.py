@@ -98,6 +98,11 @@ async def close_owned_core(core: PenguinCore) -> None:
         stop_memory = getattr(manager, "close_memory_provider", None)
         if not callable(stop_memory):
             stop_memory = getattr(manager, "stop_memory_indexing", None)
-        for stop in (stop_memory, getattr(manager, "shutdown_background_agents", None)):
+        stop_mcp = getattr(getattr(manager, "mcp_service", None), "shutdown", None)
+        for stop in (
+            stop_memory,
+            stop_mcp,
+            getattr(manager, "shutdown_background_agents", None),
+        ):
             if callable(stop):
                 cleanup.push_async_callback(stop)
