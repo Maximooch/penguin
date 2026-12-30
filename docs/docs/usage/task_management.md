@@ -25,6 +25,39 @@ Think of task status and task phase as related but distinct:
 - status answers **where the task is in its lifecycle**
 - phase answers **where the task is in execution/verification flow**
 
+Claiming an eligible task sets `running` and `implement` together. Use
+`manager.validate_phase_transition(task, next_phase, claim_id=owner)` to check
+a proposed move and `manager.update_task_phase(task.id, next_phase, claim_id=owner)`
+to apply it. A named worker must still own the claim. An unsuccessful conditional
+write returns `False`. Reload before making another decision. Repeating the same
+phase preserves its start time.
+
+An eligible `active` task starts in `pending`. A `blocked` phase or open
+question prevents execution. Reopening a reviewed task restores `pending`.
+Only a successful evidence submission sets `done` and `pending_review`.
+Approve that submission with `penguin task complete TASK_ID`,
+`POST /api/v1/tasks/{task_id}/complete` or
+`manager.approve_task(task.id, reviewer="alice")`. Approving an already
+completed task preserves the original reviewer and notes.
+
+### ITUV approvals and artifacts
+
+With MCP runtime tools enabled, `penguin_ituv_signal`,
+`penguin_ituv_record_artifact` and `penguin_ituv_mark_ready_for_review` preview
+the change by default. Pass the JSON boolean `"dry_run": false` to apply it.
+The server checks project membership when you supply `project_id`. A worker
+claim belongs to the originating server and execution identity. A `user_id`
+argument cannot take over another worker's task. The MCP tools stop at review.
+
+Python callers can preview an artifact with
+`manager.record_artifact(task.id, artifact, dry_run=True)`. Pass an
+`ArtifactEvidence` with a stable key, kind, matching producer and a
+workspace-relative path for a file. To avoid overwriting a newer snapshot,
+pass `expected_updated_at=task.updated_at` on submission. An updated declaration
+replaces the previous value for that key. Recording `valid=False` retracts it.
+A failed, cancelled or archived producer cannot unlock an artifact dependency.
+These declarations are independent of the five review evidence categories.
+
 For concrete, currently supported CLI commands, prefer:
 - `docs/docs/usage/cli_commands.md`
 - `docs/docs/usage/project_management.md`

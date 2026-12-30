@@ -3579,28 +3579,11 @@ def task_complete(task_id: str = typer.Argument(..., help="Task ID to complete")
             raise typer.Exit(code=1)
 
         try:
-            from penguin.project.models import TaskStatus
-
-            task = await _core.project_manager.get_task_async(task_id)
-            if not task:
-                console.print(f"[red]Error: Task with ID '{task_id}' not found[/red]")
-                raise typer.Exit(code=1)
-
-            if task.status == TaskStatus.COMPLETED:
-                updated_task = task
-                console.print(f"[yellow]Task '{task.title}' is already completed[/yellow]")
-            elif task.status == TaskStatus.PENDING_REVIEW:
-                task.approve("cli", notes="Approved via CLI")
-                _core.project_manager.storage.update_task(task)
-                updated_task = await _core.project_manager.get_task_async(task_id)
-            else:
-                console.print(
-                    "[red]Task must be in pending_review before it can be approved[/red]"
-                )
-                raise typer.Exit(code=1)
-
+            task = await _core.project_manager.approve_task_async(
+                task_id, reviewer="cli", notes="Approved via CLI"
+            )
             console.print(f"[green]✓ Task '{task.title}' approved[/green]")
-            console.print(f"  Status: {updated_task.status.value}")
+            console.print(f"  Status: {task.status.value}")
 
         except Exception as e:
             console.print(f"[red]Error completing task: {e}[/red]")

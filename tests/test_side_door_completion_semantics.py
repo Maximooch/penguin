@@ -10,38 +10,37 @@ from penguin.web.routes import complete_task, execute_task_from_project
 
 @pytest.mark.asyncio
 async def test_api_complete_task_approves_pending_review_task():
-    task = MagicMock()
-    task.id = "task-1"
-    task.title = "Review Me"
-    task.status = TaskStatus.PENDING_REVIEW
-
     approved_task = SimpleNamespace(id="task-1", title="Review Me", status=TaskStatus.COMPLETED)
 
     project_manager = MagicMock()
-    project_manager.get_task_async = AsyncMock(side_effect=[task, approved_task])
-    project_manager.storage.update_task = MagicMock()
+    project_manager.approve_task_async = AsyncMock(return_value=approved_task)
 
     core = SimpleNamespace(project_manager=project_manager)
 
     result = await complete_task("task-1", core)
 
-    task.approve.assert_called_once_with("api", notes="Approved via API")
-    project_manager.storage.update_task.assert_called_once_with(task)
+    project_manager.approve_task_async.assert_awaited_once_with(
+        "task-1", reviewer="api", notes="Approved via API"
+    )
+    project_manager.storage.update_task.assert_not_called()
     assert result["status"] == TaskStatus.COMPLETED.value
     assert result["message"] == "Task approved successfully"
 
 
 @pytest.mark.asyncio
-async def test_api_complete_task_rejects_non_review_ready_task():
-    task = SimpleNamespace(id="task-1", title="Not Ready", status=TaskStatus.RUNNING)
+async def test_api_complete_task_rejects_non_review_ready_task(tmp_path):
+    from penguin.project import ProjectManager
 
-    project_manager = MagicMock()
-    project_manager.get_task_async = AsyncMock(return_value=task)
-
+    project_manager = ProjectManager(tmp_path)
+    task = project_manager.create_task("Not Ready", "Await review")
     core = SimpleNamespace(project_manager=project_manager)
 
-    with pytest.raises(HTTPException, match="pending_review"):
-        await complete_task("task-1", core)
+    with pytest.raises(HTTPException, match="pending_review") as error:
+        await complete_task(task.id, core)
+    assert error.value.status_code == 409
+    with pytest.raises(HTTPException) as missing:
+        await complete_task("unknown", core)
+    assert missing.value.status_code == 404
 
 
 @pytest.mark.asyncio

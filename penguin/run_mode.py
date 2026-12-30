@@ -359,6 +359,12 @@ class RunMode:
 
             if task_id:
                 task = await project_manager.get_task_async(task_id)
+                if task and project_id and getattr(task, "project_id", None) != project_id:
+                    return {
+                        "status": "error",
+                        "message": "Task does not belong to the selected project",
+                        "completion_type": "error",
+                    }
                 if not task:
                     error_msg = (
                         f"Task ID '{task_id}' could not be resolved. "
