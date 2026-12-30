@@ -276,7 +276,10 @@ def apply_new_model_config(
         context_window = getattr(conversation_manager, "context_window", None)
         if context_window is not None:
             context_window.model_config = new_model_config
-            if context_window_tokens:
+            configure = getattr(context_window, "configure_model", None)
+            if callable(configure):
+                configure(new_model_config, api_client)
+            elif context_window_tokens:
                 old_budget = context_window.max_context_window_tokens
                 context_window.max_context_window_tokens = context_window_tokens
                 context_window._initialize_token_budgets()

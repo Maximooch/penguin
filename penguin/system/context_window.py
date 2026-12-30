@@ -1,61 +1,30 @@
-# It could use some improvements, but it's a good start.
+"""Track token budgets and trim message categories by priority and recency."""
 
-"""
-Context window management for managing token budgets and content trimming.
-
-This module provides tools to:
-1. Track token usage across different message categories
-2. Manage trimming strategies based on content types
-3. Handle special content types like images
-4. Ensure context windows don't exceed model limits
-"""
-
-# Future ideas:
-# - Make the budgets dynamic based on the content of the messages. Maybe?
-# - Don't hardcode the categories, make them configurable. Which means here it deals with the budgets of categories based on the priority they're infered from the config.
-
-# for multi/sub-agents, each will have their own context window manager that sits in that agent's shared context window manager
-# they will also be able to inherit some settings from the parent context window manager
-# these can't be too big, but they can't be too small either.
-# this is one of the reasons i wanted to split out conversation modules (where the conversation can be processed like a queue)
-# if its in that, then its a different conversation as far as the context window manager is concerned
-# in theory, this could extend to tool calls themselves, that could then have their own context window manager
-# yeah, an agent calling a tool that calls a tool that calls a tool etc
-
-"""
-Possibly in terms of Cognitive Architectures, Context Windows could be representated as States/Objects 
-that can be accessed by more than just one Agent. 
-
-Meaning you could have sub-agents that represent functions similar to what a Human brain could do 
-in terms of short/long term memory.
-"""
-
-# Also worth having a features / roadmap / competitors analysis.md files, for Penguin and what others are doing.
-
-# TODO:
-# - Add a function to get the total token usage for a session
-# - Add a function to get the token usage for a specific category
-# - Add a function to get the token usage as a percentage of the total budget
-# - Add a function to get the token usage for a specific message
-# - Add a function to get the token usage for a specific message category
-# - Add a function to get the token usage for a specific message role
-
-# TODO:
-# - Don't hardcode the categories, make them configurable. Which means here it deals with the budgets of categories based on the priority they're infered from the config.
-# - Make the budgets dynamic based on the content of the messages. Maybe?
-
-
+import copy
 import logging
 import warnings
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, List, Optional, Union, Any, Callable, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+from penguin.config_context import ContextPolicy, ContextProviderCapabilities
+from penguin.constants import (
+    CONTEXT_UNCATEGORIZED_BUDGET_FRACTION,
+    DEFAULT_MAX_CONTEXT_IMAGES,
+    get_default_context_window_emergency_fallback_tokens,
+)
 from penguin.system.state import Message, MessageCategory, Session
+from penguin.utils.errors import ContextWindowExceededError
 
-from penguin.constants import CONTEXT_UNCATEGORIZED_BUDGET_FRACTION
-
-from penguin.constants import get_default_context_window_emergency_fallback_tokens
+__all__ = [
+    "ContextPolicy",
+    "ContextProviderCapabilities",
+    "ContextWindowManager",
+    "TokenBudget",
+    "TruncationEvent",
+    "TruncationTracker",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -182,95 +151,96 @@ class ContextWindowManager:
 
     def __init__(
         self,
-        model_config=None,
-        token_counter: Optional[Callable[[Any], int]] = None,
-        api_client=None,
-        config_obj: Optional[Any] = None,
-        max_context_images: Optional[int] = None,
-    ):
-        """
-        Initialize the context window manager.
+        model_config: Any = None,
+        token_counter: Callable[[Any], int] | None = None,
+        api_client: Any = None,
+        config_obj: Any = None,
+        max_context_images: int | None = None,
+        *,
+        policy: ContextPolicy | None = None,
+    ) -> None:
+        """Resolve settings once, separate from model-specific input capacity."""
+        if config_obj is None:
+            from penguin.config import config as config_obj
 
-        Args:
-            model_config: Optional model configuration with token limits
-            token_counter: Function to count tokens for content
-            api_client: API client for token counting
-            max_context_images: Maximum images to retain before trimming oldest
-        """
-        # Initialize truncation tracker
-        self.truncation_tracker = TruncationTracker()
-
-        # Max images to keep in context (trim oldest when exceeded)
-        from penguin.constants import DEFAULT_MAX_CONTEXT_IMAGES
-
-        self.max_context_images = (
-            max_context_images
-            if max_context_images is not None
-            else DEFAULT_MAX_CONTEXT_IMAGES
+        self.policy = policy or ContextPolicy.from_config(config_obj)
+        self._fallback_model = (
+            config_obj.get("model")
+            if isinstance(config_obj, dict)
+            else getattr(config_obj, "model_config", None)
         )
+        self._explicit_counter = token_counter
+        self.max_context_images = max(
+            0,
+            DEFAULT_MAX_CONTEXT_IMAGES
+            if max_context_images is None
+            else max_context_images,
+        )
+        self.truncation_tracker = TruncationTracker()
+        self._budgets: dict[MessageCategory, TokenBudget] = {}
+        self.configure_model(model_config, api_client)
 
-        # Context window budget - get from config.yml model.context_window
-        # NOTE: context_window = INPUT capacity (history), max_output_tokens = OUTPUT limit (generation)
-        self.max_context_window_tokens = None
-
-        try:
-            from penguin.config import config
-            from penguin.llm.model_config import safe_context_window
-
-            if "model" in config and isinstance(config["model"], dict):
-                raw_context_window = config["model"].get("context_window")
-                if raw_context_window:
-                    # Apply 85% safety fraction to leave headroom for prompts/responses
-                    self.max_context_window_tokens = safe_context_window(
-                        raw_context_window
-                    )
-                    logger.info(
-                        f"Context window: {self.max_context_window_tokens} tokens (85% of {raw_context_window})"
-                    )
-        except (ImportError, AttributeError):
-            pass
-
-        if not self.max_context_window_tokens:
-            logger.error(
-                "No context_window configured! Set 'model.context_window' in config.yml. "
-                f"Using emergency fallback of {get_default_context_window_emergency_fallback_tokens()} tokens."
-            )
-            self.max_context_window_tokens = (
-                get_default_context_window_emergency_fallback_tokens()
-            )
-
-        # Try to get token counter with clearer logging
-        if token_counter:
-            logger.info("Using explicit token counter")
-            self.token_counter = token_counter
-        elif api_client and hasattr(api_client, "count_tokens"):
-            logger.info(
-                f"Using API client token counter from {getattr(api_client.client_handler, 'provider', 'unknown') if hasattr(api_client, 'client_handler') else 'unknown'}"
-            )
-            self.token_counter = api_client.count_tokens
-        elif (
-            model_config
-            and hasattr(model_config, "api_client")
-            and model_config.api_client
-        ):
-            logger.info(f"Using model_config.api_client token counter")
-            self.token_counter = model_config.api_client.count_tokens
-        else:
-            # No API client, make a best effort
-            try:
-                from penguin.utils.diagnostics import diagnostics
-
-                self.token_counter = diagnostics.count_tokens
-                logger.info("Using tiktoken via diagnostics for token counting")
-            except (ImportError, AttributeError):
-                # Last resort: Use fallback counter
-                self.token_counter = self._default_token_counter
-                logger.warning(
-                    "Using fallback token counter - counts may be inaccurate"
-                )
-
-        self._budgets = {}
+    def configure_model(self, model_config: Any, api_client: Any) -> None:
+        """Update the tokenizer and recalculate limits after a model switch."""
+        self.api_client = api_client or getattr(model_config, "api_client", None)
+        self.model_config = model_config or getattr(
+            self.api_client, "model_config", None
+        )
+        self.capabilities = ContextProviderCapabilities.from_client(self.api_client)
+        window, history = self.capabilities.model_limits(
+            self.model_config,
+            self._fallback_model,
+            get_default_context_window_emergency_fallback_tokens(),
+        )
+        self.model_context_window_tokens = window
+        self.input_ceiling = self.policy.input_limit(window, history)
+        self.max_context_window_tokens = self.input_ceiling
+        self.token_counter = (
+            self._explicit_counter
+            or getattr(self.api_client, "count_tokens", None)
+            or self._diagnostics_counter()
+        )
         self._initialize_token_budgets()
+
+    def _diagnostics_counter(self) -> Callable[[Any], int]:
+        try:
+            from penguin.utils.diagnostics import diagnostics
+
+            return diagnostics.count_tokens
+        except (ImportError, AttributeError):
+            logger.warning("Using fallback token counter - counts may be inaccurate")
+            return self._default_token_counter
+
+    def for_request(
+        self,
+        *,
+        api_client: Any = None,
+        model_config: Any = None,
+        reserved_tokens: int = 0,
+    ) -> "ContextWindowManager":
+        """Isolate selection, budget borrowing and model overrides for one request."""
+        manager = copy.copy(self)
+        manager.truncation_tracker = TruncationTracker()
+        manager._budgets = {}
+        client = api_client if api_client is not None else self.api_client
+        model = (
+            model_config or getattr(client, "model_config", None) or self.model_config
+        )
+        manager.configure_model(model, client)
+        # A persona may set a tighter limit than the default model policy.
+        if self.max_context_window_tokens < self.input_ceiling:
+            manager.input_ceiling = min(
+                manager.input_ceiling, self.max_context_window_tokens
+            )
+        manager.max_context_window_tokens = manager.input_ceiling - max(
+            0, reserved_tokens
+        )
+        if manager.max_context_window_tokens <= 0:
+            raise ContextWindowExceededError(
+                "Fixed request overhead exceeds the configured input limit"
+            )
+        manager._initialize_token_budgets()
+        return manager
 
     def _default_token_counter(self, content: Any) -> int:
         """Default token counter when none is provided"""
@@ -300,15 +270,14 @@ class ContextWindowManager:
         """Initialize default token budgets for different message categories"""
         total_budget = self.max_context_window_tokens
 
-        # Default allocation percentages (can be made configurable)
+        shares = self.policy.budgets
         allocations = {
-            MessageCategory.SYSTEM: 0.10,  # 10% - highest priority (only system prompt)
-            MessageCategory.CONTEXT: 0.30,  # 30% - high priority
-            MessageCategory.DIALOG: 0.40,  # 40% - medium priority
-            MessageCategory.SYSTEM_OUTPUT: 0.20,  # 20% - lowest priority (renamed from ACTIONS)
+            MessageCategory.SYSTEM: shares.system,
+            MessageCategory.CONTEXT: shares.project_context,
+            MessageCategory.DIALOG: shares.dialog_recent,
+            MessageCategory.SYSTEM_OUTPUT: shares.tool_outputs,
         }
-        # This needs room for large messages, like images, audio, and files.
-        # It also needs to be dynamic based on letting some categories have more budget than others until they are full?
+        self._budgets.clear()
 
         # Create token budgets based on percentages
         for category, percentage in allocations.items():

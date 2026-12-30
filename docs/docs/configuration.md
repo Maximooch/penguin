@@ -407,6 +407,43 @@ cli:
 > code (see `penguin/memory/providers/factory.py`). Treat any such YAML from
 > older setups as inert.
 
+## Context budgets
+
+Penguin trims the model-facing history by message category and recency. The
+default `balanced` strategy caps estimated input at the smaller of 70% of the
+model window and 48,000 tokens. A smaller provider window or history limit
+still applies. This setting leaves `diagnostics.max_context_tokens` and the
+model's output limit unchanged.
+
+| Strategy | Input ceiling | Absolute target | Tool output share |
+| --- | ---: | ---: | ---: |
+| `speed` | 45% | 24,000 | 5% |
+| `balanced` | 70% | 48,000 | 5% |
+| `coherence` | 85% | 96,000 | 5% |
+| `archival` | 85% | None | 20% |
+
+Set `context.strategy: archival` to use the earlier category shares and
+fraction. Settings in the same section override individual preset values.
+For example, this configuration limits history to half of the model window
+and disables the absolute target.
+
+```yaml
+context:
+  strategy: balanced
+  ceiling: 0.50
+  target_prompt_tokens: null
+  budgets:
+    system: 0.10
+    project_context: 0.25
+    dialog_recent: 0.60
+    tool_outputs: 0.05
+```
+
+The four shares must total at most 1. System instructions stay in the
+request. If they alone exceed the budget, Penguin stops before submission.
+Model-specific `context_window` and `max_history_tokens` values take
+precedence over the corresponding settings under `model`.
+
 ## Output Formatting
 
 Penguin’s assistant reply style is configurable and separate from the CLI’s program output format. Use this to choose how the assistant structures its messages in the TUI and interactive sessions.
