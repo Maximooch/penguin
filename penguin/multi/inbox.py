@@ -111,10 +111,18 @@ def expire_runtime_messages(db: sqlite3.Connection, runtime: str) -> None:
 def settle_task_messages(db: sqlite3.Connection, task: AgentTaskRecord) -> None:
     """Finish attempt-bound delivery and enqueue one immutable parent notice."""
     db.execute(
-        """UPDATE agent_inbox SET state = 'expired', reason = 'turn_ended'
+        """UPDATE agent_inbox SET state = 'expired',
+           reason = CASE WHEN expires_at <= ? THEN 'expired' ELSE 'turn_ended' END
            WHERE target_task_id = ? AND state = 'accepted'""",
-        (task.task_id,),
+        (time.time(), task.task_id),
     )
+    if task.state == "completed":
+        db.execute(
+            """UPDATE agent_inbox SET state = 'processed', processed_at = ?
+               WHERE target_task_id = ? AND mode = 'follow_up'
+               AND state = 'delivered'""",
+            (time.time(), task.task_id),
+        )
     row = db.execute(
         """SELECT spec FROM agent_runtimes WHERE runtime = ? AND root = ?""",
         (task.runtime_id, task.root_session_id),
@@ -217,6 +225,7 @@ class AgentInbox:
         channel: str | None = None,
         expires_in: float | None = None,
         target_task_id: str | None = None,
+        allow_queue: bool = True,
     ) -> MessageDeliveryRecord:
         """Return an idempotent receipt, including rejected or expired retries."""
         if self.runtime != spec.runtime_id or self.root != spec.root_session_id:
@@ -269,6 +278,19 @@ class AgentInbox:
                 reason = "recipient_unavailable"
             elif mode == "follow_up" and recipient["paused"]:
                 reason = "recipient_paused"
+            elif mode == "follow_up":
+                busy = (
+                    not allow_queue
+                    and db.execute(
+                        """SELECT 1 FROM agent_tasks WHERE runtime = ?
+                       AND state IN ('queued', 'pending', 'running') LIMIT 1""",
+                        (self.runtime,),
+                    ).fetchone()
+                )
+                if busy:
+                    reason = "agent_busy"
+                else:
+                    target_task_id = uuid4().hex
             elif mode == "steer":
                 live = db.execute(
                     """SELECT task FROM agent_tasks WHERE root = ? AND runtime = ?
@@ -363,6 +385,14 @@ class AgentInbox:
             "last_delivered_message_id": last[0] if last else None,
             "deliveries": [item.to_dict() for item in latest],
         }
+
+    def dispatch_follow_up(self, message_id: str, task_id: str) -> bool:
+        """Only a live, unexpired follow-up can hand a prompt to its child."""
+        with self.store.transaction() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            self._expire(db)
+            return self.delivered(message_id, task_id)
 
     def delivered(self, message_id: str, task_id: str | None) -> bool:
         """Acknowledge only after durable placement in the recipient session."""

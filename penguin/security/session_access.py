@@ -6,17 +6,20 @@ import logging
 from threading import RLock
 from typing import Any, Literal
 
+from penguin.security.approval_owner import approval_owner
+
 logger = logging.getLogger(__name__)
 
 AccessMode = Literal["workspace", "full_access"]
-_full_access_sessions: set[str] = set()
+_full_access_sessions: set[tuple[str | None, str]] = set()
 _lock = RLock()
 
 
 def get_session_access(session_id: str) -> AccessMode:
     """Read a session's access mode; new sessions start in workspace mode."""
     with _lock:
-        return "full_access" if session_id in _full_access_sessions else "workspace"
+        key = (approval_owner(), session_id)
+        return "full_access" if key in _full_access_sessions else "workspace"
 
 
 def set_session_access(session_id: str, mode: AccessMode) -> None:
@@ -27,9 +30,9 @@ def set_session_access(session_id: str, mode: AccessMode) -> None:
         raise ValueError("Access mode must be workspace or full_access")
     with _lock:
         if mode == "full_access":
-            _full_access_sessions.add(session_id)
+            _full_access_sessions.add((approval_owner(), session_id))
         else:
-            _full_access_sessions.discard(session_id)
+            _full_access_sessions.discard((approval_owner(), session_id))
     logger.info("Session access changed: session=%s mode=%s", session_id, mode)
 
 

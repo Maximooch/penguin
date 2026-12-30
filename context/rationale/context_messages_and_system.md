@@ -97,31 +97,20 @@ This report is based on these primary files and docs:
 
 ### Provider architecture
 
-- Memory lives under `penguin/memory` and uses a **pluggable provider** interface (`MemoryProvider` in `penguin/memory/providers/base.py`).
-- `MemoryProviderFactory` auto-selects providers in priority order: `lancedb` > `faiss` > `sqlite` > `file`.
-- Default storage path is workspace-scoped: `WORKSPACE_PATH/memory_db` (via `penguin/memory/__init__.py` and `penguin/memory/providers/factory.py`).
-
-### Configuration knobs
-
-- The memory system is configured by a `memory:` block in config (see `docs/docs/configuration.md`). Example:
-  ```yaml
-  memory:
-    provider: sqlite
-    storage_path: "${paths.memory_db}"
-    embedding_model: sentence-transformers/all-MiniLM-L6-v2
-    providers:
-      sqlite:
-        database_file: penguin_memory.db
-  ```
-- Memory can be disabled by setting `memory.enabled: false` (checked in `ToolManager._initialize_memory_provider`).
-- Memory tools are gated by `tools.allow_memory_tools` (default `False` if not set). If it is absent, memory search returns an error.
-
-### Tooling integration
-
-- `ToolManager` lazily initializes the memory provider when memory tools are used.
-- Background indexing uses `IncrementalIndexer` to index **notes/** and **conversations/** under `WORKSPACE_PATH`.
-- Memory tools exposed include `memory_search` and `reindex_workspace` (see `penguin/tools/tool_manager.py`).
-- Summary and declarative notes are **not** stored in the provider by default. They are file-backed YAML (`notes/summary_notes.yml`, `notes/declarative_notes.yml`).
+- `penguin/config_memory.py` supplies the same local SQLite full-text defaults
+  to typed configuration and ToolManager. Omitted options enable memory and
+  leave embeddings off. Explicit provider selection and user opt-outs survive
+  config round trips.
+- `memory.enabled: false` disables the provider. `tools.allow_memory_tools:
+  false` denies the memory tools. Project configuration may narrow access.
+- The lazy incremental index reads bounded regular note files. Raw session
+  archives stay behind the dedicated conversation retrieval interface.
+- `penguin/memory/access.py` filters memory by workspace, credential, agent and
+  session. Tool calls and the HTTP lookup and search routes use the same
+  filtering after retrieval. Scope labels never enter the result.
+- See the [memory guide](../../docs/docs/system/memory-system.md) and the
+  deterministic checks in `tests/memory/test_workspace_memory.py` and
+  `tests/memory/test_memory_scope_routes.py`.
 
 ### Summary/declarative notes
 
@@ -135,17 +124,10 @@ This report is based on these primary files and docs:
    - `SimpleContextLoader.load_file()` calls `context_manager.add_working_memory()` which does not exist in `ConversationSystem` or `ConversationManager`.
    - This likely breaks on-demand context file loading.
 
-2. **Memory tools are disabled by default**
-   - `tools.allow_memory_tools` defaults to `False` unless explicitly set in config.
-   - This makes memory search and indexing unavailable without configuration.
-
-3. **Memory config is not present in default config.yml**
-   - `penguin/config.yml` does not include a `memory:` block, which means memory tools error unless users add configuration.
-
-4. **Context budget docs mismatch**
+2. **Context budget docs mismatch**
    - Docs and code disagree on category allocation values.
 
-5. **Context messages are hidden in CLI by default**
+3. **Context messages are hidden in CLI by default**
    - This reduces transparency of what is influencing the model, especially project-doc autoload and core context files.
 
 ## Proposed improvements: Journal 247 system
@@ -227,9 +209,8 @@ journal:
 ## Practical next steps
 
 1. Fix `SimpleContextLoader.load_file()` to use `add_context()` or reintroduce `add_working_memory()`.
-2. Decide whether memory tools should be enabled by default; if so, add `allow_memory_tools: true` and a default `memory:` block in config.
-3. Reconcile context budget values between code and docs.
-4. Prototype Journal 247 with:
+2. Reconcile context budget values between code and docs.
+3. Prototype Journal 247 with:
    - a JSONL journal writer,
    - a minimal config block,
    - a CLI command to view the latest entry,

@@ -70,9 +70,6 @@ from penguin.config import WORKSPACE_PATH  # Provides the resolved workspace dir
 # repository clean and ensures memory data lives alongside the rest of the runtime
 # workspace artefacts (conversations/, logs/, etc.)
 DEFAULT_STORAGE_PATH = Path(WORKSPACE_PATH) / "memory_db"
-# Ensure the directory exists early to avoid surprises later. This is a no-op if it is
-# already present.
-DEFAULT_STORAGE_PATH.mkdir(parents=True, exist_ok=True)
 
 __all__ = [
     # New provider system
@@ -81,6 +78,7 @@ __all__ = [
     'MemoryTool',
     'MemoryProviderFactory',
     'create_memory_provider',
+    'create_memory_system',
     
     # Individual providers
     'SQLiteMemoryProvider',
@@ -125,23 +123,19 @@ async def create_memory_system(config=None):
     Create and initialize a memory system with sensible defaults.
     
     Args:
-        config: Optional configuration dict. If None, uses auto-detection.
+        config: Optional provider settings. Omission uses local SQLite full text.
         
     Returns:
         Initialized MemoryTool instance ready for use
     """
-    if config is None:
-        # Fall back to a workspace-relative storage path instead of a path inside the
-        # repository. Users may still override this by passing an explicit config.
-        config = {
-            'provider': 'auto',
-            'storage_path': str(DEFAULT_STORAGE_PATH)
-        }
-    else:
-        # Ensure a storage_path key exists; if not, provide the workspace default.
-        config.setdefault('storage_path', str(DEFAULT_STORAGE_PATH))
-    
-    provider = create_memory_provider(config)
+    from penguin.config_memory import memory_settings
+
+    settings = memory_settings(
+        {"memory": {} if config is None else config}, workspace=Path(WORKSPACE_PATH)
+    )
+    if not settings["enabled"]:
+        raise MemoryProviderError("Memory is disabled")
+    provider = create_memory_provider(settings)
     await provider.initialize()
     
-    return MemoryTool(provider) 
+    return MemoryTool(provider)

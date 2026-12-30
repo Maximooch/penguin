@@ -6,6 +6,7 @@ import copy
 import json
 from typing import TYPE_CHECKING, Any
 
+from penguin.memory.access import memory_tool_allowed
 from penguin.multi.policy import (
     SUBAGENT_TOOL_NAMES,
     disabled_subagent_result,
@@ -55,6 +56,14 @@ def prepare_tool_call(
     policy = manager.effective_tool_policy(ctx)
     if not policy.allows(requested_name, name):
         return policy.denial_json(requested_name)
+    if not memory_tool_allowed(manager, name, ctx):
+        return json.dumps(
+            {
+                "error": "permission_denied",
+                "tool": name,
+                "reason": "Memory tools are disabled in this scope.",
+            }
+        )
     if name == "spawn_sub_agent" and isinstance(tool_input, dict):
         # The model may select conversation topology but cannot invent a more
         # privileged parent when spawning from a restricted child.
@@ -77,6 +86,11 @@ def prepare_tool_call(
             return json.dumps({"status": "error", "error": str(exc)})
 
     arguments = tool_input if isinstance(tool_input, dict) else {}
+    if name in {"reindex_workspace", "analyze_codebase"} and not arguments.get(
+        "directory"
+    ):
+        directory = manager.workspace_root if name == "reindex_workspace" else root
+        arguments = {**arguments, "directory": directory}
     provider = manager._get_mcp_provider()
     mcp = provider if provider.is_mcp_tool(name) else None
     try:

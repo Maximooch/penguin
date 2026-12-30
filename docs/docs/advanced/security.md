@@ -119,6 +119,12 @@ and automatically loaded `.env` files cannot disable checks. Project files
 may request read-only mode, add denied paths and require extra approvals.
 Configure additional allowed paths or broader modes in your user settings.
 
+Use your user configuration to enable diagnostics and select a log path.
+Project settings can turn diagnostics off. Automatically loaded `.env`
+files cannot redirect the credential stores, authentication cache, runtime
+event ledger, web logs, or executable and cache paths used by the TUI.
+Set those overrides in the launching environment.
+
 ```bash
 # Starts a local runtime with permission checks disabled. Use with caution.
 PENGUIN_YOLO=true uv run penguin-web
@@ -188,20 +194,10 @@ blocks dispatch.
 
 ### Web Interface
 
-In the web interface, approval requests appear as interactive prompts:
-
-```json
-{
-  "event": "approval_required",
-  "data": {
-    "request_id": "apr_abc123",
-    "tool_name": "bash",
-    "operation": "process.execute",
-    "resource": "rm -rf ./build",
-    "reason": "Destructive command requires approval"
-  }
-}
-```
+Interactive clients receive `permission.asked` and `permission.replied` on
+`GET /api/v1/events/sse`. The server scopes prompts and remembered grants
+to the authenticated caller. See [session ownership of replies](../api_reference/api_server.md#session-ownership-of-replies)
+for browser sign-in after an upgrade, credential rotation and strict session checks.
 
 ### API Approval
 
@@ -211,10 +207,11 @@ Approve or deny requests programmatically:
 # Approve a request
 curl -X POST http://127.0.0.1:9000/api/v1/approvals/apr_abc123/approve \
   -H "Content-Type: application/json" \
-  -d '{"scope": "once"}'
+  -d '{"scope": "once", "session_id": "sess_xyz"}'
 
 # Deny a request
-curl -X POST http://127.0.0.1:9000/api/v1/approvals/apr_abc123/deny
+curl -X POST http://127.0.0.1:9000/api/v1/approvals/apr_abc123/deny \
+  -H "X-Penguin-Session-Id: sess_xyz"
 
 # Pre-approve an operation pattern
 curl -X POST http://127.0.0.1:9000/api/v1/approvals/pre-approve \
@@ -563,7 +560,7 @@ security:
 
 **Approval flow not working:**
 1. Ensure WebSocket connection is active
-2. Check for `approval_required` events in browser console
+2. Check for `permission.asked` events on the authenticated SSE stream
 3. Verify session ID matches
 
 **Agent permissions not applying:**

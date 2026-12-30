@@ -32,6 +32,8 @@ def get_adapter(provider: str, model_config):
         provider_mapping = {
             "anthropic": ("anthropic", "AnthropicAdapter"),
             "ollama": ("ollama", "OllamaAdapter"),
+            "ollama_cloud": ("ollama", "OllamaAdapter"),
+            "local": ("ollama", "LocalChatAdapter"),
             "modal": ("modal", "ModalAdapter"),
             "openai": ("openai", "OpenAIAdapter"),
             "openai_compatible": ("openai_compatible", "OpenAICompatibleAdapter"),

@@ -16,6 +16,7 @@ from penguin.multi.diagnostics import private_tool_diagnostics
 from penguin.multi.policy import AGENT_CONTROL_TOOLS
 from penguin.security.tool_approval import ToolGrant, wait_for_tool_approval
 from penguin.tools.dispatch_authorization import prepare_tool_call
+from penguin.tools.memory_tools import memory_identity
 from penguin.tools.process_tools import PROCESS_TOOL_NAMES
 from penguin.utils.profiling import profile_operation
 
@@ -96,6 +97,7 @@ class AsyncToolDispatcher:
         self,
         tool_name: str,
         tool_input: dict[str, Any],
+        context: dict[str, Any] | None = None,
     ) -> Awaitable[Any]:
         """Build the selected async tool coroutine without scheduling it."""
 
@@ -108,6 +110,7 @@ class AsyncToolDispatcher:
                 tool_input.get("k", 5),
                 tool_input.get("memory_type"),
                 tool_input.get("categories"),
+                context=memory_identity(context),
             ),
             "pydoll_browser_navigate": lambda: manager.execute_pydoll_browser_navigate(
                 tool_input["url"]
@@ -123,6 +126,7 @@ class AsyncToolDispatcher:
                 tool_input.get("directory"),
                 tool_input.get("force_full", False),
                 tool_input.get("file_types"),
+                context=memory_identity(context),
             ),
             "send_message": lambda: manager._execute_send_message(tool_input),
             "spawn_sub_agent": lambda: manager._execute_spawn_sub_agent(tool_input),
@@ -253,7 +257,9 @@ class AsyncToolDispatcher:
                 diagnostic_input,
             )
             try:
-                result = await self._build_call(canonical_name, normalized_input)
+                result = await self._build_call(
+                    canonical_name, normalized_input, call.context
+                )
                 if result is None or (isinstance(result, list) and not result):
                     result = {"result": "No results found or empty directory."}
                 if private:

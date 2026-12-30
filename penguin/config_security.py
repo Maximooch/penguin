@@ -36,10 +36,27 @@ _PROCESS_ONLY = frozenset(
     {
         "APPDATA",
         "HOME",
+        "LINK_API_KEY",
+        "PENGUIN_A2A_API_KEY",
+        "PENGUIN_ALLOW_INSECURE_NO_AUTH",
+        "PENGUIN_API_KEYS",
+        "PENGUIN_CACHE_DIR",
         "PENGUIN_CONFIG_PATH",
         "PENGUIN_CWD",
+        "PENGUIN_LINK_AUTH_REQUIRED",
+        "PENGUIN_LOCAL_AUTH_CACHE_DIR",
+        "PENGUIN_OPENCODE_DIR",
+        "PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION",
         "PENGUIN_PROJECT_ROOT",
+        "PENGUIN_PROVIDER_AUTH_STORE",
+        "PENGUIN_PROVIDER_CREDENTIALS_STORE",
+        "PENGUIN_PUBLIC_ENDPOINTS",
         "PENGUIN_ROOT",
+        "PENGUIN_RUNTIME_EVENT_LEDGER_PATH",
+        "PENGUIN_TUI_BIN_PATH",
+        "PENGUIN_TUI_CACHE_DIR",
+        "PENGUIN_WEB_LOG_DIR",
+        "PENGUIN_WEB_LOG_FILE",
         "PENGUIN_WORKSPACE",
         "PENGUIN_WRITE_ROOT",
         "PENGUIN_YOLO",
@@ -47,6 +64,7 @@ _PROCESS_ONLY = frozenset(
         "XDG_CONFIG_HOME",
     }
 )
+_AUTH_PREFIXES = ("PENGUIN_AUTH_", "PENGUIN_JWT_", "PENGUIN_SESSION_")
 
 
 def security_enabled() -> bool:
@@ -65,7 +83,10 @@ def load_env_defaults(path: str) -> None:
     }:
         return
     for key, value in dotenv_values(path).items():
-        if value is not None and key.upper() not in _PROCESS_ONLY:
+        name = key.upper()
+        if name in _PROCESS_ONLY or name.startswith(_AUTH_PREFIXES):
+            continue
+        if value is not None:
             os.environ.setdefault(key, value)
 
 
@@ -148,6 +169,10 @@ def project_settings(
     cannot use the first layer to opt into commands in the second layer.
     """
     settings = data.copy()
+    # Only user settings can enable diagnostics or choose where logs are written.
+    diagnostics = settings.pop("diagnostics", None)
+    if isinstance(diagnostics, dict) and diagnostics.get("enabled") is False:
+        settings["diagnostics"] = {"enabled": False}
     _restrict_project_roots(settings, user, project_root)
     if _user_trust(user, "mcp", "trust_project_mcp"):
         mcp = settings.get("mcp")
@@ -189,4 +214,18 @@ def project_settings(
             restrictions["mode"] = "read_only"
         if restrictions:
             settings["security"] = restrictions
+    # Project files can opt out of memory but cannot switch providers, redirect
+    # a private store, start embedding downloads or override a user opt-out.
+    memory = settings.pop("memory", {})
+    if memory is False or (
+        isinstance(memory, dict) and memory.get("enabled") is False
+    ):
+        settings["memory"] = {"enabled": False}
+    tools = settings.get("tools")
+    if isinstance(tools, dict):
+        settings["tools"] = {
+            key: value
+            for key, value in tools.items()
+            if key not in {"allow_memory_tools", "enabled"} or value is False
+        }
     return settings

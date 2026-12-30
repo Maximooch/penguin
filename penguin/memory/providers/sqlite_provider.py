@@ -51,7 +51,7 @@ class SQLiteMemoryProvider(MemoryProvider):
         self.database_file = config.get('database_file', 'penguin_memory.db')
         self.storage_path = Path(config.get('storage_path', './memory_db'))
         self.enable_fts = config.get('enable_fts', True)
-        self.enable_embeddings = config.get('enable_embeddings', True)
+        self.enable_embeddings = config.get("enable_embeddings", False)
         
         # Full database path
         self.db_path = self.storage_path / self.database_file
@@ -700,5 +700,5 @@ class SQLiteMemoryProvider(MemoryProvider):
             for key, value in filters['metadata'].items():
                 if result_metadata.get(key) != value:
                     return False
-        
-        return True 
+
+        return True

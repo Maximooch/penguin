@@ -170,9 +170,10 @@ PENGUIN_MODEL=openai/gpt-5                   # Legacy fallback model id
 PENGUIN_PROVIDER=openrouter                  # Legacy fallback provider
 PENGUIN_TEMPERATURE=0.7
 PENGUIN_MAX_OUTPUT_TOKENS=4000
-PENGUIN_MAX_TOKENS=4000                      # Accepted alias for max output tokens
+PENGUIN_MAX_TOKENS=4000                      # Deprecated alias for PENGUIN_MAX_OUTPUT_TOKENS
 PENGUIN_MAX_HISTORY_TOKENS=200000
 PENGUIN_MAX_CONTEXT_WINDOW_TOKENS=200000
+PENGUIN_CONTEXT_WINDOW=200000                # Deprecated alias for PENGUIN_MAX_CONTEXT_WINDOW_TOKENS
 PENGUIN_CONTEXT_SAFETY_FRACTION=0.85
 PENGUIN_STREAMING_ENABLED=true
 PENGUIN_USE_RESPONSES_API=true
@@ -350,9 +351,10 @@ output:
   show_tool_results: true
 
 # --- Diagnostics ---
+# Set these in user configuration. Project YAML can only disable diagnostics.
 diagnostics:
-  enabled: true
-  verbose_logging: true
+  enabled: false
+  # A diagnostic value only. Request limits come from the selected model.
   max_context_tokens: 400000
   log_to_file: false
   log_path: null
@@ -397,14 +399,35 @@ cli:
     show_metadata: false
 ```
 
-> **Note on sections not listed here:** earlier versions of this guide
-> documented `logging:`, `providers:` (with `api_key`/`models` lists),
-> `memory:`, `web:`, `paths:`, and `project.storage`/`project.execution`
-> blocks. The current code does **not** read those YAML sections — model
-> provider credentials come from environment variables, the web server is
-> configured via environment variables, and memory providers are configured in
-> code (see `penguin/memory/providers/factory.py`). Treat any such YAML from
-> older setups as inert.
+## Local memory
+
+Memory tools are enabled when these sections are omitted. The first memory
+operation opens a local SQLite full-text database under the active workspace.
+The default settings require no embedding model or network request.
+
+```yaml
+tools:
+  allow_memory_tools: true
+memory:
+  enabled: true
+  provider: sqlite
+  providers:
+    sqlite:
+      enable_fts: true
+      enable_embeddings: false
+```
+
+Set `memory.enabled: false` to disable the provider or
+`tools.allow_memory_tools: false` to hide and block the memory tools.
+Use YAML booleans. Project files can disable memory. Only trusted user or
+explicit configuration can select a provider, set a custom storage path or
+enable embeddings. Existing databases stay in place when you change providers.
+See [memory storage and access](system/memory-system.md) for scope, indexing
+and the effect of credential changes.
+
+Model credentials and web deployment options have their own configuration
+paths. The legacy `logging:`, `providers:`, `web:`, `paths:` and
+`project.storage` or `project.execution` examples do not configure them.
 
 ## Context budgets
 
@@ -561,6 +584,91 @@ The resolved model config is produced by
 `penguin.llm.model_config.ModelConfig.for_model()`, which consults the
 environment variables listed above, the `model:` block, and `model_configs:`.
 Use `penguin config test-routing` to debug provider/model routing.
+
+### Local inference
+
+Run setup on the machine hosting Penguin. A loopback address points to that
+machine. In Docker, WSL, Codespaces or remote SSH it may point to a different
+environment from the terminal displaying Penguin.
+
+From a source checkout, list the models installed on the local Ollama server.
+Choose an exact tag returned by discovery, preserving capitalization and any
+namespace. A local connection requires no API key.
+
+```bash
+uv run python -m penguin.llm.local_setup ollama --discover
+uv run python -m penguin.llm.local_setup ollama --model "<exact-tag>"
+uv run penguin-cli --model "ollama/<exact-tag>" --prompt "Hello"
+```
+
+The saved endpoint takes precedence over `OLLAMA_HOST`, then
+`http://localhost:11434`. The server must answer the
+[version probe](https://docs.ollama.com/api-reference/get-version) and
+[model listing](https://docs.ollama.com/api/tags). Chat uses the native
+[Ollama HTTP protocol](https://docs.ollama.com/api/chat). The local path skips
+cloud-tagged models. Penguin cannot control forwarding inside a server you
+choose, so verify its configuration if all inference must remain on device.
+
+For an OpenAI-compatible server such as LM Studio, llama.cpp, vLLM or MLX,
+use `local` and specify the API root that serves `GET /models` and
+`POST /chat/completions`. The default is `http://localhost:1234/v1` and
+`PENGUIN_LOCAL_ENDPOINT` supplies a fallback when no endpoint has been saved.
+The server must support ordinary Chat Completions JSON or streaming SSE with
+usage enabled. Both local paths currently support text and omit native tool
+schemas, vision and reasoning controls.
+
+```bash
+uv run python -m penguin.llm.local_setup local --endpoint http://localhost:1234/v1 --discover
+uv run penguin-cli --model "local/<exact-id>" --prompt "Hello"
+```
+
+The user-owned file `~/.config/penguin/providers/local.json` stores endpoints
+and selected model tags. Selecting a tag there sets the provider's preferred
+model without changing the active provider for other sessions. To set a
+startup default, configure `model.provider` and `model.default` in your user
+config. A local selection never inherits cloud API keys or a generic API base.
+
+#### Trusted remote servers
+
+**Remote servers receive your prompts and workspace context.** Review the
+address before approving it. Non-loopback targets require `--trust-remote`.
+Unencrypted remote HTTP additionally requires `--trust-plaintext` and cannot
+use a bearer credential. Prefer HTTPS. Redirects and ambient HTTP proxies are
+disabled. Re-select the model after changing servers.
+
+```bash
+uv run python -m penguin.llm.local_setup ollama --endpoint https://models.example.org --trust-remote --discover
+uv run python -m penguin.llm.local_setup ollama --token --discover
+uv run python -m penguin.llm.local_setup ollama --remove-token
+```
+
+The optional `--token` prompt saves a bearer token through Penguin's provider
+credential store, bound to that specific endpoint. Protect the credential file
+as a secret. Removing a token preserves the endpoint and model selection.
+For [hosted Ollama](https://docs.ollama.com/quickstart), explicitly choose
+`ollama_cloud`, which uses a separate bearer token and the fixed
+`https://ollama.com` server.
+
+```bash
+uv run python -m penguin.llm.local_setup ollama_cloud --trust-remote --token --discover
+```
+
+#### Discovery API
+
+Clients can open `GET /provider/{providerID}/local` to probe a saved target
+or request `POST /provider/{providerID}/local/refresh` to bypass the cache.
+These routes accept only a provider ID. Endpoint setup stays on the backend
+host. Successful discovery is cached for 30 seconds and failures for three
+seconds. No background polling is required.
+
+`GET /provider` and `GET /config/providers` expose the cached model list and
+the `local` object. It reports the destination, warnings, and independent
+`configured`, `detected`, `authorized`, `ready` and `selected` flags. An empty
+server is connected and needs a model installed. An unreachable server needs
+an address check or restart. A model limit of zero means the server did not
+advertise that limit. Send `PATCH /config` with a provider-qualified model ID
+to switch the active runtime. A freshly discovered tag is saved with its
+endpoint. If the server stops or changes, refresh before selecting again.
 
 ### OpenAI Responses options
 
