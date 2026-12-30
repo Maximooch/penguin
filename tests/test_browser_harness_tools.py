@@ -756,6 +756,60 @@ def test_native_browser_tool_result_includes_page_metadata_for_model() -> None:
     assert "next: inspect page_info" in tool_result.output
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Example",
+        "https://example.test/",
+        {"images": ["one.jpg", "two.jpg"]},
+        '["title", "🖼"]',
+        0,
+        False,
+        "",
+        None,
+    ],
+)
+async def test_browser_js_replays_the_evaluated_value(value: object) -> None:
+    from penguin.tools.runtime import ToolCall, execute_tool_calls_serially
+
+    results = await execute_tool_calls_serially(
+        [
+            ToolCall(
+                id="js",
+                name="browser_js",
+                arguments={"expression": "document.title"},
+                source="responses",
+            )
+        ],
+        lambda _: {"result": "JavaScript evaluated", "value": value},
+    )
+
+    assert json.loads(results[0].output.split("value: ", 1)[1]) == value
+
+
+@pytest.mark.parametrize(
+    ("state", "ok"), [("loading", False), ("interactive", False), ("complete", True)]
+)
+def test_browser_wait_reports_spa_document_after_missed_load_event(
+    monkeypatch: pytest.MonkeyPatch, state: str, ok: bool
+) -> None:
+    from penguin.tools.runtime import tool_result_from_action_result
+
+    fake = _FakeBrowserHarnessModules(monkeypatch)
+    fake.helpers.wait_for_load = lambda timeout: False
+    fake.helpers.js = lambda expression: (
+        state if expression == "document.readyState" else None
+    )
+    result = BrowserHarnessAdapter().wait(mode="load")
+    assert result["ok"] is ok
+    output = tool_result_from_action_result(
+        {"action": "browser_wait", **result}, call_id="wait"
+    ).output
+    assert f"document.readyState: {state}" in output
+    if not ok:
+        assert "wait for a specific element" in output
+
+
 def test_native_screenshot_tool_result_includes_read_image_hint() -> None:
     from penguin.tools.runtime import tool_result_from_action_result
 
