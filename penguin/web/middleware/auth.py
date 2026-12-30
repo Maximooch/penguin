@@ -24,6 +24,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 import jwt
 
 from penguin.local_auth import is_web_auth_enabled
+from penguin.system.session_paths import is_session_id
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,21 @@ LINK_SERVICE_HTTP_SCOPE = frozenset(
 LINK_SERVICE_FORBIDDEN_DETAIL = (
     "The Link execution credential is not authorized for this endpoint."
 )
+
+
+def _link_service_allowed(method: str, path: str) -> bool:
+    """Allow only exact Link method/path pairs and one safe session ID."""
+    if (method, path) in LINK_SERVICE_HTTP_SCOPE:
+        return True
+    prefix = "/api/v1/link/session/"
+    if not path.startswith(prefix):
+        return False
+    session_id, _, operation = path[len(prefix):].partition("/")
+    return is_session_id(session_id) and (method, operation) in {
+        ("GET", "export"),
+        ("PUT", "import"),
+    }
+
 
 # Security scheme for Bearer token
 security = HTTPBearer(auto_error=False)
@@ -613,8 +629,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
 
         if (
             auth_result["method"] == "link_service"
-            and (request.method.upper(), request.url.path)
-            not in LINK_SERVICE_HTTP_SCOPE
+            and not _link_service_allowed(request.method.upper(), request.url.path)
         ):
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,

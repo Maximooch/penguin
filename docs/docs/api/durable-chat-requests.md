@@ -64,7 +64,7 @@ The identifier changes on each worker process start. Route follow-up calls
 to the same process when possible. If no original instance can be confirmed,
 surface the unknown outcome and reconcile external effects before starting
 new work. Never automatically resubmit an uncertain request after restoring
-conversation history.
+conversation history through [native session transfer](session-transfer.md).
 
 ### Owner crashes
 
