@@ -195,6 +195,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             "api_key": api_key,
             "base_url": model_config.api_base or None,
             "default_headers": default_headers or None,
+            "max_retries": 0,  # Runtime owns the shared attempt budget.
         }
 
     @property
