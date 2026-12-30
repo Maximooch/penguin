@@ -96,26 +96,6 @@ try:
 except ImportError:
     _conditional_exports = []
 
-# Re-export optional web/CLI classes from inner package
-try:
-    from penguin.penguin import (
-        create_app,
-        PenguinAPI,
-        PenguinWeb,
-        PenguinCLI,
-        get_cli_app,
-    )
-
-    _web_exports = [
-        "create_app",
-        "PenguinAPI",
-        "PenguinWeb",
-        "PenguinCLI",
-        "get_cli_app",
-    ]
-except ImportError:
-    _web_exports = []
-
 # Version helper - prefer explicit module, then installed dist metadata
 try:
     # Prefer local version module when working from source
@@ -126,6 +106,22 @@ except Exception:
         __version__ = version("penguin-ai")
     except PackageNotFoundError:  # Local dev mode without installed dist
         __version__ = "0.6.2.2"
+
+# The web app reads penguin.__version__ during import. Resolve it first,
+# and keep CLI availability independent of the optional web exports.
+try:
+    from penguin.penguin import PenguinAPI, PenguinWeb, create_app
+
+    _web_exports = ["create_app", "PenguinAPI", "PenguinWeb"]
+except ImportError:
+    _web_exports = []
+
+try:
+    from penguin.penguin import PenguinCLI, get_cli_app
+
+    _cli_exports = ["PenguinCLI", "get_cli_app"]
+except ImportError:
+    _cli_exports = []
 
 __all__ = [
     "Engine",
@@ -140,3 +136,4 @@ __all__ = [
 __all__.extend(_inner_exports)
 __all__.extend(_conditional_exports)
 __all__.extend(_web_exports)
+__all__.extend(_cli_exports)

@@ -102,7 +102,8 @@ async def run_engine_process(
     trace_log_info: Any,
 ) -> Any:
     """Dispatch a process request through the configured Engine."""
-    if multi_step:
+    tools_disabled = bool(context and context.get("tools_enabled") is False)
+    if multi_step and not tools_disabled:
         is_formal_task = bool(context and context.get("task_mode", False))
         _trace_engine_process(
             trace_log_info=trace_log_info,
@@ -139,6 +140,7 @@ async def run_engine_process(
 
     return await owner.engine.run_single_turn(
         message,
+        **({"tools_enabled": False} if tools_disabled else {}),
         image_paths=image_paths,
         streaming=streaming,
         stream_callback=engine_stream_callback,

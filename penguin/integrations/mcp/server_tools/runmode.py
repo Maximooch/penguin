@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
@@ -14,6 +15,10 @@ from penguin.project.runtime_jobs import (
     TERMINAL_RUNTIME_JOB_STATUSES,
     build_runtime_job_record,
 )
+from penguin.runtime.attempts import bind_attempt
+from penguin.runtime.task_scope import task_scope
+from penguin.system.execution_context import execution_context_scope
+from penguin.system.process_owner import local_process_owner
 from penguin.web.services.project_payloads import serialize_task_payload
 
 
@@ -103,8 +108,8 @@ class RunModeJobRegistry:
         self._persist(record)
 
         thread = threading.Thread(
-            target=self._run_job_thread,
-            args=(record.job_id, runner),
+            target=copy_context().run,
+            args=(self._run_job_thread, record.job_id, runner),
             name=f"penguin-mcp-runmode-{record.job_id[:8]}",
             daemon=True,
         )
@@ -260,7 +265,8 @@ class RunModeJobRegistry:
             record.updated_at = datetime.now(timezone.utc).isoformat()
         self._persist(record)
         try:
-            result = asyncio.run(runner(record))
+            with bind_attempt(record.job_id):
+                result = asyncio.run(runner(record))
             with self._lock:
                 record.result = result
                 mapped_status = _job_status_from_result(result)
@@ -307,7 +313,10 @@ class RunModeJobRegistry:
             updated_at=record.updated_at,
             finished_at=record.finished_at,
             cancel_requested=record.cancel_requested,
+            cancel_requested_at=record.cancel_requested_at,
             cancel_reason=record.metadata.get("cancel_reason"),
+            heartbeat_at=record.updated_at,
+            process_owner=local_process_owner(),
             result=record.result,
             error=record.error,
             metadata=record.metadata,
@@ -458,11 +467,6 @@ async def _execute_task_job(
 ) -> Dict[str, Any]:
     """Execute one project task through the same RunMode path as the web route."""
     from penguin.run_mode import RunMode
-    from penguin.system.execution_context import (
-        ExecutionContext,
-        execution_context_scope,
-        normalize_directory,
-    )
 
     task_id = arguments.get("task_id")
     if not task_id:
@@ -484,16 +488,12 @@ async def _execute_task_job(
         "get_project_async",
     ):
         project = await project_manager.get_project_async(task.project_id)
-    resolved_directory = normalize_directory(
-        arguments.get("directory")
-    ) or normalize_directory(getattr(project, "workspace_path", None))
-    session_id = arguments.get("session_id")
-    execution_context = ExecutionContext(
-        session_id=session_id,
-        conversation_id=session_id,
-        directory=resolved_directory,
-        project_root=resolved_directory,
-        workspace_root=resolved_directory,
+    if arguments.get("project_id") and arguments["project_id"] != task.project_id:
+        return {"status": "error", "message": "Task does not belong to the project"}
+    execution_context = task_scope(
+        project,
+        session_id=arguments.get("session_id"),
+        directory=arguments.get("directory"),
         request_id=f"mcp-task-execute:{task_id}",
     )
 
@@ -508,9 +508,9 @@ async def _execute_task_job(
                 "task_id": task.id,
                 "project_id": task.project_id,
                 "priority": task.priority,
-                "session_id": session_id,
-                "conversation_id": session_id,
-                "directory": resolved_directory,
+                "session_id": execution_context.session_id,
+                "conversation_id": execution_context.conversation_id,
+                "directory": execution_context.directory,
             },
         )
 
@@ -607,11 +607,6 @@ async def _resume_clarification_job(
 ) -> Dict[str, Any]:
     """Answer the latest clarification request and resume task execution."""
     from penguin.run_mode import RunMode
-    from penguin.system.execution_context import (
-        ExecutionContext,
-        execution_context_scope,
-        normalize_directory,
-    )
 
     task_id = arguments.get("task_id")
     answer = arguments.get("answer")
@@ -634,16 +629,12 @@ async def _resume_clarification_job(
         "get_project_async",
     ):
         project = await project_manager.get_project_async(task.project_id)
-    resolved_directory = normalize_directory(
-        arguments.get("directory")
-    ) or normalize_directory(getattr(project, "workspace_path", None))
-    session_id = arguments.get("session_id")
-    execution_context = ExecutionContext(
-        session_id=session_id,
-        conversation_id=session_id,
-        directory=resolved_directory,
-        project_root=resolved_directory,
-        workspace_root=resolved_directory,
+    if arguments.get("project_id") and arguments["project_id"] != task.project_id:
+        return {"status": "error", "message": "Task does not belong to the project"}
+    execution_context = task_scope(
+        project,
+        session_id=arguments.get("session_id"),
+        directory=arguments.get("directory"),
         request_id=f"mcp-task-resume:{task_id}",
     )
 
@@ -655,6 +646,7 @@ async def _resume_clarification_job(
             task_id=str(task_id),
             answer=str(answer),
             answered_by=arguments.get("answered_by"),
+            question_id=arguments.get("question_id"),
         )
 
     updated_task = await project_manager.get_task_async(str(task_id))
@@ -926,6 +918,10 @@ def build_runmode_tools(
                     "answer": {
                         "type": "string",
                         "description": "Answer to the latest open clarification request.",
+                    },
+                    "question_id": {
+                        "type": "string",
+                        "description": "Only resume this exact question, if still open.",
                     },
                     "answered_by": {
                         "type": "string",

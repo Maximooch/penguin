@@ -275,13 +275,17 @@ class TestPenguinClientChatMethods:
 
         response = await client.chat("Analyze this code", options)
 
-        client._core.process_message.assert_called_once_with(
-            message="Analyze this code",
-            context={"project": "test"},
+        assert response == "Processed response"
+        client._core.process_message.assert_not_called()
+        client._core.process.assert_awaited_once_with(
+            input_data={"text": "Analyze this code", "image_path": "/path/to/image.png"},
+            context={"project": "test", "tools_enabled": False},
             conversation_id="conv_123",
             agent_id="agent_007",
             context_files=["file1.py"],
-            streaming=True
+            streaming=True,
+            max_iterations=None,
+            multi_step=False,
         )
 
     @pytest.mark.asyncio
