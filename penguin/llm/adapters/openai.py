@@ -1337,7 +1337,6 @@ class OpenAIAdapter(BaseAdapter):
         access = oauth_record.get("access")
         if isinstance(access, str) and access.strip():
             os.environ["OPENAI_OAUTH_ACCESS_TOKEN"] = access.strip()
-            self.model_config.api_key = access.strip()
 
         account_id = oauth_record.get("accountId")
         if isinstance(account_id, str) and account_id.strip():

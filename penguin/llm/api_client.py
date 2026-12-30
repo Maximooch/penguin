@@ -34,7 +34,7 @@ from .contracts import (
 from .litellm_support import load_litellm_gateway_class, load_litellm_module
 from .model_config import ModelConfig
 from .provider_registry import ProviderRegistry
-from .provider_transform import apply_model_config_transforms, build_llm_error
+from .provider_transform import build_llm_error
 from .providers.link.context import LinkInferenceContext
 
 # Lazy import gateways to avoid import overhead
@@ -309,8 +309,6 @@ class APIClient:
             model_config (ModelConfig): Configuration for the AI model, including
                                         the 'client_preference'.
         """
-        self.model_config = model_config
-        self._canonicalize_native_model_id()
         self.system_prompt = None
         self.logger = logging.getLogger(__name__)
         self.client_handler = None  # Will be set based on preference
@@ -332,11 +330,13 @@ class APIClient:
 
         # --- Instantiate the correct handler via the shared registry ---
         try:
-            self.client_handler = self.provider_registry.create_handler(
-                model_config,
-                base_url=self._base_url,
-                extra_headers=self._extra_headers,
-                link_context=self._link_context,
+            self.model_config, self.client_handler = (
+                self.provider_registry.resolve_handler(
+                    model_config,
+                    base_url=self._base_url,
+                    extra_headers=self._extra_headers,
+                    link_context=self._link_context,
+                )
             )
             self.logger.info(
                 "Using %s for %s (provider=%s, preference=%s)",
@@ -360,35 +360,8 @@ class APIClient:
 
         # Common properties (potentially less relevant now?)
         self.max_history_tokens = (
-            model_config.max_history_tokens or get_default_max_history_tokens()
+            self.model_config.max_history_tokens or get_default_max_history_tokens()
         )
-
-        # Clean up old logging/prints
-        # print("\n=== API Client Initialization ===")
-        # print(f"Model: {model_config.model}") # Logged above
-        # print(f"Provider: {model_config.provider}") # Logged above
-        # print(f"Client Handler: {type(self.client_handler).__name__}") # Logged above
-        # print(f"API Key Present: {bool(model_config.api_key)}") # Less direct control now
-        # print("===============================\n")
-
-        # OpenAI Assistants API handling - needs review
-        # This seems tied to OpenAI native implementation. How does it fit with LiteLLM?
-        # LiteLLM has its own proxy endpoint for assistants. If using that, this logic is wrong.
-        # If using OpenAI native adapter, this might still be relevant.
-        # Let's comment it out for now, needs rethinking based on how Assistants are used.
-        # if model_config.use_assistants_api and model_config.provider == 'openai' and model_config.client_preference == 'native':
-        #     self.logger.info("Attempting to use OpenAI Assistants API via native adapter")
-        #     # Logic for Assistants API tied to native adapter needs confirmation
-        #     if hasattr(self.client_handler, 'assistant_manager'):
-        #          self.logger.info("Native adapter has assistant manager.")
-        #     else:
-        #          self.logger.warning("Native adapter selected with use_assistants_api=True, but adapter lacks assistant_manager.")
-        # else:
-        #      pass # Not using assistants or not using OpenAI native
-
-    def _canonicalize_native_model_id(self) -> None:
-        """Normalize provider-prefixed native model IDs before adapter creation."""
-        apply_model_config_transforms(self.model_config)
 
     def set_system_prompt(self, prompt: str) -> None:
         """Set the system prompt."""
