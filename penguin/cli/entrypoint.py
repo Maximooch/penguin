@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 _FORCE_TUI_ALIASES = {"tui", "ptui"}
 _FORCE_CLI_ALIASES = {"cli", "headless"}
-_DAEMON_COMMANDS = {"daemon", "maintenance", "service"}
+_DAEMON_COMMANDS = {"daemon", "maintenance", "schedule", "service"}
 
 _CLI_COMMANDS = {
     *_DAEMON_COMMANDS,

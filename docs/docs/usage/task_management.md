@@ -215,6 +215,11 @@ automatic repair. Recovery never dispatches a model or retries a tool.
 
 ## Local automations
 
+The local daemon can run [scheduled reports](daemon.md#scheduled-reports)
+using these same limits. An interval heartbeat only calls a model when a
+project has new or changed ready work. It leaves claims and approval to the
+project workflow.
+
 An operator can invoke a task through a configured `RunMode` that uses the same
 project manager. The caller supplies the delivery key and a conservative upper
 bound on the cost in millionths of a dollar. The task keeps the caller's

@@ -59,6 +59,8 @@ Other entrypoints:
 - `penguin-web` - FastAPI server for web/API usage
 - [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
   optional per-user supervision on Linux and macOS
+- [`penguin schedule`](docs/docs/usage/daemon.md#scheduled-reports) - finite UTC
+  schedules and project heartbeats that run inside the local daemon
 
 ### Web Server Logs
 
