@@ -40,6 +40,7 @@ from penguin.security import (
     WorkspaceBoundaryPolicy,
 )
 from penguin.security.agent_registry import AgentPolicyRegistry
+from penguin.security.session_access import bind_tool_scope
 from penguin.security.tool_permissions import check_tool_permission, get_tool_operations
 from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
@@ -704,8 +705,8 @@ class ToolManager:
             return None, None
 
         name = self._canonical_tool_name(tool_name)
-        ctx = dict(context) if context is not None else self._merged_execution_context()
         try:
+            ctx = bind_tool_scope(get_current_execution_context_dict(), context)
             self._bind_file_roots(ctx, name)
         except (ValueError, OSError, RuntimeError) as exc:
             return PermissionResult.DENY, str(exc)
@@ -2639,26 +2640,8 @@ class ToolManager:
     def _merged_execution_context(
         self, context: Optional[dict[str, Any]] = None
     ) -> dict[str, Any]:
-        """Merge explicit context with request-scoped execution context."""
-        merged: dict[str, Any] = {}
-        current = get_current_execution_context_dict()
-        if isinstance(current, dict):
-            merged.update(current)
-        if isinstance(context, dict):
-            merged.update(context)
-        # Nested calls cannot switch their live caller's identity by supplying
-        # an explicit context dictionary.
-        if current.get("agent_id"):
-            merged["agent_id"] = current["agent_id"]
-        # A nested dispatch may add metadata, but it cannot replace a live
-        # request's directory or inject extra roots into a narrower session.
-        root_keys = ("directory", "project_root", "workspace_root", "allowed_roots")
-        if any(current.get(key) is not None for key in root_keys):
-            for key in root_keys:
-                merged[key] = current.get(key)
-        from penguin.security.session_access import apply_session_access
-
-        return apply_session_access(merged)
+        """Bind one caller before resolving tool resources or asking for approval."""
+        return bind_tool_scope(get_current_execution_context_dict(), context)
 
     def _resolve_file_root(self, context: Optional[dict[str, Any]] = None) -> str:
         """Resolve effective file root for a tool call without global mutation."""
