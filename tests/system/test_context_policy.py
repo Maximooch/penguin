@@ -219,4 +219,6 @@ def test_agents_share_policy_with_independent_budgets(tmp_path: Path) -> None:
         assert child.policy is manager.context_window.policy is policy
         assert child.max_context_window_tokens == 24_000
     finally:
-        manager.close()
+        # Auto-save is disabled for the root and the child.
+        for store in manager.agent_session_managers.values():
+            store.flush_pending_saves()
