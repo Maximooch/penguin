@@ -447,6 +447,11 @@ def test_job_owns_grandchild_after_both_ancestors_exit(runtime, operation):
         "$info.Arguments = '-NoProfile -NonInteractive "
         "-Command Start-Sleep -Seconds 60'; "
         "$info.UseShellExecute = $false; $info.CreateNoWindow = $true; "
+        # The job handle must be the reason the descendant is still owned.
+        # Do not let it keep the launcher's capture pipes open.
+        "$info.RedirectStandardInput = $true; "
+        "$info.RedirectStandardOutput = $true; "
+        "$info.RedirectStandardError = $true; "
         "$child = [System.Diagnostics.Process]::Start($info); "
         "[Console]::WriteLine($child.Id)"
     )
@@ -455,8 +460,14 @@ def test_job_owns_grandchild_after_both_ancestors_exit(runtime, operation):
     )
     runtime._max_processes = 1
     process_id = runtime.start(command)["process_id"]
+    # Cold PowerShell startup on hosted Windows runners can take longer
+    # than the process exit deadline. Wait for the PID write to start
+    # before measuring exit. The next poll must replay that output.
+    started = runtime.poll(process_id, wait_ms=25_000)
+    assert started["output"], started
     finished = finish(runtime, process_id)
     assert finished["returncode"] == 0
+    assert finished["output"].startswith(started["output"])
     child = psutil.Process(int(finished["output"].split()[-1]))
     try:
         assert child.is_running()
