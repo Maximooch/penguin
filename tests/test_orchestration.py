@@ -316,18 +316,5 @@ class TestWorkflowInfo:
         assert data["phase"] == "implement"
 
 
-# Integration test placeholder for Temporal
-class TestTemporalBackend:
-    """Test Temporal backend (requires Temporal server)."""
-    
-    @pytest.mark.skip(reason="Requires running Temporal server")
-    @pytest.mark.asyncio
-    async def test_temporal_workflow(self):
-        """Test workflow execution via Temporal."""
-        # This test requires a running Temporal server
-        # Run with: temporal server start-dev
-        pass
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
