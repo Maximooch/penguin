@@ -110,6 +110,40 @@ example, `product` maps to work mode `build` plus the product overlay, while
 `terse` maps to build mode plus minimal personality and plain response style.
 New configuration should use the orthogonal fields above.
 
+### Per-session prompts
+
+Python callers can render a prompt without a running core.
+
+```python
+from penguin.system_prompt import PromptComposition, render_prompt
+
+settings = PromptComposition(work_mode="review", output_style="plain")
+rendered = render_prompt(settings)
+print(rendered.fingerprint)
+for section in rendered.sections:
+    print(section.name, section.source, section.estimated_tokens)
+```
+
+`core.prompt_composition` and `core.get_rendered_prompt()` return immutable
+snapshots for the active conversation, agent and authenticated caller. Use
+`set_prompt_mode`, `set_work_mode`, `set_output_style` or `set_system_prompt` to
+change the next turn. Changes live in the core process. Set persistent defaults
+in configuration. New agents and model clients start with the installation
+defaults in `core.system_prompt`. A legacy `get_builder()` call returns an
+independent builder with the current task's compatibility defaults.
+
+Fingerprints cover the rendered UTF-8 bytes. Section estimates use four bytes
+per token for diagnostics. The context window manager separately budgets the
+actual request. Avoid logging `rendered.text` or personality preferences.
+
+Each Engine turn on an initialized core adds a small `<runtime_facts>` block
+before the latest user content in a detached request. It includes the local
+timestamp with UTC offset, operating system, architecture, Penguin version,
+recognized provider and model names, and known token limits. The provider and
+model see these facts. Tool calls and retries in the same turn reuse them.
+The transcript retains the original user content. Paths, hostnames, session
+identifiers, credentials and permission decisions stay outside the block.
+
 Prompt settings do not create default execution limits. An unconfigured goal
 still continues until completion, interruption, required input, or a real
 external/runtime failure. Configured token, iteration, and time limits remain
