@@ -577,12 +577,25 @@ class ProjectManager:
                 "Task claim is no longer current",
                 task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
             )
+        if (
+            claim_id is None
+            and task.status == TaskStatus.RUNNING
+            and task.transition_history
+            and task.transition_history[-1].user_id
+        ):
+            raise StateTransitionError(
+                "Only the current task owner can submit this execution",
+                task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
+            )
         previous, version = task.status, task.updated_at
         if not task.get_current_execution():
             task.start_execution(
                 executor_id=executor_id,
                 task_prompt=task_prompt or f"Project task execution: {task.title}",
-                context=context or {},
+                context={
+                    key: value for key, value in (context or {}).items()
+                    if key != "task_evidence"
+                },
             )
 
         task.complete_current_execution(
@@ -591,7 +604,8 @@ class ProjectManager:
         )
 
         if not self.storage.update_task(
-            task, expected_status=previous, expected_updated_at=version
+            task, expected_status=previous, expected_updated_at=version,
+            review_context=context or {},
         ):
             raise StateTransitionError(
                 "Task changed before review could be recorded",

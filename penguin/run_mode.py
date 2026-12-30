@@ -19,6 +19,7 @@ from penguin.config import (
 )
 from penguin.project.claims import scheduled_task
 from penguin.runtime.attempts import active_run
+from penguin.runtime.evidence import observed_changes
 from penguin.runtime.execution import execute_attempt, execute_claim
 from penguin.system.state import MessageCategory
 
@@ -877,7 +878,10 @@ class RunMode:
                             executor_id="runmode",
                             response=task_result.get("message", ""),
                             task_prompt=f"RunMode execution: {task_data['name']}",
-                            context={"source": "runmode_continuous"},
+                            context={
+                                "source": "runmode_continuous",
+                                **observed_changes(task_result),
+                            },
                             **({"claim_id": claim.owner} if claim.owner else {}),
                         )
                 if review_ready:

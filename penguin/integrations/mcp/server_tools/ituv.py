@@ -7,6 +7,7 @@ import logging
 from typing import Any, Optional
 
 from penguin.integrations.mcp.server_tools.base import MCPServerTool
+from penguin.project.exceptions import StateTransitionError, ValidationError
 from penguin.project.models import ArtifactEvidence, DependencyPolicy, TaskPhase, TaskStatus
 from penguin.web.services.project_payloads import (
     serialize_project_payload,
@@ -252,16 +253,24 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
                     "phase": TaskPhase.DONE.value,
                 },
             )
-        updated = project_manager.mark_task_execution_ready_for_review(
-            task_id=task_id,
-            executor_id=_optional_str(arguments.get("executor_id")) or "mcp",
-            response=(
-                _optional_str(arguments.get("response"))
-                or "Marked ready by MCP ITUV tool."
-            ),
-            task_prompt=_optional_str(arguments.get("task_prompt")),
-            context=_optional_dict(arguments.get("context")),
-        )
+        try:
+            updated = project_manager.mark_task_execution_ready_for_review(
+                task_id=task_id,
+                executor_id=_optional_str(arguments.get("executor_id")) or "mcp",
+                response=(
+                    _optional_str(arguments.get("response"))
+                    or "Marked ready by MCP ITUV tool."
+                ),
+                task_prompt=_optional_str(arguments.get("task_prompt")),
+                context=_optional_dict(arguments.get("context")),
+            )
+        except (StateTransitionError, ValidationError) as exc:
+            return _mutation_rejected(
+                task_id=task_id,
+                action="mark_ready_for_review",
+                reason=str(exc),
+                before=before,
+            )
         return {
             "status": "applied",
             "task_id": task_id,

@@ -12,11 +12,12 @@ from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
 from penguin.runtime.attempts import begin_attempt, record_task_transition
+from penguin.runtime.evidence import admit_review, ensure_evidence_schema
 from penguin.runtime.persistence import ensure_run_schema, write_job
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
 from .runtime_jobs import RuntimeJobRecord
-from .exceptions import StorageError
+from .exceptions import StateTransitionError, StorageError
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,7 @@ class ProjectStorage:
                 )
             """)
             ensure_run_schema(conn)
+            ensure_evidence_schema(conn)
             
             # Indexes for better query performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks (project_id)")
@@ -299,6 +301,11 @@ class ProjectStorage:
 
     def create_task(self, task: Task) -> None:
         """Create a new task in the database."""
+        if task.status == TaskStatus.PENDING_REVIEW:
+            raise StateTransitionError(
+                "Create the task before submitting review evidence",
+                "new", "pending_review", task.id,
+            )
         with self._get_connection() as conn:
             conn.execute("""
                 INSERT INTO tasks (
@@ -447,15 +454,22 @@ class ProjectStorage:
         *,
         expected_status: TaskStatus | None = None,
         expected_updated_at: str | None = None,
+        review_context: dict[str, Any] | None = None,
     ) -> bool:
         """Write a task and its history only if the supplied snapshot still owns it."""
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute(
-                "SELECT status FROM tasks WHERE id=?", (task.id,)
+                "SELECT status,updated_at FROM tasks WHERE id=?", (task.id,)
             ).fetchone()
-            if previous is None:
+            if (
+                previous is None
+                or (expected_status and previous["status"] != expected_status.value)
+                or (expected_updated_at and previous["updated_at"] != expected_updated_at)
+            ):
                 return False
+            if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
+                admit_review(conn, self, task, previous["status"], review_context)
             updated = conn.execute("""
                 UPDATE tasks SET
                     title = ?, description = ?, status = ?, phase = ?,
