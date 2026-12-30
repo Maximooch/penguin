@@ -210,3 +210,37 @@ def test_does_not_inherit_model_specific_metadata_from_the_base_model(
     assert model_config.supports_reasoning is False
     assert original.max_context_window_tokens == 128_000
     assert original.reasoning_effort == "ultra"
+
+
+def test_request_bearers_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from penguin.web.services.link_inference import LinkAuthorizationUnavailable
+
+    monkeypatch.setenv("LINK_INFERENCE_SERVICE_TOKEN", "ambient")
+    monkeypatch.setenv("LINK_INFERENCE_BASE_URL", "https://gateway.example/api/v1")
+    core = SimpleNamespace(
+        model_config=ModelConfig(model="base", provider="openrouter")
+    )
+    tokens = ["lk-run-" + char * 43 for char in "ab"]
+    clients = [
+        resolve_link_inference_runtime(core, _execution(), None, runtime_token=t)[1]
+        for t in tokens
+    ]
+    for token, client in zip(tokens, clients):
+        provider = client.client_handler
+        assert provider.config.protocol == "chat_completions"
+        headers = provider._headers("request")
+        assert headers["Authorization"] == "Bearer " + token
+        assert "X-Link-Service-Auth" not in headers
+        assert token not in repr(provider.config) + repr(provider.context) + repr(
+            client.model_config
+        )
+    for token in ("", "bad"):
+        with pytest.raises(LinkAuthorizationUnavailable):
+            resolve_link_inference_runtime(
+                core, _execution(), None, runtime_token=token
+            )
+    monkeypatch.setenv("LINK_INFERENCE_BASE_URL", "http://remote.example/api/v1")
+    with pytest.raises(LinkAuthorizationUnavailable):
+        resolve_link_inference_runtime(
+            core, _execution(), None, runtime_token=tokens[0]
+        )

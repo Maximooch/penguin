@@ -36,6 +36,7 @@ from .model_config import ModelConfig
 from .provider_registry import ProviderRegistry
 from .provider_transform import apply_model_config_transforms, build_llm_error
 from .providers.link.context import LinkInferenceContext
+from .providers.link.provider import LinkProviderConfig
 
 # Lazy import gateways to avoid import overhead
 # from .litellm_gateway import LiteLLMGateway
@@ -301,6 +302,7 @@ class APIClient:
         base_url: Optional[str] = None,
         extra_headers: Optional[Dict[str, str]] = None,
         link_context: Optional[LinkInferenceContext] = None,
+        link_config: Optional[LinkProviderConfig] = None,
     ):
         """
         Initialize the APIClient.
@@ -337,6 +339,7 @@ class APIClient:
                 base_url=self._base_url,
                 extra_headers=self._extra_headers,
                 link_context=self._link_context,
+                link_config=link_config,
             )
             self.logger.info(
                 "Using %s for %s (provider=%s, preference=%s)",
