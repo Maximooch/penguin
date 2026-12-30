@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from .exceptions import StorageError, ValidationError
 from .markdown import parse_markdown
+from .specification_preview import SpecificationPreview, preview_markdown
 
 __all__ = [
     "ProjectSpecificationParser",
@@ -22,6 +23,13 @@ logger = logging.getLogger(__name__)
 
 class ProjectSpecificationParser:
     """Parses natural language project specifications into structured plans."""
+
+    @staticmethod
+    def preview(
+        content: str, *, project_name: str | None = None
+    ) -> SpecificationPreview:
+        """Inspect an inline specification without a model, tools or storage."""
+        return preview_markdown(content, project_name=project_name)
     
     def __init__(self, engine, project_manager):
         """Initialize with Engine and ProjectManager instances.

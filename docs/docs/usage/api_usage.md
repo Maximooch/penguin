@@ -393,6 +393,53 @@ project_data = response.json()
 print(f"Created project: {project_data}")
 ```
 
+### Preview a specification
+
+Send inline Markdown to `POST /api/v1/specs/parse` with an authenticated
+local credential or the dedicated Link service key. The latter belongs on a
+trusted backend. The endpoint requires authentication even when mounted in
+an application that skips authentication elsewhere.
+
+```python
+import os
+
+import requests
+
+response = requests.post(
+    "http://127.0.0.1:9000/api/v1/specs/parse",
+    headers={"X-API-Key": os.environ["PENGUIN_API_KEY"]},
+    json={
+        "content": (
+            "# Spec: Release\n## Requirements\n- [ ] Build an archive\n"
+            "## Acceptance Criteria\n- [ ] Reproduce the archive twice"
+        ),
+        "project_context": {"name": "Packaging"},
+    },
+    timeout=15,
+)
+response.raise_for_status()
+preview = response.json()
+print(preview["structure"]["title"], preview["tasks"][0]["title"])
+```
+
+Use a single heading and one flat list under `## Requirements` or
+`## Tasks`. The optional `project_context.name` supplies a missing title.
+An optional `project_context.github_url` is an HTTPS label without credentials
+or query parameters. Penguin never fetches it. The preview uses no model or
+tools, creates no records and grants no execution or review permission.
+
+The version 1 response contains `structure`, `acceptance_criteria`,
+`domain_model` and `tasks`. Task entries preserve source order, one-based
+line numbers and checkbox values. A checked box records what the author
+wrote. It cannot mark a task complete. Domain groups use third-level headings
+and lists. Dependency entries support `Depends on:` and `Blocks:` labels
+without resolving external issue IDs. Treat all returned Markdown as
+untrusted text and sanitize it before rendering HTML.
+
+Limits are 1 MiB of uncompressed JSON, 512 KiB of UTF-8 Markdown and 500
+proposed tasks. Oversized bodies receive `413`, malformed JSON receives
+`400` and invalid fields or unsupported outlines receive `422`.
+
 ### Execute a task
 
 Use one API key from the server's `PENGUIN_API_KEYS` list as the client's

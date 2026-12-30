@@ -180,6 +180,7 @@ from penguin.web.services.task_execution import (
     queue_task,
 )
 from penguin.web.services.task_stream import stream_task as stream_runmode_task
+from penguin.web.specification_routes import router as specification_router
 from penguin.web.services.projects import (
     delete_project_with_tasks,
     initialize_project_from_blueprint,
@@ -1809,6 +1810,7 @@ class SkillDeactivateRequest(BaseModel):
 
 
 router = APIRouter()
+router.include_router(specification_router)
 
 
 async def get_core():
@@ -3104,12 +3106,13 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
 
     authenticate_link_service_request(http_request)
     from penguin.system.tool_environment import tool_environment_capabilities
-    from penguin.web.services import session_transfer
+    from penguin.web.services import session_transfer, specifications
     from penguin.web.services.chat_requests import runtime_instance_id
 
     return {
         "runtime_instance_id": runtime_instance_id(),
         "session_transfer": session_transfer.capabilities(),
+        "specification_preview": specifications.capabilities(),
         "tool_environment": tool_environment_capabilities(),
         **(await resolve_external_subscription_capabilities()),
         "child_events": child_event_capabilities(),
