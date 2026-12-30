@@ -438,7 +438,9 @@ def test_openai_adapter_uses_oauth_access_token_when_api_key_missing(
             api_key: str,
             base_url: str | None = None,
             default_headers: dict[str, str] | None = None,
+            max_retries: int = 0,
         ) -> None:
+            assert max_retries == 0
             self.api_key = api_key
             self.base_url = base_url
             self.default_headers = default_headers
