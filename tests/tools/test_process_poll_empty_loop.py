@@ -17,6 +17,7 @@ from penguin.tools.runtime import (
     hash_tool_output,
     tool_results_loop_identity,
 )
+from tests.tools.process_commands import WAIT_FOR_INPUT, python_command
 
 
 @pytest.fixture
@@ -38,7 +39,7 @@ def _wait_for_stdout(
 
 
 def test_first_default_poll_recovers_ready_output(runtime: ProcessRuntime) -> None:
-    started = runtime.start("printf 'hello\\n'; read line", stdin=True)
+    started = runtime.start(python_command("print('hello'); input()"), stdin=True)
     process_id = started["process_id"]
     _wait_for_stdout(runtime, process_id)
 
@@ -54,7 +55,7 @@ def test_returned_cursor_does_not_skip_output(
     runtime: ProcessRuntime, after_output: bool
 ) -> None:
     started = runtime.start(
-        "read first; printf 'first\\n'; read second; printf 'second\\n'; read done",
+        python_command("input(); print('first'); input(); print('second'); input()"),
         stdin=True,
     )
     process_id = started["process_id"]
@@ -79,7 +80,7 @@ def test_returned_cursor_does_not_skip_output(
 def test_running_process_can_wait_through_three_empty_polls(
     runtime: ProcessRuntime,
 ) -> None:
-    process_id = runtime.start("read done", stdin=True)["process_id"]
+    process_id = runtime.start(WAIT_FOR_INPUT, stdin=True)["process_id"]
     state = LoopState()
     for _ in range(3):
         polled = runtime.poll(process_id)
@@ -93,7 +94,7 @@ def test_running_process_can_wait_through_three_empty_polls(
 async def test_scheduler_preserves_running_process_metadata_and_nonempty_hash(
     runtime: ProcessRuntime,
 ) -> None:
-    process_id = runtime.start("read done", stdin=True)["process_id"]
+    process_id = runtime.start(WAIT_FOR_INPUT, stdin=True)["process_id"]
 
     def execute_call(call: ToolCall) -> dict[str, Any]:
         return runtime.poll(call.arguments["process_id"])
