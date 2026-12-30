@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from penguin.llm.contracts import stable_payload_hash
 from penguin.prompt.request import RequestPrompt, activate_request_prompt
-from penguin.prompt.workspace import add_workspace_context
+from penguin.prompt.workspace import active_recall, add_workspace_context
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_loader import ContextFiles
 from penguin.system.context_window import ContextWindowManager
@@ -165,10 +165,12 @@ async def _summarize(
         )
         with activate_request_prompt(client, selection.prompt):
             notes = add_workspace_context(client, [])
+        recall = active_recall(client, session.id, agent_id)
         return stable_payload_hash(
             (
                 prompt,
                 notes,
+                recall.provenance if recall else None,
                 fixed.notices,
                 options["tool_kwargs"],
                 manager.input_ceiling,
@@ -330,6 +332,9 @@ def build_context_packet(
     fixed = costs.notices
     schema_tokens, prompt_tokens = costs.schema_tokens, costs.prompt_tokens
     manager.reserve_input(schema_tokens + prompt_tokens)
+    recall = active_recall(api_client, session.id, agent_id)
+    if recall:
+        session = recall.project(session, manager)
     load = _documents(conversation, selection, agent_id)
     if load is not None:
         selection.references = load()

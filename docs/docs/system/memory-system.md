@@ -80,6 +80,10 @@ Keep a backup before editing a large document. A successful append normally
 preserves comments in block lists. Flow lists or explicit YAML document
 terminators may cause the document to be rewritten.
 
+Run `penguin memory notes` to review local content IDs. You can
+[select specific notes for a session](../usage/workspace_notes.md#select-individual-notes-for-a-session)
+in the operator's profile. Recall is off by default.
+
 ## Finding a previous conversation
 
 Use `conversation_search` to find literal text in visible user and assistant

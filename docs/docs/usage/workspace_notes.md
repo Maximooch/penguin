@@ -61,3 +61,44 @@ The selected model receives these notes in its request. Penguin leaves the
 stored transcript and shared system prompt unchanged. A model may still quote
 the notes in a saved reply. Keep credentials and material unsuitable for that
 provider out of the files.
+
+## Select individual notes for a session
+
+For more precise recall, review the
+[editable YAML notes](../system/memory-system.md#editing-notes) in the data
+workspace. List their content IDs locally with `penguin memory notes`. Add
+`--workspace PATH` to select a workspace, `--json` for structured output,
+or `--show` to display private categories and content. The command needs no
+model or embedding service. Avoid `--show` in shared terminal logs.
+
+Add a `recall` section under the same operator profile. Replace the quoted
+placeholder with a full 64-character ID from the command.
+
+```yaml
+workspace_bootstrap:
+  workspace: /home/alex/penguin_workspace
+  provider: ollama
+  model: my-local-model
+  api_base: http://127.0.0.1:11434/v1
+  recall:
+    sessions:
+      session_abc123:
+        - "<approved-note-id>"
+    max_tokens: 768
+```
+
+The list only authorizes those notes for that main session. It does not opt
+the session into `MEMORY.md`. Reusing a category or creating a new note never
+grants approval. Changing the category or content changes its ID. Remove an
+ID to revoke recall on the next turn. Editing during a turn does not change
+an in-flight model request or its retries.
+
+The default is no recall. Choose up to eight distinct IDs per session in
+priority order. The limit defaults to 768 tokens and accepts 1–2,048.
+Penguin considers at most 16 KiB of wrapped records. Each selected record
+must fit whole within the remaining context budget after explicit attachments,
+the current question, tool schemas and system policy. It appears as untrusted
+`CONTEXT` data and cannot grant tool permissions. It never becomes a system
+instruction or a saved transcript entry. The local main-session and model
+restrictions above also apply here. Both `memory.enabled: false` and
+`tools.allow_memory_tools: false` suppress this recall.

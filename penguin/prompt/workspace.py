@@ -11,10 +11,15 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
+from penguin.security.approval_owner import approval_owner
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
+    from .recall import Recall
+
 __all__ = [
+    "active_recall",
     "add_workspace_context",
     "without_workspace_notes",
     "workspace_session",
@@ -27,7 +32,7 @@ _T = TypeVar("_T")
 _Model = tuple[str, str, str | None]
 
 
-@dataclass
+@dataclass(repr=False)
 class _Binding:
     """Tasks inheriting a context cannot keep using it after the turn exits."""
 
@@ -37,6 +42,9 @@ class _Binding:
     session_id: str
     agent_id: str
     notes: str
+    recall: Recall | None
+    principal: str | None
+    workspace: str | None
     active: bool = True
 
 
@@ -100,7 +108,8 @@ async def _binding(owner: Any, arguments: dict[str, Any]) -> _Binding | None:
 
     from penguin.memory.access import private_agent
 
-    from .workspace_files import read_workspace_notes
+    from .recall import memory_enabled
+    from .workspace_files import read_workspace_input
 
     client = arguments.get("api_client_override") or getattr(owner, "api_client", None)
     target = _model(client)
@@ -145,24 +154,45 @@ async def _binding(owner: Any, arguments: dict[str, Any]) -> _Binding | None:
         and target == _model(getattr(owner, "api_client", None))
     )
     project = getattr(scope, "project_root", None) or getattr(scope, "directory", None)
+    active_root = getattr(scope, "workspace_root", None)
+    tools = getattr(owner, "tool_manager", None)
+    tool_workspace = getattr(tools, "workspace_root", None)
     try:
-        notes = await asyncio.to_thread(
-            read_workspace_notes,
+        if active_root and Path(active_root).resolve() != Path(workspace).resolve():
+            return None
+        inputs = await asyncio.to_thread(
+            read_workspace_input,
             Path(workspace),
             target,
             agent_id,
             session_id,
             main=main,
             project=Path(project) if project else None,
+            allow_recall=(
+                memory_enabled(getattr(owner, "config", None))
+                and memory_enabled(getattr(tools, "config", None))
+                and (
+                    not tool_workspace
+                    or Path(tool_workspace).resolve() == Path(workspace).resolve()
+                )
+            ),
         )
     except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
         # Parsing errors can include source lines containing private settings.
         logger.warning("Ignoring unreadable or unsafe workspace bootstrap input")
         return None
-    if not notes:
+    if not inputs:
         return None
     return _Binding(
-        client, target, getattr(scope, "request_id", None), session_id, agent_id, notes
+        client,
+        target,
+        getattr(scope, "request_id", None),
+        session_id,
+        agent_id,
+        inputs.instructions,
+        inputs.recall,
+        approval_owner(),
+        active_root,
     )
 
 
@@ -189,24 +219,46 @@ def workspace_turn(
     return wrapped
 
 
-def add_workspace_context(
-    client: Any, messages: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Build an ephemeral request packet without editing shared prompts or history."""
+def _active_binding(client: Any) -> _Binding | None:
     binding = _current.get()
     if (
         binding is None
         or not binding.active
         or binding.client is not client
         or binding.model != _model(client)
+        or binding.principal != approval_owner()
     ):
-        return messages
+        return None
     from penguin.system.execution_context import get_current_execution_context
 
     scope = get_current_execution_context()
-    if getattr(scope, "request_id", None) != binding.request_id or not _matches(
-        scope, binding.session_id, binding.agent_id
+    if (
+        getattr(scope, "request_id", None) != binding.request_id
+        or getattr(scope, "workspace_root", None) != binding.workspace
+        or not _matches(scope, binding.session_id, binding.agent_id)
     ):
+        return None
+    return binding
+
+
+def active_recall(client: Any, session_id: str, agent_id: str) -> Recall | None:
+    """Return memory only for the live, explicitly selected context packet."""
+    binding = _active_binding(client)
+    if (
+        binding is None
+        or binding.session_id != session_id
+        or binding.agent_id != agent_id
+    ):
+        return None
+    return binding.recall
+
+
+def add_workspace_context(
+    client: Any, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Build an ephemeral request packet without editing shared prompts or history."""
+    binding = _active_binding(client)
+    if binding is None or not binding.notes:
         return messages
     from .request import request_system_prompt
 
