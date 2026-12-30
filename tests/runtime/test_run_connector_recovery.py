@@ -143,6 +143,77 @@ async def test_permission_loss_expired_window_and_untrusted_payload(
     assert manager.runs.actions(run)[0].review_required
 
 
+async def test_retry_requires_explicit_current_permission_and_boolean_opt_in(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError):
+        Capabilities("recipient", lookup="false", receipts=True, retry_seconds=60)
+    remote = Recipient()
+    manager, run, op = await _run(tmp_path, remote)
+    reconcile = manager.runs.reconcile_connector
+    with pytest.raises(ValueError, match="boolean"):
+        await reconcile(run, op, remote, BODY, retry="false")
+    remote.allowed = "denied"
+    with pytest.raises(PermissionError, match="replay denied"):
+        await reconcile(run, op, remote, BODY, retry=True)
+    assert remote.keys == [op] and not remote.facts
+    assert manager.runs.actions(run)[0].review_required
+
+
+async def test_changed_recipient_during_lookup_cannot_clear_hold(
+    tmp_path: Path,
+) -> None:
+    class ChangedRecipient(Recipient):
+        async def lookup(self, operation_id: str, payload_digest: str) -> Receipt:
+            self.capabilities = replace(self.capabilities, scope="different account")
+            return Receipt(operation_id, payload_digest, "applied", "other account")
+
+    remote = ChangedRecipient()
+    manager, run, op = await _run(tmp_path, remote)
+    with pytest.raises(ActionBlocked, match="connector_changed"):
+        await manager.runs.reconcile_connector(run, op, remote, BODY, retry=True)
+    assert remote.keys == [op] and manager.runs.actions(run)[0].review_required
+
+
+async def test_a_later_denial_cannot_erase_an_earlier_dispatch(
+    tmp_path: Path,
+) -> None:
+    class PartiallyDelivered(Recipient):
+        async def send(self, operation_id: str, payload: bytes) -> Receipt:
+            self.keys.append(operation_id)
+            self.facts[operation_id] = payload
+            self.allowed = False
+            return Receipt(
+                operation_id, hashlib.sha256(payload).hexdigest(), "applied", "sent"
+            )
+
+    remote = PartiallyDelivered()
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Delivery", "Multiple operations")
+
+    async def execute(_: ToolCall) -> Receipt:
+        await send_with_receipt(remote, BODY)
+        return await send_with_receipt(remote, BODY)
+
+    async def work() -> dict[str, str]:
+        await execute_tool_calls_serially(
+            [ToolCall("request", "update", {}, "responses")], execute
+        )
+        return {"status": "completed"}
+
+    result = await execute_attempt(manager, task, work)
+    [action] = manager.runs.actions(result["run_id"])
+    assert action.review_required and action.state == "unknown"
+    assert not manager.claim_task(task.id, owner="replacement")
+    assert (
+        await manager.runs.reconcile_connector(
+            result["run_id"], action.operation_id, remote, BODY
+        )
+        == "applied"
+    )
+    assert remote.keys == [action.operation_id]
+
+
 async def test_competing_operator_cannot_override_an_inflight_retry(
     tmp_path: Path,
 ) -> None:

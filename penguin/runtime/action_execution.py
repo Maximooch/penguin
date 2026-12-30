@@ -39,7 +39,7 @@ class _Dispatch:
     operation_id: str
     tool: str
     rejected: bool = False
-    edit_started: bool = False
+    effect_started: bool = False
 
 
 _JOURNAL: ContextVar[ActionJournal | None] = ContextVar("action_journal", default=None)
@@ -70,7 +70,7 @@ def reject_dispatch(*, editor: str | None = None) -> None:
     current = current_dispatch()
     if (
         current
-        and not current.edit_started
+        and not current.effect_started
         and (editor is None or editor == current.tool)
     ):
         current.rejected = True

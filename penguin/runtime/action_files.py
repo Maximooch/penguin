@@ -98,7 +98,7 @@ def stage_edits(
     current = current_dispatch()
     if not current:
         return
-    current.edit_started = True
+    current.effect_started = True
     if not workspace_root:
         return
     root = Path(workspace_root).resolve()

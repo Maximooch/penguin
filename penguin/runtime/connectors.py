@@ -41,8 +41,14 @@ class Capabilities:
     retry_seconds: int = 0
 
     def __post_init__(self) -> None:
-        if not self.scope.strip() or type(self.retry_seconds) is not int:
+        if (
+            not isinstance(self.scope, str)
+            or not self.scope.strip()
+            or type(self.retry_seconds) is not int
+        ):
             raise ValueError("Declare a scope and integer retry window")
+        if type(self.lookup) is not bool or type(self.receipts) is not bool:
+            raise ValueError("Declare boolean lookup and receipt capabilities")
         if self.retry_seconds < 0 or (
             self.retry_seconds and not (self.lookup and self.receipts)
         ):
@@ -110,6 +116,21 @@ def _proof(receipt: Receipt) -> str:
     return hashlib.sha256((receipt.reference or "").encode()).hexdigest()
 
 
+def _validate_observation(
+    connector: KeyedConnector,
+    expected: Capabilities,
+    receipt: Receipt,
+    operation_id: str,
+    digest: str,
+) -> None:
+    """A connector may switch accounts while a remote operation is in flight."""
+    if expected != connector.capabilities:
+        raise ActionBlocked("connector_changed")
+    if not isinstance(receipt, Receipt):
+        raise ActionBlocked("invalid_connector_receipt")
+    receipt.validate(operation_id, digest)
+
+
 async def send_with_receipt(connector: KeyedConnector, payload: bytes) -> Receipt:
     """Dispatch once inside a tracked tool under the original permission checks."""
     current = current_dispatch()
@@ -118,7 +139,7 @@ async def send_with_receipt(connector: KeyedConnector, payload: bytes) -> Receip
         raise ActionBlocked("connector_requires_tracked_receipts")
     op = current.operation_id
     digest = hashlib.sha256(payload).hexdigest()
-    if not await connector.authorize(op, payload, write=True):
+    if await connector.authorize(op, payload, write=True) is not True:
         reject_dispatch()
         raise PermissionError("Connector permission denied")
     journal = current.journal
@@ -146,8 +167,9 @@ async def send_with_receipt(connector: KeyedConnector, payload: bytes) -> Receip
     await asyncio.to_thread(register)
     if caps != connector.capabilities:
         raise ActionBlocked("connector_changed")
+    current.effect_started = True
     receipt = await connector.send(op, payload)
-    receipt.validate(op, digest)
+    _validate_observation(connector, caps, receipt, op, digest)
     if receipt.outcome != "applied":
         raise ActionBlocked("missing_connector_receipt")
 
@@ -207,6 +229,8 @@ async def reconcile_connector(
     from .attempts import require_local_operator
 
     require_local_operator()
+    if type(retry) is not bool:
+        raise ValueError("Expected a boolean retry flag")
     caps = connector.capabilities
     if not isinstance(payload, bytes):
         raise ValueError("Supply the original immutable payload")
@@ -218,7 +242,7 @@ async def reconcile_connector(
             return _match(db, run_id, op, caps, digest)
 
     original = await asyncio.to_thread(inspect)
-    if not await connector.authorize(op, payload, write=False):
+    if await connector.authorize(op, payload, write=False) is not True:
         raise PermissionError("Connector lookup denied")
     if caps != connector.capabilities:
         raise ActionBlocked("connector_changed")
@@ -227,7 +251,7 @@ async def reconcile_connector(
         if not caps.lookup or not original["lookup"]:
             return "unknown"
         observation = await connector.lookup(op, digest)
-        observation.validate(op, digest)
+        _validate_observation(connector, caps, observation, op, digest)
         if observation.outcome == "applied":
             proof = _proof(observation)
         elif observation.outcome != "absent" or not retry:
@@ -280,8 +304,10 @@ async def reconcile_connector(
     if proof:
         await asyncio.to_thread(settle, False)
         return "applied"
-    if not await connector.authorize(op, payload, write=True):
+    if await connector.authorize(op, payload, write=True) is not True:
         raise PermissionError("Connector replay denied")
+    if caps != connector.capabilities:
+        raise ActionBlocked("connector_changed")
     reservation = asyncio.create_task(asyncio.to_thread(reserve))
     try:
         await asyncio.shield(reservation)
@@ -299,7 +325,7 @@ async def reconcile_connector(
         ):
             raise ActionBlocked("connector_retry_unavailable")
         receipt = await connector.send(op, payload)
-        receipt.validate(op, digest)
+        _validate_observation(connector, caps, receipt, op, digest)
         if receipt.outcome == "applied":
             proof = _proof(receipt)
             return "applied"
