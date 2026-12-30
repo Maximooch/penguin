@@ -320,7 +320,9 @@ async def test_concurrent_live_views_match_only_their_own_sources(
         ):
             arguments = {"pattern": "needle", "scope": "both", "session_id": other}
             borrowed = {"session_id": other, "directory": str(tmp_path / other)}
-            denied = await manager.execute_tool_async("grep_search", arguments, borrowed)
+            denied = await manager.execute_tool_async(
+                "grep_search", arguments, borrowed
+            )
             assert json.loads(denied)["error"] == "permission_denied"
             # A matching caller cannot redirect the bound view via model
             # arguments or an unrelated directory in nested tool metadata.
