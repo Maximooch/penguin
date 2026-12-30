@@ -190,6 +190,32 @@ For now:
 - backend clients should use headers
 - browser-facing improvements likely need short-lived WS tickets or cookie/session auth later
 
+### Browser status
+
+Open the authenticated dashboard at `/dashboard` and select **Refresh status**
+in the Browser panel. It shows the selected backend, setup guidance and the
+latest browser observation for your credential. The panel never polls,
+launches a daemon or reads the current page.
+
+`GET /api/v1/browser/status` returns the same information. To select a specific
+observation, supply both `session_id` and `agent_id`. An unknown or inaccessible
+pair returns 404. The endpoint requires a local credential with access to
+`browser_status`. Anonymous and Link service requests cannot read this view.
+
+`connection_state` and `observed_at` describe a past action. With no recent
+activity the state is `not_checked`. The backend retains up to 256 observations
+for an hour in memory and clears them on restart. The observation includes
+the session, agent and daemon name (`BU_NAME`) where applicable. It excludes
+page content, URLs, credentials, screenshots, profile paths and tool arguments.
+
+New authenticated browser-harness daemons use names scoped to the credential,
+session and agent. A changed credential may require a fresh attachment.
+Retire older daemons from their original local context. A daemon name does
+not isolate a Chrome profile. PyDoll also shares one browser per process.
+Keep separate users in separate processes and Chrome profiles.
+Read [browser settings](../api_reference/tool_manager.md#browser-settings)
+before granting permission to attach.
+
 ### Tool Execution Surface Truth
 
 Tool use is model-driven through the normal chat endpoints. Clients do not call

@@ -342,7 +342,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "grep_search",
-            "description": "Perform a grep-like search on the conversation history and files.",
+            "description": (
+                "Search source files under the active directory by default. "
+                "Select conversation for visible dialogue in the current session, "
+                "or both for files followed by conversation matches."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -352,15 +356,19 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "k": {
                         "type": "integer",
-                        "description": "The number of results to return (default: 5)",
+                        "description": "Maximum matches (1–50, default 5).",
+                        "minimum": 1,
+                        "maximum": 50,
                     },
                     "case_sensitive": {
                         "type": "boolean",
                         "description": "Whether the search should be case-sensitive (default: false)",
                     },
-                    "search_files": {
-                        "type": "boolean",
-                        "description": "Whether to search in files as well as conversation history (default: true)",
+                    "scope": {
+                        "type": "string",
+                        "enum": ["files", "conversation", "both"],
+                        "default": "files",
+                        "description": "Where to search. Defaults to files.",
                     },
                 },
                 "required": ["pattern"],
@@ -901,13 +909,28 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "browser_open_tab",
-            "description": "Open a URL in a new browser-harness controlled Chrome tab. Requires optional browser-harness setup.",
+            "description": (
+                "Open one browser-harness tab. After a timeout, inspect "
+                "browser_page_info or browser_harness_screenshot before "
+                "opening another tab. Do not retry by varying the timeout."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Full URL to open"},
                     "wait": {"type": "boolean", "default": True},
-                    "timeout": {"type": "number", "default": 15.0},
+                    "timeout": {
+                        "type": "number",
+                        "default": 15.0,
+                        "description": "Positive load timeout in seconds.",
+                    },
+                    "operation_timeout": {
+                        "type": "number",
+                        "description": (
+                            "Positive total seconds including setup and inspection. "
+                            "Defaults to the load timeout."
+                        ),
+                    },
                 },
                 "required": ["url"],
             },
@@ -1185,7 +1208,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "analyze_project",
-            "description": "Analyze Python project structure and dependencies using AST analysis. Shows file stats, imports, functions, and classes.",
+            "description": (
+                "Inventory project sources by language. Analyze Python syntax "
+                "trees and report skipped directories and parser diagnostics."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1195,7 +1221,15 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "include_external": {
                         "type": "boolean",
-                        "description": "Include external imports in analysis (default: false)",
+                        "description": (
+                            "Include external imports and reference repositories "
+                            "unless ignored by Git (default: false)"
+                        ),
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "json"],
+                        "description": "Return text (default) or structured JSON.",
                     },
                     "respect_gitignore": {
                         "type": "boolean",

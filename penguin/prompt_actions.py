@@ -518,7 +518,8 @@ Search conversation history and indexed notes.
 
 
 ### analyze_project
-Analyze codebase structure using AST parsing.
+Inventory source files and lines by language. Python syntax-tree metrics cover
+successfully parsed Python files only.
 
 **When to use:** Understanding large codebases, dependency mapping.
 
@@ -527,7 +528,9 @@ Analyze codebase structure using AST parsing.
 <analyze_project>src:false:true</analyze_project>
 ```
 
-The third value controls whether Git-ignored files are excluded (default: true).
+The second value includes external imports and reference directories when true.
+The third value requests Git ignore filtering, enabled by default.
+Check the skipped directories and diagnostics before interpreting totals.
 
 **Output:** File stats, imports, functions, classes.
 """
@@ -1006,7 +1009,9 @@ Never use forced cleanup for user/external daemons unless explicitly approved.
 Prefer `browser_status` first to verify `BU_NAME`, ownership, and active page state.
 
 ### browser_open_tab
-Open a URL in a new browser-harness tab.
+Open one URL in a new browser-harness tab. After a timeout, inspect
+`browser_page_info` or `browser_harness_screenshot` before opening another tab.
+Do not vary the timeout to retry the same navigation.
 
 **Native tool call:** call `browser_open_tab` with `{"url":"https://example.com"}`.
 

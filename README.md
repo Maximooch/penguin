@@ -228,18 +228,22 @@ Under the hood, the `latest` targets override the project default with `--exclud
 | `[pydoll]` | PyDoll browser automation fallback only |
 | `[all]` | Everything above that is available from PyPI |
 
-Browser-harness is Penguin's preferred `browser_*` backend on this branch, but it
-is currently a local/source dependency rather than a PyPI package. For local
-browser-harness testing, install Penguin's browser extra for the PyPI-available
-fallback and then install browser-harness into the same environment from a source
-checkout:
+On Python 3.11 or newer, Penguin automatically selects browser-harness when
+installed. Install the browser extra for PyDoll and add browser-harness from
+a trusted local checkout in the same environment.
 
 ```bash
 uv tool install --with-editable /path/to/browser-harness "penguin-ai[browser]"
 ```
 
-If browser-harness is unavailable, the `pydoll_browser_*` tools remain available
-as the compatibility fallback.
+In the [dashboard](docs/docs/usage/web_interface.md#browser-status), choose
+**Refresh status** to check installation and recent activity without opening
+Chrome. The `browser_status` tool can start a daemon and inspect the current
+tab, so use it only with permission to attach. On Python 3.10 or without
+browser-harness, use the separate `pydoll_browser_*` tools. In your user
+configuration, `browser.backend` accepts `auto`, `harness`, `pydoll`, or
+`disabled`. See [browser settings](docs/docs/api_reference/tool_manager.md#browser-settings)
+for connection permissions, troubleshooting and restrictions.
 
 ## TUI Runtime
 

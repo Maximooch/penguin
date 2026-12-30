@@ -10,16 +10,16 @@ from __future__ import annotations
 import ctypes
 import os
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
-__all__ = ["open_archive_file"]
+__all__ = ["open_archive_file", "pin_directory"]
 
 _FILE_READ_ATTRIBUTES = 0x80
 _GENERIC_READ = 0x80000000
@@ -101,18 +101,44 @@ def _open_component(path: Path, *, directory: bool) -> int:
 
 
 @contextmanager
-def open_archive_file(path: Path) -> Iterator[int]:
-    """Yield a binary descriptor while all local ancestors remain pinned."""
-    import msvcrt
-
-    if not path.is_absolute() or len(path.drive) != 2 or ".." in path.parts:
-        raise OSError("Expected a local absolute archive path")
+def pin_directory(
+    directory: Path,
+) -> Iterator[Callable[[Path], AbstractContextManager[int]]]:
+    """Hold checked directory handles while opening any of their direct files."""
+    if (
+        not directory.is_absolute()
+        or len(directory.drive) != 2
+        or ".." in directory.parts
+    ):
+        raise OSError("Expected a local absolute directory")
     with ExitStack() as stack:
-        current = Path(path.anchor)
-        for part in path.parts[1:-1]:
+        current = Path(directory.anchor)
+        for part in directory.parts[1:]:
             current /= part
             handle = _open_component(current, directory=True)
             stack.callback(_kernel().CloseHandle, handle)
+        active = True
+
+        @contextmanager
+        def open_child(path: Path) -> Iterator[int]:
+            if not active or path.parent != directory or path.name in {"", ".", ".."}:
+                raise OSError("Expected a direct file of the active directory")
+            if ":" in path.name:
+                raise OSError("File streams are not supported")
+            with _open_file(path) as descriptor:
+                yield descriptor
+
+        try:
+            yield open_child
+        finally:
+            active = False
+
+
+@contextmanager
+def _open_file(path: Path) -> Iterator[int]:
+    import msvcrt
+
+    with ExitStack() as stack:
         handle = _open_component(path, directory=False)
         try:
             descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
@@ -121,4 +147,11 @@ def open_archive_file(path: Path) -> Iterator[int]:
             raise
         # The CRT now owns the HANDLE. Exactly one close is required.
         stack.callback(os.close, descriptor)
+        yield descriptor
+
+
+@contextmanager
+def open_archive_file(path: Path) -> Iterator[int]:
+    """Yield a binary descriptor while all local ancestors remain pinned."""
+    with pin_directory(path.parent) as open_child, open_child(path) as descriptor:
         yield descriptor

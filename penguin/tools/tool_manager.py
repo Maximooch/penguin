@@ -18,6 +18,7 @@ from collections import defaultdict
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import config, WORKSPACE_PATH
+from penguin.config_browser import BrowserConfig
 from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import resolve_tool_roots
@@ -39,6 +40,7 @@ from penguin.security import (
     WorkspaceBoundaryPolicy,
 )
 from penguin.security.agent_registry import AgentPolicyRegistry
+from penguin.security.session_access import bind_tool_scope
 from penguin.security.tool_permissions import check_tool_permission, get_tool_operations
 from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
@@ -57,6 +59,7 @@ from penguin.tools.core.lint_python import lint_python
 
 # from penguin.tools.core.memory_search import MemorySearcher  # Import the new memory searcher
 from penguin.tools.core.perplexity_tool import PerplexityProvider
+from penguin.tools.core.project_analysis import parse_python_source
 
 # from penguin.tools.core.workspace_search import CodeIndexer
 from penguin.tools.core.skill_tools import SkillTools
@@ -66,6 +69,7 @@ from penguin.tools.editing.registry import (
     get_edit_tool_public_names,
     get_edit_tool_schemas,
 )
+from penguin.tools.browser_observations import BrowserObservations, is_browser_action
 from penguin.tools.browser_harness_tools import (
     BrowserHarnessCleanupTool,
     BrowserHarnessClickTool,
@@ -190,6 +194,8 @@ class ToolManager:
             self.log_error = log_error_func
             self.fast_startup = fast_startup
             self.tool_capability_policy = ToolCapabilityPolicy.from_environment()
+            self.browser_config = BrowserConfig.from_config(config)
+            self.browser_observations = BrowserObservations(self.browser_config)
             roots = resolve_tool_roots(config)
             self.project_root = str(roots.project)
             self.workspace_root = str(roots.workspace)
@@ -307,11 +313,11 @@ class ToolManager:
                 "encode_image_to_base64": "penguin.tools.core.support.encode_image_to_base64",
                 # New enhanced tools
                 "enhanced_diff": "penguin.tools.core.support.enhanced_diff",
-                "analyze_project": "penguin.tools.core.support.analyze_project_structure",
+                "analyze_project": "self._analyze_project_tool",
                 "patch_file": "self._execute_patch_file",
                 "patch_files": "self._execute_patch_files",
                 "add_declarative_note": "self.declarative_memory_tool.add_note",
-                "grep_search": "self.grep_search.search",
+                "grep_search": "self._grep_tool",
                 "memory_search": "self.perform_memory_search",
                 "code_execution": "self.notebook_executor.execute_code",
                 "get_file_map": "self.file_map.get_formatted_file_map",
@@ -358,6 +364,13 @@ class ToolManager:
             # Tool definitions (lightweight schema only)
             with profile_operation("ToolManager.define_tool_schemas"):
                 self.tools = self._define_tool_schemas()
+                self.tool_capability_policy = self.tool_capability_policy.exclude(
+                    frozenset(
+                        name
+                        for name in self._tool_registry
+                        if not self.browser_config.allows_tool(name)
+                    )
+                )
                 from penguin.tools.spec_registry import ToolSpecRegistry
 
                 self.spec_registry = ToolSpecRegistry.from_legacy_schemas(
@@ -517,15 +530,13 @@ class ToolManager:
         return self._declarative_memory_tool
 
     @property
-    def grep_search(self):
+    def grep_search(self) -> GrepSearch:
         if not self._lazy_initialized["grep_search"]:
             with self._lazy_lock:
                 if not self._lazy_initialized["grep_search"]:
                     with profile_operation("ToolManager.lazy_load_grep_search"):
                         logger.debug("Lazy-loading grep search")
-                        self._grep_search = GrepSearch(
-                            root_dir=os.path.join(WORKSPACE_PATH, "logs")
-                        )
+                        self._grep_search = GrepSearch(root_dir=self._file_root)
                         self._lazy_initialized["grep_search"] = True
         return self._grep_search
 
@@ -694,8 +705,8 @@ class ToolManager:
             return None, None
 
         name = self._canonical_tool_name(tool_name)
-        ctx = dict(context) if context is not None else self._merged_execution_context()
         try:
+            ctx = bind_tool_scope(get_current_execution_context_dict(), context)
             self._bind_file_roots(ctx, name)
         except (ValueError, OSError, RuntimeError) as exc:
             return PermissionResult.DENY, str(exc)
@@ -936,15 +947,10 @@ class ToolManager:
         )
 
     def _browser_harness_config(self) -> Dict[str, Any]:
-        browser_config = (
-            self.config.get("browser", {}) if isinstance(self.config, dict) else {}
-        )
-        harness_config = (
-            browser_config.get("harness", {})
-            if isinstance(browser_config, dict)
-            else {}
-        )
-        return harness_config if isinstance(harness_config, dict) else {}
+        return {
+            **self.browser_config.harness.model_dump(exclude_none=True),
+            "backend": self.browser_config.backend,
+        }
 
     def _browser_harness_config_for_context(
         self,
@@ -1492,6 +1498,14 @@ class ToolManager:
             # Research
             "perplexity_search",
         ]
+        if self.browser_config.backend == "pydoll":
+            default_allowed.extend(
+                [
+                    "pydoll_browser_navigate",
+                    "pydoll_browser_interact",
+                    "pydoll_browser_screenshot",
+                ]
+            )
         from penguin.tools.tool_profile import (
             CORE_TOOL_PROFILE_NAMES,
             active_tool_profile,
@@ -2280,14 +2294,27 @@ class ToolManager:
             )
         return result_container["result"]
 
-    def _execute_analyze_project(
-        self, tool_input: dict, *, file_root: Optional[str] = None
-    ) -> str:
-        """Execute project analysis with workspace integration."""
-        from penguin.tools.core.support import analyze_project_structure
-        import threading, json
+    def _analyze_project_tool(self, directory: str = ".", **options: Any) -> Any:
+        """Apply dispatch policy to callers using the registry directly."""
+        return self.execute_tool("analyze_project", {"directory": directory, **options})
 
-        effective_root = file_root or self._file_root
+    def _execute_analyze_project(
+        self,
+        tool_input: dict[str, Any],
+        *,
+        file_root: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> str | dict[str, Any]:
+        """Execute project analysis with workspace integration."""
+        from contextvars import copy_context
+
+        from penguin.tools.core.source_files import read_filter
+        from penguin.tools.core.support import analyze_project_structure
+
+        active = context if context is not None else self._merged_execution_context()
+        effective_root = file_root or self._file_root_for_context(active)
+        allowed = read_filter(self, active, "analyze_project")
+        cancelled = threading.Event()
 
         try:
             default_timeout = int(
@@ -2296,30 +2323,34 @@ class ToolManager:
                     os.environ.get("PENGUIN_TOOL_TIMEOUT", "180"),
                 )
             )
-        except Exception:
+        except ValueError:
             default_timeout = 180
 
         result_container = {"done": False, "result": None, "error": None}
 
-        def _runner():
+        def _runner() -> None:
             try:
                 result_container["result"] = analyze_project_structure(
                     directory=tool_input.get("directory", "."),
                     include_external=tool_input.get("include_external", False),
                     workspace_path=effective_root,
                     respect_gitignore=tool_input.get("respect_gitignore", True),
+                    format=tool_input.get("format", "text"),
+                    workspace=Path(self.workspace_root),
+                    allowed=allowed,
+                    cancelled=cancelled.is_set,
                 )
             except Exception as e:
                 result_container["error"] = str(e)
             finally:
                 result_container["done"] = True
 
-        from contextvars import copy_context
         worker_context = copy_context()
         t = threading.Thread(target=lambda: worker_context.run(_runner), daemon=True)
         t.start()
         t.join(timeout=default_timeout)
         if not result_container["done"]:
+            cancelled.set()
             return json.dumps(
                 {
                     "error": "timeout",
@@ -2609,26 +2640,8 @@ class ToolManager:
     def _merged_execution_context(
         self, context: Optional[dict[str, Any]] = None
     ) -> dict[str, Any]:
-        """Merge explicit context with request-scoped execution context."""
-        merged: dict[str, Any] = {}
-        current = get_current_execution_context_dict()
-        if isinstance(current, dict):
-            merged.update(current)
-        if isinstance(context, dict):
-            merged.update(context)
-        # Nested calls cannot switch their live caller's identity by supplying
-        # an explicit context dictionary.
-        if current.get("agent_id"):
-            merged["agent_id"] = current["agent_id"]
-        # A nested dispatch may add metadata, but it cannot replace a live
-        # request's directory or inject extra roots into a narrower session.
-        root_keys = ("directory", "project_root", "workspace_root", "allowed_roots")
-        if any(current.get(key) is not None for key in root_keys):
-            for key in root_keys:
-                merged[key] = current.get(key)
-        from penguin.security.session_access import apply_session_access
-
-        return apply_session_access(merged)
+        """Bind one caller before resolving tool resources or asking for approval."""
+        return bind_tool_scope(get_current_execution_context_dict(), context)
 
     def _resolve_file_root(self, context: Optional[dict[str, Any]] = None) -> str:
         """Resolve effective file root for a tool call without global mutation."""
@@ -2746,6 +2759,10 @@ class ToolManager:
 
         if tool_name in {"conversation_search", "conversation_open"}:
             return {"archive": "<private>"}
+        if tool_name == "grep_search":
+            return {"grep": "<private>"}
+        if tool_name == "browser_open_tab":
+            return {"url": "<private>"}
 
         sensitive_keys = {
             "content",
@@ -3030,7 +3047,9 @@ class ToolManager:
                     tool_input["pattern"],
                     tool_input.get("k", 5),
                     tool_input.get("case_sensitive", False),
-                    tool_input.get("search_files", True),
+                    tool_input.get("search_files"),
+                    scope=tool_input.get("scope"),
+                    context=effective_context,
                 ),
                 "conversation_search": lambda: self._search_conversations(tool_input),
                 "conversation_open": lambda: self._open_conversation(tool_input),
@@ -3133,6 +3152,7 @@ class ToolManager:
                     tool_input.get("wait", True),
                     tool_input.get("timeout", 15.0),
                     effective_context,
+                    operation_timeout=tool_input.get("operation_timeout"),
                 ),
                 "browser_page_info": lambda: self.execute_browser_harness_page_info(
                     effective_context
@@ -3207,7 +3227,7 @@ class ToolManager:
                 ),
                 "enhanced_diff": lambda: self._execute_enhanced_diff(tool_input),
                 "analyze_project": lambda: self._execute_analyze_project(
-                    tool_input, file_root=file_root
+                    tool_input, file_root=file_root, context=effective_context
                 ),
                 "patch_file": lambda: self._execute_patch_file(
                     tool_input, file_root=file_root
@@ -3309,11 +3329,14 @@ class ToolManager:
             }
 
             private = private_tool_diagnostics(tool_name)
-            diagnostic_tool_input = (
-                {"child": "<private>"}
-                if private
-                else self._redact_tool_input_for_diagnostics(tool_name, tool_input)
-            )
+            if is_browser_action(tool_name):
+                diagnostic_tool_input = {"browser": "<private>"}
+            elif private:
+                diagnostic_tool_input = {"child": "<private>"}
+            else:
+                diagnostic_tool_input = self._redact_tool_input_for_diagnostics(
+                    tool_name, tool_input
+                )
             logging.info(
                 "Executing tool: %s (canonical=%s) with input: %s",
                 requested_tool_name,
@@ -3340,13 +3363,20 @@ class ToolManager:
                     )
                 else:
                     result = tool_map[tool_name]()
+                    if is_browser_action(tool_name):
+                        self.browser_observations.record(
+                            tool_name, effective_context, result
+                        )
                 if result is None or (isinstance(result, list) and len(result) == 0):
                     result = {"result": "No results found or empty directory."}
                 if private:
                     logger.info("Child tool %s completed (content omitted)", tool_name)
                     return result
-                if tool_name not in {"conversation_search", "conversation_open"}:
-                    self.schedule_search_indexing(tool_name, result)
+                if not is_browser_action(tool_name) and tool_name not in {
+                    "conversation_search",
+                    "conversation_open",
+                    "grep_search",
+                }:
                     result_text = str(result if result is not None else "")
                     preview = (
                         result_text
@@ -3360,7 +3390,7 @@ class ToolManager:
                     )
                     logging.debug("Tool %s full result: %s", tool_name, result_text)
                 else:
-                    logging.info("Archive tool %s completed (content omitted)", tool_name)
+                    logger.info("Tool %s completed (content omitted)", tool_name)
 
                 return result
             except Exception as e:
@@ -3441,31 +3471,38 @@ class ToolManager:
             limit=params.get("limit", 10),
         )
 
-    def perform_grep_search(self, query, k=5, case_sensitive=False, search_files=True):
-        patterns = query.split("|")  # Allow multiple patterns separated by |
-        logging.info(f"Performing grep search with patterns: {patterns}")
-        results = self.grep_search.search(patterns, k, case_sensitive, search_files)
-        logging.info(f"Grep search returned {len(results)} results")
-        formatted_results = []
-        for result in results:
-            if result["type"] == "file":
-                formatted_results.append(
-                    {
-                        "type": "text",
-                        "text": f"File: {result['path']}\nContent: {result['content']}\nMatch: {result['match']}",
-                    }
-                )
-            else:
-                formatted_results.append(
-                    {
-                        "type": "text",
-                        "text": f"Message content: {result['content']}\nMatch: {result['match']}",
-                    }
-                )
-        logging.info(f"Formatted {len(formatted_results)} results for output")
-        return formatted_results
+    def _grep_tool(self, pattern: str, **options: Any) -> Any:
+        """Route registry calls through normal dispatch and permission checks."""
+        return self.execute_tool("grep_search", {"pattern": pattern, **options})
 
-    def add_message_to_search(self, message):
+    def perform_grep_search(
+        self,
+        query: str,
+        k: int = 5,
+        case_sensitive: bool = False,
+        search_files: bool | None = None,
+        *,
+        scope: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search source files, visible dialogue, or both in the active view."""
+        from penguin.tools.core.grep_runtime import run_grep
+
+        if context is None:
+            context = self._merged_execution_context()
+            self._bind_file_roots(context, "grep_search")
+        return run_grep(
+            self,
+            query,
+            k=k,
+            case_sensitive=case_sensitive,
+            search_files=search_files,
+            scope=scope,
+            context=context,
+        )
+
+    def add_message_to_search(self, message: dict[str, Any]) -> None:
+        """Register explicit dialogue for a standalone tool manager."""
         self.grep_search.add_message(message)
 
     def _execute_read_ref(
@@ -3509,34 +3546,6 @@ class ToolManager:
             "matches": matches,
             "activated": activated_names,
         }
-
-    def schedule_search_indexing(self, tool_name: str, result: Any) -> None:
-        """Index tool invocation/result in the background off the tool hot path."""
-        from concurrent.futures import ThreadPoolExecutor
-
-        if not hasattr(self, "_search_index_executor"):
-            self._search_index_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="penguin-search-idx"
-            )
-
-        def _index() -> None:
-            try:
-                self.add_message_to_search(
-                    {"role": "assistant", "content": f"Tool use: {tool_name}"}
-                )
-                self.add_message_to_search(
-                    {"role": "user", "content": f"Tool result: {result}"}
-                )
-            except Exception as exc:
-                logger.debug(
-                    "Background search indexing skipped for %s: %s", tool_name, exc
-                )
-
-        try:
-            self._search_index_executor.submit(_index)
-        except RuntimeError:
-            # Executor shut down during interpreter exit; ignore cleanly.
-            pass
 
     def execute_code(self, code: str, cwd: Optional[str] = None) -> str:
         from penguin.system.tool_environment import hosted_tools_enabled
@@ -3723,6 +3732,8 @@ class ToolManager:
         wait: bool = True,
         timeout: float = 15.0,
         context: Optional[Dict[str, Any]] = None,
+        *,
+        operation_timeout: float | None = None,
     ) -> Dict[str, Any]:
         """Open a new tab through optional browser-harness."""
         try:
@@ -3730,6 +3741,7 @@ class ToolManager:
                 url,
                 wait,
                 timeout,
+                operation_timeout=operation_timeout,
             )
         except Exception as e:
             error_message = f"Error opening browser-harness tab: {str(e)}"
@@ -3780,19 +3792,12 @@ class ToolManager:
                 output_dir,
             )
             artifact = result.get("artifact") if isinstance(result, dict) else None
-            identity = result.get("identity") if isinstance(result, dict) else None
             artifact_image_path = (
                 artifact.get("image_path") if isinstance(artifact, dict) else None
             )
             _browser_tool_log_info(
-                "browser.tool.used name=%s bu_name=%s session=%s agent=%s "
-                "filepath=%s artifact_image_path=%s image_artifact=%s status=%s",
+                "browser.tool.used name=%s image_artifact=%s status=%s",
                 "browser_harness_screenshot",
-                identity.get("bu_name") if isinstance(identity, dict) else None,
-                identity.get("session_id") if isinstance(identity, dict) else None,
-                identity.get("agent_id") if isinstance(identity, dict) else None,
-                result.get("filepath") if isinstance(result, dict) else None,
-                artifact_image_path,
                 bool(artifact_image_path),
                 "error" if isinstance(result, dict) and result.get("error") else "ok",
             )
@@ -4085,7 +4090,7 @@ class ToolManager:
                         content = f.read()
 
                     # Parse the AST
-                    tree = ast.parse(content)
+                    tree = parse_python_source(content, file_path)
                     relative_path = str(file_path.relative_to(target_dir))
 
                     # Count lines
@@ -4095,7 +4100,7 @@ class ToolManager:
                     # Extract functions
                     functions = []
                     for node in ast.walk(tree):
-                        if isinstance(node, ast.FunctionDef):
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             func_info = {
                                 "name": node.name,
                                 "line": node.lineno,
@@ -4494,12 +4499,12 @@ class ToolManager:
                 try:
                     import ast
 
-                    tree = ast.parse(content)
+                    tree = parse_python_source(content, file_path)
 
                     functions = [
                         node.name
                         for node in ast.walk(tree)
-                        if isinstance(node, ast.FunctionDef)
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     ]
                     classes = [
                         node.name
