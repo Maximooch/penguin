@@ -559,11 +559,13 @@ class LLMProviderError(RuntimeError):
         *,
         diagnostic_id: str | None = None,
         partial_output: bool = False,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(error.message)
         self.error = error
         self.diagnostic_id = diagnostic_id
         self.partial_output = partial_output
+        self.diagnostics = dict(diagnostics or {})
 
     @property
     def category(self) -> ErrorCategory:
