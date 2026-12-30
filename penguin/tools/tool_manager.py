@@ -34,6 +34,7 @@ from penguin.security.tool_permissions import check_tool_permission, get_tool_op
 from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
 from penguin.tools.dispatch_authorization import prepare_tool_call
+from penguin.tools.workspace_index import LazyFileMap, MemoryIndex
 from penguin.utils import FileMap
 from penguin.utils.profiling import profile_operation, profile_startup_phase, profiler
 
@@ -207,7 +208,6 @@ class ToolManager:
             self._lazy_initialized = {
                 "declarative_memory_tool": False,
                 "grep_search": False,
-                "file_map": False,
                 "summary_notes_tool": False,
                 "notebook_executor": False,
                 "perplexity_provider": False,
@@ -225,13 +225,12 @@ class ToolManager:
             self._task_tools = None
             self._todo_tools = TodoTools(lambda: self._core)
             self._grep_search = None
-            self._file_map = None
+            self._file_map = LazyFileMap(self._file_root)
             self._summary_notes_tool = None
             self._notebook_executor = None
             self._perplexity_provider = None
             self._memory_provider = None
-            self._indexing_task = None
-            self._indexing_completed = False
+            self._memory_index = MemoryIndex()
 
             # Dynamic external tool providers
             from penguin.tools.providers.mcp import MCPToolProvider
@@ -405,90 +404,43 @@ class ToolManager:
 
         return build_builtin_tool_schemas()
 
-    async def _background_initialize_async_components(self):
-        """Background task to initialize async components and perform indexing."""
+    @property
+    def _indexing_task(self) -> asyncio.Task[None] | None:
+        return self._memory_index.task
+
+    @property
+    def _indexing_completed(self) -> bool:
+        return self._memory_index.completed
+
+    async def stop_memory_indexing(self) -> None:
+        """Release the active background scan at shutdown."""
+        await self._memory_index.stop()
+
+    async def _ensure_memory_provider_and_index(self) -> None:
+        """Scan notes and conversations using the already initialized provider."""
         try:
-            with profile_operation("ToolManager.background_memory_init"):
-                logger.info(
-                    "Background: Initializing memory provider and starting indexing..."
-                )
-                await self._ensure_memory_provider_and_index()
-                self._indexing_completed = True
-                logger.info(
-                    "Background: Memory provider initialization and indexing completed"
-                )
-        except Exception as e:
-            logger.error(f"Background memory initialization failed: {e}", exc_info=True)
-
-    async def _ensure_memory_provider_and_index(self):
-        """Ensure memory provider is initialized and perform initial indexing."""
-        if not self._memory_provider:
-            with profile_operation("ToolManager.memory_provider_creation"):
-                memory_config = {}
-                try:
-                    if hasattr(self.config, "get"):
-                        memory_config = self.config.get("memory", {})
-                    elif hasattr(self.config, "__dict__"):
-                        config_dict = self.config.__dict__
-                        memory_config = config_dict.get("memory", {})
-                    else:
-                        memory_config = {}
-                except Exception:
-                    memory_config = {}
-                self._memory_provider = self._initialize_memory_provider(memory_config)
-
-        if not self._memory_provider:
+            from penguin.memory.indexing.incremental import IncrementalIndexer
+        except ImportError:
+            logger.warning("Incremental indexer unavailable", exc_info=True)
+            await self._initial_indexing()
             return
 
-        with profile_operation("ToolManager.memory_provider_initialize"):
-            await self._memory_provider.initialize()
-
-        # Use generic IncrementalIndexer for initial scan
+        workspace = Path(self.workspace_root)
+        if isinstance(self.config, dict):
+            configured = self.config.get("workspace") or {}
+            if isinstance(configured, dict) and configured.get("path"):
+                workspace = Path(configured["path"]).expanduser()
+        indexer = await asyncio.to_thread(
+            IncrementalIndexer, self._memory_provider, {"workspace_path": str(workspace)}
+        )
+        await indexer.start_workers(num_workers=2)
         try:
-            with profile_operation("ToolManager.incremental_indexing"):
-                from penguin.memory.indexing.incremental import IncrementalIndexer
-
-                # Get workspace path with safe config access
-                try:
-                    if hasattr(self.config, "get"):
-                        workspace_path = Path(
-                            self.config.get("workspace", {}).get("path", ".")
-                        )
-                    elif hasattr(self.config, "workspace_path"):
-                        workspace_path = Path(self.config.workspace_path)
-                    elif hasattr(self.config, "__dict__"):
-                        config_dict = self.config.__dict__
-                        workspace_path = Path(
-                            config_dict.get("workspace", {}).get("path", ".")
-                        )
-                    else:
-                        workspace_path = Path(".")
-                except Exception:
-                    workspace_path = Path(".")
-                notes_dir = workspace_path / "notes"
-                conv_dir = workspace_path / "conversations"
-
-                indexer_config = {
-                    "workspace_path": str(workspace_path),
-                }
-                indexer = IncrementalIndexer(self._memory_provider, indexer_config)
-
-                await indexer.start_workers(num_workers=2)
-
-                # Only index the focused sub-directories to keep startup responsive
-                if notes_dir.exists():
-                    await indexer.sync_directory(str(notes_dir), force_full=False)
-                if conv_dir.exists():
-                    await indexer.sync_directory(str(conv_dir), force_full=False)
-
-                await indexer.stop_workers()
-                logger.info("Focused indexing of notes & conversations complete.")
-        except Exception as e:
-            logger.error(
-                f"IncrementalIndexer failed: {e}. Falling back to simple indexing."
-            )
-            with profile_operation("ToolManager.fallback_indexing"):
-                await self._initial_indexing()
+            for folder in ("notes", "conversations"):
+                await indexer.sync_directory(str(workspace / folder), force_full=False)
+        except BaseException:
+            await indexer.stop_workers(drain=False)
+            raise
+        await indexer.stop_workers()
 
     def _initialize_memory_provider(
         self, memory_config: Dict[str, Any]
@@ -566,16 +518,10 @@ class ToolManager:
         return self._grep_search
 
     @property
-    def file_map(self):
-        if not self._lazy_initialized["file_map"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["file_map"]:
-                    with profile_operation("ToolManager.lazy_load_file_map"):
-                        logger.debug("Lazy-loading file map")
-                        # Map the active file root (project/workspace)
-                        self._file_map = FileMap(self._file_root)
-                        self._lazy_initialized["file_map"] = True
-        return self._file_map
+    def file_map(self) -> FileMap:
+        """Build a file tree on first use for the current root snapshot."""
+        with profile_operation("ToolManager.lazy_load_file_map"):
+            return self._file_map.load(FileMap)
 
     @property
     def summary_notes_tool(self):
@@ -944,49 +890,26 @@ class ToolManager:
                 }
             )
 
+    async def _load_memory_provider(self) -> None:
+        with profile_operation("ToolManager.lazy_load_memory_provider"):
+            if self._memory_provider is None:
+                config = self.config
+                memory = (
+                    config.get("memory")
+                    if isinstance(config, dict)
+                    else getattr(config, "memory", None)
+                )
+                self._memory_provider = self._initialize_memory_provider(memory or {})
+            if self._memory_provider is not None:
+                await self._memory_provider.initialize()
+            self._lazy_initialized["memory_provider"] = True
+
     async def ensure_memory_provider(self) -> Optional[MemoryProvider]:
-        """Ensure memory provider is initialized. Used for lazy loading."""
+        """Initialize once and retry an unfinished index on the next demand."""
         if not self._lazy_initialized["memory_provider"]:
-            with profile_operation("ToolManager.lazy_load_memory_provider"):
-                logger.debug("Lazy-loading memory provider")
-                if not self._memory_provider:
-                    memory_config = {}
-                    try:
-                        if hasattr(self.config, "get"):
-                            memory_config = self.config.get("memory", {})
-                        elif hasattr(self.config, "__dict__"):
-                            config_dict = self.config.__dict__
-                            memory_config = config_dict.get("memory", {})
-                        else:
-                            memory_config = {}
-                    except Exception:
-                        memory_config = {}
-
-                    self._memory_provider = self._initialize_memory_provider(
-                        memory_config
-                    )
-
-                if self._memory_provider:
-                    await self._memory_provider.initialize()
-
-                    # Start background indexing if not already done
-                    if not self._indexing_completed and not self._indexing_task:
-                        try:
-                            loop = asyncio.get_event_loop()
-                            self._indexing_task = loop.create_task(
-                                self._background_initialize_async_components()
-                            )
-                            logger.info(
-                                "Started background indexing task (lazy loaded)"
-                            )
-                        except RuntimeError:
-                            # No event loop - do synchronous initialization
-                            logger.info("No event loop - performing immediate indexing")
-                            await self._ensure_memory_provider_and_index()
-                            self._indexing_completed = True
-
-                self._lazy_initialized["memory_provider"] = True
-
+            await self._memory_index.initialize(self._load_memory_provider)
+        if self._memory_provider is not None:
+            self._memory_index.schedule(self._ensure_memory_provider_and_index)
         return self._memory_provider
 
     @property
@@ -2588,22 +2511,8 @@ class ToolManager:
 
         self.project_root = str(resolved)
         logger.info("ToolManager project root -> %s", self.project_root)
-        # Inform path_utils about the new logical cwd so security checks allow it.
-        try:
-            os.environ["PENGUIN_CWD"] = self.project_root
-        except Exception:  # pragma: no cover - best effort
-            pass
-
-        if self.file_root_mode == "project":
-            self._file_root = self.project_root
-            logger.info("ToolManager file root now %s (mode=project)", self._file_root)
-
-        # Refresh file map so listings reflect the new root immediately.
-        try:
-            self._file_map = FileMap(self._file_root)
-            self._lazy_initialized["file_map"] = True
-        except Exception:  # pragma: no cover - lazily rebuild on first access
-            self._lazy_initialized["file_map"] = False
+        self._use_file_root(self.file_root_mode)
+        self._permission_enforcer = None
 
         return f"Project root set to {self.project_root}"
 
@@ -2682,15 +2591,9 @@ class ToolManager:
         )
 
     def _refresh_file_map(self) -> None:
-        """Refresh the file map to reflect new root directory."""
-        try:
-            self._file_map = FileMap(self._file_root)
-            self._lazy_initialized["file_map"] = True
-            logger.debug(f"ToolManager: Refreshed file map for {self._file_root}")
-        except Exception as e:
-            logger.warning(f"ToolManager: Could not refresh file map: {e}")
-            # Defer until first access
-            self._lazy_initialized["file_map"] = False
+        """Invalidate on a root change without scanning on the caller's thread."""
+        if self._file_map.root != self._file_root:
+            self._file_map = LazyFileMap(self._file_root)
 
     def _merged_execution_context(
         self, context: Optional[dict[str, Any]] = None
@@ -3462,10 +3365,10 @@ class ToolManager:
         return self.declarative_memory_tool.add_note(category, content)
 
     def get_file_map(self, directory: str = "", file_root: Optional[str] = None) -> str:
-        effective_root = file_root or self._file_root
-        if effective_root == self._file_root:
-            return self.file_map.get_formatted_file_map(directory)
-        return FileMap(effective_root).get_formatted_file_map(directory)
+        snapshot = self._file_map
+        if file_root and file_root != snapshot.root:
+            snapshot = LazyFileMap(file_root)
+        return snapshot.load(FileMap).get_formatted_file_map(directory)
 
     def _archive_permission_input(
         self, context: dict[str, Any], params: dict[str, Any]
