@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from penguin.prompt.request import RequestPrompt, activate_request_prompt
+from penguin.prompt.workspace import add_workspace_context
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_window import ContextWindowManager
 from penguin.system.conversation import ConversationSystem
@@ -113,6 +114,8 @@ def build_context_packet(
         row = {"role": "system", "content": prompt}
         if row not in system_rows:
             injected.append(row)
+    with activate_request_prompt(api_client, selection.prompt):
+        injected = add_workspace_context(api_client, injected)
     schema_tokens = count(tool_kwargs)
     prompt_tokens = count([*injected, *fixed])
     manager.reserve_input(schema_tokens + prompt_tokens)
