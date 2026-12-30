@@ -144,6 +144,34 @@ again after a restart when the signing key or startup token has changed.
 Use a dedicated key for a headless client. See
 [authenticated examples](../api_reference/example_requests.md).
 
+### WebSocket tickets
+
+After signing in, a browser can request a single upgrade using
+`POST /api/v1/auth/ws-ticket`. Send a JSON body such as
+`{"path":"/api/v1/chat/stream"}`. Other targets are `/api/v1/tasks/stream`,
+`/api/v1/events/ws`, `/api/v1/ws/messages` and `/api/v1/ws/telemetry`.
+Add query parameters such as a telemetry interval only to the socket URL.
+Send the returned ticket in the WebSocket subprotocol offer. The
+[browser example](api_usage.md#streaming-responses) shows the exchange.
+
+Use HTTPS outside loopback. Match the browser origin, including the port.
+Keep API keys and tickets out of URLs, browser storage and logs. Configure
+proxies to preserve the original host, trusted scheme and WebSocket upgrade
+headers, and to redact `Sec-WebSocket-Protocol` from request logs.
+
+Tickets expire after at most 30 seconds and cannot be reused. A ticket
+issued from a cookie requires a matching cookie on upgrade. Workers on
+one host share a private receipt database in their Penguin configuration
+directory. They need the same credential settings. Configure a common
+`PENGUIN_SESSION_SECRET` for browser cookies or keep the browser on one
+worker. Across separate hosts, direct ticket issuance and the subsequent
+upgrade to the same host.
+
+Cookie and API header handshakes remain supported. Existing clients can
+continue using them. When web authentication is explicitly disabled the
+ticket route returns HTTP 401 with `X-Penguin-Auth: disabled`. A client can
+then connect without credentials. Treat every other denial as an error.
+
 ### Projects and tasks
 
 The project launcher can stop when no work is ready. An operation that

@@ -158,6 +158,7 @@ from penguin.security.approval_owner import (
 from penguin.web.auth_routes import router as browser_auth_router
 from penguin.web.middleware.auth import (
     AuthConfig,
+    accept_websocket,
     authenticate_link_service_request,
     require_websocket_auth,
     websocket_approval_owner,
@@ -2096,7 +2097,7 @@ async def events_ws(websocket: WebSocket, core: PenguinCore = Depends(get_core))
       - include_bus: 'true'|'false' (default 'true')
     """
     await require_websocket_auth(websocket)
-    await websocket.accept()
+    await accept_websocket(websocket)
     params = websocket.query_params
     agent_filter = params.get("agent_id")
     type_filter = params.get("message_type")
@@ -2310,7 +2311,7 @@ async def telemetry_ws(
     core: PenguinCore = Depends(get_core),
 ):
     await require_websocket_auth(websocket)
-    await websocket.accept()
+    await accept_websocket(websocket)
     params = websocket.query_params
     agent_filter = params.get("agent_id")
     try:
@@ -4239,7 +4240,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
 
 async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) -> None:
     """Process an authenticated chat socket until it closes."""
-    await websocket.accept()
+    await accept_websocket(websocket)
     _setup_approval_websocket_callbacks()
     _setup_question_event_callbacks()
 

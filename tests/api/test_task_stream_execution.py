@@ -152,6 +152,8 @@ class _Core(RunModeCoreFacade):
 def application(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[_Core, FastAPI]]:
+    for name in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
     monkeypatch.setenv("PENGUIN_AUTH_ENABLED", "true")
     monkeypatch.setenv("PENGUIN_API_KEYS", "operator-a,operator-b")
     monkeypatch.setenv("PENGUIN_SESSION_SECRET", "test-credential-identity")
@@ -556,7 +558,7 @@ async def _next_sse(lines: AsyncIterator[str]) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transport", ["http", "websocket"])
+@pytest.mark.parametrize("transport", ["http", "websocket", "ticket"])
 async def test_live_authenticated_clarification_exchange(
     application: tuple[_Core, FastAPI],
     monkeypatch: pytest.MonkeyPatch,
@@ -590,7 +592,22 @@ async def test_live_authenticated_clarification_exchange(
                 assert reply.status_code == 200
                 pending = reply.json()["result"]
             else:
-                async with open_socket(address, _ROUTE, _KEY) as ws, asyncio.timeout(8):
+                headers = _KEY
+                offers = None
+                if transport == "ticket":
+                    response = await http.post(
+                        "/api/v1/auth/ws-ticket", headers=_KEY, json={"path": _ROUTE}
+                    )
+                    assert response.status_code == 200
+                    ticket = response.json()
+                    headers = {"Origin": f"http://{address}"}
+                    offers = [ticket["protocol"], "penguin.ticket." + ticket["ticket"]]
+                async with (
+                    open_socket(address, _ROUTE, headers, subprotocols=offers) as ws,
+                    asyncio.timeout(8),
+                ):
+                    if offers:
+                        assert ws.subprotocol == "penguin.ws.v1"
                     await ws.send(json.dumps(_INPUT))
                     frames = [json.loads(message) async for message in ws]
                 assert frames[-1]["event"] == "result"
