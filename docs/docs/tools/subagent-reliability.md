@@ -149,6 +149,32 @@ and `include_result: true`. Pass each `next_offset` as `result_offset` until
 it is null. The original assignment and raw result remain private in the
 workspace database.
 
+### Link child progress
+
+Link can observe a durable chat with `POST /api/v1/link/child-events`. Use
+the dedicated Link credential and resend the original chat JSON in the
+request body. The server checks the complete request fingerprint against
+the original accepted receipt, including tenant, run, session and message
+identity. Missing receipts, mismatches and foreign cursors return HTTP 404.
+Observation never starts, retries or cancels work.
+
+The server sends a bounded SSE stream of `task.child.*` events. The phases
+are `announced`, `queued`, `running`, `waiting` for descendants, `checkpoint`
+on returning from a wait, and either `terminal` or `uncertain`. Each event
+identifies the provider execution, immediate parent execution and immutable
+child task. A provider execution identifies the admitted turn, which can
+have multiple provider attempts. Settlement includes the public outcome and
+evidence reference. The feed contains no assignments, answers, tool calls,
+provider bodies or reasoning.
+
+Send the last received SSE ID as `Last-Event-ID` for exclusive replay.
+Reconnect after the stream's 25-second observation window while work is
+outstanding. Use `?follow=false` to read available events without waiting.
+A closed connection carries no execution status. Use the child settlement
+event or the original chat receipt to determine the outcome.
+
+### Local conversation pages
+
 `conversation_open` pages raw persisted message indices, including tool,
 assistant, user, and system records. `total_messages`, `message_start`, and
 `next_message_start` refer to that same index space. This preserves indices from

@@ -21,6 +21,7 @@ from penguin.multi.outcomes import (
     ChildExecutionOutcome,
     classify_agent_result,
 )
+from penguin.multi.progress import record_observation
 from penguin.multi.records import AgentTaskRecord
 from penguin.multi.scheduler import ChildScheduler, ChildSlot
 
@@ -554,12 +555,17 @@ class AgentExecutor:
             ):
                 raise ValueError("A child cannot wait on itself or an ancestor")
             slot = current.slot
+        store = self.owner.store if self.owner and slot else None
+        if store and current:
+            record_observation(store, self.owner.root_id, current.task_id, "waiting")
         async with slot.observe(bounded=timeout is not None) if slot else nullcontext():
             done, pending = await asyncio.wait(
                 tasks,
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED if first else asyncio.ALL_COMPLETED,
             )
+        if store and current:
+            record_observation(store, self.owner.root_id, current.task_id, "checkpoint")
         return bool(done) if first else not pending
 
     async def wait_for_change(

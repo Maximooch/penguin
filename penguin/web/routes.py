@@ -72,6 +72,10 @@ from penguin.web.services.agent_control import (
     apply_agent_control,
     remove_agent as remove_agent_service,
 )
+from penguin.web.services.child_events import (
+    child_event_capabilities,
+    stream_child_events,
+)
 from penguin.web.services.child_projection import project_child_result
 from penguin.web.services.configuration import (
     runtime_config_payload,
@@ -3171,6 +3175,7 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
         "runtime_instance_id": runtime_instance_id(),
         "tool_environment": tool_environment_capabilities(),
         **(await resolve_external_subscription_capabilities()),
+        "child_events": child_event_capabilities(),
         "durable_chat_requests": {
             "version": 1,
             "lookup": "/api/v1/link/chat-request",
@@ -3605,6 +3610,20 @@ async def handle_chat_message(
         request,
         link_authenticated=has_link_execution_authority or has_link_assignment_policy,
         execute=lambda admitted: _process_chat_message(admitted, core, http_request),
+    )
+
+
+@router.post("/api/v1/link/child-events")
+async def link_child_events(
+    request: MessageRequest,
+    http_request: Request,
+    follow: bool = True,
+    core: PenguinCore = Depends(get_core),
+):
+    """Observe child progress for the exact authenticated, accepted Link turn."""
+    authenticate_link_service_request(http_request)
+    return await stream_child_events(
+        core, request, http_request.headers.get("Last-Event-ID"), follow=follow
     )
 
 

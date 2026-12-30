@@ -13,6 +13,7 @@ from penguin.core_runtime.session_lookup import (
     iter_session_managers,
     session_file_exists,
 )
+from penguin.multi.progress import child_feed_scope
 from penguin.system.session_paths import is_session_id
 from penguin.web.services import chat_requests
 
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SessionAdmissionError",
     "admit_chat",
+    "durable_payload",
     "lookup_receipt",
     "read_existing_session",
     "validate_ids",
@@ -106,6 +108,15 @@ async def lookup_receipt(
         return exc.response()
 
 
+def durable_payload(request: MessageRequest) -> dict[str, Any]:
+    """Use the original authority and intent for both admission and observation."""
+    # The instance guard applies only to new work. Keep pre-guard receipt hashes.
+    exclude = {"runtime_instance_id"}
+    if request.require_existing_session is None:
+        exclude.add("require_existing_session")
+    return jsonable_encoder(request, exclude=exclude)
+
+
 async def admit_chat(
     core: Any,
     request: MessageRequest,
@@ -145,17 +156,22 @@ async def admit_chat(
                     "Durable chat requires Link authority, session_id, "
                     "and client_message_id.",
                 )
-            # An instance guard constrains new work, never an existing receipt.
-            # Preserve fingerprints of requests accepted before these fields existed.
-            exclude = {"runtime_instance_id"}
-            if request.require_existing_session is None:
-                exclude.add("require_existing_session")
+            payload = durable_payload(request)
+
+            async def durable_turn() -> dict[str, Any]:
+                if link_authenticated:
+                    with child_feed_scope(
+                        request.session_id, chat_requests.request_fingerprint(payload)
+                    ):
+                        return await run()
+                return await run()
+
             return await chat_requests.execute_chat_request(
                 lambda: chat_requests.get_chat_request_store(core),
                 request.session_id,
                 request.client_message_id,
-                jsonable_encoder(request, exclude=exclude),
-                run,
+                payload,
+                durable_turn,
                 validate_new=validate_new,
             )
         if require_existing:
