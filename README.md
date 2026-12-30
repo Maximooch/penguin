@@ -178,6 +178,8 @@ with PenguinAgent() as agent:
 
 Use [PenguinClient](docs/docs/api_reference/python_api_reference.md) or
 `PenguinAgentAsync` in an application with a running event loop.
+Import either directly from `penguin`. For the loaded settings mapping, use
+`from penguin.config import config`. See the [embedding guide](docs/docs/usage/python_api_reference.md).
 
 ## Installation
 

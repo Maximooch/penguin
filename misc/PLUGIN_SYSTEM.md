@@ -21,7 +21,7 @@ The plugin system provides:
 2. **PluginManager**: Manages plugin lifecycle and registration
 3. **PluginDiscovery**: Discovers plugins from various sources
 4. **PluginToolManager**: Plugin-aware tool manager
-5. **PluginActionExecutor**: Handles dynamic action execution
+5. **PluginToolManager** dispatches registered tools through `execute_tool`.
 6. **PluginConfigManager**: Manages plugin configuration
 
 ## Creating Plugins
