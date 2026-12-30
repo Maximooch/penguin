@@ -6,6 +6,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any
 
+from penguin.multi.aggregation import record_observations
 from penguin.multi.outcomes import ChildExecutionOutcome, ParentAggregation
 
 if TYPE_CHECKING:
@@ -79,6 +80,7 @@ def agent_status(
             )
         if task is None or executor is None:
             return {"error": "agent_task_not_found", "id": identifier}
+        record_observations(executor, {identifier: task})
         status = _status(executor, task, include_result=include)
         if include and task.state.terminal:
             result = task.raw_result
@@ -138,6 +140,7 @@ async def wait_for_agents(
     ):
         raise ValueError("timeout must be a finite, non-negative number")
     targets = _targets(executor, request)
+    record_observations(executor, targets)
     started = time.monotonic()
     scans = 0
     while True:

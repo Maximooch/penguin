@@ -67,6 +67,7 @@ from penguin.llm.runtime import (
 from penguin.tools import ToolManager  # type: ignore
 from penguin.core_runtime.process_notifications import process_session_scope
 from penguin.tools.process_wait import ProcessWaitGuard
+from penguin.multi.aggregation import aggregate_result, child_turn
 from penguin.multi.executor import ensure_child_slot
 from penguin.multi.mailbox import AgentMailbox
 from penguin.tools.runtime import (
@@ -2276,6 +2277,8 @@ class Engine:
             event_bus = EventBus.get_instance()
             event_value = getattr(TaskEvent, event_type, None)
             if event_value:
+                if event_type in {"COMPLETED", "FAILED"}:
+                    extra_data = aggregate_result(extra_data)
                 await event_bus.publish(
                     event_value.value,
                     {
@@ -2349,13 +2352,14 @@ class Engine:
         ):
             cm, _api, _tm, _ae = self._resolve_components(self.current_agent_id)
             cm.conversation.prepare_conversation(prompt, image_paths=image_paths)
-            response_data = await self._llm_step(
-                tools_enabled=tools_enabled,
-                streaming=streaming,
-                stream_callback=stream_callback,
-                agent_id=self.current_agent_id,
-            )
-            return response_data
+            async with child_turn(getattr(_tm, "_core", None)):
+                result = await self._llm_step(
+                    tools_enabled=tools_enabled,
+                    streaming=streaming,
+                    stream_callback=stream_callback,
+                    agent_id=self.current_agent_id,
+                )
+                return aggregate_result(result)
 
     async def stream(self, prompt: str, *, agent_id: Optional[str] = None):
         """Yield chunks as they arrive (if provider supports streaming)."""
@@ -2435,7 +2439,8 @@ class Engine:
                 async_save=True,
                 default_completion_status="completed",
             )
-            return await self._iteration_loop(cm, config, max_iters)
+            async with child_turn(getattr(_tm, "_core", None)):
+                return aggregate_result(await self._iteration_loop(cm, config, max_iters))
 
     async def run_task(
         self,
@@ -2637,7 +2642,8 @@ class Engine:
                 token_budget=token_budget,
             )
 
-            result = await self._iteration_loop(cm, config, max_iters)
+            async with child_turn(getattr(_tm, "_core", None)):
+                result = aggregate_result(await self._iteration_loop(cm, config, max_iters))
             result["task"] = task_metadata
 
             if on_completion:
