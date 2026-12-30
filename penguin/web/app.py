@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 import asyncio
 import time
-from contextlib import suppress
+import threading
+from contextlib import asynccontextmanager, suppress
 from typing import Optional, Dict, Any, List, AsyncGenerator, Callable, Awaitable
 
 from penguin import __version__
@@ -23,6 +24,7 @@ from penguin.system.runtime_event_ledger import get_runtime_event_ledger
 from penguin.system_prompt import SYSTEM_PROMPT
 from penguin.tools import ToolManager
 from penguin.utils.log_error import log_error
+from penguin.web.services.startup import CoreStartup, StartupMiddleware
 from penguin.web.services.system_status import start_vcs_watcher, stop_vcs_watcher
 from penguin.web.services.file_search import get_file_search_service
 from penguin.web.services.provider_credentials import (
@@ -35,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 # Global core instance for reuse
 _core_instance: Optional[PenguinCore] = None
+_core_lock = threading.Lock()
 NO_CACHE_HEADERS = {
     "Cache-Control": "no-store, max-age=0",
     "Pragma": "no-cache",
@@ -67,13 +70,14 @@ def get_or_create_core() -> PenguinCore:
     """Get the global core instance or create it if it doesn't exist."""
     global _core_instance
 
-    if _core_instance is None:
-        # Open the event ledger first, so events emitted while the core starts
-        # continue each stream's stored sequence instead of reusing old ids.
-        get_runtime_event_ledger()
-        _core_instance = _create_core()
+    with _core_lock:
+        if _core_instance is None:
+            # Open the event ledger first, so events emitted while the core starts
+            # continue each stream's stored sequence instead of reusing old ids.
+            get_runtime_event_ledger()
+            _core_instance = _create_core()
 
-    return _core_instance
+        return _core_instance
 
 
 def _create_core() -> PenguinCore:
@@ -112,7 +116,7 @@ def _create_core() -> PenguinCore:
         return core
 
     except Exception as e:
-        logger.error(f"Failed to initialize PenguinCore: {str(e)}")
+        logger.error("Failed to initialize PenguinCore (%s)", type(e).__name__)
         raise
 
 
@@ -189,14 +193,29 @@ def create_app() -> "FastAPI":
             "Install with: pip install penguin-ai[web]"
         )
 
-    # Lifespan context manager for startup/shutdown hooks
-    from contextlib import asynccontextmanager
+    async def initialize() -> None:
+        core = await asyncio.to_thread(get_or_create_core)
+        app.state.core = core
+        await asyncio.to_thread(_rehydrate_provider_credentials, core)
+        try:
+            logger.info(
+                "Model configs loaded: %s",
+                list((getattr(core.config, "model_configs", {}) or {}).keys()),
+            )
+        except Exception:
+            logger.info("Model configs loaded: unknown")
+        router.core = core
+        github_webhook_router.core = core
 
-    @asynccontextmanager
-    async def lifespan(app: "FastAPI"):
-        # Startup
-        logger.info("Penguin web application starting up...")
-        core = get_or_create_core()
+        # Set core for SSE router
+        set_core_instance(core)
+
+        if not getattr(app.state, "integrations_registered", False):
+            register_integrations(core)
+            app.state.integrations_registered = True
+            app.openapi_schema = None
+        if not app.state.managed_lifespan:
+            return
         file_search = get_file_search_service()
         try:
             await file_search.start()
@@ -226,14 +245,15 @@ def create_app() -> "FastAPI":
             or ""
         ).strip()
         if prewarm_url:
+
             async def _prewarm_tls(url: str) -> None:
                 try:
                     client = await ConnectionPoolManager.get_instance().get_client(url)
                     await client.head(url, timeout=5.0)
                 except Exception:
-                    pass
+                    logger.debug("Link TLS prewarm failed", exc_info=True)
 
-            asyncio.create_task(_prewarm_tls(prewarm_url))
+            app.state.prewarm = asyncio.create_task(_prewarm_tls(prewarm_url))
 
         # Register permission and question listeners before any request, so a
         # prompt raised by a webhook or WebSocket task still reaches clients.
@@ -244,12 +264,66 @@ def create_app() -> "FastAPI":
 
         _setup_approval_websocket_callbacks()
         _setup_question_event_callbacks()
-        yield
+
+    def register_integrations(core: PenguinCore) -> None:
+        # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
+        if (
+            os.getenv("PENGUIN_A2A_API_KEY", "").strip()
+            and os.getenv("PENGUIN_A2A_BASE_URL", "").strip()
+        ):
+            from penguin.web.services.a2a import add_penguin_a2a_routes
+
+            add_penguin_a2a_routes(app, core)
+
+        # Optionally include MCP HTTP router when enabled
+        try:
+            mcp_conf: Dict[str, Any] = (
+                config.get("mcp", {}) if isinstance(config, dict) else {}
+            )
+            srv_conf: Dict[str, Any] = (
+                mcp_conf.get("server", {}) if isinstance(mcp_conf, dict) else {}
+            )
+            http_conf: Dict[str, Any] = (
+                srv_conf.get("http", {}) if isinstance(srv_conf, dict) else {}
+            )
+            if bool(http_conf.get("enabled", False)):
+                from penguin.integrations.mcp.server import MCPServer
+                from penguin.integrations.mcp.http_server import (
+                    get_router as get_mcp_router,
+                )
+
+                allow_patterns = srv_conf.get("allow_tools") or ["*"]
+                deny_patterns = srv_conf.get("deny_tools") or [
+                    "browser_*",
+                    "pydoll_*",
+                    "reindex_workspace",
+                ]
+                mcp_server = MCPServer(
+                    core.tool_manager,
+                    allow=allow_patterns,
+                    deny=deny_patterns,
+                    confirm_required_write=True,
+                )
+                oauth2_conf = (
+                    http_conf.get("oauth2")
+                    if isinstance(http_conf.get("oauth2"), dict)
+                    else None
+                )
+                app.include_router(get_mcp_router(mcp_server, oauth2=oauth2_conf))
+        except Exception:
+            logger.warning("MCP HTTP router unavailable", exc_info=True)
+
+    async def shutdown(core: PenguinCore) -> None:
         from penguin.web.services.chat_requests import stop_chat_requests
         from penguin.web.services.run_recovery import stop_run_recovery
 
         await stop_run_recovery(app)
         await stop_chat_requests()
+        prewarm = getattr(app.state, "prewarm", None)
+        if prewarm is not None:
+            prewarm.cancel()
+            await asyncio.gather(prewarm, return_exceptions=True)
+        file_search = get_file_search_service()
         process_tools = getattr(
             getattr(core, "tool_manager", None), "_process_tools", None
         )
@@ -275,6 +349,14 @@ def create_app() -> "FastAPI":
                 await shutdown_agents()
         except Exception:
             logger.warning("Unable to stop background agents", exc_info=True)
+        stop_indexing = getattr(
+            getattr(core, "tool_manager", None), "stop_memory_indexing", None
+        )
+        if callable(stop_indexing):
+            await stop_indexing()
+        from penguin.core_runtime.session_lookup import close_session_stores
+
+        await asyncio.to_thread(close_session_stores, core)
         # Last, so events emitted while shutting down are kept for replay.
         from .sse_events import flush_runtime_event_ledger
 
@@ -286,16 +368,38 @@ def create_app() -> "FastAPI":
         except Exception as e:
             logger.warning(f"Error closing connection pools: {e}")
 
-    hosted_mode = os.environ.get("PENGUIN_TOOL_ENVIRONMENT", "").strip().lower() == "hosted"
+    startup = CoreStartup(initialize)
+
+    @asynccontextmanager
+    async def lifespan(app: "FastAPI"):
+        logger.info("Penguin web application starting up")
+        app.state.managed_lifespan = True
+        startup.start()
+        try:
+            yield
+        finally:
+            await startup.stop()
+            if app.state.core is not None:
+                await shutdown(app.state.core)
+            app.state.managed_lifespan = False
+
+    hosted_mode = (
+        os.environ.get("PENGUIN_TOOL_ENVIRONMENT", "").strip().lower() == "hosted"
+    )
     app = FastAPI(
         lifespan=lifespan,
-        title="Penguin AI",
+        title="Penguin",
         description="AI Assistant with reasoning, memory, and tool use capabilities",
         version=__version__,
         openapi_url=None if hosted_mode else "/openapi.json",
         docs_url=None if hosted_mode else "/api/docs",
         redoc_url=None if hosted_mode else "/api/redoc",
     )
+
+    app.state.managed_lifespan = False
+    app.state.core = None
+    app.state.startup = startup
+    app.add_middleware(StartupMiddleware, startup=startup)
 
     if _web_profile_enabled():
 
@@ -340,70 +444,11 @@ def create_app() -> "FastAPI":
     app.state.auth_config = auth_config
     app.add_middleware(AuthenticationMiddleware, config=auth_config)
 
-    # Initialize core and attach to router
-    core = get_or_create_core()
-    _rehydrate_provider_credentials(core)
-    try:
-        logger.info(
-            "Model configs loaded: %s",
-            list((getattr(core.config, "model_configs", {}) or {}).keys()),
-        )
-    except Exception:
-        logger.info("Model configs loaded: unknown")
-    router.core = core
-    github_webhook_router.core = core
-
-    # Set core for SSE router
-    set_core_instance(core)
-
     # Include API routes
     app.include_router(router)
     app.include_router(sse_router)
     app.include_router(run_router)
     app.include_router(github_webhook_router)
-
-    # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
-    if os.getenv("PENGUIN_A2A_API_KEY", "").strip() and os.getenv("PENGUIN_A2A_BASE_URL", "").strip():
-        from penguin.web.services.a2a import add_penguin_a2a_routes
-
-        add_penguin_a2a_routes(app, core)
-
-    # Optionally include MCP HTTP router when enabled
-    try:
-        mcp_conf: Dict[str, Any] = (
-            config.get("mcp", {}) if isinstance(config, dict) else {}
-        )
-        srv_conf: Dict[str, Any] = (
-            mcp_conf.get("server", {}) if isinstance(mcp_conf, dict) else {}
-        )
-        http_conf: Dict[str, Any] = (
-            srv_conf.get("http", {}) if isinstance(srv_conf, dict) else {}
-        )
-        if bool(http_conf.get("enabled", False)):
-            from penguin.integrations.mcp.server import MCPServer  # type: ignore
-            from penguin.integrations.mcp.http_server import get_router as get_mcp_router  # type: ignore
-
-            allow_patterns = srv_conf.get("allow_tools") or ["*"]
-            deny_patterns = srv_conf.get("deny_tools") or [
-                "browser_*",
-                "pydoll_*",
-                "reindex_workspace",
-            ]
-            mcp_server = MCPServer(
-                core.tool_manager,
-                allow=allow_patterns,
-                deny=deny_patterns,
-                confirm_required_write=True,
-            )
-            oauth2_conf = (
-                http_conf.get("oauth2")
-                if isinstance(http_conf.get("oauth2"), dict)
-                else None
-            )
-            app.include_router(get_mcp_router(mcp_server, oauth2=oauth2_conf))
-    except Exception:
-        # MCP is optional; proceed silently if unavailable
-        pass
 
     # Mount static files for web UI
     static_dir = Path(__file__).parent / "static"
@@ -447,9 +492,10 @@ def create_app() -> "FastAPI":
         @app.get("/")
         async def api_root():
             """API root endpoint with service information."""
+            core = app.state.core or await asyncio.to_thread(get_or_create_core)
             capabilities = await get_capabilities(core)
             return {
-                "name": "Penguin AI API",
+                "name": "Penguin API",
                 "version": __version__,
                 "status": "running",
                 "description": "AI Assistant with reasoning, memory, and tool use capabilities",

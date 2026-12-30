@@ -201,17 +201,16 @@ for message in data["messages"]:
 ## Session Goals
 
 A session goal is durable lifecycle state attached to an existing saved
-session. The HTTP API separates persistence from execution: creating a goal
-stores it, while `POST .../goal/run` starts RunMode execution. The TUI's
+session. Creating a goal stores it. `POST .../goal/run` starts RunMode
+execution immediately. The TUI's
 `/goal <objective>` command calls both operations for convenience.
 
 There is one goal per session. `/247` is a TUI alias for `/goal`; it does not
 create a second goal type and does not enable automatic continuation.
 
-The current implementation assumes one server process owns a session store.
-Its locks and live-run registry are process-local, so do not point multiple web
-workers at the same conversation files. Cross-process leases are not part of
-this release.
+Run one server per workspace. A [local daemon](daemon.md#timed-session-goals)
+can automatically continue a time-limited goal after explicit local
+authorization. Keep the same workspace and daemon home across restarts.
 
 ### Read Goal State
 
@@ -244,7 +243,36 @@ cumulative stop threshold across runs. Replacing an unfinished goal requires
 `"replace": true`; completed goals may be replaced without the flag. A goal
 with an active run cannot be replaced until that run is stopped and released.
 
+### Wall-clock budgets
+
+Supply a positive integer `time_budget_seconds` when creating a goal or as
+the sole field of a later goal update. A duration string is also supported
+through the following endpoint on the daemon.
+
+```bash
+curl -X POST http://127.0.0.1:18789/api/v1/session/SESSION_ID/goal/time \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-key" \
+  -d '{"duration":"5h"}'
+```
+
+An allowance runs from the time you set it until `time_budget_deadline` in
+UTC. It covers all attempts and downtime. Durations must fit within
+2,147,483,647 seconds. An explicit setting authorizes an idle daemon to work
+on an active goal. An ordinary web server enforces the same deadline on the
+next `/goal/run`. The per-attempt `timeout_seconds` remains independent.
+The earlier deadline wins.
+
+After expiry, `/goal/run` reports `time_budget_reached` and saves the outcome
+and evidence in `goal.last_result`. The lifecycle state becomes `paused`.
+Set a new allowance and resume to authorize more work. An explicit
+`finish_task` result of `done` before expiry completes the goal.
+
 ### Pause and Resume
+
+`POST .../goal/pause` and `POST .../goal/resume` accept an empty body. The
+same routes are available without the `/api/v1` prefix. A timed resume
+authorizes the daemon to continue within the original allowance.
 
 Pause through the goal mutation endpoint:
 

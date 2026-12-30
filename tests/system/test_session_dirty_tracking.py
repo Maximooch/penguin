@@ -50,8 +50,7 @@ def test_change_during_save_keeps_session_modified(
     assert manager.save_session(session) is True
 
     assert manager.sessions[session.id][1] is True
-    # SessionManager.__del__ saves modified sessions; leave nothing for it to
-    # do while the patched serialiser is being torn down.
+    # The explicit next save must persist the edit and clear the dirty flag.
     monkeypatch.undo()
     assert manager.save_session(session) is True
     assert manager.sessions[session.id][1] is False
