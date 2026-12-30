@@ -305,12 +305,13 @@ class NativeBackend(OrchestrationBackend):
         error: str | None = None
         # A timed-out implementation or recipe may have produced side effects.
         # Retrying it automatically could execute them twice.
-        timeout = self.config.phase_timeouts.get(state.phase.value, 600)
+        timeout = self.config.phase_timeouts.get(state.phase.value)
         try:
-            async with asyncio.timeout(timeout):
-                artifacts = await runner.execute(state.phase, state.artifacts)
+            artifacts = await runner.execute(
+                state.phase, state.artifacts, operator_seconds=timeout
+            )
         except TimeoutError:
-            error = f"{state.phase.value} timed out after {timeout}s"
+            error = f"{state.phase.value} operation timed out"
         except ValidationError as exc:
             error = str(exc)
         except Exception as exc:

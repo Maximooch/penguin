@@ -33,6 +33,7 @@ def _nx():
 from .artifacts import artifact_ready, prepare_artifact
 from .clarification_policy import blueprint_wait_policy, wait_seconds
 from .markdown import initial_tasks, save_import
+from .phase_limits import PHASE_LIMITS_KEY, validate_phase_limits
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -1563,6 +1564,7 @@ class ProjectManager:
             Dictionary with sync results (created, updated, skipped counts).
         """
         # Validate every binding before creating a project or updating any task.
+        policy = validate_phase_limits(blueprint.phase_timebox_sec)
         for item in blueprint.items:
             if item.acceptance_checks:
                 AcceptancePlan.parse(
@@ -1588,6 +1590,11 @@ class ProjectManager:
         if update_existing:
             for item in blueprint.items:
                 prior = existing_by_blueprint.get(item.id)
+                if (
+                    prior and prior.status == TaskStatus.RUNNING
+                    and prior.metadata.get(PHASE_LIMITS_KEY, {}) != policy
+                ):
+                    raise ValidationError("Cannot change timeboxes while a task is running")
                 if (
                     prior and prior.status in {
                         TaskStatus.RUNNING, TaskStatus.PENDING_REVIEW,
@@ -1745,6 +1752,7 @@ class ProjectManager:
             blueprint_source=item.source_file,
             metadata={
                 **blueprint_wait_policy(item, blueprint),
+                PHASE_LIMITS_KEY: dict(blueprint.phase_timebox_sec),
                 **({"acceptance_checks": item.acceptance_checks} if item.acceptance_checks else {}),
             },
             phase=TaskPhase.PENDING,
@@ -1786,6 +1794,7 @@ class ProjectManager:
         task.assignees = item.assignees
         task.metadata.pop("blueprint_clarification_timeout_seconds", None)
         task.metadata.update(blueprint_wait_policy(item, blueprint))
+        task.metadata[PHASE_LIMITS_KEY] = dict(blueprint.phase_timebox_sec)
         task.metadata.pop("acceptance_checks", None)
         if item.acceptance_checks:
             task.metadata["acceptance_checks"] = item.acceptance_checks
