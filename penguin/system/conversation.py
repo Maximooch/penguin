@@ -6,10 +6,9 @@ import yaml  # type: ignore
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 
-from penguin.system.context_loader import ContextFiles
 from penguin.config import CONVERSATION_CONFIG
 from penguin.system.session_paths import validate_session_id
 from penguin.system.state import Message, MessageCategory, Session
@@ -17,6 +16,9 @@ from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_messages import format_messages
 from penguin.system.context_window import ContextWindowManager
 from penguin.utils.diagnostics import diagnostics
+
+if TYPE_CHECKING:
+    from penguin.system.context_loader import ContextFiles
 
 try:
     from penguin.system.message_bus import MessageBus, ProtocolMessage
