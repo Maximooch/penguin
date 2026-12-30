@@ -1,15 +1,15 @@
 """SQL queries against runtime_events.db.
 
-The `event_json` column is the richest source — it contains the full RuntimeEvent
-envelope with scope, payload, privacy, projections, and timing. The `payload_json`
-column is a subset and `projection_json` is an OpenCode projection.
+The `event_json` column holds the durable metadata view, including scope,
+timing, status and usage. The `payload_json` column contains the same filtered
+payload. Live text, commands and raw projections stay out of the ledger.
 
 Key event types:
   - message.updated / message_lifecycle: LLM responses with modelID, providerID,
     tokens (input/output/cache/reasoning), cost, finish reason, timing
   - message.part.updated / stream_chunk: streaming text/reasoning parts
   - message.part.updated / tool_action_lifecycle: tool calls with callID, tool name,
-    status (running/completed), timing, input command
+    status (running/completed), and timing
   - session.status / session_lifecycle: busy/idle transitions
   - session.created / session_lifecycle: new session
   - vcs.branch.updated / file_diff: git branch changes

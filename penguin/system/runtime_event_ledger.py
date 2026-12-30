@@ -8,16 +8,23 @@ private diagnostics store.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from penguin.config import WORKSPACE_PATH
+from penguin.system.runtime_event_projection import (
+    directory_key,
+    ledger_identifier,
+    project_runtime_event,
+)
 from penguin.system.runtime_events import (
     RUNTIME_EVENT_SCHEMA_VERSION,
     redact_runtime_payload,
@@ -29,6 +36,8 @@ DEFAULT_LEDGER_MAX_AGE_DAYS = 14
 DEFAULT_LEDGER_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_LEDGER_CLEANUP_INTERVAL_SECONDS = 60.0
 _RUNTIME_EVENT_LEDGER_ATTR = "_runtime_event_ledger_v1"
+_PROJECTION_VERSION = 1
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -172,14 +181,13 @@ class RuntimeEventLedger:
         """
         if not self._validate_event(event):
             return False
+        safe = project_runtime_event(event)
 
         with self._lock:
             conn = self._thread_connection()
             try:
                 self._ensure_schema(conn)
-                before_changes = conn.total_changes
-                self._insert_event(conn, event)
-                inserted = conn.total_changes > before_changes
+                inserted = self._append_batch(conn, [safe]) > 0
                 self.cleanup_if_due(conn=conn)
                 conn.commit()
                 return inserted
@@ -200,7 +208,11 @@ class RuntimeEventLedger:
             Number of rows inserted into the ledger. Invalid or duplicate
             events are skipped and do not count toward the total.
         """
-        pending = [event for event in events if self._validate_event(event)]
+        pending = [
+            project_runtime_event(event)
+            for event in events
+            if self._validate_event(event)
+        ]
         if not pending:
             return 0
 
@@ -208,16 +220,43 @@ class RuntimeEventLedger:
             conn = self._thread_connection()
             try:
                 self._ensure_schema(conn)
-                before_changes = conn.total_changes
-                for event in pending:
-                    self._insert_event(conn, event)
-                accepted = conn.total_changes - before_changes
+                accepted = self._append_batch(conn, pending)
                 self.cleanup_if_due(conn=conn)
                 conn.commit()
                 return accepted
             except Exception:
                 conn.rollback()
                 raise
+
+    def _append_batch(
+        self, conn: sqlite3.Connection, pending: list[dict[str, Any]]
+    ) -> int:
+        """Allocate replay order under the SQLite writer lock, once per batch.
+
+        A live event already has an opaque cursor. Keep it stable even if a
+        racing process committed the same proposed sequence. Repeated delivery
+        of that cursor must not advance the durable sequence.
+        """
+        conn.execute("BEGIN IMMEDIATE")
+        floors: dict[str, int] = {}
+        before = conn.total_changes
+        for event in pending:
+            stream = event["stream_id"]
+            if stream not in floors:
+                row = conn.execute(
+                    "SELECT MAX(sequence) FROM runtime_events WHERE stream_id = ?",
+                    (stream,),
+                ).fetchone()
+                floors[stream] = int(row[0] or 0)
+            sequence = max(floors[stream] + 1, event["sequence"])
+            if sequence >= 2**63:
+                raise OverflowError("Runtime event stream sequence exhausted")
+            event["sequence"] = sequence
+            prior = conn.total_changes
+            self._insert_event(conn, event)
+            if conn.total_changes > prior:
+                floors[stream] = sequence
+        return conn.total_changes - before
 
     @staticmethod
     def _validate_event(event: Mapping[str, Any]) -> bool:
@@ -228,8 +267,14 @@ class RuntimeEventLedger:
         return _looks_like_public_runtime_event(event)
 
     @staticmethod
-    def _insert_event(conn: sqlite3.Connection, event: Mapping[str, Any]) -> None:
-        """Insert one event row (INSERT OR IGNORE dedupes by event_id)."""
+    def _insert_event(
+        conn: sqlite3.Connection,
+        event: Mapping[str, Any],
+        *,
+        rowid: int | None = None,
+        inserted_at: int | None = None,
+    ) -> None:
+        """Write one projected row, retaining cursor order on schema upgrades."""
         event_id = event.get("id")
         scope = event.get("scope")
         if not isinstance(scope, Mapping):
@@ -242,6 +287,7 @@ class RuntimeEventLedger:
         conn.execute(
             """
             INSERT OR IGNORE INTO runtime_events (
+                rowid,
                 event_id,
                 stream_id,
                 sequence,
@@ -261,29 +307,28 @@ class RuntimeEventLedger:
                 payload_json,
                 projection_json,
                 event_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                rowid,
                 event_id,
                 _string_or_none(event.get("stream_id")) or "global",
                 _positive_int_or_zero(event.get("sequence")),
                 _string_or_none(event.get("type")) or "unknown",
                 _string_or_none(event.get("category")) or "session_lifecycle",
                 _positive_int_or_zero(event.get("time")),
-                int(time.time() * 1000),
+                inserted_at if inserted_at is not None else int(time.time() * 1000),
                 _string_or_none(scope.get("session_id")),
                 _string_or_none(scope.get("conversation_id")),
                 _string_or_none(scope.get("agent_id")),
                 _string_or_none(scope.get("task_id")),
                 _string_or_none(scope.get("run_id")),
                 _string_or_none(scope.get("project_id")),
-                _string_or_none(scope.get("directory")),
+                _string_or_none(scope.get("directory_key")),
                 _string_or_none(privacy.get("classification")) or "public",
                 1 if privacy.get("redacted") else 0,
                 _json_dump(payload if isinstance(payload, Mapping) else {}),
-                _json_dump(
-                    projections if isinstance(projections, Mapping) else {}
-                ),
+                _json_dump(projections if isinstance(projections, Mapping) else {}),
                 _json_dump(dict(event)),
             ),
         )
@@ -303,7 +348,7 @@ class RuntimeEventLedger:
                 self._ensure_schema(conn)
                 row = conn.execute(
                     "SELECT 1 FROM runtime_events WHERE event_id = ? LIMIT 1",
-                    (event_id,),
+                    (ledger_identifier(event_id),),
                 ).fetchone()
                 return row is not None
             finally:
@@ -324,7 +369,7 @@ class RuntimeEventLedger:
                 self._ensure_schema(conn)
                 row = conn.execute(
                     "SELECT MAX(sequence) FROM runtime_events WHERE stream_id = ?",
-                    (stream_id,),
+                    (ledger_identifier(stream_id),),
                 ).fetchone()
                 return int(row[0] or 0) if row is not None else 0
             finally:
@@ -361,7 +406,7 @@ class RuntimeEventLedger:
                 self._ensure_schema(conn)
                 cursor_row = conn.execute(
                     "SELECT rowid FROM runtime_events WHERE event_id = ? LIMIT 1",
-                    (last_event_id,),
+                    (ledger_identifier(last_event_id),),
                 ).fetchone()
                 bounds = self.bounds(conn=conn)
                 if cursor_row is None:
@@ -371,13 +416,13 @@ class RuntimeEventLedger:
                 params: list[Any] = [cursor_row["rowid"]]
                 if session_id:
                     clauses.append("(session_id = ? OR session_id IS NULL)")
-                    params.append(session_id)
+                    params.append(ledger_identifier(session_id))
                 if agent_id:
                     clauses.append("(agent_id = ? OR agent_id IS NULL)")
-                    params.append(agent_id)
+                    params.append(ledger_identifier(agent_id))
                 if directory:
                     clauses.append("(directory = ? OR directory IS NULL)")
-                    params.append(directory)
+                    params.append(directory_key(directory))
 
                 sql = """
                     SELECT event_json
@@ -535,9 +580,9 @@ class RuntimeEventLedger:
         if current_size <= max_bytes:
             return
 
-        count = conn.execute(
-            "SELECT COUNT(*) AS count FROM runtime_events"
-        ).fetchone()["count"]
+        count = conn.execute("SELECT COUNT(*) AS count FROM runtime_events").fetchone()[
+            "count"
+        ]
         retained_count = int(count)
         if retained_count <= 1:
             self._incremental_vacuum(conn)
@@ -664,7 +709,66 @@ class RuntimeEventLedger:
             """
         )
         conn.commit()
+        self._upgrade_projection(conn)
         self._initialized = True
+
+    def _upgrade_projection(self, conn: sqlite3.Connection) -> None:
+        """Rewrite pre-projection rows once, before any historic replay.
+
+        Keep SQLite rowids so a reconnect cursor retains its position. The
+        write lock also keeps two starting processes from racing the migration.
+        A malformed legacy row is represented by a gap, never its raw contents.
+        """
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _PROJECTION_VERSION:
+            return
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= _PROJECTION_VERSION:
+                return
+            conn.execute("PRAGMA secure_delete=ON")
+            cursor = 0
+            while rows := conn.execute(
+                "SELECT rowid, event_id, event_json, inserted_at, event_time, "
+                "session_id, agent_id, directory, stream_id, sequence "
+                "FROM runtime_events WHERE rowid > ? ORDER BY rowid LIMIT 64",
+                (cursor,),
+            ).fetchall():
+                for row in rows:
+                    cursor = row["rowid"]
+                    try:
+                        original = _json_load(row["event_json"])
+                    except (ValueError, TypeError, RecursionError):
+                        logger.warning(
+                            "Invalid runtime ledger record at row %s", cursor
+                        )
+                        original = {}
+                    if not isinstance(original.get("payload"), Mapping):
+                        original = {
+                            "type": "runtime.unknown",
+                            "stream_id": row["stream_id"],
+                            "sequence": row["sequence"],
+                            "time": row["event_time"],
+                            "scope": {
+                                key: row[key]
+                                for key in ("session_id", "agent_id", "directory")
+                            },
+                            "payload": {"unavailable": True},
+                        }
+                    original["id"] = row["event_id"]
+                    projected = project_runtime_event(original)
+                    conn.execute(
+                        "DELETE FROM runtime_events WHERE rowid = ?", (cursor,)
+                    )
+                    changes = conn.total_changes
+                    self._insert_event(
+                        conn, projected, rowid=cursor, inserted_at=row["inserted_at"]
+                    )
+                    if changes == conn.total_changes:
+                        raise sqlite3.IntegrityError(
+                            "Conflicting runtime event identity"
+                        )
+            conn.execute(f"PRAGMA user_version={_PROJECTION_VERSION}")
+        self._checkpoint_wal(conn)
 
 
 _PROCESS_LEDGER: RuntimeEventLedger | None = None
