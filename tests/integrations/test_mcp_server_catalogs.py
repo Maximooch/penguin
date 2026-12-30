@@ -179,3 +179,37 @@ async def test_dynamic_resources_templates_and_prompts(
         )
         assert inbox.empty()
     assert not manager.registry_events._listeners
+
+
+@pytest.mark.asyncio
+async def test_sdk_distinguishes_missing_fields_null_false_and_zero() -> None:
+    from types import SimpleNamespace
+
+    schema = {
+        "name": "catalog_check",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "max_results": {"type": "integer"},
+                "enabled": {"type": "boolean"},
+                "note": {"type": ["string", "null"]},
+                "changes": {"type": "object"},
+            },
+            "required": ["pattern"],
+        },
+    }
+    execute = Mock(return_value="ok")
+    tools = SimpleNamespace(get_tools=lambda: [schema], execute_tool=execute)
+    server = build_penguin_mcp_server(tools, allow_tools=["catalog_check"])
+    host = server.create_fastmcp()
+    async with memory.create_connected_server_and_client_session(host) as client:
+        for extra in (
+            {},
+            {"enabled": False, "max_results": 0, "note": None},
+            {"note": "text", "changes": {"recipe": None}},
+        ):
+            arguments = {"pattern": "Hello", **extra}
+            reply = await client.call_tool("catalog_check", arguments)
+            assert not reply.isError, reply
+            execute.assert_called_with("catalog_check", arguments)
