@@ -22,6 +22,8 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from penguin.tools.output_handles import get_default_output_handle_store
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -82,6 +84,8 @@ class ManagedProcess:
     completion_observed: bool = False
     retired: bool = False
     expected_long_running: bool = False
+    log_identity: tuple[int, int] | None = None
+    log_ref_id: str = field(default_factory=lambda: f"process_{uuid.uuid4().hex}")
 
     def claim_completion_reason(self, reason: str) -> bool:
         """Record why a running process is being ended; the first claim wins."""
@@ -224,7 +228,11 @@ class ProcessRuntime:
                 fd, log_path = tempfile.mkstemp(
                     prefix="process-", suffix=".log", dir=self._log_dir
                 )
-                os.close(fd)
+                try:
+                    info = os.fstat(fd)
+                    log_identity = (info.st_dev, info.st_ino)
+                finally:
+                    os.close(fd)
                 if os.name == "nt":
                     popen_cmd: Any = (
                         f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c "{command}"'
@@ -276,6 +284,7 @@ class ProcessRuntime:
                 env_overrides={key: str(value) for key, value in (env or {}).items()},
                 owns_group=os.name == "posix",
                 log_path=log_path,
+                log_identity=log_identity,
                 owner=owner,
                 on_event=on_event,
                 notify_on_complete=notify_on_complete,
@@ -485,12 +494,18 @@ class ProcessRuntime:
                 waited_ms=round((time.monotonic() - started) * 1000),
             )
             if truncated:
-                if record.log_path:
-                    snapshot["ref_id"] = record.log_path
+                if record.log_path and record.log_identity:
+                    handle = get_default_output_handle_store().register_process_log(
+                        record.log_ref_id,
+                        owner=record.owner,
+                        path=record.log_path,
+                        identity=record.log_identity,
+                    )
+                    snapshot["ref_id"] = handle.ref_id
                     snapshot["result"] += (
-                        "\nOutput truncated; use "
-                        f"read_ref(handle='{record.log_path}', offset=0, limit=4000, grep=...) "
-                        "or inspect log_path for retained output."
+                        "\nOutput truncated. Use "
+                        f"read_ref(handle='{handle.ref_id}', "
+                        "offset=0, limit=4000, grep=...) for retained output."
                     )
                 else:
                     snapshot["result"] += (
