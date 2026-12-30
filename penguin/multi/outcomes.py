@@ -54,6 +54,29 @@ class AgentExecutionOutcome:
     diagnostic_id: str | None = None
 
 
+def _safe_usage(usage: object) -> dict[str, int]:
+    return {
+        name: usage[name]
+        for name in (
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "cached_tokens",
+            "cache_read_input_tokens",
+            "tool_output_bytes",
+        )
+        if isinstance(usage, Mapping)
+        and type(usage.get(name)) is int
+        and usage[name] >= 0
+    }
+
+
+def _execution_id(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch("[a-f0-9]{32}", value):
+        return value
+    return None
+
+
 def _diagnostic_id(error: Mapping[str, Any]) -> str | None:
     value = error.get("diagnostic_id")
     if isinstance(value, str) and re.fullmatch(
@@ -199,21 +222,7 @@ class ChildExecutionOutcome:
             content = result
         if not isinstance(content, str):
             content = ""
-        usage = payload.get("usage")
-        safe_usage = {
-            name: usage[name]
-            for name in (
-                "input_tokens",
-                "output_tokens",
-                "total_tokens",
-                "cached_tokens",
-                "cache_read_input_tokens",
-                "tool_output_bytes",
-            )
-            if isinstance(usage, Mapping)
-            and type(usage.get(name)) is int
-            and usage[name] >= 0
-        }
+        safe_usage = _safe_usage(payload.get("usage"))
         terminal = task.state.value if task.state.terminal else None
         lifecycle = (
             "outcome_uncertain" if outcome and outcome.uncertain else task.state.value
@@ -253,6 +262,52 @@ class ChildExecutionOutcome:
             evidence_ref=None,
             usage={},
             error={"code": "not_found"},
+        )
+
+    @classmethod
+    def from_public(cls, item: object) -> ChildExecutionOutcome:
+        """Rebuild a public projection from untrusted or older engine results."""
+        from penguin.multi.admission import validate_agent_id
+
+        if not isinstance(item, Mapping):
+            return cls.missing("unknown")
+        agent = item.get("agent_id")
+        try:
+            validate_agent_id(agent)
+        except ValueError:
+            return cls.missing("unknown")
+        task_id = _execution_id(item.get("task_id"))
+        if not task_id:
+            return cls.missing(agent)
+        try:
+            state = AgentState(item.get("state"))
+        except (TypeError, ValueError):
+            state = AgentState.UNKNOWN
+        lifecycle = state.value
+        if state == AgentState.UNKNOWN and item.get("lifecycle") == "outcome_uncertain":
+            lifecycle = "outcome_uncertain"
+        error = None
+        if state.terminal and state != AgentState.COMPLETED:
+            details = item.get("error")
+            if not isinstance(details, Mapping):
+                details = {}
+            error = {
+                "code": lifecycle,
+                "retryable": details.get("retryable") is True,
+                "diagnostic_id": _diagnostic_id(details),
+            }
+        return cls(
+            agent_id=agent,
+            task_id=task_id,
+            parent_task_id=_execution_id(item.get("parent_task_id")),
+            state=state.value,
+            terminal_outcome=state.value if state.terminal else None,
+            lifecycle=lifecycle,
+            summary="",
+            evidence_ref=f"agent-task:{task_id}" if state.terminal else None,
+            usage=_safe_usage(item.get("usage")),
+            error=error,
+            partial=item.get("partial") is True,
         )
 
     def to_dict(self, *, public: bool = False) -> dict[str, Any]:

@@ -133,6 +133,13 @@ snapshot. A parent provider failure retains its own status and includes
 references to completed child evidence. Cancelling a parent cancels the work it
 started. A wait on an earlier task leaves ownership with the original caller.
 
+HTTP chat responses and WebSocket completion messages include the same
+`child_aggregation`. Each child entry carries its task IDs, lifecycle, token
+counts when available and an `agent-task:<task_id>` evidence reference after
+settlement. Link turns with child work omit tactical action results, private
+reasoning, child summaries and raw diagnostic text. A durable Link request
+replays that public snapshot even if a background child has since finished.
+
 Each turn settles as `completed`, `failed`, `aborted`, `cancelled`,
 `timed_out` or `unknown`. A disconnected attempt with no authoritative
 outcome reports `lifecycle: outcome_uncertain` and is never retried implicitly.
