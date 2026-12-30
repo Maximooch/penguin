@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from penguin.config import CONVERSATION_CONFIG
 from penguin.system.session_paths import validate_session_id
+from penguin.system.skill_context import SkillSelection, replace_activation
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_messages import format_messages
@@ -82,6 +83,7 @@ class ConversationSystem:
         self.context_window = context_window_manager
         self.context_files: ContextFiles | None = None
         self.summary_cache = SummaryCache()
+        self.skill_selection = SkillSelection()
         self.session_manager = session_manager
         self.checkpoint_manager = checkpoint_manager
         self.system_prompt = system_prompt
@@ -527,6 +529,32 @@ class ConversationSystem:
             if is_human_visible_message(msg)
         ]
 
+    def set_skill_context(
+        self, session: Session, name: str, content: str | None
+    ) -> str:
+        """Commit one explicit activation to the exact writable conversation."""
+        if self.session is not session:
+            raise ValueError("The selected skill session changed")
+        self._require_writable_session()
+        previous = session.messages
+        updated, status = replace_activation(
+            session, self.skill_selection, name, content
+        )
+        if updated is previous:
+            return status
+        if self.session is not session or session.messages is not previous:
+            raise ValueError("The selected skill session changed")
+        session.messages = updated
+        try:
+            if self.session_manager is not None:
+                self.session_manager.track_modified_session(session)
+        except (KeyError, ValueError, OSError):
+            if session.messages is updated:
+                session.messages = previous
+            raise
+        self._modified = True
+        return status
+
     def get_formatted_messages(
         self,
         *,
@@ -535,10 +563,19 @@ class ConversationSystem:
         request_session: Optional[Session] = None,
     ) -> List[Dict[str, Any]]:
         """Derive a budgeted model request without changing persisted history."""
+        source = self.session
         selection = epoch or ContextEpoch()
         packet = selection.select(
             request_session or self.session, request_window or self.context_window
         )
+        if self.session is source:
+            observed = SkillSelection.observe(source, packet)
+            if observed.omitted_ids and observed != self.skill_selection:
+                logger.info(
+                    "skills.context.omitted count=%d check list_skills to reactivate",
+                    len(observed.omitted_ids),
+                )
+            self.skill_selection = observed
         return format_messages(packet, prefix_ids=selection.prefix_ids)
 
     def _format_session_messages(self, session: Session) -> List[Dict[str, Any]]:

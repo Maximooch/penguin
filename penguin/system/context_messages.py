@@ -74,6 +74,12 @@ def render_message(message: Message) -> dict[str, Any]:
             escaped = html.escape(source.strip(), quote=True)
             content = f'<context source="{escaped}">\n{content}\n</context>'
     row = {"role": message.role, "content": content}
+    if message.category is MessageCategory.CONTEXT and metadata.get("type") in (
+        "skills_catalog",
+        "skill_activation",
+    ):
+        # Older saved transcripts used the system role for external skill text.
+        row["role"] = "user"
     if message.role == "assistant":
         calls = metadata.get("tool_calls")
         if isinstance(calls, list) and calls:

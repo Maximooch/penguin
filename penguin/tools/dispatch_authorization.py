@@ -93,6 +93,12 @@ def prepare_tool_call(
             return json.dumps({"status": "error", "error": str(exc)})
 
     arguments = tool_input if isinstance(tool_input, dict) else {}
+    if name in {"activate_skill", "list_skills"}:
+        bound = ctx.get("session_id") or ctx.get("conversation_id")
+        if bound:
+            if arguments.get("session_id") not in (None, bound):
+                return json.dumps({"error": "skill_session_mismatch", "tool": name})
+            arguments = {**arguments, "session_id": bound}
     if name in {"reindex_workspace", "analyze_codebase"} and not arguments.get(
         "directory"
     ):

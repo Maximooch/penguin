@@ -42,6 +42,7 @@ def test_deactivate_skill_tool_removes_loaded_context_message(tmp_path: Path) ->
     conversation_manager = ConversationManagerStub()
     tools = SkillTools(manager, conversation_manager=conversation_manager)
 
+    conversation_manager.conversation.session.id = "s1"
     tools.activate_skill("demo-skill", session_id="s1")
     assert manager.is_active("demo-skill", "s1")
     assert any(

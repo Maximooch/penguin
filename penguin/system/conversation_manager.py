@@ -171,11 +171,16 @@ class ConversationManager:
             )
             catalog_context = self.skill_manager.render_catalog_context()
             if catalog_context:
-                message = self.conversation.add_context(
+                self.conversation.add_message(
+                    "user",
                     catalog_context,
-                    source="skills_catalog",
+                    MessageCategory.CONTEXT,
+                    {
+                        "type": "skills_catalog",
+                        "source": "skills_catalog",
+                        "visibility": "internal",
+                    },
                 )
-                message.metadata["type"] = "skills_catalog"
                 logger.info("Skills catalog autoloaded into CONTEXT")
         except Exception as e:
             logger.debug(f"Skills catalog autoload skipped due to error: {e}")

@@ -318,6 +318,7 @@ class EngineRunState:
     provider_state: ProviderRunState = field(default_factory=ProviderRunState)
     context_epochs: dict[tuple[int, str], ContextEpoch] = field(default_factory=dict)
     request_prefixes: dict[tuple[int, str], RequestPrefix] = field(default_factory=dict)
+    closed: bool = False
 
 
 _CURRENT_ENGINE_RUN_STATE: ContextVar[EngineRunState | None] = ContextVar(

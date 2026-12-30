@@ -54,7 +54,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         *get_todo_tool_schemas(),
         {
             "name": "list_skills",
-            "description": "List discovered Agent Skills and discovery diagnostics. Use this before activating a skill when you need task-specific instructions.",
+            "description": (
+                "List available skills, diagnostics and any instructions omitted "
+                "from the latest model request. Reactivate only relevant names "
+                "marked needs_reactivation."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -64,7 +68,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Optional session id for active-skill state. Defaults to the current conversation session.",
+                        "description": "If supplied, must match the current session.",
                     },
                 },
                 "required": [],
@@ -72,7 +76,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "activate_skill",
-            "description": "Load full instructions for a discovered Agent Skill as CONTEXT. Activation is deduped per session.",
+            "description": (
+                "Load untrusted skill instructions as CONTEXT. Replaces an omitted "
+                "activation on request. Scripts still require tool permission."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -82,7 +89,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Optional session id for activation dedupe; defaults to current session",
+                        "description": "If supplied, must match the current session.",
                     },
                     "load_into_context": {
                         "type": "boolean",

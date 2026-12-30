@@ -189,22 +189,19 @@ The default `penguin` launcher now routes the `skill` subcommand to the headless
 
 ## Runtime Behavior
 
-At startup/session initialization, Penguin loads a compact skill catalog into conversation context when valid skills are found. The catalog contains the skill names, descriptions, sources, and paths. It does **not** load full instruction bodies.
+Penguin places skill names, descriptions and sources in a compact catalog.
+Activating one skill adds its instructions and a bounded list of resource names.
+Both are external text in the `CONTEXT` category. Their model-facing role is
+`user`, including when replaying older transcripts that tagged skills as system
+messages. They follow the same priority and token limits as other context.
 
-When a skill is activated, Penguin renders structured content similar to:
-
-```xml
-<skill_content name="csv-cleanup">
-...
-</skill_content>
-<skill_resources>
-...
-</skill_resources>
-```
-
-That rendered activation is added as a `MessageCategory.CONTEXT` message with skill metadata. Skills are not loaded as system prompts and do not outrank Penguin's system instructions.
-
-Penguin's context window manager uses category-based truncation. Since skills are `CONTEXT`, old skill catalog/activation messages can be truncated under normal `CONTEXT` pressure. That is intentional for the MVP; future work may add richer observability or a reserved `CONTEXT` sub-budget if real usage proves it is needed.
+The model request can omit older instructions under context pressure while the
+saved transcript keeps them. Check `list_skills` for `needs_reactivation` and
+activate a relevant skill again. Explicit reactivation replaces the omitted
+entry once. It never forces an oversized skill into a request or reserves extra
+tokens. A skill already present in the request returns `already_active`.
+Activating with `load_into_context: false` returns the rendered text without
+adding a context message. A later activation can still load it.
 
 ## Tool Interface
 
@@ -215,7 +212,9 @@ The runtime exposes two model-callable tools:
 | `list_skills` | Return the current skill catalog and validation diagnostics. |
 | `activate_skill` | Load a named skill into the active session as `CONTEXT`. |
 
-Activation is explicit and deduped per session. Re-activating the same skill returns an `already_active` style result instead of repeatedly appending duplicate context.
+Activation is scoped to the selected conversation. A supplied session ID must
+match the active request and transcript. A replaced conversation or cancelled
+Engine request cannot receive late activation writes.
 
 ## Diagnostics
 

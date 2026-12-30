@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import stat
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any
 
 from penguin.skills.discovery import discover_skills
 from penguin.skills.models import Skill, SkillCatalogEntry, SkillDiagnostic
 from penguin.skills.parser import SkillParseError, parse_skill_file
 from penguin.skills.renderer import render_activation, render_catalog
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ["SkillManager"]
 
@@ -17,17 +20,21 @@ __all__ = ["SkillManager"]
 class SkillManager:
     """Coordinates skill discovery and activation for a Penguin runtime."""
 
-    def __init__(self, config: Any, *, project_root: Optional[Union[str, Path]] = None):
+    def __init__(self, config: Any, *, project_root: str | Path | None = None):
         self.config = config
-        self.project_root = Path(project_root).resolve() if project_root is not None else None
-        self._skills: Dict[str, Skill] = {}
-        self._diagnostics: List[SkillDiagnostic] = []
-        self._activated_by_session: Dict[str, set[str]] = {}
+        self.project_root = (
+            Path(project_root).resolve() if project_root is not None else None
+        )
+        self._skills: dict[str, Skill] = {}
+        self._diagnostics: list[SkillDiagnostic] = []
+        self._activated_by_session: dict[str, set[str]] = {}
         self.refresh()
 
     def refresh(self) -> None:
         """Refresh discovered skills from disk."""
-        skills, diagnostics = discover_skills(self.config, project_root=self.project_root)
+        skills, diagnostics = discover_skills(
+            self.config, project_root=self.project_root
+        )
         retained = {
             skill.name for skill in skills if self._skills.get(skill.name) == skill
         }
@@ -37,10 +44,10 @@ class SkillManager:
         self._diagnostics = diagnostics
 
     @property
-    def diagnostics(self) -> List[SkillDiagnostic]:
+    def diagnostics(self) -> list[SkillDiagnostic]:
         return list(self._diagnostics)
 
-    def catalog(self) -> List[SkillCatalogEntry]:
+    def catalog(self) -> list[SkillCatalogEntry]:
         """Return compact catalog entries sorted by name."""
         return [
             SkillCatalogEntry(
@@ -75,7 +82,7 @@ class SkillManager:
         """Render compact catalog for startup/session CONTEXT loading."""
         return render_catalog(self.catalog())
 
-    def get(self, name: str) -> Optional[Skill]:
+    def get(self, name: str) -> Skill | None:
         """Revalidate a selected manifest before returning cached instructions."""
         skill = self._skills.get(name)
         if skill is None or not self._visible(skill):
@@ -89,13 +96,13 @@ class SkillManager:
             return None
         return skill
 
-    def list_payload(self) -> Dict[str, Any]:
+    def list_payload(self) -> dict[str, Any]:
         return {
             "skills": [entry.__dict__ for entry in self.catalog()],
             "diagnostics": [diagnostic.__dict__ for diagnostic in self.diagnostics],
         }
 
-    def active_names(self, session_id: str = "default") -> List[str]:
+    def active_names(self, session_id: str = "default") -> list[str]:
         """Return activated skill names for a session."""
         names = self._activated_by_session.get(session_id, set()).copy()
         return sorted(name for name in names if self.get(name) is not None)
@@ -113,7 +120,8 @@ class SkillManager:
         *,
         session_id: str = "default",
         max_resources: int = 200,
-    ) -> Dict[str, Any]:
+        load_context: Callable[[str], str | None] | None = None,
+    ) -> dict[str, Any]:
         """Activate a skill for a session and return rendered content."""
         skill = self.get(name)
         if skill is None:
@@ -123,10 +131,11 @@ class SkillManager:
                 "available_skills": [entry.name for entry in self.catalog()],
             }
 
+        content = render_activation(skill, max_resources=max_resources)
+        change = load_context(content) if load_context else None
         activated = self._activated_by_session.setdefault(session_id, set())
-        duplicate = name in activated
-        if not duplicate:
-            activated.add(name)
+        duplicate = name in activated and change in {None, "unchanged"}
+        activated.add(name)
 
         return {
             "status": "already_active" if duplicate else "activated",
@@ -137,10 +146,17 @@ class SkillManager:
                 source=skill.source,
                 path=str(skill.path),
             ).__dict__,
-            "content": render_activation(skill, max_resources=max_resources),
+            "content": content,
+            **({"context_status": change} if change is not None else {}),
         }
 
-    def deactivate(self, name: str, *, session_id: str = "default") -> Dict[str, Any]:
+    def deactivate(
+        self,
+        name: str,
+        *,
+        session_id: str = "default",
+        remove_context: Callable[[], str | None] | None = None,
+    ) -> dict[str, Any]:
         """Deactivate a skill for a session."""
         skill = self.get(name)
         if skill is None:
@@ -150,10 +166,10 @@ class SkillManager:
                 "available_skills": [entry.name for entry in self.catalog()],
             }
 
+        removed = remove_context and remove_context() == "removed"
         activated = self._activated_by_session.setdefault(session_id, set())
-        was_active = name in activated
-        if was_active:
-            activated.remove(name)
+        was_active = name in activated or bool(removed)
+        activated.discard(name)
 
         return {
             "status": "deactivated" if was_active else "not_active",
