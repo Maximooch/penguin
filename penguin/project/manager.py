@@ -826,8 +826,12 @@ class ProjectManager:
         if not active_tasks:
             return None
 
-        # Filter out tasks that are blocked by dependencies
-        unblocked_tasks: list[Task] = [t for t in active_tasks if not self._is_task_blocked(t)]
+        held = self.storage.held_task_ids()
+        unblocked_tasks = [
+            task
+            for task in active_tasks
+            if task.id not in held and not self._is_task_blocked(task)
+        ]
         if not unblocked_tasks:
             return None
 
@@ -1140,9 +1144,14 @@ class ProjectManager:
         self._check_dependency_cycles({task.id: task.dependencies for task in tasks})
         task_map = {t.id: t for t in tasks}
         
+        held = self.storage.held_task_ids()
         ready = []
         for task in tasks:
-            if task.status != TaskStatus.ACTIVE or self._waiting_for_answer(task):
+            if (
+                task.status != TaskStatus.ACTIVE
+                or task.id in held
+                or self._waiting_for_answer(task)
+            ):
                 continue
 
             dependency_specs = task.dependency_specs or [

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
-from penguin.runtime.actions import action_hold
+from penguin.runtime.actions import action_hold, held_task_ids
 from penguin.runtime.attempts import begin_attempt, record_task_transition
 from penguin.runtime.automations import ensure_automation_schema
 from penguin.runtime.evidence import admit_review, ensure_evidence_schema
@@ -396,6 +396,11 @@ class ProjectStorage:
             ).fetchall()
 
             return self._row_to_task(row, execution_rows, transition_rows)
+
+    def held_task_ids(self) -> set[str]:
+        """Return task IDs excluded from scheduling by unresolved Run actions."""
+        with self._get_connection() as conn:
+            return held_task_ids(conn)
 
     def claim_task(
         self,

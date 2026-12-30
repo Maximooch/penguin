@@ -77,6 +77,9 @@ the negative decision.
 penguin runs resolve RUN_ID OPERATION_ID --outcome not_applied --proof audit-903
 ```
 
+Held tasks stay visible in task lists. Both schedulers skip them so other
+ready tasks can proceed, even when the held task has the highest priority.
+
 The original observation stays in history. Decisions are final and do not send
 anything or restart the Run. Once every hold clears, a later attempt can
 proceed through normal task or scheduler controls. A positive resolution

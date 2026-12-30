@@ -132,6 +132,7 @@ async def test_hard_exit_cannot_repeat_a_remote_write(
     # sweep has established that the old process exited.
     early = await execute_attempt(manager, task, replacement)
     assert early["message"] == "action_requires_review" and not starts
+    assert manager.get_next_task() is None
     assert not manager.claim_task(task.id, owner="early-worker")
     assert manager.runs.list() == [run]
 
@@ -140,6 +141,7 @@ async def test_hard_exit_cannot_repeat_a_remote_write(
     assert recovery_sweep(manager.storage, now=now).settled == 0
     [action] = manager.runs.actions(run.run_id)
     assert action.state == state and action.review_required == (stage != "prepared")
+    assert (manager.get_next_task() is None) == action.review_required
     result = await execute_attempt(manager, task, replacement)
     if stage == "prepared":
         assert result["status"] == "completed" and len(starts) == 1

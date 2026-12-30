@@ -27,6 +27,7 @@ __all__ = [
     "action_hold",
     "close_actions",
     "ensure_action_schema",
+    "held_task_ids",
     "list_actions",
     "resolve_action",
 ]
@@ -91,6 +92,10 @@ def ensure_action_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_actions_work ON run_actions"
         "(work_key,review_required,state)"
     )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_actions_review ON run_actions(work_key) "
+        "WHERE review_required=1"
+    )
 
 
 def _now() -> str:
@@ -143,6 +148,27 @@ def _work_key(db: sqlite3.Connection, run: sqlite3.Row) -> str:
     return f"run:{run['job_id']}"
 
 
+_HELD_WORK = """
+    SELECT work_key FROM run_actions WHERE review_required=1
+    UNION ALL
+    SELECT a.work_key FROM runtime_jobs r JOIN run_actions a ON a.run_id=r.job_id
+    WHERE r.status IN ('pending','queued','starting','running',
+                       'cancelling','cancel_requested','waiting_input')
+      AND a.run_id IS NOT :current_run
+      AND a.effect NOT IN ('read','signal')
+      AND a.state IN ('prepared','dispatching','acknowledged')
+"""
+
+
+def held_task_ids(db: sqlite3.Connection) -> set[str]:
+    """Read the same exclusions as the atomic claim for an entire ready list."""
+    rows = db.execute(
+        f"SELECT DISTINCT work_key FROM ({_HELD_WORK}) WHERE work_key GLOB 'task:*'",
+        {"current_run": None},
+    )
+    return {row["work_key"].removeprefix("task:") for row in rows}
+
+
 def action_hold(
     db: sqlite3.Connection, work_key: str, *, current_run: str | None = None
 ) -> bool:
@@ -154,16 +180,8 @@ def action_hold(
     """
     return (
         db.execute(
-            """SELECT 1 FROM run_actions WHERE work_key=? AND review_required=1
-               UNION ALL
-               SELECT 1 FROM runtime_jobs r JOIN run_actions a ON a.run_id=r.job_id
-               WHERE r.status IN ('pending','queued','starting','running',
-                                  'cancelling','cancel_requested','waiting_input')
-                 AND a.work_key=? AND a.run_id IS NOT ?
-                 AND a.effect NOT IN ('read','signal')
-                 AND a.state IN ('prepared','dispatching','acknowledged')
-               LIMIT 1""",
-            (work_key, work_key, current_run),
+            f"SELECT 1 FROM ({_HELD_WORK}) WHERE work_key=:key LIMIT 1",
+            {"key": work_key, "current_run": current_run},
         ).fetchone()
         is not None
     )

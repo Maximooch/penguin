@@ -847,8 +847,8 @@ class RunMode:
                     }
 
                 task_id = (task_data.get("context") or {}).get("id")
-                project_manager = getattr(self.core, "project_manager", None)
-                async with scheduled_task(project_manager, task_id) as claim:
+                manager = getattr(self.core, "project_manager", None)
+                async with scheduled_task(manager, task_id) as claim:
                     if not claim.acquired:
                         # A stale selection must never enter the Engine. Re-select
                         # the frontier without racing the successful claimant.
@@ -857,7 +857,7 @@ class RunMode:
                             break
                         continue
                     task_result = await execute_claim(
-                        project_manager,
+                        manager,
                         task_id,
                         claim.owner,
                         lambda: self._execute_task(
@@ -873,9 +873,9 @@ class RunMode:
                         project_task
                         and task_result.get("completion_type") == "pending_review"
                     )
-                    if review_ready and project_manager:
+                    if review_ready and manager:
                         try:
-                            submit = project_manager.mark_task_execution_ready_for_review_async
+                            submit = manager.mark_task_execution_ready_for_review_async
                             await submit(
                                 task_id=task_id,
                                 executor_id="runmode",

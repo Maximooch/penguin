@@ -106,6 +106,36 @@ def test_interruption_barrier_survives_reopen(
         assert replacement.prepare(SEND) != op
 
 
+def test_reopened_schedulers_skip_held_tasks_until_resolution(tmp_path: Path) -> None:
+    manager = ProjectManager(tmp_path)
+    project = manager.create_project("Delivery", "Send and audit")
+    task = manager.create_task("Send", "Deliver update", project.id, priority=1)
+    assert manager.claim_task(task.id, owner="executor")
+    [run] = manager.runs.list()
+    journal = ActionJournal(manager.storage, run.run_id)
+    journal.acquire()
+    op = journal.prepare(SEND)
+    journal.dispatch(op)
+    journal.finish(op, status="completed", result_digest="a" * 64)
+    assert manager.release_task_claim(task.id, "executor")
+
+    manager = ProjectManager(tmp_path)
+    assert [item.id for item in manager.get_active_tasks()] == [task.id]
+    assert manager.get_next_task() is None
+    assert manager.get_next_task_dag(project.id) is None
+    other = manager.create_task("Audit", "Inspect logs", project.id, priority=2)
+    assert manager.get_next_task(project.id).id == other.id
+    assert [item.id for item in manager.get_ready_tasks(project.id)] == [other.id]
+    assert not manager.claim_task(task.id, owner="replacement")
+
+    manager.runs.resolve_action(run.run_id, op, "applied", proof="delivery receipt")
+    assert manager.get_next_task(project.id).id == task.id
+    assert {item.id for item in manager.get_ready_tasks(project.id)} == {
+        task.id,
+        other.id,
+    }
+
+
 def test_atomic_receipt_and_single_owner_even_under_contention(tmp_path: Path) -> None:
     manager, _, journal = _claim(tmp_path)
     with pytest.raises(ActionBlocked):
