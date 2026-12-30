@@ -199,6 +199,58 @@ Historical declarations without a verified receipt remain readable, but
 they cannot unlock dependencies. MCP `penguin_artifacts_list` with
 `valid_only=true` returns only currently eligible receipts.
 
+### Acceptance checks
+
+Use `acceptance_checks` on a YAML or JSON Blueprint task to say which
+observation supports each criterion. The key must match the criterion text
+exactly. A reviewer handles criteria without a binding.
+
+```yaml
+title: Client export
+project_key: CLIENT
+recipes:
+  - name: smoke
+    steps:
+      - shell: "penguin --help"
+tasks:
+  - id: CLIENT-1
+    title: Export the client
+    description: Save a versioned client bundle
+    recipe: smoke
+    acceptance_criteria:
+      - Export passes the version check
+      - CLI help opens
+      - Client bundle is available
+      - Help text is clear
+    acceptance_checks:
+      Export passes the version check:
+        pytest: "tests.test_export::test_version"
+      CLI help opens:
+        recipe_step: 1
+      Client bundle is available:
+        artifact: client_bundle
+```
+
+Each rule has one source. `pytest` matches the JUnit report's exact
+`classname::name`, including any class and parameter suffix. The named case
+must execute and pass exactly once. `recipe_step` uses a one-based index
+into a declared recipe. Every step still needs permission and a successful
+exit. `artifact` refers to a [checked task artifact](#checked-task-artifacts)
+recorded by this task's current worker. Declaring the key alone supplies no
+evidence. An automated workflow still requires a passing pytest run.
+
+Python callers can pass `acceptance_criteria` and `acceptance_checks` to
+`ProjectManager.create_task`. For usage checks include `recipe` and
+`blueprint_source` so the manager can resolve the declared commands.
+
+TEST reports later checks as pending. VERIFY reads this attempt's test and
+usage results and rechecks artifacts. A missing check stops submission.
+`manual_review_count` counts free-text criteria still needing human judgment.
+`acceptance_fully_verified` remains false while any such criterion is open.
+A task can enter `pending_review` with those criteria, and completing it
+always requires an explicit reviewer. Changing a checked file or replacing
+the receipt after submission requires a new review.
+
 ### Clarification-aware task execution
 ```python
 from penguin.web.app import PenguinAPI

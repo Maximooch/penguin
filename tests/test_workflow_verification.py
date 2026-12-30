@@ -97,9 +97,8 @@ def fixture(
         "Test",
         acceptance_criteria=_CRITERIA,
         acceptance_checks=checks if checks is not None else _CHECKS,
+        recipe="smoke",
     )
-    task.recipe = "smoke"
-    manager.storage.update_task(task)
     monkeypatch.setattr(
         manager, "resolve_task_recipe_async", AsyncMock(return_value=_RECIPE)
     )

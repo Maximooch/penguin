@@ -354,6 +354,7 @@ class BlueprintItem:
     source_file: Optional[str] = None
     source_line: Optional[int] = None
     clarification_timeout_seconds: int | None = None
+    acceptance_checks: dict[str, dict[str, str | int]] = field(default_factory=dict)
 
     def __post_init__(self):
         """Normalize dependency data after initialization."""

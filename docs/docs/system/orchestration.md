@@ -47,13 +47,14 @@ phases = await backend.query_workflow(workflow_id, "phase_results")
 | Implement | The engine returns a successful task result and an explicit `done` finish signal. Partial, blocked and implicit results fail. | 600 s |
 | Test | The workspace pytest run exits successfully and emits a JUnit XML report with at least one executed case and no failures. An empty suite, only skipped tests or missing evidence fails. | 300 s |
 | Use | If the task declares a recipe, it resolves from a blueprint inside the workspace. Every approved shell step must exit successfully. A task without a recipe records the phase as inapplicable. | 180 s |
-| Verify | The current claim, ordered phase evidence, test counts and declared recipe must agree. The project manager must accept submission for review. | 120 s |
+| Verify | The current claim, ordered phase evidence, passed cases and declared recipe must agree. Every bound artifact must still match its saved receipt. | 120 s |
 
 Set phase durations on `OrchestrationConfig.phase_timeouts` in the worker.
 Keep pytest installed in the worker's Python environment. Permission denial,
-unsupported steps and missing tools prevent submission. A passing test run
-provides evidence for the reviewer. A reviewer still needs to check whether
-the tests exercise each acceptance criterion.
+unsupported steps and missing tools prevent submission. Use
+[acceptance checks](../usage/project_management.md#acceptance-checks) to bind
+individual criteria to specific pytest cases, usage steps or saved files.
+The reviewer assesses unbound free text and decides whether to approve.
 
 ## Ownership and recovery
 
