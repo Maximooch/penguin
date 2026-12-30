@@ -65,7 +65,11 @@ class RunMode:
     MAX_CONSECUTIVE_TASK_ERRORS = 5
     # Engine statuses that the next task cannot improve on: the user stopped
     # the run, the budget is spent, or the provider refused for good.
-    TERMINAL_TASK_STATUSES = frozenset({"stopped", "budget_limited", "provider_error"})
+    TERMINAL_TASK_STATUSES = frozenset({
+        "stopped", "budget_limited", "provider_error", "interrupted",
+        "cancelled", "timed_out", "failed",
+    })
+    WAITING_STATUSES = frozenset({"waiting_input", "needs_input", "clarification_needed"})
     # Engine statuses that may be transient; retried, up to the limit above.
     RETRYABLE_TASK_ERROR_STATUSES = frozenset({"error", "provider_recoverable_error"})
 
@@ -455,38 +459,28 @@ class RunMode:
             )
 
             # Execute the task
-            task_context = context or {}
+            task_context = dict(context or {})
+            if task:
+                task_context["task_id"] = task.id
+                task_context["project_id"] = getattr(task, "project_id", project_id)
             task_result = await execute_attempt(
                 project_manager,
                 task,
                 lambda: self._execute_task(name, description, task_context),
             )
 
-            # If task execution completed successfully, emit completion events.
-            # Project-managed terminal state transitions belong to the orchestrator,
-            # not RunMode. RunMode reports execution outcome only.
-            if task_result.get("status") == "completed":
-                if task:
-                    logger.info(
-                        "RunMode completed execution for project task '%s' without "
-                        "changing terminal project status",
-                        name,
-                    )
-
-                # Emit completion event
-                await self._emit_event(
-                    {
-                        "type": "message",
-                        "role": "system",
-                        "content": f"RunMode: Task '{name}' completed.",
-                        "category": MessageCategory.SYSTEM,
-                    }
-                )
+            # A one-shot attempt reports its result. Only the project workflow
+            # can submit evidence and move a task into review.
+            if self._ready_for_review(task_result):
                 await self._emit_event(
                     {
                         "type": "status",
-                        "status_type": "task_completed",
-                        "data": {"task_name": name},
+                        "status_type": "execution_pending_review",
+                        "data": {
+                            "task_name": name,
+                            "task_id": task.id if task else None,
+                            "run_id": task_result.get("run_id"),
+                        },
                     }
                 )
 
@@ -732,8 +726,9 @@ class RunMode:
             # If user specified a task name but no specific description, try to find its description
             if specified_task_name and not task_description:
                 try:
-                    task = await self.core.project_manager.get_task_by_title(
-                        specified_task_name
+                    task = await asyncio.to_thread(
+                        self.core.project_manager.get_task_by_title,
+                        specified_task_name, project_id,
                     )
                     if task:
                         task_description = task.description
@@ -860,6 +855,7 @@ class RunMode:
                         if specified_task_name:
                             self._shutdown_requested = True
                             break
+                        await asyncio.sleep(0.1)
                         continue
                     task_result = await execute_claim(
                         project_manager,
@@ -874,10 +870,11 @@ class RunMode:
                         and task_id
                         and task_id != "user_specified"
                     )
-                    review_ready = (
-                        project_task
-                        and task_result.get("completion_type") == "pending_review"
+                    waiting = (
+                        task_result.get("status") in self.WAITING_STATUSES
+                        or task_result.get("completion_type") == "clarification_needed"
                     )
+                    review_ready = project_task and not waiting and self._ready_for_review(task_result)
                     if review_ready and project_manager:
                         await project_manager.mark_task_execution_ready_for_review_async(
                             task_id=task_id,
@@ -890,6 +887,23 @@ class RunMode:
                             },
                             **({"claim_id": claim.owner} if claim.owner else {}),
                         )
+                if waiting or (
+                    not self._ready_for_review(task_result)
+                    and (
+                        task_result.get("status") == "pending_review"
+                        or task_result.get("completion_type") == "pending_review"
+                    )
+                ):
+                    reason = "waiting_input" if waiting else "unfinished_execution"
+                    await self._emit_event(
+                        {
+                            "type": "status",
+                            "status_type": "continuous_mode_ending",
+                            "data": {"reason": reason, "task_id": task_id},
+                        }
+                    )
+                    self._shutdown_requested = True
+                    break
                 if review_ready:
                     await self._emit_event(
                         {
@@ -1008,10 +1022,7 @@ class RunMode:
                 else:
                     consecutive_task_errors = 0
 
-                if (
-                    project_task
-                    and task_result.get("completion_type") == "pending_review"
-                ):
+                if review_ready:
                     await self._emit_event(
                         {
                             "type": "status",
@@ -1110,7 +1121,9 @@ class RunMode:
         if specified_task_name:
             # Check if it's an existing task
             try:
-                task = self.core.project_manager.get_task_by_title(specified_task_name)
+                task = await asyncio.to_thread(
+                    self.core.project_manager.get_task_by_title, specified_task_name, project_id
+                )
                 if task:
                     # Return data from existing task
                     return self._task_to_data(task, task_description)
@@ -1632,6 +1645,16 @@ class RunMode:
 
             return {"status": "error", "message": error_msg, "completion_type": "error"}
 
+    @staticmethod
+    def _ready_for_review(result: dict[str, Any]) -> bool:
+        """An incomplete or contradictory finish cannot enter the review bridge."""
+        return (
+            result.get("status") == "pending_review"
+            and result.get("finish_status") == "done"
+            and not result.get("error")
+            and result.get("completion_type") not in {"clarification_needed", "emergency_stop"}
+        )
+
     def _determine_completion_type(
         self, name: str, context: Optional[Dict[str, Any]], result: Dict[str, Any]
     ) -> str:
@@ -1646,6 +1669,15 @@ class RunMode:
         Returns:
             Completion type string
         """
+        status = result.get("status", "")
+        if status in self.TERMINAL_TASK_STATUSES | self.RETRYABLE_TASK_ERROR_STATUSES:
+            return "task"
+        response = result.get("assistant_response") or ""
+        if self.EMERGENCY_STOP_PHRASE in response:
+            return "emergency_stop"
+        if status in self.WAITING_STATUSES or self.NEED_USER_CLARIFICATION_PHRASE in response:
+            return "clarification_needed"
+
         # Check for user-specified tasks
         if name == "user_specified_task" or name == "determine_next_step":
             return "user_specified"
@@ -1654,18 +1686,8 @@ class RunMode:
             return "user_specified"
 
         # Check Engine result status (from finish_task tool)
-        status = result.get("status", "")
         if status == "pending_review":
             return "pending_review"
-
-        # Check special completion phrases in response (only for emergency/clarification)
-        response = result.get("assistant_response", "")
-
-        if self.EMERGENCY_STOP_PHRASE in response:
-            return "emergency_stop"
-
-        if self.NEED_USER_CLARIFICATION_PHRASE in response:
-            return "clarification_needed"
 
         # Standard task completion (via finish_task tool)
         return "task"

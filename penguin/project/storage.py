@@ -419,6 +419,16 @@ class ProjectStorage:
             (task_id,),
         ).fetchone() is not None
 
+    def one_shot_task_ids(self) -> set[str]:
+        """Find temporary reservations without a per-task query."""
+        with self._get_connection() as conn:
+            return {
+                row["task_id"] for row in conn.execute(
+                    "SELECT DISTINCT task_id FROM runtime_jobs WHERE kind='runmode_task' "
+                    "AND task_id IS NOT NULL AND status IN ('running','waiting_input','cancelling')"
+                )
+            }
+
     def claim_task(
         self,
         task_id: str,

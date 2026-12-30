@@ -985,7 +985,12 @@ class ProjectManager:
             return None
 
         # Filter out tasks that are blocked by dependencies
-        unblocked_tasks: list[Task] = [t for t in active_tasks if not self._is_task_blocked(t)]
+        occupied = self.storage.one_shot_task_ids()
+        unblocked_tasks = [
+            task for task in active_tasks
+            if task.id not in occupied and self.can_schedule(task)
+            and not self._is_task_blocked(task)
+        ]
         if not unblocked_tasks:
             return None
 
@@ -1318,8 +1323,9 @@ class ProjectManager:
         task_map = {t.id: t for t in tasks}
         
         ready = []
+        occupied = self.storage.one_shot_task_ids()
         for task in tasks:
-            if not self.can_schedule(task):
+            if task.id in occupied or not self.can_schedule(task):
                 continue
 
             dependency_specs = task.dependency_specs or [
