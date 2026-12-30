@@ -1228,9 +1228,8 @@ class AgentModelSettings:
 class AgentPersonaConfig:
     """Declarative configuration for a reusable agent persona.
     
-    The `permissions` field unifies with `default_tools` for operation-based
-    access control. If both are specified, `permissions.operations` takes
-    precedence; `default_tools` is kept for backward compatibility.
+    `permissions` restricts operations and paths. `default_tools` restricts
+    tool names. When both are set, both must allow a tool call.
     
     Example config:
         ```yaml
@@ -1252,7 +1251,7 @@ class AgentPersonaConfig:
     description: Optional[str] = None
     system_prompt: Optional[str] = None
     model: Optional[AgentModelSettings] = None
-    # Legacy: tool name restrictions (kept for backward compatibility)
+    # None inherits the parent's tools while [] permits no tools.
     default_tools: Optional[List[str]] = None
     # New: unified permission config (operations, paths, mode)
     permissions: Optional[Dict[str, Any]] = None
@@ -1324,7 +1323,9 @@ class AgentPersonaConfig:
             "name": self.name,
             "description": self.description,
             "system_prompt": self.system_prompt,
-            "default_tools": list(self.default_tools) if self.default_tools else None,
+            "default_tools": (
+                list(self.default_tools) if self.default_tools is not None else None
+            ),
             "permissions": dict(self.permissions) if self.permissions else None,
             "share_session_with": self.share_session_with,
             "share_context_window_with": self.share_context_window_with,

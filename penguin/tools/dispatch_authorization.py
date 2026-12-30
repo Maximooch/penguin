@@ -42,6 +42,24 @@ def prepare_tool_call(
     if not manager.tool_capability_policy.allows(requested_name, name):
         return manager.tool_capability_policy.denial_json(requested_name)
     ctx = manager._merged_execution_context(context)
+    agent = ctx.get("agent_id") or "default"
+    ctx["agent_policy_revision"] = manager.agent_policies.revision(agent)
+    if manager._permission_enabled and manager.agent_policies.get(agent) is None:
+        return json.dumps(
+            {
+                "error": "permission_denied",
+                "tool": name,
+                "reason": f"Agent '{agent}' has no registered policy",
+            }
+        )
+    policy = manager.effective_tool_policy(ctx)
+    if not policy.allows(requested_name, name):
+        return policy.denial_json(requested_name)
+    if name == "spawn_sub_agent" and isinstance(tool_input, dict):
+        # The model may select conversation topology but cannot invent a more
+        # privileged parent when spawning from a restricted child.
+        if agent != "default":
+            tool_input = {**tool_input, "parent": agent}
     if name in SUBAGENT_TOOL_NAMES and not subagents_enabled(ctx):
         return json.dumps(disabled_subagent_result(name))
     if "approval_policy" in ctx:

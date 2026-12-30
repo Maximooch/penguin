@@ -9,7 +9,7 @@ stop‑conditions).  It receives pre‑constructed managers from PenguinCore so 
 remains test‑friendly and avoids hidden globals.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import inspect
 import json
@@ -83,7 +83,11 @@ from penguin.tools.runtime import (
     tool_results_loop_identity,
 )
 from penguin.config import TASK_COMPLETION_PHRASE  # Add this import
-from penguin.system.execution_context import get_current_execution_context
+from penguin.system.execution_context import (
+    ExecutionContext,
+    execution_context_scope,
+    get_current_execution_context,
+)
 
 import logging
 
@@ -982,13 +986,28 @@ class Engine:
         self._default_run_state.start_time = value
 
     @contextmanager
-    def _run_state_scope(self, agent_id: Optional[str]) -> Any:
-        """Scope mutable run state to a single in-flight request."""
+    def _run_state_scope(
+        self,
+        agent_id: Optional[str],
+        api_client: Optional[Any] = None,
+        model_config: Optional[Any] = None,
+    ) -> Any:
+        """Keep the run and its tool authority scoped to the current request."""
         token: Token[Optional[EngineRunState]] = _CURRENT_ENGINE_RUN_STATE.set(
-            EngineRunState(current_agent_id=agent_id)
+            EngineRunState(
+                current_agent_id=agent_id,
+                api_client=api_client,
+                model_config=model_config,
+            )
         )
         try:
-            yield
+            context = get_current_execution_context()
+            if agent_id and (not context or not context.agent_id):
+                scoped = replace(context or ExecutionContext(), agent_id=agent_id)
+                with execution_context_scope(scoped):
+                    yield
+            else:
+                yield
         finally:
             _CURRENT_ENGINE_RUN_STATE.reset(token)
 
@@ -2324,14 +2343,9 @@ class Engine:
                 "status": "no_agent",
             }
 
-        token: Token[Optional[EngineRunState]] = _CURRENT_ENGINE_RUN_STATE.set(
-            EngineRunState(
-                current_agent_id=selected,
-                api_client=api_client_override,
-                model_config=model_config_override,
-            )
-        )
-        try:
+        with self._run_state_scope(
+            selected, api_client_override, model_config_override
+        ):
             cm, _api, _tm, _ae = self._resolve_components(self.current_agent_id)
             cm.conversation.prepare_conversation(prompt, image_paths=image_paths)
             response_data = await self._llm_step(
@@ -2341,8 +2355,6 @@ class Engine:
                 agent_id=self.current_agent_id,
             )
             return response_data
-        finally:
-            _CURRENT_ENGINE_RUN_STATE.reset(token)
 
     async def stream(self, prompt: str, *, agent_id: Optional[str] = None):
         """Yield chunks as they arrive (if provider supports streaming)."""
@@ -2402,14 +2414,9 @@ class Engine:
                 "execution_time": 0.0,
             }
 
-        token: Token[Optional[EngineRunState]] = _CURRENT_ENGINE_RUN_STATE.set(
-            EngineRunState(
-                current_agent_id=selected,
-                api_client=api_client_override,
-                model_config=model_config_override,
-            )
-        )
-        try:
+        with self._run_state_scope(
+            selected, api_client_override, model_config_override
+        ):
             self.current_iteration = 0
             self.start_time = datetime.utcnow()
             cm, _api, _tm, _ae = self._resolve_components(self.current_agent_id)
@@ -2428,8 +2435,6 @@ class Engine:
                 default_completion_status="completed",
             )
             return await self._iteration_loop(cm, config, max_iters)
-        finally:
-            _CURRENT_ENGINE_RUN_STATE.reset(token)
 
     async def run_task(
         self,
@@ -2557,16 +2562,11 @@ class Engine:
         if selected is None:
             selected = self.default_agent_id
 
-        token: Token[Optional[EngineRunState]] = _CURRENT_ENGINE_RUN_STATE.set(
-            EngineRunState(
-                current_agent_id=selected,
-                api_client=api_client_override,
-                model_config=model_config_override,
-            )
-        )
-        self.current_iteration = 0
-        self.start_time = task_start_time
-        try:
+        with self._run_state_scope(
+            selected, api_client_override, model_config_override
+        ):
+            self.current_iteration = 0
+            self.start_time = task_start_time
             cm, _api, _tm, _ae = self._resolve_components(self.current_agent_id)
             internal_prompt = bool(
                 task_context and task_context.get("internal_prompt") is True
@@ -2647,8 +2647,6 @@ class Engine:
                     raise
 
             return result
-        finally:
-            _CURRENT_ENGINE_RUN_STATE.reset(token)
 
     async def _execute_lite_agent(
         self,

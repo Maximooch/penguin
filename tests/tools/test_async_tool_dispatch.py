@@ -367,7 +367,7 @@ async def test_preapproved_async_tool_stays_on_callers_event_loop(
     approval_manager = get_approval_manager()
     approval_manager.reset()
     approval_manager.pre_approve(
-        "tool.spawn_sub_agent",
+        "memory.write",
         session_id="session_approved",
     )
 

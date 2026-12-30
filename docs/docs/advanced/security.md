@@ -239,7 +239,41 @@ When approving a request, you can specify the scope:
 
 ## Multi-Agent Permissions
 
-When using multiple agents, each agent can have its own permission configuration.
+Penguin registers the default agent at startup. With permission checks enabled,
+an unknown agent or a tool without an operation classification is denied, even
+when the request supplies no policy. Each runtime has its own agent registry.
+Registering a custom tool schema alone does not authorize its handler. Include
+the tool's operations in `penguin.security.tool_permissions.TOOL_OPERATION_MAP`.
+
+For example, a custom tool that only reads an in-memory status value can
+declare its operation during trusted application startup.
+
+```python
+from penguin.security.permission_engine import Operation
+from penguin.security.tool_permissions import TOOL_OPERATION_MAP
+from penguin.tools.spec_registry import ToolSpec
+
+status = ToolSpec(
+    name="read_queue_status",
+    description="Return the current queue length.",
+    input_schema={"type": "object", "properties": {}},
+    handler=lambda args, context: {"queued": len(queue)},
+    mutates_state=False,
+    requires_approval=False,
+)
+TOOL_OPERATION_MAP[status.name] = [Operation.MEMORY_READ]
+tool_manager.register_tool_spec(status)
+```
+
+The operation map is process-wide. Use a unique name and list every operation
+the handler performs. File, process and network handlers need their respective
+operations and target checks.
+
+An agent's `default_tools` list limits both the model-visible tools and tool
+execution. An omitted list inherits the parent's tools. An empty list disables
+all tools. Persona, parent, explicit spawn and startup allowlists all apply,
+including to tool aliases. Operation and path restrictions apply independently.
+An agent's required approvals still apply when a request allows the operation.
 
 ### Agent Permission Configuration
 
@@ -250,10 +284,12 @@ Define permissions in your agent personas:
 agents:
   code-reviewer:
     persona: "Code Review Expert"
+    default_tools: [read_file, list_files, memory_search]
     permissions:
       mode: read_only
       operations:
         - filesystem.read
+        - filesystem.list
         - memory.read
       allowed_paths:
         - ./src

@@ -25,6 +25,7 @@ def contract(tmp_path, monkeypatch):
     approvals = get_approval_manager()
     approvals.reset()
     manager = ToolManager({}, lambda *_: None, fast_startup=True)
+    manager.agent_policies.register("agent")
     manager._permission_enabled = True
     manager._permission_enforcer = PermissionEnforcer()
     service = Mock()
