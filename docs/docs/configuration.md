@@ -180,7 +180,15 @@ Environment variables take precedence over YAML for the keys they cover. The
 package loads `.env` files from the working directory, project root, and the
 user config directory (`~/.config/penguin/.env`).
 
-**Provider API keys** (at least one is needed to connect a model):
+A personal desktop can use the [native credential store](usage/desktop_credentials.md).
+Install the `keyring` extra and set `PENGUIN_AUTH_CREDENTIAL_BACKEND=keyring`
+in the launching process. The default `file` backend stays separate and
+existing files are never migrated automatically.
+
+**Provider API keys**
+
+Set a key for the provider you intend to use. Local inference can work
+without a key.
 
 ```bash
 OPENAI_API_KEY=...

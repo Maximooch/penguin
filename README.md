@@ -51,6 +51,10 @@ penguin
 Python environment management simpler, and supports this repo's `exclude-newer` safety rail
 for dependency resolution in development workflows.
 
+For an encrypted local provider store, follow the
+[desktop credential setup](docs/docs/usage/desktop_credentials.md).
+It requires the optional `keyring` extra and an explicit process setting.
+
 To use a local model without a provider key, run
 `uv run python -m penguin.llm.local_setup ollama --discover` in this checkout.
 The [local inference guide](docs/docs/configuration.md#local-inference) also

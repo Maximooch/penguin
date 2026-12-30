@@ -14,6 +14,8 @@ import questionary
 import yaml
 from rich.console import Console
 
+from penguin.auth_storage import auth_directory, desktop_credentials_enabled
+
 console = Console()
 
 STYLE = questionary.Style(
@@ -147,7 +149,20 @@ def check_provider_ready(config: dict[str, Any] | None = None) -> bool:
         "mistral": ("MISTRAL_API_KEY",),
         "deepseek": ("DEEPSEEK_API_KEY",),
     }.get(provider, ())
-    return any(str(os.getenv(name) or "").strip() for name in env_names)
+    if any(str(os.getenv(name) or "").strip() for name in env_names):
+        return True
+    try:
+        if not desktop_credentials_enabled():
+            return False
+    except ValueError:
+        return False
+    from penguin.security.desktop_store import DesktopStoreError
+    from penguin.web.services.provider_credentials import provider_connected
+
+    try:
+        return provider_connected(provider)
+    except DesktopStoreError:
+        return False
 
 
 def check_first_run() -> bool:
@@ -158,9 +173,28 @@ def check_first_run() -> bool:
 
 
 def _persist_api_key(provider: str, api_key: str) -> bool:
+    """Save a provider credential to the explicitly selected local store."""
+    if not api_key.strip() or any(c in api_key for c in "\r\n\0"):
+        return False
+    try:
+        use_vault = desktop_credentials_enabled()
+    except ValueError:
+        return False
+    if use_vault:
+        from penguin.security.desktop_store import DesktopStoreError
+        from penguin.web.services.provider_credentials import set_provider_credential
+
+        try:
+            set_provider_credential(provider, {"type": "api", "key": api_key})
+        except (DesktopStoreError, OSError, ValueError):
+            return False
+        return True
+
+    from penguin.system.atomic_storage import atomic_write_text
+
     try:
         env_dir = _user_config_dir()
-        env_dir.mkdir(parents=True, exist_ok=True)
+        auth_directory(env_dir, create=True)
         env_path = env_dir / ".env"
         existing = (
             env_path.read_text(encoding="utf-8").splitlines()
@@ -175,10 +209,7 @@ def _persist_api_key(provider: str, api_key: str) -> bool:
                 break
         else:
             existing.append(line)
-        env_path.touch(mode=0o600, exist_ok=True)
-        os.chmod(env_path, 0o600)
-        env_path.write_text("\n".join(existing) + "\n", encoding="utf-8")
-        os.chmod(env_path, 0o600)
+        atomic_write_text(env_path, "\n".join(existing) + "\n")
         os.environ[key] = api_key
         return True
     except OSError:

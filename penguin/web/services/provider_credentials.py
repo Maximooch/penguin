@@ -7,10 +7,12 @@ import logging
 import os
 import time
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from penguin.auth_storage import auth_directory, desktop_credentials_enabled
 from penguin.llm.local_endpoint import LOCAL_PROVIDERS, local_endpoint
 from penguin.llm.modal_endpoint import (
     apply_modal_record,
@@ -18,6 +20,23 @@ from penguin.llm.modal_endpoint import (
     modal_record,
     selected_modal_record,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from penguin.security.desktop_store import DesktopStore
+
+__all__ = [
+    "apply_credentials_to_environment",
+    "apply_credentials_to_runtime",
+    "get_provider_credential",
+    "get_provider_credentials",
+    "oauth_record_expired",
+    "oauth_record_needs_refresh",
+    "provider_connected",
+    "remove_provider_credential",
+    "set_provider_credential",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +102,32 @@ def _warn_legacy_store_usage(path: Path) -> None:
     warnings.warn(_LEGACY_STORE_WARNING, UserWarning, stacklevel=2)
 
 
-def _ensure_parent(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _desktop_store() -> DesktopStore | None:
+    if not desktop_credentials_enabled():
+        return None
+    from penguin.security.desktop_store import DesktopStore
+
+    explicit = os.getenv(_STORE_ENV) or os.getenv(_LEGACY_STORE_ENV)
+    # Do not resolve links before the desktop store validates the entire path.
+    path = Path(explicit).expanduser() if explicit else _default_store_path()
+    return DesktopStore(path, namespace="providers")
+
+
+@contextmanager
+def _credential_update() -> Iterator[DesktopStore | None]:
+    """Keep backend selection, read, merge and replacement in one transaction."""
+    with _CREDENTIALS_LOCK:
+        vault = _desktop_store()
+        if vault is not None:
+            with vault.transaction():
+                yield vault
+        else:
+            from penguin.system.atomic_storage import interprocess_lock
+
+            path = _store_path()
+            auth_directory(path.parent, create=True)
+            with interprocess_lock(path.with_name(path.name + ".lock")):
+                yield None
 
 
 def _normalize_store(payload: Any) -> dict[str, Any]:
@@ -101,22 +144,44 @@ def _normalize_store(payload: Any) -> dict[str, Any]:
     }
 
 
-def _read_store(path: Path) -> dict[str, Any]:
+def _read_store(path: Path, *, updating: bool) -> dict[str, Any]:
     if not path.exists():
         return {"version": _CREDENTIALS_STORE_VERSION, "providers": {}}
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        logger.warning("Provider credentials store is invalid JSON: %s", path)
+    except (OSError, ValueError, RecursionError):
+        if updating:
+            raise ValueError("Cannot update unreadable provider credentials.") from None
+        logger.warning("Provider credentials store is unreadable: %s", path)
         return {"version": _CREDENTIALS_STORE_VERSION, "providers": {}}
-
+    if updating and (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("providers"), dict)
+        or payload.get("version", _CREDENTIALS_STORE_VERSION)
+        != _CREDENTIALS_STORE_VERSION
+    ):
+        raise ValueError("Cannot update unrecognized provider credentials.")
     return _normalize_store(payload)
 
 
-def _load_store() -> dict[str, Any]:
+def _load_store(
+    vault: DesktopStore | None, *, updating: bool = True
+) -> dict[str, Any]:
+    if vault is not None:
+        payload = vault.read()
+        if payload is None:
+            return {"version": _CREDENTIALS_STORE_VERSION, "providers": {}}
+        if payload.get("version") != _CREDENTIALS_STORE_VERSION or not isinstance(
+            payload.get("providers"), dict
+        ):
+            from penguin.security.desktop_store import DesktopStoreError
+
+            raise DesktopStoreError("Invalid provider vault format.")
+        return payload
+
     path = _store_path()
-    primary = _read_store(path)
+    primary = _read_store(path, updating=updating)
 
     providers = primary.get("providers")
     if isinstance(providers, dict) and providers:
@@ -124,10 +189,10 @@ def _load_store() -> dict[str, Any]:
             _warn_legacy_store_usage(path)
         return primary
 
-    if path == _default_store_path():
+    if path == _default_store_path() and not path.exists():
         legacy_path = _legacy_store_path()
         if legacy_path != path and legacy_path.exists():
-            legacy_payload = _read_store(legacy_path)
+            legacy_payload = _read_store(legacy_path, updating=updating)
             legacy_providers = legacy_payload.get("providers")
             if isinstance(legacy_providers, dict) and legacy_providers:
                 _warn_legacy_store_usage(legacy_path)
@@ -136,20 +201,16 @@ def _load_store() -> dict[str, Any]:
     return primary
 
 
-def _write_store(payload: dict[str, Any]) -> None:
-    path = _store_path()
-    _ensure_parent(path)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    temp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    try:
-        os.chmod(temp_path, 0o600)
-    except Exception:
-        logger.debug("Unable to chmod temp credentials file", exc_info=True)
-    temp_path.replace(path)
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        logger.debug("Unable to chmod credentials file", exc_info=True)
+def _write_store(payload: dict[str, Any], vault: DesktopStore | None) -> None:
+    if vault is not None:
+        if payload["providers"]:
+            vault.write(payload)
+        else:
+            vault.delete()
+        return
+    from penguin.system.atomic_storage import atomic_write_text
+
+    atomic_write_text(_store_path(), json.dumps(payload, indent=2))
 
 
 def _sanitize_record(payload: dict[str, Any]) -> dict[str, Any]:
@@ -208,7 +269,7 @@ def _sanitize_record(payload: dict[str, Any]) -> dict[str, Any]:
 def get_provider_credentials() -> dict[str, dict[str, Any]]:
     """Return provider credential records with env values taking precedence."""
     with _CREDENTIALS_LOCK:
-        providers = _load_store().get("providers")
+        providers = _load_store(_desktop_store(), updating=False).get("providers")
         records = (
             {
                 str(key): value
@@ -250,7 +311,8 @@ def get_provider_credentials() -> dict[str, dict[str, Any]]:
                     and env_record.get("type") == "api"
                 ):
                     logger.info(
-                        "Preserving stored OpenAI OAuth credentials over environment API key"
+                        "Preserving stored OpenAI OAuth credentials "
+                        "over environment API key"
                     )
                     continue
                 merged[provider_id] = env_record
@@ -332,12 +394,12 @@ def set_provider_credential(provider_id: str, payload: dict[str, Any]) -> None:
             raise ValueError("Invalid bearer token.")
         normalized["endpoint"] = target.url
 
-    with _CREDENTIALS_LOCK:
-        store = _load_store()
+    with _credential_update() as vault:
+        store = _load_store(vault)
         providers = store.setdefault("providers", {})
         providers[pid] = normalized
         store["version"] = _CREDENTIALS_STORE_VERSION
-        _write_store(store)
+        _write_store(store, vault)
 
 
 def remove_provider_credential(provider_id: str) -> bool:
@@ -346,15 +408,15 @@ def remove_provider_credential(provider_id: str) -> bool:
     if not pid:
         return False
 
-    with _CREDENTIALS_LOCK:
-        store = _load_store()
+    with _credential_update() as vault:
+        store = _load_store(vault)
         providers = store.setdefault("providers", {})
         if pid not in providers:
             return False
         removed_record = providers.get(pid)
         providers.pop(pid, None)
         store["version"] = _CREDENTIALS_STORE_VERSION
-        _write_store(store)
+        _write_store(store, vault)
     if isinstance(removed_record, dict):
         _clear_applied_environment_credentials(pid, removed_record)
     return True
@@ -398,7 +460,8 @@ def _credential_record_from_environment(provider_id: str) -> dict[str, Any] | No
                 expires = int(expires_raw)
             except ValueError:
                 logger.warning(
-                    "Ignoring OPENAI OAuth environment credentials due to invalid expiry"
+                    "Ignoring OPENAI OAuth environment credentials "
+                    "due to invalid expiry"
                 )
             else:
                 record: dict[str, Any] = {
