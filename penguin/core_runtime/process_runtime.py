@@ -331,6 +331,15 @@ async def _process_turn(
                 if isinstance(response, dict)
                 else None,
             )
+        elif context and context.get("tools_enabled") is False:
+            # The compatibility API can execute actions. Losing the Engine
+            # after admission must not silently widen this turn's tool policy.
+            return {
+                "assistant_response": "",
+                "action_results": [],
+                "status": "error",
+                "error": {"code": "tool_free_chat_unavailable"},
+            }
         else:
             conversation_manager.conversation.prepare_conversation(
                 message,
