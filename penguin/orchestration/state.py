@@ -8,6 +8,7 @@ import json
 import logging
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -196,7 +197,7 @@ class WorkflowStateStorage:
     
     def _init_db(self) -> None:
         """Initialize database schema."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS workflow_states (
                     workflow_id TEXT PRIMARY KEY,
@@ -256,15 +257,27 @@ class WorkflowStateStorage:
     
     def save_state(self, state: WorkflowState) -> None:
         """Save or update workflow state."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
-                INSERT OR REPLACE INTO workflow_states (
+                INSERT INTO workflow_states (
                     workflow_id, task_id, blueprint_id, project_id,
                     status, phase, progress,
                     started_at, updated_at, completed_at,
                     context_snapshot_id, phase_results, artifacts,
                     error_message, retry_count, config
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workflow_id) DO UPDATE SET
+                    status=excluded.status, phase=excluded.phase,
+                    project_id=excluded.project_id, blueprint_id=excluded.blueprint_id,
+                    progress=excluded.progress, updated_at=excluded.updated_at,
+                    completed_at=excluded.completed_at,
+                    context_snapshot_id=excluded.context_snapshot_id,
+                    phase_results=excluded.phase_results, artifacts=excluded.artifacts,
+                    error_message=excluded.error_message, retry_count=excluded.retry_count,
+                    config=excluded.config
+                WHERE workflow_states.task_id=excluded.task_id
+                  AND (workflow_states.status NOT IN ('failed','completed','cancelled')
+                       OR workflow_states.status=excluded.status)
             """, (
                 state.workflow_id,
                 state.task_id,
@@ -287,7 +300,7 @@ class WorkflowStateStorage:
     
     def get_state(self, workflow_id: str) -> Optional[WorkflowState]:
         """Get workflow state by ID."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
                 "SELECT * FROM workflow_states WHERE workflow_id = ?",
@@ -302,7 +315,7 @@ class WorkflowStateStorage:
     
     def get_state_by_task(self, task_id: str) -> Optional[WorkflowState]:
         """Get the most recent workflow state for a task."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
                 """SELECT * FROM workflow_states 
@@ -324,7 +337,7 @@ class WorkflowStateStorage:
         limit: int = 100,
     ) -> List[WorkflowState]:
         """List workflow states with optional filtering."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             
             query = "SELECT * FROM workflow_states WHERE 1=1"
@@ -352,7 +365,7 @@ class WorkflowStateStorage:
     
     def delete_state(self, workflow_id: str) -> bool:
         """Delete a workflow state and its snapshots."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             # Delete snapshots first
             conn.execute(
                 "DELETE FROM context_snapshots WHERE workflow_id = ?",
@@ -368,7 +381,7 @@ class WorkflowStateStorage:
     
     def cleanup_old(self, older_than_days: int = 30) -> int:
         """Delete completed workflows older than specified days."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             cutoff = datetime.utcnow().isoformat()
             # This is a simplified check - in production, compute proper date
             
@@ -440,7 +453,7 @@ class WorkflowStateStorage:
     
     def save_snapshot(self, snapshot: ContextSnapshot) -> None:
         """Save a context snapshot."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 INSERT OR REPLACE INTO context_snapshots (
                     snapshot_id, workflow_id, phase, created_at,
@@ -459,7 +472,7 @@ class WorkflowStateStorage:
     
     def get_snapshot(self, snapshot_id: str) -> Optional[ContextSnapshot]:
         """Get a context snapshot by ID."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
                 "SELECT * FROM context_snapshots WHERE snapshot_id = ?",
@@ -482,7 +495,7 @@ class WorkflowStateStorage:
     
     def get_latest_snapshot(self, workflow_id: str) -> Optional[ContextSnapshot]:
         """Get the most recent snapshot for a workflow."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(
                 """SELECT * FROM context_snapshots 

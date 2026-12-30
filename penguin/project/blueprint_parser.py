@@ -16,7 +16,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
+from .exceptions import ValidationError
 from .models import Blueprint, BlueprintItem, DependencyPolicy, TaskDependency
+from .verification import AcceptancePlan
 
 logger = logging.getLogger(__name__)
 
@@ -413,6 +415,7 @@ class BlueprintParser:
             created=fm.get("created"),
             updated=fm.get("updated"),
             ituv_enabled=ituv.get("enabled", True),
+            clarification_timeout_seconds=ituv.get("clarification_timeout_seconds"),
             phase_timebox_sec=ituv.get("phase_timebox_sec", {
                 "implement": 600,
                 "test": 300,
@@ -470,6 +473,7 @@ class BlueprintParser:
             created=data.get("created"),
             updated=data.get("updated"),
             ituv_enabled=ituv.get("enabled", True),
+            clarification_timeout_seconds=ituv.get("clarification_timeout_seconds"),
             phase_timebox_sec=ituv.get("phase_timebox_sec", {
                 "implement": 600,
                 "test": 300,
@@ -503,14 +507,28 @@ class BlueprintParser:
                 suggestion="Each task entry must be an object with fields like id, title, and description.",
             )
 
+        if "acceptance_checks" in data:
+            try:
+                AcceptancePlan.parse(
+                    data.get("acceptance_criteria", []),
+                    data["acceptance_checks"],
+                    data.get("recipe"),
+                )
+            except ValidationError as exc:
+                raise BlueprintParseError(
+                    str(exc), source, code="BP-PARSE-013", task_id=data.get("id"),
+                    suggestion="Match each criterion to one pytest, recipe_step or artifact check.",
+                ) from exc
         return BlueprintItem(
             id=data.get("id", ""),
             title=data.get("title", ""),
             description=data.get("description", ""),
             acceptance_criteria=data.get("acceptance_criteria", []),
+            acceptance_checks=data.get("acceptance_checks", {}),
             depends_on=data.get("depends_on", data.get("dependencies", [])),
             dependency_specs=data.get("dependency_specs", []),
             recipe=data.get("recipe"),
+            clarification_timeout_seconds=data.get("clarification_timeout_seconds"),
             estimate=data.get("estimate"),
             priority=data.get("priority", "medium"),
             labels=data.get("labels", []),

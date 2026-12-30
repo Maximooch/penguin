@@ -1477,6 +1477,7 @@ def test_penguin_mcp_ituv_artifact_and_review_bridge(tmp_path) -> None:
         expose_runtime_tools=True,
     )
 
+    (tmp_path / "build.log").write_text("Build succeeded")
     artifact = json.loads(
         server.call_tool(
             "penguin_ituv_record_artifact",
@@ -1579,6 +1580,7 @@ def test_penguin_mcp_session_tools_are_default_on(tmp_path) -> None:
     assert summary["messages_preview"]
     assert "MCP session surface" in summary["messages_preview"][-1]["text_preview"]
 
+    (tmp_path / "report.md").write_text("Tests passed")
     artifact = json.loads(
         server.call_tool(
             "penguin_ituv_record_artifact",
@@ -1602,6 +1604,12 @@ def test_penguin_mcp_session_tools_are_default_on(tmp_path) -> None:
     )
     assert artifacts["count"] == 1
     assert artifacts["artifacts"][0]["artifact_key"] == "report"
+    for query in [
+        {"task_id": task.id, "project_id": "another-project"},
+        {"project_id": project.id, "valid_only": True},
+    ]:
+        (tmp_path / "report.md").unlink(missing_ok=True)
+        assert json.loads(server.call_tool("penguin_artifacts_list", query))["count"] == 0
 
     checkpoints = json.loads(server.call_tool("penguin_checkpoints_list", {}))
     assert checkpoints["count"] == 0

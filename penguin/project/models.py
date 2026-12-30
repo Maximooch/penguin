@@ -70,9 +70,9 @@ class TaskStatus(Enum):
     def valid_transitions(cls) -> Dict[TaskStatus, List[TaskStatus]]:
         """Return valid state transitions for task status."""
         return {
-            cls.ACTIVE: [cls.RUNNING, cls.COMPLETED, cls.CANCELLED, cls.ARCHIVED],
-            cls.RUNNING: [cls.ACTIVE, cls.COMPLETED, cls.FAILED, cls.PENDING_REVIEW, cls.CANCELLED],
-            cls.PENDING_REVIEW: [cls.ACTIVE, cls.RUNNING, cls.COMPLETED, cls.CANCELLED, cls.FAILED],
+            cls.ACTIVE: [cls.RUNNING, cls.CANCELLED, cls.ARCHIVED],
+            cls.RUNNING: [cls.ACTIVE, cls.FAILED, cls.PENDING_REVIEW, cls.CANCELLED],
+            cls.PENDING_REVIEW: [cls.ACTIVE, cls.COMPLETED, cls.CANCELLED, cls.FAILED],
             cls.COMPLETED: [cls.ACTIVE, cls.ARCHIVED],  # Allow reopening
             cls.CANCELLED: [cls.ACTIVE, cls.ARCHIVED],
             cls.FAILED: [cls.ACTIVE, cls.ARCHIVED], 
@@ -353,6 +353,8 @@ class BlueprintItem:
     # Source tracking
     source_file: Optional[str] = None
     source_line: Optional[int] = None
+    clarification_timeout_seconds: int | None = None
+    acceptance_checks: dict[str, dict[str, str | int]] = field(default_factory=dict)
 
     def __post_init__(self):
         """Normalize dependency data after initialization."""
@@ -451,6 +453,7 @@ class Blueprint:
     # Risks and open questions
     risks: List[str] = field(default_factory=list)
     questions: List[str] = field(default_factory=list)
+    clarification_timeout_seconds: int | None = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -535,12 +538,20 @@ class Task:
     # Assignees (Link-resolvable @handles)
     assignees: List[str] = field(default_factory=list)
     
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Hydrate historical rows, then require coupled lifecycle transitions."""
+        if name in {"status", "phase"}:
+            value = (TaskStatus if name == "status" else TaskPhase)(value)
+            previous = vars(self).get(name)
+            if previous is not None and previous != value:
+                raise StateTransitionError(
+                    f"Use a task transition to change {name}",
+                    previous.value, value.value, self.id,
+                )
+        object.__setattr__(self, name, value)
+
     def __post_init__(self):
         """Validate task data after initialization."""
-        if isinstance(self.status, str):
-            self.status = TaskStatus(self.status)
-        if isinstance(self.phase, str):
-            self.phase = TaskPhase(self.phase)
         self.dependencies, self.dependency_specs = _normalize_dependency_fields(
             self.dependencies,
             self.dependency_specs,
@@ -549,6 +560,14 @@ class Task:
     
     def can_transition_to(self, new_status: TaskStatus) -> bool:
         """Check if transition to new status is valid."""
+        if new_status == TaskStatus.RUNNING and self.phase == TaskPhase.BLOCKED:
+            return False
+        if new_status == TaskStatus.COMPLETED and self.phase != TaskPhase.DONE:
+            return False
+        if new_status == TaskStatus.PENDING_REVIEW and self.phase in {
+            TaskPhase.BLOCKED, TaskPhase.PENDING, TaskPhase.DONE,
+        }:
+            return False
         valid_transitions = TaskStatus.valid_transitions()
         return new_status in valid_transitions.get(self.status, [])
     
@@ -566,45 +585,74 @@ class Task:
                 task_id=self.id,
             )
 
-    def transition_to(self, new_status: TaskStatus, reason: Optional[str] = None, user_id: Optional[str] = None) -> bool:
-        """Perform state transition with validation and logging."""
+    def _validate_pair(self, status: TaskStatus, phase: TaskPhase) -> None:
+        ready = status in {TaskStatus.PENDING_REVIEW, TaskStatus.COMPLETED}
+        if (
+            ready != (phase == TaskPhase.DONE)
+            or (status == TaskStatus.ACTIVE and phase not in {TaskPhase.PENDING, TaskPhase.BLOCKED})
+            or (status == TaskStatus.RUNNING and phase == TaskPhase.PENDING)
+        ):
+            raise StateTransitionError(
+                f"Invalid status/phase combination: {status.value} + {phase.value}",
+                self.phase.value, phase.value, self.id,
+            )
+
+    def validate_state(self) -> None:
+        """Validate the pair at a persistence boundary, including imported objects."""
+        self._validate_pair(self.status, self.phase)
+
+    def _set_state(self, status: TaskStatus, phase: TaskPhase) -> None:
+        """Publish an already authorized transition only after checking both axes."""
+        self._validate_pair(status, phase)
+        now = datetime.utcnow().isoformat()
+        vars(self).update(
+            status=status,
+            phase=phase,
+            phase_started_at=now if phase != self.phase else self.phase_started_at,
+            updated_at=now,
+        )
+
+    def transition_to(
+        self,
+        new_status: TaskStatus,
+        reason: str | None = None,
+        user_id: str | None = None,
+    ) -> bool:
+        """Move both axes once, preserving the original state on rejection."""
         if not self.can_transition_to(new_status):
             return False
-        
-        # Record transition
+        previous = self.status
+        phase = self.phase
+        if new_status == TaskStatus.ACTIVE:
+            phase = TaskPhase.PENDING
+        elif new_status == TaskStatus.RUNNING:
+            phase = TaskPhase.IMPLEMENT
+        elif new_status in {TaskStatus.PENDING_REVIEW, TaskStatus.COMPLETED}:
+            phase = TaskPhase.DONE
+        elif phase == TaskPhase.DONE:
+            phase = TaskPhase.VERIFY if new_status == TaskStatus.FAILED else TaskPhase.PENDING
         transition = StateTransition(
-            from_state=self.status,
-            to_state=new_status,
-            reason=reason,
-            user_id=user_id
+            from_state=previous, to_state=new_status, reason=reason, user_id=user_id
         )
+        self._set_state(new_status, phase)
         self.transition_history.append(transition)
-        
-        # Update state
-        old_status = self.status
-        self.status = new_status
-        self.updated_at = datetime.utcnow().isoformat()
-        
-        # Update progress based on status
         if new_status == TaskStatus.COMPLETED:
             self.progress = 100
-        elif new_status == TaskStatus.FAILED:
-            # Keep existing progress
-            pass
-        elif new_status == TaskStatus.ACTIVE:
-            if old_status == TaskStatus.COMPLETED and self.progress == 100:
-                self.progress = 90  # Keep most progress but indicate not complete
-
-            # Reopening means the task is schedulable again, so it cannot stay in DONE.
-            # Leaving ACTIVE + DONE around creates a fake "ready but already finished" state that breaks the ITUV contract.
-            if self.phase == TaskPhase.DONE:
-                self.phase = TaskPhase.PENDING
-                self.phase_started_at = datetime.utcnow().isoformat()
-        
+        elif (
+            new_status == TaskStatus.ACTIVE
+            and previous == TaskStatus.COMPLETED
+            and self.progress == 100
+        ):
+            self.progress = 90
         return True
-    
+
     def start_execution(self, executor_id: str = "system", task_prompt: str = "", context: Dict[str, Any] = None) -> ExecutionRecord:
         """Start a new execution attempt."""
+        if self.phase == TaskPhase.BLOCKED:
+            raise StateTransitionError(
+                "Unblock a task before starting execution",
+                self.phase.value, TaskPhase.IMPLEMENT.value, self.id,
+            )
         # Ensure task is running or active
         if self.status not in [TaskStatus.RUNNING, TaskStatus.ACTIVE]:
             self.transition_to(TaskStatus.ACTIVE, reason="Resetting to active to start execution")
@@ -615,12 +663,9 @@ class Task:
         if self.status == TaskStatus.RUNNING and self.phase in {
             TaskPhase.PENDING,
             TaskPhase.DONE,
-            TaskPhase.BLOCKED,
         }:
-            # Starting an execution attempt should always put the task back into a real execution phase.
-            # That keeps RUNNING aligned with IMPLEMENT/TEST/USE/VERIFY instead of preserving stale non-executing phases.
-            self.phase = TaskPhase.IMPLEMENT
-            self.phase_started_at = datetime.utcnow().isoformat()
+            # Older databases could persist a RUNNING claim without a phase.
+            self._set_state(TaskStatus.RUNNING, TaskPhase.IMPLEMENT)
         
         # Create execution record
         record = ExecutionRecord(
@@ -656,22 +701,17 @@ class Task:
         if not record:
             return
         
+        if result == ExecutionResult.SUCCESS and self.status == TaskStatus.RUNNING:
+            self._require_transition(TaskStatus.PENDING_REVIEW)
         record.complete(result, response, error_details)
         self.updated_at = datetime.utcnow().isoformat()
         
         # Update task status based on result
         if result == ExecutionResult.SUCCESS:
             if self.status == TaskStatus.RUNNING:
-                self.phase = TaskPhase.DONE
-                self.phase_started_at = datetime.utcnow().isoformat()
                 self.transition_to(TaskStatus.PENDING_REVIEW, reason="Execution successful; pending review")
         elif result == ExecutionResult.FAILURE:
             if self.status == TaskStatus.RUNNING:
-                # A failed retry must not inherit DONE from an earlier successful attempt.
-                # Resetting back to IMPLEMENT preserves the invariant that DONE only pairs with review-ready or completed states.
-                if self.phase == TaskPhase.DONE:
-                    self.phase = TaskPhase.IMPLEMENT
-                    self.phase_started_at = datetime.utcnow().isoformat()
                 self.transition_to(TaskStatus.FAILED, reason="Execution failed")
     
     def mark_pending_review(self, notes: str, reviewer: Optional[str] = None) -> None:
@@ -682,8 +722,6 @@ class Task:
                 its current status. Nothing is changed in that case.
         """
         self._require_transition(TaskStatus.PENDING_REVIEW)
-        self.phase = TaskPhase.DONE
-        self.phase_started_at = datetime.utcnow().isoformat()
         self.transition_to(TaskStatus.PENDING_REVIEW, reason="Pending review")
         self.review_notes = notes
         if reviewer:
@@ -698,9 +736,6 @@ class Task:
                 current status. Nothing is changed in that case.
         """
         self._require_transition(TaskStatus.COMPLETED)
-        if self.phase != TaskPhase.DONE:
-            self.phase = TaskPhase.DONE
-            self.phase_started_at = datetime.utcnow().isoformat()
         self.transition_to(TaskStatus.COMPLETED, reason="Approved by reviewer", user_id=reviewer)
         self.reviewed_by = reviewer
         self.reviewed_at = datetime.utcnow().isoformat()
@@ -808,42 +843,53 @@ class Task:
     
     # === ITUV Phase Management ===
     
-    def advance_phase(self, reason: Optional[str] = None) -> bool:
-        """Advance to the next ITUV phase.
-        
-        Returns:
-            True if phase was advanced, False if already at DONE or BLOCKED.
-        """
-        phase_order = [
-            TaskPhase.PENDING,
-            TaskPhase.IMPLEMENT,
-            TaskPhase.TEST,
-            TaskPhase.USE,
-            TaskPhase.VERIFY,
-            TaskPhase.DONE
-        ]
-        
-        if self.phase in (TaskPhase.DONE, TaskPhase.BLOCKED):
+    def validate_phase_transition(self, phase: TaskPhase) -> None:
+        """Reject invalid ITUV edges and changes that would bypass review."""
+        if phase == self.phase:
+            self.validate_state()
+            return
+        if phase == TaskPhase.DONE:
+            raise StateTransitionError(
+                "Invalid status/phase combination: use mark_ready_for_review to finish",
+                self.phase.value, phase.value, self.id,
+            )
+        if (
+            self.status not in {TaskStatus.ACTIVE, TaskStatus.RUNNING}
+            or not self.phase.can_transition_to(phase)
+            or (self.phase == TaskPhase.TEST and phase == TaskPhase.VERIFY and self.recipe)
+        ):
+            raise StateTransitionError(
+                f"Invalid phase transition from {self.phase.value} to {phase.value}",
+                self.phase.value, phase.value, self.id,
+            )
+        if self.status == TaskStatus.ACTIVE and phase == TaskPhase.IMPLEMENT:
+            if self.phase == TaskPhase.PENDING:
+                return
+        self._validate_pair(self.status, phase)
+
+    def advance_phase(self, reason: str | None = None) -> bool:
+        """Advance a working phase. Review admission owns the final DONE edge."""
+        if self.phase in {TaskPhase.DONE, TaskPhase.BLOCKED}:
             return False
-        
-        try:
-            current_idx = phase_order.index(self.phase)
-            if current_idx < len(phase_order) - 1:
-                self.phase = phase_order[current_idx + 1]
-                self.phase_started_at = datetime.utcnow().isoformat()
-                self.updated_at = datetime.utcnow().isoformat()
-                return True
-        except ValueError:
-            pass
-        
-        return False
-    
-    def set_phase(self, phase: TaskPhase, reason: Optional[str] = None) -> None:
-        """Set the task phase directly."""
-        self.phase = phase
-        self.phase_started_at = datetime.utcnow().isoformat()
-        self.updated_at = datetime.utcnow().isoformat()
-    
+        order = (
+            TaskPhase.PENDING, TaskPhase.IMPLEMENT, TaskPhase.TEST,
+            TaskPhase.USE, TaskPhase.VERIFY, TaskPhase.DONE,
+        )
+        self.set_phase(order[order.index(self.phase) + 1], reason)
+        return True
+
+    def set_phase(self, phase: TaskPhase, reason: str | None = None) -> None:
+        """Validate the ITUV edge before changing a task or its timebox."""
+        phase = TaskPhase(phase)
+        self.validate_phase_transition(phase)
+        if phase == self.phase:
+            return
+        if self.status == TaskStatus.ACTIVE and phase == TaskPhase.IMPLEMENT:
+            self._require_transition(TaskStatus.RUNNING)
+            self.transition_to(TaskStatus.RUNNING, reason)
+            return
+        self._set_state(self.status, phase)
+
     def priority_score(self) -> int:
         """Get numeric priority score for sorting (higher = more urgent)."""
         # Invert so lower priority number = higher score

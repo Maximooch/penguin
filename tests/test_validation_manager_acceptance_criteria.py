@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,9 +25,19 @@ async def test_validation_includes_acceptance_criteria_evidence(monkeypatch, tmp
             "CLI returns 200",
             "Response contains health payload",
         ],
+        metadata={
+            "acceptance_checks": {"CLI returns 200": {"pytest": "api::test_cli"}}
+        },
     )
 
     async def fake_create_subprocess_exec(*args, **kwargs):
+        report = next(
+            arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")
+        )
+        Path(report).write_text(
+            '<testsuites><testsuite><testcase classname="api" name="test_cli"/>'
+            '<testcase classname="api" name="test_unrelated"/></testsuite></testsuites>'
+        )
         return FakeProcess(returncode=0, stdout="2 passed", stderr="")
 
     monkeypatch.setattr(
@@ -40,16 +51,34 @@ async def test_validation_includes_acceptance_criteria_evidence(monkeypatch, tmp
     )
 
     assert result["validated"] is True
+    assert result["evidence"]["executed"] == 2
     assert result["review_required"] is True
     assert result["acceptance_criteria_gate_passed"] is True
     assert len(result["acceptance_criteria_results"]) == 2
-    assert all(item["status"] == "covered_by_test_evidence" for item in result["acceptance_criteria_results"])
+    assert result["acceptance_criteria_results"] == [
+        {
+            "criterion": "CLI returns 200",
+            "source": "pytest",
+            "case": "api::test_cli",
+            "status": "verified",
+        },
+        {
+            "criterion": "Response contains health payload",
+            "source": "manual",
+            "status": "manual_review",
+        },
+    ]
+    assert not result["acceptance_fully_verified"]
+    assert result["manual_review_count"] == 1
+    assert result["evidence"]["passed_cases"] == ["api::test_cli"]
     assert result["evidence"]["tests_passed"] is True
     assert result["evidence"]["tests_run"] is True
 
 
 @pytest.mark.asyncio
-async def test_validation_marks_acceptance_criteria_unchecked_without_tests(monkeypatch, tmp_path):
+async def test_validation_marks_acceptance_criteria_unchecked_without_tests(
+    monkeypatch, tmp_path
+):
     manager = ValidationManager(workspace_path=tmp_path)
     task = SimpleNamespace(
         title="Unchecked Acceptance Criteria Task",

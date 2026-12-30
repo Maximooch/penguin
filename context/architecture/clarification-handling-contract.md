@@ -67,11 +67,13 @@ Current emitted runtime status events:
 - `clarification_needed`
 - `clarification_answered`
 
-Current limitations of the implemented slice:
-
-- waiting time is not yet separated from active execution time for timebox accounting
-- unanswered clarification is not yet escalated automatically into an explicit blocked state
-- CLI/API surfaces for human answer submission are not yet wired
+The durable path in `penguin/runtime/clarifications.py` stores the question
+and suspends the owning Run in a single transaction. The recovery sweep
+marks overdue tasks blocked without dispatching them. An authorized answer
+consumes the open question once, restores the prior phase, and accounts for
+the suspended interval separately from active execution. The default deadline
+is 24 hours. See [answering a question](../../docs/docs/usage/task_management.md#answering-a-question)
+for the command, HTTP request and blueprint overrides.
 
 ## Core Principle
 

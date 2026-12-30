@@ -7,13 +7,20 @@ SQLite with ACID transactions, supporting both sync and async operations.
 import sqlite3
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
+
+from penguin.runtime.attempts import begin_attempt, record_task_transition
+from penguin.runtime.automations import ensure_automation_schema
+from penguin.runtime.evidence import admit_review, ensure_evidence_schema
+from penguin.runtime.persistence import ensure_run_schema, write_job
+from penguin.runtime.verification import recheck_approval
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
 from .runtime_jobs import RuntimeJobRecord
-from .exceptions import StorageError
+from .exceptions import StateTransitionError, StorageError
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +40,7 @@ class ProjectStorage:
         """
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.artifact_root = self.db_path.parent.resolve()
         
         # Initialize database schema
         self._init_schema()
@@ -42,6 +50,7 @@ class ProjectStorage:
     def _init_schema(self) -> None:
         """Initialize database schema with tables for projects and tasks."""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             # Projects table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS projects (
@@ -106,6 +115,20 @@ class ProjectStorage:
             self._ensure_column(conn, "tasks", "blueprint_source", "TEXT")
             self._ensure_column(conn, "tasks", "dependency_specs", "TEXT")
             self._ensure_column(conn, "tasks", "recipe", "TEXT")
+            if "clarification_due_at" not in {
+                row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+            }:
+                conn.execute("ALTER TABLE tasks ADD COLUMN clarification_due_at TEXT")
+                # Examine existing requests once, then use the partial index.
+                conn.execute(
+                    "UPDATE tasks SET clarification_due_at='' "
+                    "WHERE metadata LIKE '%clarification_requests%'"
+                )
+            self._ensure_column(conn, "tasks", "clarification_scope", "TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_clarifications_due "
+                "ON tasks(clarification_due_at) WHERE clarification_due_at IS NOT NULL"
+            )
             # Execution records table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS execution_records (
@@ -160,6 +183,9 @@ class ProjectStorage:
                     metadata_json TEXT
                 )
             """)
+            ensure_run_schema(conn)
+            ensure_evidence_schema(conn)
+            ensure_automation_schema(conn)
             
             # Indexes for better query performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks (project_id)")
@@ -294,6 +320,12 @@ class ProjectStorage:
 
     def create_task(self, task: Task) -> None:
         """Create a new task in the database."""
+        task.validate_state()
+        if task.status == TaskStatus.PENDING_REVIEW:
+            raise StateTransitionError(
+                "Create the task before submitting review evidence",
+                "new", "pending_review", task.id,
+            )
         with self._get_connection() as conn:
             conn.execute("""
                 INSERT INTO tasks (
@@ -322,6 +354,11 @@ class ProjectStorage:
                 json.dumps([spec.to_dict() for spec in task.dependency_specs]) if task.dependency_specs else None,
                 task.recipe
             ))
+
+            if (task.metadata or {}).get("clarification_requests"):
+                conn.execute(
+                    "UPDATE tasks SET clarification_due_at='' WHERE id=?", (task.id,)
+                )
 
             for record in task.execution_history:
                 self._insert_execution_record(conn, record)
@@ -381,10 +418,152 @@ class ProjectStorage:
 
             return self._row_to_task(row, execution_rows, transition_rows)
 
-    def update_task(self, task: Task) -> None:
-        """Update an existing task."""
+    def dependency_tasks(
+        self, conn: sqlite3.Connection, task: Task
+    ) -> dict[str, Task]:
+        """Read upstream records from the same snapshot as the task."""
+        dependencies = {}
+        for dependency_id in task.dependencies:
+            dependency = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (dependency_id,)
+            ).fetchone()
+            if dependency is not None and dependency["project_id"] == task.project_id:
+                dependencies[dependency_id] = self._row_to_task(dependency)
+        return dependencies
+
+    @staticmethod
+    def one_shot_active(conn: sqlite3.Connection, task_id: str) -> bool:
+        """A one-shot RunMode worker can own an otherwise active task."""
+        return conn.execute(
+            "SELECT 1 FROM runtime_jobs WHERE task_id=? AND kind='runmode_task' "
+            "AND status IN ('running','waiting_input','cancelling') LIMIT 1",
+            (task_id,),
+        ).fetchone() is not None
+
+    def one_shot_task_ids(self) -> set[str]:
+        """Find temporary reservations without a per-task query."""
         with self._get_connection() as conn:
-            conn.execute("""
+            return {
+                row["task_id"] for row in conn.execute(
+                    "SELECT DISTINCT task_id FROM runtime_jobs WHERE kind='runmode_task' "
+                    "AND task_id IS NOT NULL AND status IN ('running','waiting_input','cancelling')"
+                )
+            }
+
+    def claim_task(
+        self,
+        task_id: str,
+        *,
+        ready: Callable[[Task, dict[str, Task]], bool],
+        reason: str | None,
+        owner: str | None,
+    ) -> Task | None:
+        """Recheck eligibility and record one ACTIVE to RUNNING transition.
+
+        Hold the SQLite writer lock across the dependency reads and transition.
+        A losing scheduler must never rewrite execution records or history.
+        """
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND status = 'active'", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            task = self._row_to_task(
+                row,
+                conn.execute(
+                    "SELECT * FROM execution_records WHERE task_id = ? ORDER BY started_at",
+                    (task_id,),
+                ).fetchall(),
+                conn.execute(
+                    "SELECT * FROM state_transitions WHERE task_id = ? "
+                    "ORDER BY timestamp, rowid",
+                    (task_id,),
+                ).fetchall(),
+            )
+            if self.one_shot_active(conn, task_id) or not ready(
+                task, self.dependency_tasks(conn, task)
+            ):
+                return None
+            if not task.transition_to(TaskStatus.RUNNING, reason, owner):
+                return None
+            # Every claim starts a new evidence generation, including when an
+            # interrupted worker is retried under the same owner identifier.
+            for artifact in task.artifact_evidence:
+                artifact.valid = False
+            updated = conn.execute(
+                "UPDATE tasks SET status='running', phase=?, phase_started_at=?, "
+                "updated_at=?, artifact_evidence=? "
+                "WHERE id = ? AND status = 'active'",
+                (
+                    task.phase.value, task.phase_started_at, task.updated_at,
+                    json.dumps([a.to_dict() for a in task.artifact_evidence]), task_id,
+                ),
+            )
+            if updated.rowcount != 1:
+                return None
+            self._insert_state_transition(conn, task.id, task.transition_history[-1])
+            begin_attempt(conn, task, claimed=True)
+            conn.commit()
+            return task
+
+    def update_task(
+        self,
+        task: Task,
+        *,
+        expected_status: TaskStatus | None = None,
+        expected_updated_at: str | None = None,
+        review_context: dict[str, Any] | None = None,
+        preview_review: bool = False,
+    ) -> bool:
+        """Write a task and its history only if the supplied snapshot still owns it."""
+        task.validate_state()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                "SELECT status,phase,updated_at FROM tasks WHERE id=?", (task.id,)
+            ).fetchone()
+            if (
+                previous is None
+                or (expected_status and previous["status"] != expected_status.value)
+                or (expected_updated_at and previous["updated_at"] != expected_updated_at)
+            ):
+                return False
+            old_status, old_phase = TaskStatus(previous["status"]), TaskPhase(
+                previous["phase"] or "pending"
+            )
+            if old_status != TaskStatus.ACTIVE and task.status == TaskStatus.ACTIVE:
+                for artifact in task.artifact_evidence:
+                    artifact.valid = False
+            if (old_status, old_phase) != (task.status, task.phase):
+                if self.one_shot_active(conn, task.id):
+                    raise StateTransitionError(
+                        "An active Run owns the task",
+                        old_status.value, task.status.value, task.id,
+                    )
+                if old_status == task.status:
+                    replace(task, phase=old_phase).validate_phase_transition(task.phase)
+                elif task.status == TaskStatus.RUNNING:
+                    raise StateTransitionError(
+                        "Use claim_task to start a task",
+                        old_status.value, task.status.value, task.id,
+                    )
+            if task.status == TaskStatus.COMPLETED and previous["status"] != "completed":
+                if previous["status"] != "pending_review" or previous["phase"] != "done":
+                    raise StateTransitionError(
+                        "Only a pending_review task can be approved",
+                        previous["status"], task.status.value, task.id,
+                    )
+                recheck_approval(conn, self.artifact_root, task)
+            if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
+                admit_review(conn, self, task, previous["status"], review_context)
+            if preview_review:
+                # Review gating may have created a provisional Run and evidence.
+                # Dry runs must leave no persistent task, Run or event behind.
+                conn.rollback()
+                return True
+            updated = conn.execute("""
                 UPDATE tasks SET
                     title = ?, description = ?, status = ?, phase = ?,
                     phase_started_at = ?, updated_at = ?, priority = ?,
@@ -394,7 +573,8 @@ class ProjectStorage:
                     budget_minutes = ?, allowed_tools = ?, acceptance_criteria = ?,
                     definition_of_done = ?, blueprint_id = ?, blueprint_source = ?,
                     dependency_specs = ?, recipe = ?
-                WHERE id = ?
+                WHERE id = ? AND (? IS NULL OR status = ?)
+                    AND (? IS NULL OR updated_at = ?)
             """, (
                 task.title, task.description, task.status.value, task.phase.value,
                 task.phase_started_at, task.updated_at, task.priority,
@@ -411,9 +591,15 @@ class ProjectStorage:
                 task.definition_of_done, task.blueprint_id, task.blueprint_source,
                 json.dumps([spec.to_dict() for spec in task.dependency_specs]) if task.dependency_specs else None,
                 task.recipe,
-                task.id
+                task.id,
+                expected_status.value if expected_status is not None else None,
+                expected_status.value if expected_status is not None else None,
+                expected_updated_at, expected_updated_at,
             ))
+            if updated.rowcount != 1:
+                return False
 
+            record_task_transition(conn, self, task, previous["status"])
             conn.execute("DELETE FROM execution_records WHERE task_id = ?", (task.id,))
             for record in task.execution_history:
                 self._insert_execution_record(conn, record)
@@ -423,6 +609,7 @@ class ProjectStorage:
                 self._insert_state_transition(conn, task.id, transition)
 
             conn.commit()
+            return True
 
     def delete_task(self, task_id: str) -> None:
         """Delete a task and all its execution records."""
@@ -477,48 +664,10 @@ class ProjectStorage:
     # Runtime job operations
 
     def upsert_runtime_job(self, record: RuntimeJobRecord) -> None:
-        """Create or update a durable runtime job record."""
+        """Commit the attempt and its lifecycle event together."""
         with self._get_connection() as conn:
-            conn.execute("""
-                INSERT INTO runtime_jobs (
-                    job_id, kind, status, project_id, task_id, session_id,
-                    started_at, updated_at, finished_at, cancel_requested,
-                    cancel_reason, result_summary, result_json, error, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(job_id) DO UPDATE SET
-                    kind = excluded.kind,
-                    status = excluded.status,
-                    project_id = excluded.project_id,
-                    task_id = excluded.task_id,
-                    session_id = excluded.session_id,
-                    started_at = excluded.started_at,
-                    updated_at = excluded.updated_at,
-                    finished_at = excluded.finished_at,
-                    cancel_requested = excluded.cancel_requested,
-                    cancel_reason = excluded.cancel_reason,
-                    result_summary = excluded.result_summary,
-                    result_json = excluded.result_json,
-                    error = excluded.error,
-                    metadata_json = excluded.metadata_json
-                WHERE runtime_jobs.status NOT IN ('completed', 'failed', 'cancelled')
-                    OR excluded.status = runtime_jobs.status
-            """, (
-                record.job_id,
-                record.kind,
-                record.status,
-                record.project_id,
-                record.task_id,
-                record.session_id,
-                record.started_at,
-                record.updated_at,
-                record.finished_at,
-                1 if record.cancel_requested else 0,
-                record.cancel_reason,
-                record.result_summary,
-                record.result_json,
-                record.error,
-                _json_dumps_safe(record.metadata) if record.metadata else None,
-            ))
+            conn.execute("BEGIN IMMEDIATE")
+            write_job(conn, record)
             conn.commit()
 
     def get_runtime_job(self, job_id: str) -> Optional[RuntimeJobRecord]:
@@ -675,6 +824,20 @@ class ProjectStorage:
             result_json=row["result_json"],
             error=row["error"],
             metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+            parent_run_id=row["parent_run_id"],
+            attempt_number=row["attempt_number"],
+            agent_id=row["agent_id"],
+            environment_id=row["environment_id"],
+            heartbeat_at=row["heartbeat_at"],
+            idempotency_key=row["idempotency_key"],
+            status_reason=row["status_reason"],
+            cancel_requested_at=row["cancel_requested_at"],
+            timeout_seconds=row["timeout_seconds"],
+            waiting_seconds=row["waiting_seconds"],
+            resume_generation=row["resume_generation"],
+            process_owner=json.loads(row["process_owner"]) if row["process_owner"] else None,
+            claim_id=row["claim_id"],
+            claim_started_at=row["claim_started_at"],
         )
 
     def _row_to_execution_record(self, row: sqlite3.Row) -> ExecutionRecord:
