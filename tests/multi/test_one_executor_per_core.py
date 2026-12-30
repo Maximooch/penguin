@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from penguin.multi.controller import agent_trees_for
 from penguin.multi.executor import AgentExecutor, get_executor, set_executor
+from penguin.multi.spawn import AgentAdmissionService
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 from penguin.tools.tool_manager import ToolManager
 from penguin.utils.parser import ActionExecutor
@@ -53,12 +56,19 @@ def test_the_tool_manager_adopts_an_executor_made_for_its_core(
     assert manager._get_agent_executor(create=True) is made_by_actionxml
 
 
-def test_actionxml_uses_the_tool_manager_executor(manager: ToolManager) -> None:
-    actions = ActionExecutor(manager, None, None)
-
-    executor = actions._agent_executor(manager._core, create=True)
-
-    assert executor is manager._get_agent_executor(create=False)
+@pytest.mark.asyncio
+async def test_actionxml_uses_the_tool_manager_executor(core: Any) -> None:
+    await AgentAdmissionService(core).spawn({"id": "worker"})
+    actions = ActionExecutor(core.tool_manager, core.project_manager)
+    result = json.loads(
+        await actions._delegate(
+            '{"child":"worker","content":"check","background":true,"wait":true}'
+        )
+    )
+    executor = core.tool_manager._get_agent_executor(create=False)
+    assert result["status"] == "ok"
+    assert executor.latest("worker").task_id == result["task_id"]
+    assert len(agent_trees_for(core)) == 1
 
 
 @pytest.mark.asyncio
@@ -66,7 +76,6 @@ async def test_isolated_descendants_and_shutdown_on_one_core(
     manager: ToolManager,
 ) -> None:
     core = manager._core
-    actions = ActionExecutor(manager, None, None)
     started = {root: asyncio.Event() for root in ("alpha", "beta")}
     executors = {}
 
@@ -75,7 +84,7 @@ async def test_isolated_descendants_and_shutdown_on_one_core(
         with execution_context_scope(
             ExecutionContext(session_id=f"{root}-child", agent_id=agent_id)
         ):
-            assert actions._agent_executor(core, create=True) is executors[root]
+            assert get_executor(core) is executors[root]
             assert manager._get_agent_executor(create=False) is executors[root]
             started[root].set()
             await asyncio.Event().wait()
@@ -84,7 +93,7 @@ async def test_isolated_descendants_and_shutdown_on_one_core(
     for root in started:
         with execution_context_scope(ExecutionContext(session_id=root)):
             assert manager._get_agent_executor(create=False) is None
-            executor = actions._agent_executor(core, create=True)
+            executor = get_executor(core)
             executors[root] = executor
             await executor.spawn_agent("worker", root)
             assert manager._get_agent_executor(create=True) is executor

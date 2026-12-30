@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
 from fastapi import APIRouter, Header, Query
 from fastapi.responses import StreamingResponse
 
+from penguin.security.approval import get_approval_manager
+from penguin.security.approval_owner import approval_owner, approval_owner_scope
 from penguin.system.runtime_events import opencode_payload_from_runtime_event
 from penguin.web.services.opencode_events import (
     GLOBAL_STATUS_EVENTS,
@@ -109,6 +111,9 @@ async def events_sse(
     - directory: Workspace directory (for context)
     """
     core = get_core_instance()
+    # Live callbacks run in the emitter's context. Capture the subscriber's
+    # identity before returning the streaming response, also for replay.
+    subscriber = approval_owner()
 
     # Use conversation_id if session_id not provided (API compatibility)
     effective_session_id = session_id or conversation_id
@@ -176,6 +181,15 @@ async def events_sse(
                 props = {}
 
             event_name = normalized.get("type")
+            if event_name in {"permission.asked", "permission.replied"}:
+                key = "id" if event_name == "permission.asked" else "requestID"
+                request_id = props.get(key)
+                if not isinstance(request_id, str):
+                    return False
+                with approval_owner_scope(subscriber):
+                    request = get_approval_manager().get_request(request_id)
+                if request is None:
+                    return False
             event_session = extract_event_session(props)
             event_directory = normalize_directory(extract_event_directory(props))
 

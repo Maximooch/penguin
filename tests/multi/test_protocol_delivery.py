@@ -30,4 +30,6 @@ async def test_protocol_retries_and_tool_retries_share_a_receipt(core: Any) -> N
     message.content = "conflicting"
     assert not await Engine.queue_agent_message(engine, message)
     engine.get_conversation_manager.assert_not_called()
-    assert agent_tree_for(core).executor.messaging_status("child")["queued_messages"] == 1
+    assert (
+        agent_tree_for(core).executor.messaging_status("child")["queued_messages"] == 1
+    )
