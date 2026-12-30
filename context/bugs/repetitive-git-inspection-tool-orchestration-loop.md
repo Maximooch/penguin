@@ -197,6 +197,32 @@ before live-provider smoke tests, following `context/tasks/testing-pyramid.md`.
 
 ## Current disposition
 
-Documented only. Root cause has not been diagnosed and no runtime fix has been
-implemented. Link CLI implementation remains unfinished; this report must not be
-used as completion evidence for that task.
+The historical cause remains unconfirmed. No correlated production trace was
+available with this report. The Link CLI implementation is a separate task.
+
+The original repetition check compared the first 200 characters of assistant
+text, independently of tool output. This could stop productive reads. Empty
+tool-only iterations compared ordered batches, so alternating or reordered
+inspections could evade the check. The Engine now considers the full text and
+the tool evidence together. It can also give one advisory after consecutive
+unchanged inspections. A new query or changed output permits fresh advice.
+Mutations, failures and polling clear this read history. The advisory has no
+authority to execute, refuse or finish a task.
+
+The deterministic checks below cover the local contracts. The checklist above
+also asks about the original external environment and remains an audit record.
+
+- `tests/tools/test_inspection_progress.py` exercises changes, silent commands,
+  alternating reads, repeated verification and bounded memory.
+- `tests/test_engine_native_tool_isolation.py` drives the Engine from repeated
+  reads through a real temporary file edit and a focused validation. Only the
+  model and the tool handlers are scripted.
+- `tests/llm/test_ordered_delivery.py` verifies ordering, association and partial
+  cancellation. `tests/llm/test_tool_delivery.py` checks replay admission.
+- `tests/tools/test_process_notice_delivery.py` verifies that a process notice
+  is consumed once and is offered again if persistence failed.
+
+To attribute a recurrence, compare request, provider call and child IDs with
+the execution receipt and the conversation event order. A new call ID with the
+same output is a distinct request. Keep shell contents and environment values
+out of the diagnostic record.
