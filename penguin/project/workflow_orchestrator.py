@@ -6,8 +6,10 @@ and delegating it to the appropriate executor.
 
 import asyncio
 import logging
+import uuid
 from typing import Any, Dict, Optional
 
+from .claims import acquire_task
 from .manager import ProjectManager
 from .task_executor import ProjectTaskExecutor
 from .validation_manager import ValidationManager
@@ -125,14 +127,34 @@ class WorkflowOrchestrator:
         self._debug(f"Working on task '{task.title}' (ID: {task.id})")
         workflow_result = {"task_id": task.id, "task_title": task.title}
 
-        try:
-            # 1. Mark the task as RUNNING and enter IMPLEMENT
-            success = self.project_manager.update_task_status(
-                task.id, TaskStatus.RUNNING
+        owner = None
+
+        async def enter_phase(task_id: str, phase: TaskPhase, reason: str) -> None:
+            updated = await self.project_manager.update_task_phase_async(
+                task_id, phase, reason, **({"claim_id": owner} if owner else {})
             )
-            if not success:
-                raise Exception(f"Failed to update task status to RUNNING")
-            await self.project_manager.update_task_phase_async(
+            if updated is False:
+                raise RuntimeError("Lost task ownership before phase transition")
+
+        def settle(task_id: str, status: TaskStatus, reason: str | None = None) -> bool:
+            if owner:
+                return self.project_manager.release_task_claim(
+                    task_id, owner, failed=status == TaskStatus.FAILED, reason=reason
+                )
+            if reason is None:
+                return self.project_manager.update_task_status(task_id, status)
+            return self.project_manager.update_task_status(task_id, status, reason)
+
+        try:
+            if isinstance(self.project_manager, ProjectManager):
+                owner = f"workflow-{uuid.uuid4().hex}"
+                claimed = await acquire_task(self.project_manager, task.id, owner)
+                if claimed is None:
+                    return None
+                task = claimed
+            elif not self.project_manager.update_task_status(task.id, TaskStatus.RUNNING):
+                return None
+            await enter_phase(
                 task.id,
                 TaskPhase.IMPLEMENT,
                 "Task claimed by orchestrator; starting implementation.",
@@ -192,7 +214,7 @@ class WorkflowOrchestrator:
 
             # 4. Only proceed with validation if task is still RUNNING
             if updated_task.status == TaskStatus.RUNNING:
-                await self.project_manager.update_task_phase_async(
+                await enter_phase(
                     task.id,
                     TaskPhase.TEST,
                     "Implementation finished; running validation checks.",
@@ -202,7 +224,7 @@ class WorkflowOrchestrator:
 
                 if not validation_result.get("validated"):
                     # Validation failed - mark as failed
-                    success = self.project_manager.update_task_status(
+                    success = settle(
                         task.id, TaskStatus.FAILED
                     )
                     if not success:
@@ -215,7 +237,7 @@ class WorkflowOrchestrator:
                     }
 
                 if getattr(updated_task, "recipe", None):
-                    await self.project_manager.update_task_phase_async(
+                    await enter_phase(
                         task.id,
                         TaskPhase.USE,
                         "Validation passed; running usage recipe.",
@@ -225,7 +247,7 @@ class WorkflowOrchestrator:
                         use_result = await self._execute_use_recipe(resolved_recipe)
                         workflow_result["use"] = use_result
                     except Exception as exc:
-                        success = self.project_manager.update_task_status(
+                        success = settle(
                             task.id,
                             TaskStatus.FAILED,
                             f"Usage recipe failed: {exc}",
@@ -241,7 +263,7 @@ class WorkflowOrchestrator:
                         }
 
                     if not use_result.get("success"):
-                        success = self.project_manager.update_task_status(
+                        success = settle(
                             task.id,
                             TaskStatus.FAILED,
                             "Usage recipe failed.",
@@ -256,7 +278,7 @@ class WorkflowOrchestrator:
                             "use_result": use_result,
                         }
 
-                await self.project_manager.update_task_phase_async(
+                await enter_phase(
                     task.id,
                     TaskPhase.VERIFY,
                     "Validation passed; verifying completion artifacts.",
@@ -284,6 +306,7 @@ class WorkflowOrchestrator:
                         "source": "workflow_orchestrator",
                         "changed_files": changed_files,
                     },
+                    **({"claim_id": owner} if owner else {}),
                 )
                 logger.info(
                     "Task '%s' marked as PENDING_REVIEW after validation. PR: %s",
@@ -311,7 +334,7 @@ class WorkflowOrchestrator:
             try:
                 current_task = self.project_manager.get_task(task.id)
                 if current_task and current_task.status == TaskStatus.RUNNING:
-                    self.project_manager.update_task_status(
+                    settle(
                         task.id, TaskStatus.ACTIVE
                     )
             except Exception as status_error:
@@ -333,7 +356,7 @@ class WorkflowOrchestrator:
                 # reached RUNNING cannot become FAILED); report the original
                 # error either way.
                 try:
-                    self.project_manager.update_task_status(
+                    settle(
                         task.id, TaskStatus.FAILED
                     )
                     logger.info(f"Task '{task.title}' marked as FAILED due to workflow error")

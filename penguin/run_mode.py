@@ -17,6 +17,7 @@ from penguin.config import (
     TASK_COMPLETION_PHRASE,
     NEED_USER_CLARIFICATION_PHRASE,
 )
+from penguin.project.claims import scheduled_task
 from penguin.system.state import MessageCategory
 
 logger = logging.getLogger(__name__)
@@ -836,31 +837,38 @@ class RunMode:
                         "context": {},
                     }
 
-                # Execute the task
-                task_result = await self._execute_task(
-                    task_data["name"], task_data["description"], task_data["context"]
-                )
-
                 task_id = (task_data.get("context") or {}).get("id")
-                project_task = bool(
-                    project_id and task_id and task_id != "user_specified"
-                )
-
-                if (
-                    project_task
-                    and task_result.get("completion_type") == "pending_review"
-                ):
-                    project_manager = getattr(self.core, "project_manager", None)
-                    if project_manager:
-                        await (
-                            project_manager.mark_task_execution_ready_for_review_async(
-                                task_id=task_id,
-                                executor_id="runmode",
-                                response=task_result.get("message", ""),
-                                task_prompt=f"RunMode execution: {task_data['name']}",
-                                context={"source": "runmode_continuous"},
-                            )
+                project_manager = getattr(self.core, "project_manager", None)
+                async with scheduled_task(project_manager, task_id) as claim:
+                    if not claim.acquired:
+                        # A stale selection must never enter the Engine. Re-select
+                        # the frontier without racing the successful claimant.
+                        if specified_task_name:
+                            self._shutdown_requested = True
+                            break
+                        continue
+                    task_result = await self._execute_task(
+                        task_data["name"], task_data["description"], task_data["context"]
+                    )
+                    project_task = bool(
+                        (project_id or claim.owner)
+                        and task_id
+                        and task_id != "user_specified"
+                    )
+                    review_ready = (
+                        project_task
+                        and task_result.get("completion_type") == "pending_review"
+                    )
+                    if review_ready and project_manager:
+                        await project_manager.mark_task_execution_ready_for_review_async(
+                            task_id=task_id,
+                            executor_id="runmode",
+                            response=task_result.get("message", ""),
+                            task_prompt=f"RunMode execution: {task_data['name']}",
+                            context={"source": "runmode_continuous"},
+                            **({"claim_id": claim.owner} if claim.owner else {}),
                         )
+                if review_ready:
                     await self._emit_event(
                         {
                             "type": "status",
