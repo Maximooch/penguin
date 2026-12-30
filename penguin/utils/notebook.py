@@ -1,170 +1,155 @@
-import io
-import os
-import sys
+"""Local stateful notebook sessions and legacy named-process attachment."""
 
-from penguin.utils import FileMap, ProcessManager
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import time
+from typing import TYPE_CHECKING
+
+from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.system.tool_environment import (
     build_tool_environment,
     hosted_tools_enabled,
     resolve_tool_cwd,
 )
+from penguin.tools.process_tools import process_owner
+from penguin.utils.named_processes import ProcessManager
+from penguin.utils.notebook_kernel import NotebookKernels, NotebookWorkerError
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+__all__ = ["NotebookExecutor", "notebook_denial"]
+
+
+def notebook_denial(manager: object | None = None) -> str | None:
+    """Reject local-only execution before constructing an interpreter."""
+    if hosted_tools_enabled():
+        return "Error: Notebook Python is disabled in hosted mode."
+    from penguin.core_runtime.isolation import runtime_isolated
+
+    if runtime_isolated():
+        return "Error: Notebook Python is disabled in isolated runtimes."
+    from penguin.security.archive_policy import protected_command_scope
+
+    if protected_command_scope(manager):
+        return "Error: Notebook Python is disabled in protected command mode."
+    return None
 
 
 class NotebookExecutor:
-    def __init__(self):
-        from IPython.core.interactiveshell import InteractiveShell  # type: ignore
-        from penguin.config import WORKSPACE_PATH
-        
-        self.shell = InteractiveShell.instance()
-        self.original_dir = os.getcwd()  # Track original directory
-        os.chdir(WORKSPACE_PATH)  # Set the working directory to the workspace
+    """Run cells in private local interpreters, leaving the calling process intact."""
+
+    def __init__(self, workspace: str | Path | None = None) -> None:
+        if workspace is None:
+            from penguin.config import WORKSPACE_PATH
+
+            workspace = WORKSPACE_PATH
+        self.original_dir = os.getcwd()
+        self.active_directory = str(workspace)
         self.process_manager = ProcessManager()
-        self.current_process = None
-        self.file_map = FileMap(WORKSPACE_PATH)
-        self.active_directory = WORKSPACE_PATH  # Explicit workspace tracking
+        self._active: dict[tuple[str, str], str] = {}
+        self._kernels = NotebookKernels()
 
-    def execute_code(self, code: str) -> str:
-        if hosted_tools_enabled():
-            return "Error: In-process Python is disabled in hosted mode. Use execute_command with a Python subprocess."
+    @property
+    def current_process(self) -> str | None:
+        return self._active.get(process_owner(get_current_execution_context_dict()))
+
+    @current_process.setter
+    def current_process(self, name: str | None) -> None:
+        owner = process_owner(get_current_execution_context_dict())
+        if name is None:
+            self._active.pop(owner, None)
+        else:
+            self._active[owner] = name
+
+    def execute_code(
+        self,
+        code: str,
+        *,
+        directory: str | None = None,
+        timeout_seconds: int = 300,
+    ) -> str:
+        """Run one local cell. Discard a failed kernel without replaying the cell."""
+        denied = notebook_denial()
+        if denied:
+            return denied
         try:
-            # Store pre-execution state
-            pre_dir = os.getcwd()
-            os.chdir(self.active_directory)  # Ensure workspace context
-            
-            pre_state = self.file_map.get_file_map()
-            
-            # Suppress Rich/ANSI formatting during code execution to prevent contamination
-            # Save original environment
-            orig_term = os.environ.get('TERM')
-            orig_no_color = os.environ.get('NO_COLOR')
-            orig_rich_no_markup = os.environ.get('RICH_NO_MARKUP')
-            
-            try:
-                # Disable Rich formatting
-                os.environ['TERM'] = 'dumb'
-                os.environ['NO_COLOR'] = '1'
-                os.environ['RICH_NO_MARKUP'] = '1'
-                
-                # Capture both stdout and stderr
-                out = io.StringIO()
-                err = io.StringIO()
-                sys.stdout = out
-                sys.stderr = err
-
-                # Execute the code
-                result = self.shell.run_cell(code)
-            finally:
-                # Restore environment
-                if orig_term is not None:
-                    os.environ['TERM'] = orig_term
-                elif 'TERM' in os.environ:
-                    del os.environ['TERM']
-                    
-                if orig_no_color is not None:
-                    os.environ['NO_COLOR'] = orig_no_color
-                elif 'NO_COLOR' in os.environ:
-                    del os.environ['NO_COLOR']
-                    
-                if orig_rich_no_markup is not None:
-                    os.environ['RICH_NO_MARKUP'] = orig_rich_no_markup
-                elif 'RICH_NO_MARKUP' in os.environ:
-                    del os.environ['RICH_NO_MARKUP']
-
-            # Restore stdout and stderr
-            sys.stdout = sys.__stdout__
-            sys.stderr = sys.__stderr__
-            
-            # Return to original directory after execution
-            os.chdir(pre_dir)
-
-            # Get the captured outputs
-            output = out.getvalue()
-            error_output = err.getvalue()
-
-            # Combine outputs based on what's available
-            if result.success:
-                combined_output = []
-                if output.strip():
-                    combined_output.append(output.strip())
-                if result.result is not None:
-                    combined_output.append(str(result.result))
-                if error_output.strip():  # Include stderr even on success
-                    combined_output.append(f"Warnings:\n{error_output.strip()}")
-                return (
-                    "\n".join(combined_output)
-                    if combined_output
-                    else "Code executed successfully"
-                )
-            else:
-                # Attempt to capture richer error information
-                error_parts = []
-                if result.error_in_exec:
-                    error_parts.append(str(result.error_in_exec))
-                if hasattr(result, "error_before_exec") and result.error_before_exec:
-                    error_parts.append(str(result.error_before_exec))
-                if error_output.strip():
-                    error_parts.append(error_output.strip())
-
-                error_msg = "\n".join(error_parts) if error_parts else "Unknown error occurred"
-                return f"Error: {error_msg}"
-        except Exception as e:
-            return f"Error executing code: {str(e)}"
+            return self._kernels.run(
+                code,
+                directory or self.active_directory,
+                deadline=time.monotonic() + max(0, timeout_seconds),
+            )
+        except TimeoutError:
+            return json.dumps(
+                {
+                    "error": "timeout",
+                    "tool": "code_execution",
+                    "timeout_seconds": timeout_seconds,
+                }
+            )
+        except (OSError, ValueError, NotebookWorkerError, subprocess.SubprocessError):
+            return "Error: Notebook worker unavailable. Check Python and cell size."
 
     def execute_shell(self, command: str) -> str:
-        import platform
-        import subprocess
+        """Run the compatibility shell only where local process policy permits."""
+        from penguin.security.archive_policy import protected_command_scope
 
+        if protected_command_scope():
+            return "Error: The notebook shell is disabled in protected command mode."
+        env = build_tool_environment()
+        env.update(TERM="dumb", NO_COLOR="1", RICH_NO_MARKUP="1")
         try:
-            # Determine OS and adjust command
-            if platform.system().lower() == "windows":
-                shell = True
-                command = f"cmd /c {command}"
-            else:  # Unix-like systems
-                shell = False
-                command = ["bash", "-c", command]
-
-            # Prepare environment to suppress Rich formatting
-            env = build_tool_environment()
-            env['TERM'] = 'dumb'
-            env['NO_COLOR'] = '1'
-            env['RICH_NO_MARKUP'] = '1'
-
-            # Execute command in explicit workspace directory
             result = subprocess.run(
-                command,
-                shell=shell,
+                command if os.name == "nt" else ["bash", "-c", command],
+                shell=os.name == "nt",
                 capture_output=True,
                 text=True,
+                errors="replace",
                 cwd=resolve_tool_cwd(None, default=self.active_directory),
-                env=env,  # Use environment with Rich suppression
+                env=env,
+                timeout=300,
+                check=False,
             )
-
-            # Combine stdout and stderr if present
-            output = []
-            if result.stdout:
-                output.append(result.stdout.strip())
-            if result.stderr:
-                output.append(f"Stderr:\n{result.stderr.strip()}")
-
-            return "\n".join(output) if output else "Command executed successfully"
-        except Exception as e:
-            return f"Error executing shell command: {str(e)}"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "Error executing shell command"
+        output = []
+        if result.stdout:
+            output.append(result.stdout.strip())
+        if result.stderr:
+            output.append(f"Stderr:\n{result.stderr.strip()}")
+        if result.returncode:
+            output.append(f"Exit status {result.returncode}")
+        return "\n".join(output) if output else "Command executed successfully"
 
     async def enter_process(self, name: str) -> str:
-        result = await self.process_manager.enter_process(name)
-        if result:
+        """Select an owned interactive process."""
+        if await self.process_manager.enter_process(name):
             self.current_process = name
             return f"Entered process '{name}'"
         return f"Failed to enter process '{name}'"
 
     async def send_command(self, command: str) -> str:
-        if not self.current_process:
+        """Send a command through the selected managed pipe."""
+        name = self.current_process
+        if not name:
             return "Not currently in any process"
-        return await self.process_manager.send_command(self.current_process, command)
+        return await self.process_manager.send_command(name, command)
 
     async def exit_process(self) -> str:
-        if not self.current_process:
+        """Detach while keeping the managed process running."""
+        name = self.current_process
+        if not name:
             return "Not currently in any process"
-        result = await self.process_manager.exit_process(self.current_process)
+        result = await self.process_manager.exit_process(name)
         self.current_process = None
         return result
+
+    async def close(self) -> None:
+        """Release private kernels and named processes."""
+        self._active.clear()
+        await asyncio.to_thread(self._kernels.close)
+        await self.process_manager.close()

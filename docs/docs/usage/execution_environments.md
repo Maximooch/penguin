@@ -52,7 +52,8 @@ filesystem root for the run. Penguin preserves the caller's agent and
 permission settings. Managed processes use the hosted environment allowlist
 even on local installations. They receive essential OS settings and permitted
 tool variables. Ambient provider credentials and parent bootstrap secrets are
-excluded. In-process notebook Python is disabled within this scope.
+excluded. [Local notebook execution](local_notebooks.md) is disabled
+within this scope.
 
 Git worktrees share repository objects and refs. A worktree **does not
 provide OS isolation**. Shell commands run as the host user and can access

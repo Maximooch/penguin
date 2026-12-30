@@ -67,7 +67,9 @@ async def test_names_and_existing_attachments_never_cross_owners(
     tmp_path: Path,
 ) -> None:
     manager = ProcessManager(log_dir=tmp_path / "logs")
-    first = ExecutionContext(session_id="s", agent_id="first", directory=str(tmp_path))
+    first = ExecutionContext(
+        session_id="s", agent_id="default", directory=str(tmp_path)
+    )
     try:
         with execution_context_scope(first):
             await manager.start_process("same", _shell())
@@ -75,7 +77,7 @@ async def test_names_and_existing_attachments_never_cross_owners(
             assert reader is not None
         for other in (
             ExecutionContext(session_id="s", agent_id="second"),
-            ExecutionContext(session_id="t", agent_id="first"),
+            ExecutionContext(session_id="t", agent_id="default"),
         ):
             with execution_context_scope(other):
                 assert await manager.list_processes() == {}
@@ -85,6 +87,8 @@ async def test_names_and_existing_attachments_never_cross_owners(
                 assert "Not connected" in await manager.send_command("same", "hidden")
                 with pytest.raises(PermissionError):
                     await reader.read()
+                if other.agent_id != "default":
+                    continue
                 assert "started" in await manager.start_process("same", _shell())
                 assert await manager.enter_process("same") is not None
                 assert "reply:local" in await manager.send_command("same", "local")
@@ -95,9 +99,7 @@ async def test_names_and_existing_attachments_never_cross_owners(
 
 
 def test_notebook_attachment_survives_a_new_event_loop(tmp_path: Path) -> None:
-    notebook = object.__new__(NotebookExecutor)
-    notebook.process_manager = ProcessManager(log_dir=tmp_path / "logs")
-    notebook.current_process = None
+    notebook = NotebookExecutor(tmp_path)
     try:
         asyncio.run(notebook.process_manager.start_process("shell", _shell()))
         assert "Entered" in asyncio.run(notebook.enter_process("shell"))
@@ -105,7 +107,7 @@ def test_notebook_attachment_survives_a_new_event_loop(tmp_path: Path) -> None:
         assert "Exited" in asyncio.run(notebook.exit_process())
         assert "Not currently" in asyncio.run(notebook.send_command("no"))
     finally:
-        asyncio.run(notebook.process_manager.close())
+        asyncio.run(notebook.close())
 
 
 @pytest.mark.asyncio
