@@ -12,6 +12,7 @@ from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
 from penguin.runtime.attempts import begin_attempt, record_task_transition
+from penguin.runtime.automations import ensure_automation_schema
 from penguin.runtime.evidence import admit_review, ensure_evidence_schema
 from penguin.runtime.persistence import ensure_run_schema, write_job
 
@@ -167,6 +168,7 @@ class ProjectStorage:
             """)
             ensure_run_schema(conn)
             ensure_evidence_schema(conn)
+            ensure_automation_schema(conn)
             
             # Indexes for better query performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks (project_id)")

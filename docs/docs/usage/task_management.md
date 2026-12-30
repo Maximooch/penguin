@@ -141,6 +141,60 @@ owner must pass its `claim_id`. Read full local details with
 `manager.runs.evidence(run_id)`. Keep secrets out of evidence. Excerpts and
 paths are stored in the workspace database.
 
+## Recovery after a process exits
+
+The web server checks project storage at startup and once per minute. It marks
+an interrupted Run stale after five minutes without a heartbeat when its local
+process has demonstrably exited. A pending cancellation has a one-minute grace
+period. Unknown, remote, inaccessible and reused process IDs do not establish
+owner death. Recovery records a skipped decision in the Run journal.
+
+Recovery only repairs the exact interrupted `running` task claim. The `active`
+queue remains available to its scheduler. A successful orphaned claim needs
+valid evidence for all five categories to reach review. An interrupted or
+unverified claim moves to `failed` for inspection. A cancelled claim moves to
+`cancelled`. Open questions, newer claims and active sibling attempts prevent
+automatic repair. Recovery never dispatches a model or retries a tool.
+
+## Local automations
+
+An operator can invoke a task through a configured `RunMode` that uses the same
+project manager. The caller supplies the delivery key and a conservative upper
+bound on the cost in millionths of a dollar. The task keeps the caller's
+permission scope, uses the normal task claim and stops for manual review.
+
+```python
+from penguin.runtime.automation_policy import AutomationPolicy
+
+control = manager.automations
+control.configure("checks", AutomationPolicy(
+    total_cost_micros=5_000_000,
+    max_run_cost_micros=250_000,
+    max_concurrent=1,
+    pause_after_failures=3,
+    timeout_seconds=600,
+))
+run = await control.run_task(
+    "checks", run_mode, task.id,
+    idempotency_key="build-174", maximum_micros=200_000,
+)
+state = control.state("checks")
+```
+
+A duplicate key for the same automation returns the existing Run, including a
+skipped delivery. Use a fresh key for a new attempt. A changed task or allowance
+on a duplicate key is an error. No scheduler or OS service starts automatically.
+Trusted local callbacks can use `control.trigger`, reserve each operation with
+`await budget.call(maximum_micros, callback)` and return an `AutomationOutcome`.
+
+Admission includes in-flight reservations in the cumulative budget. Unknown
+costs, including interrupted attempts, use the entire reservation. Provider
+charges can exceed the supplied bound. This check cannot stop a provider from
+billing a request already sent. A reported overrun records the charge and pauses
+future deliveries. Repeated failures also pause the automation. Review
+`state.pause_reason` before using `control.set_paused("checks", paused=False)`.
+Resuming resets the failure count. Reconfiguring preserves prior spend and keys.
+
 ## Creating Effective Tasks
 
 ### Task Design Principles

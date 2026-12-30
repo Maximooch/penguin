@@ -152,4 +152,10 @@ def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
             record.updated_at,
             record.status_reason,
         )
+    if record.kind == "automation" and (
+        record.terminal or record.status == "waiting_input"
+    ):
+        from .automations import close_automation
+
+        close_automation(db, record)
     return True
