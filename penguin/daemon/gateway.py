@@ -50,6 +50,8 @@ class GatewayController:
         self.layout = layout
         self.owner = owner
         self.failed = False
+        self.supervisor: Any | None = None
+        self.supervisor_task: asyncio.Task[None] | None = None
 
     async def _watch(self, app: Any, server: Any) -> None:
         try:
@@ -63,12 +65,28 @@ class GatewayController:
                 ):
                     server.should_exit = True
                     return
+                core = getattr(app.state, "core", None)
+                if app.state.startup.phase == "ready" and core is not None:
+                    if self.supervisor_task is None:
+                        from penguin.core_runtime.goal_continuation import (
+                            GoalSupervisor,
+                        )
+
+                        self.supervisor = GoalSupervisor(core, self.layout)
+                        self.supervisor_task = asyncio.create_task(
+                            self.supervisor.run(), name="penguin-goal-supervisor"
+                        )
+                    elif self.supervisor_task.done():
+                        raise RuntimeError("Goal supervisor stopped unexpectedly")
                 await asyncio.sleep(0.25)
         except Exception:
             # Losing the control channel must not leave an unmanageable runtime.
             self.failed = True
             server.should_exit = True
             logger.exception("Daemon control loop failed")
+        finally:
+            if self.supervisor is not None:
+                self.supervisor.begin_shutdown()
 
     def configure(self, app: Any, server: Any) -> None:
         """Install the control task inside the application's existing lifespan."""
@@ -86,6 +104,12 @@ class GatewayController:
                 finally:
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
+                    if self.supervisor_task is not None:
+                        self.supervisor_task.cancel()
+                        await asyncio.gather(
+                            self.supervisor_task, return_exceptions=True
+                        )
+                        await self.supervisor.stop()
 
         app.router.lifespan_context = lifespan
 

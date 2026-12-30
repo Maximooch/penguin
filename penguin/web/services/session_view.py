@@ -1830,6 +1830,7 @@ def set_session_goal(
     status: str | None = None,
     replace: bool = False,
     token_budget: int | None = None,
+    time_budget_seconds: int | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> Optional[dict[str, Any]]:
     """Create, replace, or update a persisted session goal."""
@@ -1841,6 +1842,7 @@ def set_session_goal(
             status=status,
             replace=replace,
             token_budget=token_budget,
+            time_budget_seconds=time_budget_seconds,
             metadata=metadata,
         )
     except GoalNotFoundError:
