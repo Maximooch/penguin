@@ -20,7 +20,7 @@ from .lifecycle import (
 )
 from .lifecycle.decisions import evaluate_run_staleness
 from .persistence import append_event
-from .verification import assess
+from .verification_plans import assess
 
 if TYPE_CHECKING:
     import sqlite3

@@ -14,7 +14,7 @@ from .attempts import claim_attempt
 from .lifecycle.review import Evidence, ReviewPolicy, evaluate_review_readiness
 from .outcomes import verified_evidence
 from .persistence import append_event, write_job
-from .verification import assess
+from .verification_plans import assess
 
 if TYPE_CHECKING:
     import sqlite3

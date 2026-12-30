@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .connectors import KeyedConnector
     from .evidence import TaskEvidence
     from .outcomes import Completion
-    from .verification import Acceptance
+    from .verification_plans import Acceptance
     from .verifiers import Check
 
 __all__ = ["Run", "RunEvent", "Runs", "public_status"]
@@ -150,13 +150,13 @@ class Runs:
 
     def approve_checks(self, task_id: str, checks: Sequence[Check]) -> str:
         """Pin one operator-owned verifier per task criterion before execution."""
-        from .verification import approve_checks
+        from .verification_plans import approve_checks
 
         return approve_checks(self.storage, task_id, checks)
 
     def verify(self, run_id: str) -> Acceptance:
         """Run the approved checks locally and retain new immutable observations."""
-        from .verification import verify
+        from .verification_plans import verify
 
         return verify(self.storage, run_id)
 

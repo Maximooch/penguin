@@ -154,7 +154,7 @@ def compare_files(
 @runs_app.command()
 def approve_checks(ctx: typer.Context, task_id: str, plan: Path) -> None:
     """Pin a trusted JSON check file outside worker roots before the first claim."""
-    from penguin.runtime.verification import approve_checks_file
+    from penguin.runtime.verification_plans import approve_checks_file
 
     with _local(ctx) as manager:
         identity = approve_checks_file(manager.storage, task_id, plan)

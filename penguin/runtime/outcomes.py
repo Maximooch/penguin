@@ -11,7 +11,7 @@ from .attempts import claim_attempt, is_local_operator
 from .lifecycle.review import Evidence
 from .persistence import append_event
 from .runs import public_status
-from .verification import Acceptance, OperatorCheckRequired, assess, verify
+from .verification_plans import Acceptance, OperatorCheckRequired, assess, verify
 
 if TYPE_CHECKING:
     import sqlite3
