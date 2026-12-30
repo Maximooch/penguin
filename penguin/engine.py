@@ -3278,9 +3278,9 @@ class Engine:
         tool_call: ToolCall,
     ) -> None:
         """Record a tool intent before dispatch."""
-        ToolJournal(cm.conversation, self._conversation_session(cm)).record_call(
-            tool_call
-        )
+        ToolJournal(
+            getattr(cm, "conversation", None), self._conversation_session(cm)
+        ).record_call(tool_call)
 
     def _persist_tool_result_record(
         self,
@@ -3289,9 +3289,9 @@ class Engine:
         tool_result: ToolResult,
     ) -> None:
         """Record a tool outcome before the next provider step."""
-        ToolJournal(cm.conversation, self._conversation_session(cm)).record_result(
-            tool_call, tool_result
-        )
+        ToolJournal(
+            getattr(cm, "conversation", None), self._conversation_session(cm)
+        ).record_result(tool_call, tool_result)
 
     def _persist_tool_image_artifacts(
         self, cm: ConversationManager, action_result: Dict[str, Any]
