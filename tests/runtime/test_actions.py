@@ -181,6 +181,32 @@ def test_identity_matches_full_canonical_arguments_scope_and_owner(
     second.check_completion()
 
 
+def test_suspended_worker_cannot_take_credit_for_a_later_generation(
+    tmp_path: Path,
+) -> None:
+    manager, _, first = _claim(tmp_path)
+    op = first.prepare(SEND)
+    first.dispatch(op)
+    first.finish(op, status="completed")
+    # Some hosts record a question and the suspension in the same
+    # transaction, before the operation callback returns to its monitor.
+    run = manager.get_runtime_job(first.run_id)
+    manager.upsert_runtime_job(replace(run, status="waiting_input"))
+    first.check_completion()
+    with pytest.raises(ActionBlocked, match="lost_action_owner"):
+        first.prepare(replace(SEND, id="late"))
+
+    manager.upsert_runtime_job(replace(run, status="running"))
+    second = ActionJournal(manager.storage, run.job_id)
+    second.acquire()
+    with pytest.raises(ActionBlocked, match="already_applied"):
+        second.prepare(replace(SEND, id="fresh"))
+    manager.upsert_runtime_job(replace(run, status="completed"))
+    second.check_completion()
+    with pytest.raises(ActionBlocked, match="lost_action_owner"):
+        first.check_completion()
+
+
 def test_stop_before_dispatch_and_reject_late_receipts(tmp_path: Path) -> None:
     manager, _, journal = _claim(tmp_path)
     first = journal.prepare(SEND)

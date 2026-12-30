@@ -273,6 +273,7 @@ class ActionJournal:
         self.storage = storage
         self.run_id = run_id
         self._token = uuid.uuid4().hex
+        self._generation: int | None = None
         self._closed = False
         self.stop_reason: str | None = None
 
@@ -308,6 +309,7 @@ class ActionJournal:
             if action_hold(db, _work_key(db, run), current_run=self.run_id):
                 raise ActionBlocked("action_requires_review")
             db.commit()
+            self._generation = run["action_generation"]
 
     def release(self) -> None:
         """Fence any outstanding callbacks, including copied async contexts."""
@@ -340,16 +342,19 @@ class ActionJournal:
             raise ActionBlocked(self.stop_reason)
         with self.storage._get_connection() as db:
             current = db.execute(
-                "SELECT action_owner,status,cancel_requested FROM runtime_jobs "
+                "SELECT action_owner,action_generation,status,cancel_requested "
+                "FROM runtime_jobs "
                 "WHERE job_id=?",
                 (self.run_id,),
             ).fetchone()
             if (
-                not current
+                self._closed
+                or not current
+                or current["action_generation"] != self._generation
                 or current["cancel_requested"]
                 or (
                     current["action_owner"] != self._token
-                    and current["status"] not in _SUCCESS
+                    and current["status"] not in _SUCCESS | {"waiting_input"}
                 )
             ):
                 raise ActionBlocked("lost_action_owner")
