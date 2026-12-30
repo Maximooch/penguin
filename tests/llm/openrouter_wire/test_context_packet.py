@@ -37,7 +37,7 @@ async def test_schemas_and_prompt_count_before_submitting_the_packet(
     wire.client.set_system_prompt("fixed prompt" * 10)
     tools = [{"type": "function", "name": "read_file", "description": "x" * 450}]
     monkeypatch.setattr(
-        engine, "_prepare_responses_tools", lambda *_args, **_kwargs: {"tools": tools}
+        "penguin.engine.prepare_turn_tools", lambda *_args, **_kwargs: {"tools": tools}
     )
     state = EngineRunState(model_config=wire.client.model_config)
     token = _CURRENT_ENGINE_RUN_STATE.set(state)

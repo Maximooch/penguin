@@ -52,10 +52,13 @@ from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_packet import build_context_packet
 from penguin.tools.output_artifacts import artifact_directory
 from penguin.system.request_prefix import RequestPrefix
-from penguin.llm.openai_continuation import Continuation
-from penguin.llm.openai_spending import Spending
-from penguin.llm.codex_routing import CodexRouting, CURRENT_CODEX_ROUTING
-from penguin.llm.openrouter_reasoning import OpenRouterReplay
+from penguin.llm.provider_turn import (
+    ProviderRunState,
+    ProviderTurn,
+    prepare_turn_tools,
+    steer_active_response,
+)
+from penguin.llm.tool_journal import ToolJournal
 from penguin.llm.provider_events import (
     emit_provider_event,
     failure_result,
@@ -72,7 +75,6 @@ from penguin.llm.runtime import (
     eager_tool_calls_enabled,
     execute_pending_tool_calls,
     handler_has_pending_tool_call,
-    prepare_responses_tool_kwargs,
 )
 from penguin.tools import ToolManager  # type: ignore
 from penguin.core_runtime.process_notifications import process_session_scope
@@ -101,9 +103,7 @@ from penguin.tools.runtime import (
     image_artifacts_from_action_result,
     legacy_action_result_from_tool_result,
     tool_call_with_schedule_metadata,
-    tool_call_record_from_tool_call,
     tool_calls_from_codeact_actions,
-    tool_result_record_from_tool_result,
     tool_results_loop_identity,
 )
 from penguin.config import TASK_COMPLETION_PHRASE  # Add this import
@@ -629,11 +629,7 @@ class EngineRunState:
     model_config: Optional[Any] = None
     provider_attempt_usage: Dict[str, Any] = field(default_factory=dict)
     stream_scope: StreamScope | None = None
-    openai_spending: Optional[Spending] = None
-    codex_routing: Dict[tuple[int, str, str], CodexRouting] = field(default_factory=dict)
-    openrouter_replay: Dict[tuple[int, str, str, str], OpenRouterReplay] = field(
-        default_factory=dict
-    )
+    provider_state: ProviderRunState = field(default_factory=ProviderRunState)
     context_epochs: Dict[tuple[int, str], ContextEpoch] = field(default_factory=dict)
     request_prefixes: Dict[tuple[int, str], RequestPrefix] = field(default_factory=dict)
 
@@ -1157,10 +1153,9 @@ class Engine:
         session_id = self._conversation_session_id(manager)
         if not session_id:
             return False
-        from penguin.llm.openai_socket import steer_active
-
-        key = f"{id(self)}:{message.recipient}:{session_id}"
-        if steer_active(key, message.content):
+        if steer_active_response(
+            id(self), message.recipient, session_id, message.content
+        ):
             return True
         self.agent_mailbox.enqueue(message.recipient, session_id, message)
         return True
@@ -2810,25 +2805,6 @@ class Engine:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _prepare_responses_tools(
-        self, tool_manager: Any, model_config: Any = None
-    ) -> dict[str, Any]:
-        """Prepare Responses API tools payload if enabled.
-
-        Returns:
-            Dict with 'tools' and 'tool_choice' keys if applicable, empty dict otherwise.
-        """
-        try:
-            return prepare_responses_tool_kwargs(
-                model_config
-                if model_config is not None
-                else self._get_runtime_model_config(),
-                tool_manager,
-            )
-        except Exception as exc:
-            logger.debug("Failed to prepare Responses tools: %s", exc)
-            return {}
-
     def _build_empty_response_diagnostics(
         self,
         api_client: APIClient,
@@ -3296,53 +3272,14 @@ class Engine:
             emit_elastic_event=emit_elastic_event,
         )
 
-    def _persist_record(
-        self,
-        cm: ConversationManager,
-        session_method_name: str,
-        record_factory: Callable[..., Any],
-        *args: Any,
-    ) -> None:
-        """Persist one lightweight record on the current session."""
-
-        try:
-            session = (
-                cm.get_current_session() if hasattr(cm, "get_current_session") else None
-            )
-            add_record = getattr(session, session_method_name, None)
-            if callable(add_record):
-                add_record(record_factory(*args))
-        except Exception as exc:
-            logger.warning("Failed to persist %s record: %s", session_method_name, exc)
-
-    def _checkpoint_openai(self, cm: ConversationManager, response_id: str) -> None:
-        """Record the retrieval handle before polling, without storing provider output."""
-        session = self._conversation_session(cm)
-        session.metadata["openai_background_id"] = response_id
-        cm.conversation._openai_background_id = response_id
-        if not cm.conversation.session_manager.save_session(session):
-            raise RuntimeError(f"Could not checkpoint OpenAI response {response_id}")
-
     def _persist_tool_call_record(
         self,
         cm: ConversationManager,
         tool_call: ToolCall,
     ) -> None:
-        """Persist one lightweight tool-call record on the current session."""
-
-        if isinstance(getattr(getattr(cm, "conversation", None), "_openai_background_id", None), str):
-            session = self._conversation_session(cm)
-            if any(r.get("call_id") == tool_call.id for r in session.tool_call_records):
-                raise RuntimeError(f"Refusing to repeat background tool call {tool_call.id}")
-            session.add_tool_call_record(tool_call_record_from_tool_call(tool_call))
-            if not cm.conversation.session_manager.save_session(session):
-                raise RuntimeError("Could not checkpoint background tool before execution")
-            return
-        self._persist_record(
-            cm,
-            "add_tool_call_record",
-            tool_call_record_from_tool_call,
-            tool_call,
+        """Record a tool intent before dispatch."""
+        ToolJournal(cm.conversation, self._conversation_session(cm)).record_call(
+            tool_call
         )
 
     def _persist_tool_result_record(
@@ -3351,25 +3288,9 @@ class Engine:
         tool_call: ToolCall,
         tool_result: ToolResult,
     ) -> None:
-        """Persist one lightweight tool-result record on the current session."""
-
-        if isinstance(getattr(getattr(cm, "conversation", None), "_openai_background_id", None), str):
-            session = self._conversation_session(cm)
-            session.add_tool_result_record(
-                tool_result_record_from_tool_result(tool_result, tool_call=tool_call)
-            )
-            if not cm.conversation.session_manager.save_session(session):
-                raise RuntimeError("Could not checkpoint background tool result")
-            return
-        self._persist_record(
-            cm,
-            "add_tool_result_record",
-            lambda result, call: tool_result_record_from_tool_result(
-                result,
-                tool_call=call,
-            ),
-            tool_result,
-            tool_call,
+        """Record a tool outcome before the next provider step."""
+        ToolJournal(cm.conversation, self._conversation_session(cm)).record_result(
+            tool_call, tool_result
         )
 
     def _persist_tool_image_artifacts(
@@ -3816,7 +3737,7 @@ class Engine:
         """Execute a single LLM step: call model, handle tool calls, execute actions.
 
         This is a slim orchestrator that delegates to helper methods:
-        - _prepare_responses_tools(): Prepare Responses API tools
+        - prepare_turn_tools(): Prepare provider-native tools
         - _call_llm_with_retry(): Make LLM call with retry on empty
         - _handle_responses_tool_call(): Execute Responses API tool if triggered
         - _finalize_streaming_response(): Finalize streaming and persist message
@@ -3860,23 +3781,24 @@ class Engine:
         # A schema failure must never silently enable ActionXML execution.
         codeact_enabled = tools_enabled and native_tool_format(model_config) is None
         extra_kwargs = (
-            self._prepare_responses_tools(tool_manager, model_config=model_config)
+            prepare_turn_tools(model_config, tool_manager)
             if tools_enabled
             else {}
         )
         epoch = None
-        replay = None
+        turn = ProviderTurn()
         if run_state is not None:
-            key = (id(cm.conversation), self._conversation_session_id(cm) or "")
+            session = self._conversation_session(cm)
+            key = (id(cm.conversation), getattr(session, "id", None) or "")
             epoch = run_state.context_epochs.setdefault(key, ContextEpoch())
-            target = agent_id or self.current_agent_id or self.default_agent_id
-            routing_key = (*key, target)
-            if getattr(model_config, "provider", None) == "openrouter":
-                replay_key = (*routing_key, str(getattr(model_config, "model", "")))
-                replay = run_state.openrouter_replay.get(replay_key)
-                if replay is None or replay.client is not api_client:
-                    replay = OpenRouterReplay(api_client)
-                    run_state.openrouter_replay[replay_key] = replay
+            turn = run_state.provider_state.prepare_turn(
+                model_config=model_config,
+                api_client=api_client,
+                manager=cm,
+                session=session,
+                engine_id=id(self),
+                agent_id=agent_id or self.current_agent_id or self.default_agent_id,
+            )
         packet = build_context_packet(
             cm.conversation,
             api_client=api_client,
@@ -3884,7 +3806,7 @@ class Engine:
             tool_kwargs=extra_kwargs,
             apply_notice=self._apply_agent_mode_notice,
             epoch=epoch,
-            replay=replay,
+            replay=turn.replay,
             artifact_dir=self._tool_output_artifact_dir(cm),
         )
         messages = packet.messages
@@ -3950,27 +3872,6 @@ class Engine:
         # Step 2: Call LLM with retry on empty response
         try:
             provider_started = time.perf_counter()
-            routing = None
-            if run_state is not None:
-                routing = run_state.codex_routing.setdefault(
-                    routing_key, CodexRouting(session_id=routing_key[1])
-                )
-                if routing.session_id and getattr(model_config, "provider", None) == "openai":
-                    if hasattr(cm.conversation, "_openai_background_id"):
-                        cm.conversation._openai_background_id = None
-                    owner = getattr(cm, "_replay_owner", cm.conversation)
-                    if hasattr(owner, "__dict__"):
-                        states = vars(owner).setdefault("_openai_replay", {})
-                        key = (routing.session_id, target)
-                        if key not in states:
-                            states.clear()
-                            states[key] = Continuation()
-                        routing.continuation = states[key]
-                    routing.socket_key = f"{id(self)}:{target}:{routing.session_id}"
-                    if run_state.openai_spending is None:
-                        run_state.openai_spending = Spending()
-                    routing.spending = run_state.openai_spending
-                    routing.checkpoint = lambda response_id: self._checkpoint_openai(cm, response_id)
             eager_dispatcher: Optional[EagerReadDispatcher] = None
             eager_accumulator = None
             if (
@@ -3989,37 +3890,34 @@ class Engine:
                     acc.set_on_call_ready(eager_dispatcher.on_call_ready)
                     eager_accumulator = acc
 
-            routing_token = CURRENT_CODEX_ROUTING.set(routing)
             try:
-                assistant_response = await self._call_llm_with_retry(
-                    api_client,
-                    messages,
-                    streaming,
-                    stream_callback,
-                    extra_kwargs,
-                    cm=cm,
-                    agent_id=agent_id or self.current_agent_id,
-                )
-                if is_identifier_only_reply(
-                    assistant_response, self._conversation_session_id(cm), messages
-                ):
-                    if not tools_enabled or not self._handler_has_pending_tool_call(
-                        api_client
-                    ):
-                        raise LLMEmptyResponseError(
-                            "Identifier-only assistant continuation",
-                            diagnostics={"identifier_only": True},
-                        )
-                    # Preserve a valid native tool turn without committing its
-                    # spurious preamble from either the buffer or return value.
-                    self._abort_streaming_response(
-                        cm, streaming, agent_id=agent_id or self.current_agent_id
+                with turn.activate():
+                    assistant_response = await self._call_llm_with_retry(
+                        api_client,
+                        messages,
+                        streaming,
+                        stream_callback,
+                        extra_kwargs,
+                        cm=cm,
+                        agent_id=agent_id or self.current_agent_id,
                     )
-                    assistant_response = ""
-                if replay is not None:
-                    get_result = getattr(api_client, "get_last_response_result", None)
-                    if callable(get_result):
-                        replay.record(get_result())
+                    if is_identifier_only_reply(
+                        assistant_response, self._conversation_session_id(cm), messages
+                    ):
+                        if not tools_enabled or not self._handler_has_pending_tool_call(
+                            api_client
+                        ):
+                            raise LLMEmptyResponseError(
+                                "Identifier-only assistant continuation",
+                                diagnostics={"identifier_only": True},
+                            )
+                        # Preserve a valid native tool turn without committing its
+                        # spurious preamble from either the buffer or return value.
+                        self._abort_streaming_response(
+                            cm, streaming, agent_id=agent_id or self.current_agent_id
+                        )
+                        assistant_response = ""
+                    turn.accept()
             except BaseException:
                 if eager_dispatcher is not None:
                     eager_dispatcher.cancel_all()
@@ -4027,7 +3925,6 @@ class Engine:
             finally:
                 if eager_accumulator is not None:
                     eager_accumulator.set_on_call_ready(None)
-                CURRENT_CODEX_ROUTING.reset(routing_token)
             handler = getattr(api_client, "client_handler", None)
             finish_reason_getter = getattr(handler, "get_last_finish_reason", None)
             finish_reason = None

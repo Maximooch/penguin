@@ -524,7 +524,6 @@ async def test_llm_step_aborts_stream_on_provider_failure() -> None:
         MagicMock(),
         MagicMock(),
     )
-    engine._prepare_responses_tools = MagicMock(return_value={})  # type: ignore[method-assign]
     engine._call_llm_with_retry = AsyncMock(  # type: ignore[method-assign]
         side_effect=LLMProviderError(provider_error)
     )
@@ -1059,7 +1058,6 @@ async def test_llm_step_aborts_stream_on_any_failure(failure: BaseException) -> 
         MagicMock(),
         MagicMock(),
     )
-    engine._prepare_responses_tools = MagicMock(return_value={})  # type: ignore[method-assign]
     engine._call_llm_with_retry = AsyncMock(side_effect=failure)  # type: ignore[method-assign]
 
     with pytest.raises(type(failure)):

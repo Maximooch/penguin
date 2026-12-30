@@ -7,26 +7,23 @@ from unittest.mock import AsyncMock
 import pytest
 
 from penguin.engine import Engine, LoopState
+from penguin.llm.provider_turn import prepare_turn_tools
 from penguin.llm.runtime import execute_pending_tool_call, execute_pending_tool_calls
 from penguin.tools.runtime import ORDERED_TOOL_BATCH_NAME, ToolExecutionPolicy
 
 
-def test_prepare_responses_tools_enables_openai_native_tools() -> None:
+def test_prepare_turn_tools_enables_openai_native_tools() -> None:
     model_config = SimpleNamespace(
         provider="openai",
         client_preference="native",
         use_responses_api=False,
         interrupt_on_tool_call=False,
     )
-    engine_like = SimpleNamespace(
-        model_config=model_config,
-        _get_runtime_model_config=lambda: model_config,
-    )
     tool_manager = SimpleNamespace(
         get_responses_tools=lambda: [{"type": "function", "name": "read_file"}]
     )
 
-    extra_kwargs = Engine._prepare_responses_tools(engine_like, tool_manager)
+    extra_kwargs = prepare_turn_tools(model_config, tool_manager)
 
     assert extra_kwargs == {
         "tools": [
@@ -39,10 +36,10 @@ def test_prepare_responses_tools_enables_openai_native_tools() -> None:
         ],
         "tool_choice": "auto",
     }
-    assert engine_like.model_config.interrupt_on_tool_call is False
+    assert model_config.interrupt_on_tool_call is False
 
 
-def test_prepare_responses_tools_hides_native_finish_response() -> None:
+def test_prepare_turn_tools_hides_native_finish_response() -> None:
     tool_payload = [
         {"type": "function", "name": "read_file"},
         {"type": "function", "name": "finish_response"},
@@ -71,15 +68,11 @@ def test_prepare_responses_tools_hides_native_finish_response() -> None:
     ]
 
     for model_config in cases:
-        engine_like = SimpleNamespace(
-            model_config=model_config,
-            _get_runtime_model_config=lambda config=model_config: config,
-        )
         tool_manager = SimpleNamespace(
             get_responses_tools=lambda **_kwargs: list(tool_payload)
         )
 
-        extra_kwargs = Engine._prepare_responses_tools(engine_like, tool_manager)
+        extra_kwargs = prepare_turn_tools(model_config, tool_manager)
         names = set()
         for tool in extra_kwargs["tools"]:
             function_payload = tool.get("function")
@@ -93,16 +86,12 @@ def test_prepare_responses_tools_hides_native_finish_response() -> None:
         assert {"read_file", "finish_task"} <= names
 
 
-def test_prepare_responses_tools_enables_openrouter_chat_tools() -> None:
+def test_prepare_turn_tools_enables_openrouter_chat_tools() -> None:
     model_config = SimpleNamespace(
         provider="openrouter",
         client_preference="openrouter",
         use_responses_api=False,
         interrupt_on_tool_call=False,
-    )
-    engine_like = SimpleNamespace(
-        model_config=model_config,
-        _get_runtime_model_config=lambda: model_config,
     )
     tool_manager = SimpleNamespace(
         get_responses_tools=lambda **_kwargs: [
@@ -119,7 +108,7 @@ def test_prepare_responses_tools_enables_openrouter_chat_tools() -> None:
         ]
     )
 
-    extra_kwargs = Engine._prepare_responses_tools(engine_like, tool_manager)
+    extra_kwargs = prepare_turn_tools(model_config, tool_manager)
 
     assert extra_kwargs == {
         "tools": [
@@ -138,10 +127,10 @@ def test_prepare_responses_tools_enables_openrouter_chat_tools() -> None:
         "tool_choice": "auto",
         "parallel_tool_calls": False,
     }
-    assert engine_like.model_config.interrupt_on_tool_call is False
+    assert model_config.interrupt_on_tool_call is False
 
 
-def test_prepare_responses_tools_enables_modal_chat_tools() -> None:
+def test_prepare_turn_tools_enables_modal_chat_tools() -> None:
     model_config = SimpleNamespace(
         provider="modal",
         client_preference="native",
@@ -149,10 +138,6 @@ def test_prepare_responses_tools_enables_modal_chat_tools() -> None:
         native_tools=True,
         interrupt_on_tool_call=False,
     )
-    engine_like = SimpleNamespace(
-        model_config=model_config,
-        _get_runtime_model_config=lambda: model_config,
-    )
     tool_manager = SimpleNamespace(
         get_responses_tools=lambda **_kwargs: [
             {
@@ -167,7 +152,7 @@ def test_prepare_responses_tools_enables_modal_chat_tools() -> None:
         ]
     )
 
-    extra_kwargs = Engine._prepare_responses_tools(engine_like, tool_manager)
+    extra_kwargs = prepare_turn_tools(model_config, tool_manager)
 
     assert extra_kwargs == {
         "tools": [
@@ -186,19 +171,15 @@ def test_prepare_responses_tools_enables_modal_chat_tools() -> None:
         "tool_choice": "auto",
         "parallel_tool_calls": False,
     }
-    assert engine_like.model_config.interrupt_on_tool_call is False
+    assert model_config.interrupt_on_tool_call is False
 
 
-def test_prepare_responses_tools_enables_anthropic_tools() -> None:
+def test_prepare_turn_tools_enables_anthropic_tools() -> None:
     model_config = SimpleNamespace(
         provider="anthropic",
         client_preference="native",
         use_responses_api=False,
         interrupt_on_tool_call=False,
-    )
-    engine_like = SimpleNamespace(
-        model_config=model_config,
-        _get_runtime_model_config=lambda: model_config,
     )
     tool_manager = SimpleNamespace(
         get_responses_tools=lambda **_kwargs: [
@@ -215,7 +196,7 @@ def test_prepare_responses_tools_enables_anthropic_tools() -> None:
         ]
     )
 
-    extra_kwargs = Engine._prepare_responses_tools(engine_like, tool_manager)
+    extra_kwargs = prepare_turn_tools(model_config, tool_manager)
 
     assert extra_kwargs == {
         "tools": [
@@ -230,7 +211,7 @@ def test_prepare_responses_tools_enables_anthropic_tools() -> None:
         ],
         "tool_choice": {"type": "auto"},
     }
-    assert engine_like.model_config.interrupt_on_tool_call is False
+    assert model_config.interrupt_on_tool_call is False
 
 
 @pytest.mark.asyncio

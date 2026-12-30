@@ -152,6 +152,7 @@ def test_background_checkpoint(monkeypatch):
     from unittest.mock import Mock
 
     from penguin.engine import Engine
+    from penguin.llm.tool_journal import ToolJournal
     from penguin.system.state import Session
     from penguin.tools.runtime import ToolCall, ToolResult
 
@@ -161,7 +162,7 @@ def test_background_checkpoint(monkeypatch):
         conversation=SimpleNamespace(session=session, session_manager=manager)
     )
     engine = Engine.__new__(Engine)
-    engine._checkpoint_openai(cm, "resp_x")
+    ToolJournal(cm.conversation, session).checkpoint("resp_x")
     call = ToolCall("c", "test", {}, "responses")
     engine._persist_tool_call_record(cm, call)
     engine._persist_tool_result_record(
