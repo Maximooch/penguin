@@ -361,12 +361,23 @@ class BlueprintItem:
     clarification_timeout_seconds: int | None = None
     acceptance_checks: dict[str, dict[str, str | int]] = field(default_factory=dict)
 
-    def __post_init__(self):
-        """Normalize dependency data after initialization."""
-        self.depends_on, self.dependency_specs = _normalize_dependency_fields(
-            self.depends_on,
-            self.dependency_specs,
+    def __post_init__(self) -> None:
+        """Normalize structured input after initialization."""
+        self.normalize_dependencies()
+
+    def normalize_dependencies(self) -> None:
+        """Finalize authoring input after collecting every Markdown or YAML edge."""
+        from .blueprint_edges import merge_edges
+        from .exceptions import ValidationError
+
+        if not isinstance(self.dependency_specs, list):
+            raise ValidationError("Expected a list of Blueprint dependency specs")
+        _, specs = _normalize_dependency_fields([], self.dependency_specs)
+        # Parser provenance only, intentionally absent from the persisted graph.
+        self.explicit_completion = any(
+            edge.policy == DependencyPolicy.COMPLETION_REQUIRED for edge in specs
         )
+        self.depends_on, self.dependency_specs = merge_edges(self.depends_on, specs)
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""

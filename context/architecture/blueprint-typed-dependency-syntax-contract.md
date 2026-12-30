@@ -172,16 +172,12 @@ dependency_specs:
 
 This form is the most explicit and should be preferred by automation and tooling.
 
-### Form 3: Mixed Blueprint Authoring Policy
+### Form 3: Mixed plain and explicit edges
 
-Mixed use of `depends_on` and `dependency_specs` in the same task is strongly discouraged.
-
-Rule:
-
-- if `dependency_specs` is present, it is the canonical source of typed dependency meaning
-- `depends_on` should not be used in parallel to express different semantics for the same edge set
-
-Implementation may normalize both, but authoring should not rely on ambiguous mixed forms.
+A typed record overrides the policy on its own task ID. Every other plain ID
+remains a prerequisite with the default completion requirement. A structured
+YAML or JSON record can also introduce an additional ID. Repeating the same
+policy is idempotent. Conflicting records for one ID fail validation.
 
 ## Required Field Rules
 
@@ -283,26 +279,33 @@ depends_on:
 
 Forbidden because it is not machine-checkable.
 
-## Markdown Blueprint Guidance
+## Markdown dependencies
 
-If Markdown task syntax later gains typed dependency sugar, it must still normalize into `dependency_specs`.
+```markdown
+- [ ] <UI-1> Ship the UI
+  - Depends:
+    - <API-1>
+    - <DOC-1>
+      policy: review_ready_ok
+    - <GEN-1>
+      policy: artifact_ready
+      artifact_key: generated_client
+```
 
-That future syntax should remain equivalent to the structured YAML form, not invent a second dependency model.
+Use one bullet per plain or bracketed ID. Indent `policy` and `artifact_key`
+two spaces beyond the owning bullet. Plain comma-separated `Depends` values
+and the older separate `Dependency Specs` list remain valid. In the separate
+list, every `task_id` must already appear under `Depends` on that task.
 
-Until such Markdown sugar is formally added, authors should prefer structured YAML/JSON if typed dependency policies are needed.
+## Normalization
 
-## Normalization Rules
-
-Parser normalization must follow this order:
-
-1. If `dependency_specs` exists:
-   - parse each entry as structured dependency data
-2. Else if `depends_on` exists:
-   - normalize each task ID to `completion_required`
-3. Else if `dependencies` exists:
-   - normalize each task ID to `completion_required`
-4. Else:
-   - task has no dependencies
+1. Collect the plain ID lists, preserving order and the first occurrence.
+2. Parse explicit records, appending newly declared structured IDs in order.
+3. Assign the explicit policy for each ID that has one. Use
+   `completion_required` for every remaining ID.
+4. At sync, resolve all upstream IDs inside the destination project. Validate
+   the resulting graph and commit the changes together. A missing reference,
+   conflicting policy or cycle leaves the prior project unchanged.
 
 ## Validation Rules
 

@@ -6,42 +6,37 @@ and Blueprint objects for DAG-based task scheduling and ITUV lifecycle managemen
 Supports the Blueprint template format defined in context/blueprint.template.md.
 """
 
-import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import yaml
-
+from .blueprint_syntax import (
+    BlueprintParseError,
+    MarkdownDependencies,
+    load_json,
+    load_yaml,
+    markdown_id,
+    structured_dependencies,
+)
 from .exceptions import ValidationError
-from .models import Blueprint, BlueprintItem, DependencyPolicy, TaskDependency
+from .models import Blueprint, BlueprintItem
 from .phase_limits import default_phase_limits, validate_phase_limits
 from .verification import AcceptancePlan
 
 logger = logging.getLogger(__name__)
 
 
-class BlueprintParseError(Exception):
-    """Raised when Blueprint parsing fails."""
-    
-    def __init__(
-        self,
-        message: str,
-        source: Optional[str] = None,
-        line: Optional[int] = None,
-        code: Optional[str] = None,
-        suggestion: Optional[str] = None,
-        task_id: Optional[str] = None,
-    ):
-        self.source = source
-        self.line = line
-        self.code = code
-        self.suggestion = suggestion
-        self.task_id = task_id
-        super().__init__(f"{message}" + (f" (at {source}:{line})" if source and line else ""))
+__all__ = [
+    "BlueprintDiagnostic",
+    "BlueprintDiagnosticsReport",
+    "BlueprintLinter",
+    "BlueprintParseError",
+    "BlueprintParser",
+    "parse_blueprint",
+    "parse_blueprint_content",
+]
 
 
 def _ituv_settings(data: dict[str, Any], source: str | None) -> dict[str, Any]:
@@ -166,7 +161,7 @@ class BlueprintLinter:
                     )
                 )
 
-            if any(spec.policy == DependencyPolicy.COMPLETION_REQUIRED for spec in item.dependency_specs):
+            if item.explicit_completion:
                 diagnostics.append(
                     BlueprintDiagnostic(
                         code="BP-LINT-102",
@@ -245,8 +240,6 @@ class BlueprintParser:
     DEPENDS_PATTERN = re.compile(r"^\s*-\s*Depends:\s*(.+)$", re.IGNORECASE)
     DEPENDS_HEADER_PATTERN = re.compile(r"^\s*-\s*Depends:\s*$", re.IGNORECASE)
     DEPENDENCY_SPECS_HEADER_PATTERN = re.compile(r"^\s*-\s*Dependency\s+Specs:\s*$", re.IGNORECASE)
-    DEPENDENCY_SPEC_ITEM_PATTERN = re.compile(r"^\s*-\s*task_id:\s*(.+)$", re.IGNORECASE)
-    KEY_VALUE_LINE_PATTERN = re.compile(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*):\s*(.+)$")
     RECIPE_PATTERN = re.compile(r"^\s*-\s*Recipe:\s*(.+)$", re.IGNORECASE)
     DESCRIPTION_PATTERN = re.compile(r"^\s*-\s*Description:\s*(.+)$", re.IGNORECASE)
     SECTION_PATTERN = re.compile(r"^##\s+(.+)$", re.MULTILINE)
@@ -315,11 +308,8 @@ class BlueprintParser:
         
         fm_match = self.FRONTMATTER_PATTERN.match(stripped)
         if fm_match:
-            try:
-                frontmatter = yaml.safe_load(fm_match.group(1)) or {}
-            except yaml.YAMLError as e:
-                raise BlueprintParseError(f"Invalid YAML frontmatter: {e}", source)
-            body = content[fm_match.end():]
+            frontmatter = load_yaml(fm_match.group(1), source)
+            body = stripped[fm_match.end():]
         
         # Parse metadata from frontmatter
         blueprint = self._build_blueprint_from_frontmatter(frontmatter, source)
@@ -342,7 +332,19 @@ class BlueprintParser:
         
         # Parse tasks
         if "Tasks" in sections:
-            blueprint.items = self._parse_tasks_section(sections["Tasks"], source)
+            headings = [
+                match for match in self.SECTION_PATTERN.finditer(body)
+                if match.group(1).strip() == "Tasks"
+            ]
+            if len(headings) != 1:
+                raise BlueprintParseError(
+                    "Expected one Tasks section", source, code="BP-PARSE-007",
+                    suggestion="Collect all tasks under a single ## Tasks heading.",
+                )
+            offset = len(content) - len(body) + headings[0].end()
+            blueprint.items = self._parse_tasks_section(
+                sections["Tasks"], source, first_line=content.count("\n", 0, offset) + 2
+            )
         
         # Parse usage recipes
         if "Usage Recipes" in sections:
@@ -370,11 +372,7 @@ class BlueprintParser:
         Returns:
             Parsed Blueprint object.
         """
-        try:
-            data = yaml.safe_load(content)
-        except yaml.YAMLError as e:
-            raise BlueprintParseError(f"Invalid YAML: {e}", source)
-        
+        data = load_yaml(content, source)
         return self._build_blueprint_from_dict(data, source)
     
     def parse_json(self, content: str, source: Optional[str] = None) -> Blueprint:
@@ -387,11 +385,7 @@ class BlueprintParser:
         Returns:
             Parsed Blueprint object.
         """
-        try:
-            data = json.loads(content)
-        except json.JSONDecodeError as e:
-            raise BlueprintParseError(f"Invalid JSON: {e}", source)
-        
+        data = load_json(content, source)
         return self._build_blueprint_from_dict(data, source)
 
     def lint_blueprint(
@@ -455,6 +449,11 @@ class BlueprintParser:
             )
 
         # Handle items/tasks
+        if "items" in data and "tasks" in data:
+            raise BlueprintParseError(
+                "Blueprint contains both items and tasks", source, code="BP-PARSE-011",
+                suggestion="Collect all tasks under one list.",
+            )
         items_data = data.get("items", data.get("tasks", []))
         if items_data is None:
             items_data = []
@@ -527,14 +526,15 @@ class BlueprintParser:
                     str(exc), source, code="BP-PARSE-013", task_id=data.get("id"),
                     suggestion="Match each criterion to one pytest, recipe_step or artifact check.",
                 ) from exc
+        plain, typed = structured_dependencies(data, source)
         return BlueprintItem(
             id=data.get("id", ""),
             title=data.get("title", ""),
             description=data.get("description", ""),
             acceptance_criteria=data.get("acceptance_criteria", []),
             acceptance_checks=data.get("acceptance_checks", {}),
-            depends_on=data.get("depends_on", data.get("dependencies", [])),
-            dependency_specs=data.get("dependency_specs", []),
+            depends_on=plain,
+            dependency_specs=typed,
             recipe=data.get("recipe"),
             clarification_timeout_seconds=data.get("clarification_timeout_seconds"),
             estimate=data.get("estimate"),
@@ -602,128 +602,31 @@ class BlueprintParser:
         return context
     
     def _parse_tasks_section(
-        self, content: str, source: Optional[str]
+        self, content: str, source: Optional[str], *, first_line: int = 1
     ) -> List[BlueprintItem]:
         """Parse the Tasks section into BlueprintItems."""
         items = []
         lines = content.split("\n")
         current_item: Optional[BlueprintItem] = None
         parent_stack: List[Tuple[int, BlueprintItem]] = []  # (indent, item)
-        active_subsection: Optional[str] = None
-        subsection_indent: Optional[int] = None
-        current_dependency_spec: Optional[Dict[str, str]] = None
-        current_dependency_spec_line: Optional[int] = None
+        dependencies: MarkdownDependencies | None = None
 
-        def finalize_dependency_spec() -> None:
-            nonlocal current_dependency_spec, current_dependency_spec_line
+        def finish_block() -> None:
+            nonlocal dependencies
 
-            if not current_item or not current_dependency_spec:
-                current_dependency_spec = None
-                current_dependency_spec_line = None
-                return
+            if dependencies:
+                dependencies.finish()
+                dependencies = None
 
-            task_id = current_dependency_spec.get("task_id", "").strip().strip("<>")
-            policy = current_dependency_spec.get("policy", "").strip()
-            artifact_key = current_dependency_spec.get("artifact_key")
-
-            if not task_id:
-                raise BlueprintParseError(
-                    "Dependency spec requires task_id",
-                    source,
-                    current_dependency_spec_line,
-                    code="BP-PARSE-007",
-                    suggestion="Add task_id under Dependency Specs.",
-                )
-
-            if not policy:
-                raise BlueprintParseError(
-                    f"Dependency spec for {task_id} requires policy",
-                    source,
-                    current_dependency_spec_line,
-                    code="BP-PARSE-007",
-                    suggestion=f"Add policy under Dependency Specs for task_id <{task_id}>.",
-                    task_id=task_id,
-                )
-
-            valid_policies = {dependency_policy.value for dependency_policy in DependencyPolicy}
-            if policy not in valid_policies:
-                raise BlueprintParseError(
-                    f"Unknown dependency policy '{policy}'",
-                    source,
-                    current_dependency_spec_line,
-                    code="BP-PARSE-003",
-                    suggestion="Use one of: completion_required, review_ready_ok, artifact_ready.",
-                    task_id=task_id,
-                )
-
-            if policy == DependencyPolicy.ARTIFACT_READY.value and not artifact_key:
-                raise BlueprintParseError(
-                    f"artifact_ready dependency for {task_id} requires artifact_key",
-                    source,
-                    current_dependency_spec_line,
-                    code="BP-PARSE-004",
-                    suggestion=f"Add artifact_key under Dependency Specs for task_id <{task_id}>.",
-                    task_id=task_id,
-                )
-
-            if task_id not in current_item.depends_on:
-                raise BlueprintParseError(
-                    f"Dependency spec task_id {task_id} must also appear in Depends",
-                    source,
-                    current_dependency_spec_line,
-                    code="BP-PARSE-005",
-                    suggestion=f"Add <{task_id}> under Depends for this task.",
-                    task_id=task_id,
-                )
-
-            for existing in current_item.dependency_specs:
-                existing_task_id = str(existing.task_id).strip().strip("<>")
-                if existing_task_id != task_id:
-                    continue
-                if (
-                    existing.policy.value != policy
-                    or existing.artifact_key != artifact_key
-                ):
-                    raise BlueprintParseError(
-                        f"conflicting dependency spec for task_id {task_id}",
-                        source,
-                        current_dependency_spec_line,
-                        code="BP-PARSE-006",
-                        suggestion=f"Keep only one dependency spec for task_id <{task_id}>.",
-                        task_id=task_id,
-                    )
-                current_dependency_spec = None
-                current_dependency_spec_line = None
-                return
-
-            spec = TaskDependency(
-                task_id=task_id,
-                policy=policy,
-                artifact_key=artifact_key.strip().strip("\"'") if artifact_key else None,
-            )
-            current_item.dependency_specs.append(spec)
-            current_dependency_spec = None
-            current_dependency_spec_line = None
-
-        def reset_subsection_state() -> None:
-            nonlocal active_subsection, subsection_indent
-
-            finalize_dependency_spec()
-            active_subsection = None
-            subsection_indent = None
-
-        for line_num, line in enumerate(lines, start=1):
+        for line_num, line in enumerate(lines, start=first_line):
             # Skip comments and empty lines
             if line.strip().startswith("<!--") or not line.strip():
                 continue
             if line.strip().startswith("-->"):
                 continue
-            if line.strip().startswith("<!--"):
-                continue
-
             task_match = self.TASK_LINE_PATTERN.match(line)
             if task_match:
-                reset_subsection_state()
+                finish_block()
                 indent = len(task_match.group(1))
                 ident = task_match.group(3)
                 title = task_match.group(4).strip()
@@ -768,74 +671,62 @@ class BlueprintParser:
             if current_item:
                 current_indent = len(line) - len(line.lstrip(" "))
 
-                if active_subsection and subsection_indent is not None and current_indent <= subsection_indent:
-                    reset_subsection_state()
-
-                if active_subsection == "depends":
-                    list_match = self.LIST_ITEM_PATTERN.match(line)
-                    if list_match:
-                        dep = list_match.group(1).strip().strip("<>")
-                        if dep and dep not in current_item.depends_on:
-                            current_item.depends_on.append(dep)
+                if dependencies:
+                    if current_indent > dependencies.indent:
+                        dependencies.consume(line, line_num, current_indent)
                         continue
-
-                if active_subsection == "dependency_specs":
-                    spec_item_match = self.DEPENDENCY_SPEC_ITEM_PATTERN.match(line)
-                    if spec_item_match:
-                        finalize_dependency_spec()
-                        current_dependency_spec = {
-                            "task_id": spec_item_match.group(1).strip(),
-                        }
-                        current_dependency_spec_line = line_num
-                        continue
-
-                    kv_match = self.KEY_VALUE_LINE_PATTERN.match(line)
-                    if kv_match and current_dependency_spec is not None:
-                        key = kv_match.group(1).strip()
-                        value = kv_match.group(2).strip().strip("\"'")
-                        current_dependency_spec[key] = value
-                        continue
+                    if re.fullmatch(r"-\s+<?[A-Za-z0-9_.-]+>?", line.strip()):
+                        raise BlueprintParseError(
+                            "Misaligned dependency ID", source, line_num,
+                            code="BP-PARSE-007", task_id=current_item.id,
+                            suggestion="Indent the IDs inside the Depends section.",
+                        )
+                    finish_block()
 
                 acc_match = self.ACCEPTANCE_PATTERN.match(line)
                 if acc_match:
-                    reset_subsection_state()
                     current_item.acceptance_criteria.append(acc_match.group(1).strip())
+                    continue
+
+                explicit = bool(self.DEPENDENCY_SPECS_HEADER_PATTERN.match(line))
+                if self.DEPENDS_HEADER_PATTERN.match(line) or explicit:
+                    dependencies = MarkdownDependencies(
+                        current_item, source, line_num, current_indent, explicit
+                    )
                     continue
 
                 dep_match = self.DEPENDS_PATTERN.match(line)
                 if dep_match:
-                    reset_subsection_state()
-                    deps = [d.strip().strip("<>") for d in dep_match.group(1).split(",")]
-                    current_item.depends_on.extend([dep for dep in deps if dep])
+                    current_item.depends_on.extend(
+                        markdown_id(value, source, line_num)
+                        for value in dep_match.group(1).split(",")
+                    )
                     continue
 
-                dep_header_match = self.DEPENDS_HEADER_PATTERN.match(line)
-                if dep_header_match:
-                    reset_subsection_state()
-                    active_subsection = "depends"
-                    subsection_indent = current_indent
-                    continue
-
-                dep_specs_header_match = self.DEPENDENCY_SPECS_HEADER_PATTERN.match(line)
-                if dep_specs_header_match:
-                    reset_subsection_state()
-                    active_subsection = "dependency_specs"
-                    subsection_indent = current_indent
-                    continue
+                if re.match(
+                    r"^\s*(?:-\s*)?(?:policy|artifact_key|task_id|depends|dependency\s+specs?)\s*:",
+                    line,
+                    re.IGNORECASE,
+                ):
+                    raise BlueprintParseError(
+                        "Misplaced dependency field", source, line_num,
+                        code="BP-PARSE-007", task_id=current_item.id,
+                        suggestion="Indent policy and artifact_key under a Depends list entry.",
+                    )
 
                 recipe_match = self.RECIPE_PATTERN.match(line)
                 if recipe_match:
-                    reset_subsection_state()
                     current_item.recipe = recipe_match.group(1).strip()
                     continue
 
                 desc_match = self.DESCRIPTION_PATTERN.match(line)
                 if desc_match:
-                    reset_subsection_state()
                     current_item.description = desc_match.group(1).strip()
                     continue
 
-        reset_subsection_state()
+        finish_block()
+        for item in items:
+            item.normalize_dependencies()
         return items
 
     def _parse_inline_metadata(self, metadata_str: str) -> Dict[str, str]:

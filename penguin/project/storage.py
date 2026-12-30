@@ -350,6 +350,62 @@ class ProjectStorage:
             self._insert_task(conn, task)
             conn.commit()
 
+    def sync_blueprint_tasks(
+        self,
+        project_id: str,
+        prepare: Callable[[list[Task]], tuple[list[Task], list[Task]]],
+    ) -> None:
+        """Resolve and publish a graph against one locked project snapshot."""
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM projects WHERE id = ?", (project_id,)
+            ).fetchone():
+                raise ValidationError("Project disappeared during Blueprint sync")
+            previous = {
+                row["id"]: self._row_to_task(row)
+                for row in conn.execute(
+                    "SELECT * FROM tasks WHERE project_id = ?", (project_id,)
+                )
+            }
+            created, changed = prepare(list(previous.values()))
+            for task in created:
+                if task.project_id != project_id:
+                    raise ValidationError("Blueprint task belongs to another project")
+                self._insert_task(conn, task)
+            for task in changed:
+                old = previous.get(task.id)
+                if (
+                    not old
+                    or task.project_id != project_id
+                    or old.status != task.status
+                    or old.phase != task.phase
+                    or old.status != TaskStatus.ACTIVE
+                    or old.phase != TaskPhase.PENDING
+                    or self.one_shot_active(conn, task.id)
+                ):
+                    raise ValidationError("Cannot edit an owned or reviewed Blueprint task")
+                task.validate_state()
+                # Authoring never replaces task state, history, approval or evidence.
+                updated = conn.execute(
+                    """UPDATE tasks SET title=?, description=?, priority=?, tags=?,
+                       due_date=?, metadata=?, acceptance_criteria=?, recipe=?,
+                       dependencies=?, dependency_specs=?, updated_at=?
+                       WHERE id=? AND project_id=? AND updated_at=? AND status=?""",
+                    (
+                        task.title, task.description, task.priority,
+                        json.dumps(task.tags), task.due_date, json.dumps(task.metadata),
+                        json.dumps(task.acceptance_criteria), task.recipe,
+                        json.dumps(task.dependencies),
+                        json.dumps([edge.to_dict() for edge in task.dependency_specs]),
+                        task.updated_at, task.id, project_id, old.updated_at,
+                        old.status.value,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise ValidationError("Task changed while syncing its Blueprint")
+            conn.commit()
+
     def _insert_task(self, conn: sqlite3.Connection, task: Task) -> None:
         """Validate and insert one task in the caller's transaction."""
         task.validate_state()
