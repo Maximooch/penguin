@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from penguin.security.scoped_paths import execution_roots
+from penguin.system.context_hygiene import context_priority, excluded_context
 from penguin.system.execution_context import get_current_execution_context
 from penguin.tools.core.file_reads import open_no_follow, pin_source_directory
 from penguin.tools.core.source_files import SKIP_DIRECTORIES, SOURCE_LANGUAGES
@@ -179,12 +180,15 @@ class ContextFiles:
         names = data.get("core_files") if isinstance(data, dict) else None
         if not isinstance(names, list):
             return ()
+        eligible = dict.fromkeys(
+            Path(name)
+            for name in names[:_MAX_CORE_FILES]
+            if isinstance(name, str)
+            and _allowed_name(Path(name), explicit=False)
+            and not excluded_context(Path("context") / name)
+        )
         return tuple(
-            dict.fromkeys(
-                Path(name)
-                for name in names[:_MAX_CORE_FILES]
-                if isinstance(name, str) and _allowed_name(Path(name), explicit=False)
-            )
+            sorted(eligible, key=lambda path: context_priority(Path("context") / path))
         )
 
     def instructions(self) -> ContextDocument | None:
@@ -251,7 +255,9 @@ class ContextFiles:
                     os.scandir(self.directory) as entries,
                 ):
                     for entry in islice(entries, _MAX_LIST_FILES):
-                        if _allowed_name(Path(entry.name), explicit=True):
+                        if _allowed_name(
+                            Path(entry.name), explicit=True
+                        ) and not excluded_context(Path("context") / entry.name):
                             candidates.append(
                                 (
                                     self.directory / entry.name,

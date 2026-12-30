@@ -329,6 +329,10 @@ context:
     - ./
   autoload_project_docs: true
   load_from_project: true
+  project_context:
+    retrieval: selective  # selective | eager | off
+    autoload_budget: 0.10
+    max_tokens: 4096
   scratchpad_dir: context
 
 # --- Security ---
@@ -460,6 +464,38 @@ and the effect of credential changes.
 Model credentials and web deployment options have their own configuration
 paths. The legacy `logging:`, `providers:`, `web:`, `paths:` and
 `project.storage` or `project.execution` examples do not configure them.
+
+## Project references
+
+Penguin selects project references at the start of each user turn. Automatic
+excerpts share at most 10% of the remaining input budget and 4,096 tokens by
+default. Explicit attachments use the category allowance first. Tool calls
+reuse the selected excerpts. The next user turn can pick up file changes.
+
+Use `context.project_context.retrieval: off` to disable automatic document
+reads. Explicit attachments still work. `selective` ranks passages by overlap
+with the latest user message. `eager` considers every eligible passage within
+the same limits. Project settings may turn off automatic reads. Configure
+increases and opt-ins in your user settings.
+
+With `autoload_project_docs` enabled, Penguin checks `PENGUIN.md`, `AGENTS.md`,
+then `README.md` in the approved project and workspace. It uses the first
+available document. Set `load_from_project: false` to use the workspace alone.
+You can nominate additional documents in the workspace's
+`context/context_config.yml`.
+
+```yaml
+core_files:
+  - architecture/runtime.md
+  - tasks/current.md
+```
+
+Names are relative to the context directory. Default discovery excludes
+archives, journals, cached docs, backups, generated logs and session dumps.
+For history, select `context/archive/` as the search root or attach an exact
+document such as `context/archive/plans/old-plan.md`. The same read and root
+checks apply. See [project references](./system/context-window.md#project-references)
+for file types, limits and retention.
 
 ## Context budgets
 
