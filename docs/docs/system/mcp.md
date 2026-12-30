@@ -94,8 +94,20 @@ uv run penguin-cli mcp close
 ```
 
 Use `--json` on these commands for machine-readable diagnostics. Status payloads
-include server status, transport, tool count, last error, output cap, and whether
-a list-change notification has been observed.
+include server status, transport, tool count, last error, output cap, pending
+list changes, failure count and seconds until the next eligible retry.
+
+Discovery runs when Penguin needs tools. After a failure, a server is eligible
+for another attempt after 1, 2, 4, 8, 16, 32 and then 60 seconds. A successful
+listing resets the delay. Status reads and elapsed time alone never initiate
+connections. Refresh and reconnect can force an immediate attempt. A missing
+MCP SDK requires installation before discovery can succeed.
+
+A server's `notifications/tools/list_changed` invalidates its list. The next
+lookup refreshes that server on the existing connection. Healthy peers retain
+their tools. A failed server loses its cached tools and open connection.
+Penguin never automatically repeats a failed tool invocation. Closing a session
+discards all its tools and prevents background callers from reconnecting it.
 
 ### Host Tool Policy And Output Caps
 
