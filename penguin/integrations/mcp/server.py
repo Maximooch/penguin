@@ -52,6 +52,7 @@ DEFAULT_EXPOSED_TOOLS = (
     "penguin_session_*",
     "penguin_artifacts_*",
     "penguin_checkpoints_*",
+    "penguin_checkpoint_restore",
 )
 
 DEFAULT_DENIED_PATTERNS = (
@@ -96,6 +97,7 @@ class PenguinMCPServerConfig:
     expose_blueprint_tools: bool = True
     expose_runtime_tools: bool = False
     expose_session_tools: bool = True
+    checkpoint_restore_session: str | None = None
     expose_resources: bool = True
     expose_prompts: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -114,52 +116,67 @@ class PenguinMCPServer:
         config: PenguinMCPServerConfig | None = None,
         core: Any = None,
     ) -> None:
-        self.tool_manager = tool_manager
         self.config = config or PenguinMCPServerConfig()
-        self.core = core or getattr(tool_manager, "_core", None)
+        if self.config.transport == "streamable-http":
+            from penguin.integrations.mcp.streamable_server import (
+                _FileTools,
+                _restricted,
+            )
+
+            self.tool_manager = _FileTools(tool_manager)
+            self.config = _restricted(self.config)
+            self.core = None
+        elif self.config.transport == "stdio":
+            self.tool_manager = tool_manager
+            self.core = core or getattr(tool_manager, "_core", None)
+        else:
+            raise ValueError("Expected stdio or streamable-http MCP transport")
         project_manager = getattr(self.core, "project_manager", None)
         self._runmode_job_registry = RunModeJobRegistry(project_manager)
         self._runtime_tools = self._build_runtime_tools()
         self._runtime_tool_map = {tool.name: tool for tool in self._runtime_tools}
-        self._tool_schemas = self._select_tool_schemas()
 
     def list_exposed_tools(self) -> list[dict[str, Any]]:
         """Return the selected ToolManager schemas exposed over MCP."""
-        return list(self._tool_schemas)
+        return self._select_tool_schemas()
 
     def create_fastmcp(self) -> Any:
         """Create and populate a FastMCP server instance."""
+        if self.config.transport != "stdio":
+            raise ValueError("Use create_http_app() for protected Streamable HTTP")
         if not HAS_MCP_SERVER_SDK or FastMCP is None:
             raise MCPServerUnavailableError(
                 "MCP server SDK is not installed. Install with `penguin-ai[mcp]` "
                 "on Python 3.10+."
             )
 
-        if any(tool.native_handler is not None for tool in self._runtime_tools):
-            from penguin.integrations.mcp.server_tools.dynamic import workflow_lifespan
+        from penguin.integrations.mcp.server_catalogs import CatalogServer
 
-            mcp = FastMCP(self.config.name, lifespan=workflow_lifespan(self.core))
-        else:
-            mcp = FastMCP(self.config.name)
-        for schema in self._tool_schemas:
-            handler = self._build_tool_handler(schema)
-            mcp.add_tool(
-                handler,
-                name=schema["name"],
-                description=schema.get("description") or "Penguin tool",
-                structured_output=False,
-            )
+        mcp = CatalogServer(self)
         if self.config.expose_resources or self.config.expose_prompts:
             register_penguin_resources_and_prompts(mcp, self)
         return mcp
 
-    def run(self, transport: str | None = None) -> None:
+    def run(
+        self,
+        transport: str | None = None,
+        *,
+        port: int | None = None,
+        token: str | None = None,
+    ) -> None:
         """Run the FastMCP server."""
         selected_transport = transport or self.config.transport
-        if selected_transport != "stdio":
-            raise ValueError(
-                "Phase 2A only supports stdio transport for Penguin MCP server."
-            )
+        if selected_transport != self.config.transport:
+            raise ValueError("Select the transport while building the MCP server")
+        if selected_transport == "streamable-http":
+            import asyncio
+
+            from penguin.integrations.mcp.streamable_server import serve_http
+
+            if port is None:
+                raise ValueError("Specify a loopback port for Streamable HTTP")
+            asyncio.run(serve_http(self, port=port, token=token))
+            return
         self.create_fastmcp().run(transport="stdio")
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
@@ -196,11 +213,22 @@ class PenguinMCPServer:
 
     def _select_tool_schemas(self) -> list[dict[str, Any]]:
         schemas: list[dict[str, Any]] = []
-        for schema in self.tool_manager.get_tools():
+        # A default Penguin server does not advertise upstream MCP tools.
+        # Listing it must not run programs from the client configuration.
+        local = getattr(self.tool_manager, "get_local_tools", None)
+        lookup = (
+            local
+            if callable(local) and "mcp__*" in self.config.deny_patterns
+            else self.tool_manager.get_tools
+        )
+        for schema in lookup():
             name = schema.get("name")
             if not isinstance(name, str) or not self._is_allowed(name):
                 continue
-            if name.startswith("penguin_workflow_"):
+            if (
+                name.startswith("penguin_workflow_")
+                or name == "penguin_checkpoint_restore"
+            ):
                 continue
             schemas.append(
                 {
@@ -239,13 +267,23 @@ class PenguinMCPServer:
                 tools.extend(build_workflow_tools(self.core))
         if self.config.expose_session_tools:
             tools.extend(build_session_tools(self.core))
+            selected = self.config.checkpoint_restore_session
+            if selected and HAS_MCP_SERVER_SDK and self.config.transport == "stdio":
+                from penguin.integrations.mcp.server_tools.restore import (
+                    build_restore_tool,
+                )
+                from penguin.system.session_paths import validate_session_id
+
+                tools.append(
+                    build_restore_tool(self.core, validate_session_id(selected))
+                )
         return tools
 
     def _is_allowed(self, tool_name: str) -> bool:
         if (
             tool_name.startswith("penguin_workflow_")
-            and tool_name not in self._runtime_tool_map
-        ):
+            or tool_name == "penguin_checkpoint_restore"
+        ) and tool_name not in self._runtime_tool_map:
             return False
         if any(
             _glob_match(tool_name, pattern) for pattern in self.config.deny_patterns
@@ -282,6 +320,8 @@ class PenguinMCPServer:
             param_to_property[param_name] = property_name
             default = inspect.Parameter.empty if property_name in required else None
             annotation = _python_annotation_for_schema(property_schema)
+            if runtime_tool is not None:
+                annotation = runtime_tool.argument_types.get(property_name, annotation)
             parameters.append(
                 inspect.Parameter(
                     param_name,
@@ -304,11 +344,13 @@ def build_penguin_mcp_server(
     allow_tools: Iterable[str] | None = None,
     deny_patterns: Iterable[str] | None = None,
     name: str = "penguin",
+    transport: str = "stdio",
     core: Any = None,
     expose_pm_tools: bool = True,
     expose_blueprint_tools: bool = True,
     expose_runtime_tools: bool = False,
     expose_session_tools: bool = True,
+    checkpoint_restore_session: str | None = None,
     expose_resources: bool = True,
     expose_prompts: bool = True,
 ) -> PenguinMCPServer:
@@ -317,6 +359,7 @@ def build_penguin_mcp_server(
         tool_manager,
         PenguinMCPServerConfig(
             name=name,
+            transport=transport,
             allow_tools=(
                 tuple(allow_tools) if allow_tools is not None else DEFAULT_EXPOSED_TOOLS
             ),
@@ -329,6 +372,7 @@ def build_penguin_mcp_server(
             expose_blueprint_tools=expose_blueprint_tools,
             expose_runtime_tools=expose_runtime_tools,
             expose_session_tools=expose_session_tools,
+            checkpoint_restore_session=checkpoint_restore_session,
             expose_resources=expose_resources,
             expose_prompts=expose_prompts,
         ),

@@ -593,6 +593,69 @@ class ProjectStorage:
             conn.commit()
             return task
 
+    def write_task_definition(
+        self,
+        task: Task,
+        *,
+        expected_updated_at: str,
+        validate_graph: Callable[[dict[str, list[str]]], None] | None,
+        evidence_only: bool,
+        preview: bool,
+    ) -> None:
+        """Publish an idle task edit without replacing claims or history.
+
+        A version check on one task alone cannot prevent two concurrent
+        dependency edits from introducing a cycle across different rows.
+        """
+        task.validate_state()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT 1 FROM tasks WHERE id=? AND project_id IS ? "
+                "AND updated_at=? AND status='active' AND phase='pending'",
+                (task.id, task.project_id, expected_updated_at),
+            ).fetchone()
+            if current is None or self.one_shot_active(conn, task.id):
+                raise ValidationError("Task changed or is owned by an active Run")
+            if validate_graph:
+                graph = {
+                    row["id"]: json.loads(row["dependencies"] or "[]")
+                    for row in conn.execute(
+                        "SELECT id, dependencies FROM tasks WHERE project_id IS ?",
+                        (task.project_id,),
+                    )
+                }
+                if any(edge not in graph for edge in task.dependencies):
+                    raise ValidationError("Dependency not found in this project")
+                graph[task.id] = task.dependencies
+                validate_graph(graph)
+            if preview:
+                conn.rollback()
+                return
+            if evidence_only:
+                conn.execute(
+                    "UPDATE tasks SET artifact_evidence=?, updated_at=? WHERE id=?",
+                    (
+                        json.dumps([item.to_dict() for item in task.artifact_evidence]),
+                        task.updated_at,
+                        task.id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET recipe=?, metadata=?, dependencies=?, "
+                    "dependency_specs=?, updated_at=? WHERE id=?",
+                    (
+                        task.recipe,
+                        json.dumps(task.metadata),
+                        json.dumps(task.dependencies),
+                        json.dumps([edge.to_dict() for edge in task.dependency_specs]),
+                        task.updated_at,
+                        task.id,
+                    ),
+                )
+            conn.commit()
+
     def update_task(
         self,
         task: Task,

@@ -939,6 +939,14 @@ out. Project configuration can select `read_only`, add denied paths and
 require additional approvals. Broader modes and additional allowed paths
 belong in user settings.
 
+For structured file tools, `denied_paths` covers reads, writes and directory
+contents in all three modes. Relative rules apply under project and workspace
+roots. An absolute path or a home-relative path such as `~/.ssh` covers its
+descendants. A name without a directory component matches at any depth.
+Penguin checks the requested path and its resolved destination. See
+[sensitive path protection](advanced/security.md#sensitive-path-protection)
+for defaults, examples and limitations.
+
 **Mode Descriptions:**
 - `read_only`: Agent can only read files, no modifications allowed
 - `workspace`: Operations restricted to workspace and project directories (default)

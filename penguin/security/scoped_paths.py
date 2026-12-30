@@ -1,8 +1,44 @@
 """Immutable filesystem roots owned by the current execution scope."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from penguin.system.execution_context import get_current_execution_context
+
+__all__ = [
+    "active_read_filter",
+    "enforce_execution_path",
+    "execution_roots",
+    "persisted_roots",
+    "restrict_file_reads",
+]
+
+_ReadFilter = Callable[[Path], bool]
+_READ_FILTER: ContextVar[_ReadFilter | None] = ContextVar(
+    "file_read_filter", default=None
+)
+
+
+def active_read_filter() -> _ReadFilter | None:
+    """Return any additional transport restrictions on file inspection."""
+    return _READ_FILTER.get()
+
+
+@contextmanager
+def restrict_file_reads(allowed: _ReadFilter) -> Iterator[None]:
+    """Narrow direct and discovered paths for an inspection-only transport."""
+    inherited = active_read_filter()
+
+    def both(path: Path) -> bool:
+        return (inherited is None or inherited(path)) and allowed(path)
+
+    token = _READ_FILTER.set(both)
+    try:
+        yield
+    finally:
+        _READ_FILTER.reset(token)
 
 
 def persisted_roots(value: object) -> tuple[str, ...] | None:
@@ -40,4 +76,7 @@ def enforce_execution_path(path: Path) -> Path:
         raise ValueError(
             f"Path is outside this execution's authorized roots: {resolved}"
         )
+    allowed = active_read_filter()
+    if allowed is not None and not allowed(resolved):
+        raise ValueError("Path denied by the file inspection policy")
     return resolved

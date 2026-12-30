@@ -249,7 +249,7 @@ async def test_stdio_startup_selects_only_an_existing_source_on_the_serving_loop
     monkeypatch: pytest.MonkeyPatch, runtime: SimpleNamespace
 ) -> None:
     from penguin.core import PenguinCore
-    from scripts import penguin_mcp_server as cli
+    from penguin.integrations.mcp import serve as cli
 
     core = runtime.core
     events = []

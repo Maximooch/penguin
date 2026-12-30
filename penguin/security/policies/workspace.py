@@ -18,13 +18,17 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from penguin.security.command_filter import is_command_safe, CommandFilterResult
+from penguin.security.command_filter import is_command_safe
 from penguin.security.permission_engine import (
     Operation,
     PermissionMode,
     PermissionResult,
     PolicyEngine,
 )
+from penguin.security.protected_paths import SENSITIVE_PATTERNS, ProtectedPaths
+from penguin.system.session_paths import is_indirect_path
+
+__all__ = ["SENSITIVE_PATTERNS", "SYSTEM_DENY_PATHS", "WorkspaceBoundaryPolicy"]
 
 logger = logging.getLogger(__name__)
 
@@ -48,21 +52,6 @@ SYSTEM_DENY_PATHS: Set[str] = {
     "C:\\Program Files (x86)",
 }
 
-# Sensitive file patterns that should require approval
-SENSITIVE_PATTERNS: Set[str] = {
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "*secret*",
-    "*credential*",
-    "*password*",
-    ".ssh/*",
-    ".aws/*",
-    ".gnupg/*",
-}
-
-
 class WorkspaceBoundaryPolicy(PolicyEngine):
     """Policy that enforces workspace and project root boundaries.
 
@@ -74,7 +63,7 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
     The policy respects the current PermissionMode:
     - READ_ONLY: Only read operations allowed
     - WORKSPACE: Read/write within boundaries, ask outside
-    - FULL: All operations allowed (but still logs)
+    - FULL: Allows paths outside the workspace, subject to hard denials
 
     Example:
         policy = WorkspaceBoundaryPolicy(
@@ -133,8 +122,7 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
         self._denied_paths = set(denied_paths or [])
         self._require_approval = set(require_approval or [])
 
-        # Add default denied patterns
-        self._denied_paths.update(SENSITIVE_PATTERNS)
+        self._protected = ProtectedPaths(self._denied_paths)
 
         logger.info(
             f"WorkspaceBoundaryPolicy initialized: "
@@ -172,6 +160,7 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
 
     def add_denied_path(self, pattern: str) -> None:
         """Add a path pattern to the denylist."""
+        self._protected = ProtectedPaths((*self._denied_paths, pattern))
         self._denied_paths.add(pattern)
 
     def check_operation(
@@ -197,12 +186,6 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
         )
 
         scoped_roots = execution_roots()
-        if scoped_roots is not None and operation.category == "filesystem":
-            try:
-                enforce_execution_path(Path(resource))
-            except (ValueError, OSError):
-                return PermissionResult.DENY, "Outside execution-authorized roots"
-
         requested_mode = context.get("permission_mode")
         mode = {
             "read_only": PermissionMode.READ_ONLY,
@@ -212,8 +195,7 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
         if self._mode == PermissionMode.READ_ONLY:
             mode = PermissionMode.READ_ONLY
 
-        # FULL mode allows everything (but we still log)
-        if mode == PermissionMode.FULL:
+        if mode == PermissionMode.FULL and operation.category != "filesystem":
             return PermissionResult.ALLOW, "FULL mode - all operations allowed"
 
         # READ_ONLY mode denies all non-read operations
@@ -249,16 +231,6 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
                 "Non-filesystem operation - deferred to other policies",
             )
 
-        # Normalize and resolve the path
-        try:
-            path = (
-                enforce_execution_path(Path(resource))
-                if scoped_roots is not None
-                else self._normalize_path(resource)
-            )
-        except ValueError as e:
-            return PermissionResult.DENY, str(e)
-
         workspace_root = self._workspace_root
         project_root = self._project_root
         workspace_override = context.get("workspace_root")
@@ -271,15 +243,31 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
         except (ValueError, OSError, RuntimeError) as exc:
             return PermissionResult.DENY, f"Unable to resolve tool roots: {exc}"
 
+        try:
+            lexical = project_root / Path(resource).expanduser()
+            path = (
+                enforce_execution_path(lexical)
+                if scoped_roots is not None
+                else self._normalize_path(str(lexical))
+            )
+            roots = (
+                project_root, workspace_root, self._project_root, self._workspace_root
+            )
+            if (
+                self._protected.denies(path, roots)
+                or (lexical != path and self._protected.denies(lexical, roots))
+                or is_indirect_path(path)
+            ):
+                return PermissionResult.DENY, "Path is protected or multiply linked"
+        except (ValueError, OSError, RuntimeError):
+            return PermissionResult.DENY, "Unable to verify the filesystem target"
+
+        if mode == PermissionMode.FULL:
+            return PermissionResult.ALLOW, "FULL mode permits this filesystem operation"
+
         # Check for system paths (always deny writes)
         if self._is_system_path(path) and not Operation.is_read_only(operation):
             return PermissionResult.DENY, f"System path '{path}' - writes not allowed"
-
-        # Check explicit denylist
-        if self._matches_pattern(str(path), self._denied_paths):
-            if Operation.is_read_only(operation):
-                return PermissionResult.ALLOW, "Sensitive path - read allowed"
-            return PermissionResult.DENY, f"Path matches denied pattern"
 
         # Check explicit allowlist
         if self._matches_pattern(str(path), self._allowed_paths):
@@ -389,8 +377,8 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
         """Return a summary of what this policy allows/denies."""
         if self._mode == PermissionMode.FULL:
             return {
-                "can": ["All file operations (FULL mode)"],
-                "cannot": [],
+                "can": ["File operations outside the workspace"],
+                "cannot": ["Access sensitive or explicitly denied paths"],
                 "requires_approval": [],
             }
 
@@ -409,7 +397,7 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
             ],
             "cannot": [
                 "Write to system paths (/etc, /bin, etc.)",
-                "Write to sensitive files (.env, *.key, etc.)",
+                "Access sensitive or explicitly denied paths",
             ],
             "requires_approval": [
                 "File deletion",
@@ -426,7 +414,7 @@ class WorkspaceBoundaryPolicy(PolicyEngine):
             "workspace_root": str(self._workspace_root),
             "project_root": str(self._project_root),
             "allowed_paths": list(self._allowed_paths),
-            "denied_paths": list(self._denied_paths),
+            "denied_paths": sorted(self._denied_paths | SENSITIVE_PATTERNS),
             "require_approval": list(self._require_approval),
             "follow_symlinks": self._follow_symlinks,
         }

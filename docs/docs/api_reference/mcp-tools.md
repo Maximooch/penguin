@@ -35,9 +35,31 @@ Default-on.
 | `penguin_pm_list_projects` | no | List projects with optional status filter |
 | `penguin_pm_create_project` | yes | Create project |
 | `penguin_pm_get_project` | no | Get project by ID; can include tasks |
-| `penguin_pm_list_tasks` | no | List tasks by project/status/parent |
-| `penguin_pm_create_task` | yes | Create rich task; unsupported rich fields preserved as metadata where possible |
+| `penguin_pm_list_tasks` | no | Filter by project, status, parent, phase and readiness |
+| `penguin_pm_create_task` | yes | Create a task with constraints and Blueprint fields |
 | `penguin_pm_get_task` | no | Get task by ID |
+| `penguin_pm_update_task` | yes | Preview by default and apply by matching task version |
+
+`readiness` accepts `ready` for schedulable tasks with satisfied dependencies,
+`blocked` for active tasks awaiting an answer, unblock or dependency, and
+`not_ready` for occupied or otherwise ineligible tasks. Dependency checks still
+include prerequisites outside the selected subset.
+
+To preview a change, supply `task_id` and `changes`. To apply the same change,
+send `dry_run: false` and the exact `expected_updated_at` from the preview.
+Include `project_id` to require project membership. Re-read the task after a
+version conflict.
+
+- Batch `metadata`, `dependency_specs` and `recipe` for an idle pending task.
+  Metadata merges into `metadata.annotations`, keeping runtime controls intact.
+  Dependency specs replace the complete upstream list. An `artifact_ready`
+  edge requires `artifact_key`. Recipes must exist in the linked Blueprint.
+  An explicit null clears a recipe when acceptance checks permit it.
+- Submit `artifact_evidence` separately as one object. The project manager
+  assigns its producer and verifies any requested validity against the file.
+- Submit `phase` (`blocked` or `pending`) or `status` (`active`, `cancelled`
+  or `archived`) separately. State transitions remain subject to lifecycle
+  rules. Running tasks, open clarifications and pending reviews reject edits.
 
 ## Blueprint Tools
 
@@ -90,7 +112,7 @@ Runtime-gated with `--allow-runtime-tools`.
 | `penguin_ituv_frontier` | no | n/a | Dependency-aware ready task frontier |
 | `penguin_ituv_signal` | yes | yes | `set_status`, `set_phase`, `block`, `unblock` with guards |
 | `penguin_ituv_mark_ready_for_review` | yes | yes | ProjectManager-owned bridge to `phase=done` + `status=pending_review` |
-| `penguin_ituv_record_artifact` | yes | yes | Attach `ArtifactEvidence`; ProjectManager helper still needed |
+| `penguin_ituv_record_artifact` | yes | yes | Validate and attach artifact evidence through ProjectManager |
 
 ## External MCP Host Tools
 
@@ -119,6 +141,13 @@ per server. The default is `auto`.
 - Remote MCP transport/OAuth docs are future work.
 
 
+## Streamable HTTP catalog
+
+The [local HTTP transport](../system/mcp.md#local-streamable-http-server)
+exposes only `read_file`, `list_files`, `find_file`, `grep_search` and
+`analyze_project` within the selected tool root. Search is file-only.
+The remaining Penguin server tools in this reference require stdio.
+
 ## Session / Context / Evidence Tools
 
 Default-on, read-only surfaces for handoff and audit.
@@ -130,6 +159,14 @@ Default-on, read-only surfaces for handoff and audit.
 | `penguin_artifacts_list` | List task artifact evidence. | No | No |
 | `penguin_checkpoints_list` | List conversation checkpoints and stats. | No | No |
 
+### Operator-approved restore
+
+`penguin_checkpoint_restore` requires
+[`--allow-checkpoint-restore SESSION_ID`](../system/mcp.md#restoring-a-checkpoint)
+on a trusted stdio host. It accepts `session_id`, `checkpoint_id`, and an
+optional `dry_run` boolean that defaults to `true`. Applying changes requires
+a separate interactive confirmation. Successful writes return
+`backup_checkpoint_id` for undo.
 
 ## MCP Resources And Prompts
 

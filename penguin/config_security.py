@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_RESTRICTIONS = {
     "denied_paths": (
         ".env",
-        ".env.*",
+        # Versioned templates such as .env.example remain readable. The
+        # built-in path policy denies all other .env.* names independently.
         "**/*.pem",
         "**/*.key",
         "**/*secret*",
@@ -47,6 +48,8 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_CWD",
         "PENGUIN_LINK_AUTH_REQUIRED",
         "PENGUIN_LOCAL_AUTH_CACHE_DIR",
+        "PENGUIN_MCP_HTTP_TOKEN",
+        "PENGUIN_MCP_SERVERS_JSON",
         "PENGUIN_OPENCODE_DIR",
         "PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION",
         "PENGUIN_PROJECT_ROOT",
@@ -55,6 +58,8 @@ _PROCESS_ONLY = frozenset(
         "PENGUIN_PUBLIC_ENDPOINTS",
         "PENGUIN_ROOT",
         "PENGUIN_RUNTIME_EVENT_LEDGER_PATH",
+        "PENGUIN_TOOL_ALLOWLIST_JSON",
+        "PENGUIN_TOOL_ENVIRONMENT",
         "PENGUIN_TUI_BIN_PATH",
         "PENGUIN_TUI_CACHE_DIR",
         "PENGUIN_WEB_LOG_DIR",
