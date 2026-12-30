@@ -18,6 +18,7 @@ import yaml
 
 from .exceptions import ValidationError
 from .models import Blueprint, BlueprintItem, DependencyPolicy, TaskDependency
+from .phase_limits import default_phase_limits, validate_phase_limits
 from .verification import AcceptancePlan
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,23 @@ class BlueprintParseError(Exception):
         self.suggestion = suggestion
         self.task_id = task_id
         super().__init__(f"{message}" + (f" (at {source}:{line})" if source and line else ""))
+
+
+def _ituv_settings(data: dict[str, Any], source: str | None) -> dict[str, Any]:
+    """Validate the same phase limits in Markdown, YAML and JSON documents."""
+    settings = data.get("ituv", {})
+    try:
+        if not isinstance(settings, dict):
+            raise ValidationError("Expected an ituv mapping")
+        limits = validate_phase_limits(
+            settings.get("phase_timebox_sec", default_phase_limits())
+        )
+        return {**settings, "phase_timebox_sec": limits}
+    except ValidationError as exc:
+        raise BlueprintParseError(
+            str(exc), source, code="BP-PARSE-014",
+            suggestion="Map phase names to positive integer seconds.",
+        ) from exc
 
 
 @dataclass
@@ -399,7 +417,7 @@ class BlueprintParser:
             )
 
         # Extract ITUV settings
-        ituv = fm.get("ituv", {})
+        ituv = _ituv_settings(fm, source)
         agent_defaults = fm.get("agent_defaults", {})
         
         return Blueprint(
@@ -416,12 +434,7 @@ class BlueprintParser:
             updated=fm.get("updated"),
             ituv_enabled=ituv.get("enabled", True),
             clarification_timeout_seconds=ituv.get("clarification_timeout_seconds"),
-            phase_timebox_sec=ituv.get("phase_timebox_sec", {
-                "implement": 600,
-                "test": 300,
-                "use": 180,
-                "verify": 120
-            }),
+            phase_timebox_sec=ituv["phase_timebox_sec"],
             default_agent_role=agent_defaults.get("agent_role", "implementer"),
             default_required_tools=agent_defaults.get("required_tools", []),
             default_skills=agent_defaults.get("skills", []),
@@ -457,7 +470,7 @@ class BlueprintParser:
         for index, item_data in enumerate(items_data, start=1):
             items.append(self._build_item_from_dict(item_data, source, index))
         
-        ituv = data.get("ituv", {})
+        ituv = _ituv_settings(data, source)
         agent_defaults = data.get("agent_defaults", {})
         
         return Blueprint(
@@ -474,12 +487,7 @@ class BlueprintParser:
             updated=data.get("updated"),
             ituv_enabled=ituv.get("enabled", True),
             clarification_timeout_seconds=ituv.get("clarification_timeout_seconds"),
-            phase_timebox_sec=ituv.get("phase_timebox_sec", {
-                "implement": 600,
-                "test": 300,
-                "use": 180,
-                "verify": 120
-            }),
+            phase_timebox_sec=ituv["phase_timebox_sec"],
             default_agent_role=agent_defaults.get("agent_role", "implementer"),
             default_required_tools=agent_defaults.get("required_tools", []),
             default_skills=agent_defaults.get("skills", []),

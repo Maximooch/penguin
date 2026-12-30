@@ -371,6 +371,15 @@ ituv:
     verify: 300      # 5 minutes
 ```
 
+Each value is a positive integer in seconds. A phase stops at the earliest
+of its Blueprint limit, the worker's phase timeout, or the remaining task
+or project budget. This applies to native and Temporal workers. The default
+operator limits for implement, test, use and verify are 600, 300, 180 and
+120 seconds respectively. For example, an implementation timebox of 1800
+seconds still stops at 600 seconds under the default worker configuration.
+The phase limits are saved on import. Finish the current attempt before
+changing them through a Blueprint sync.
+
 Each task progresses through phases:
 
 ```

@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from typing import Any
 
+from penguin.runtime.clarification_view import shared_status
 from penguin.system.execution_context import get_current_execution_context
 from penguin.system.runtime_events import wrap_opencode_event
 from penguin.system.state import Message, MessageCategory
@@ -225,7 +226,7 @@ async def emit_opencode_session_status(
         "status": {"type": status_type},
     }
     if info:
-        properties["info"] = info
+        properties["info"] = shared_status(status_type, info)
 
     await owner.event_bus.emit(
         "opencode_event",
@@ -330,6 +331,18 @@ async def emit_ui_event(
 
     if isinstance(data, dict):
         data = filter_internal_markers_from_event(data)
+        if event_type == "status":
+            status = data.get("status_type")
+            if isinstance(status, str) and status.startswith("clarification_"):
+                data = {
+                    **{
+                        key: data[key]
+                        for key in ("session_id", "conversation_id", "agent_id")
+                        if isinstance(data.get(key), str)
+                    },
+                    "status_type": status,
+                    "data": shared_status(status, data.get("data")),
+                }
 
     execution_context = get_current_execution_context()
 

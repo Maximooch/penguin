@@ -448,12 +448,10 @@ def test_runmode_help_text_reflects_continuous_mode_truth():
     result = runner.invoke(get_command(app), ["--help"], prog_name="penguin")
 
     assert result.exit_code == 0
-    assert "24/7 mode" in result.stdout
-    assert "ready" in result.stdout and "frontier" in result.stdout
-    assert "determining" in result.stdout
-    assert "next" in result.stdout and "steps" in result.stdout
-    assert "blueprint/task-defined time" in result.stdout
-    assert "limits" in result.stdout and "CLI" in result.stdout
+    assert "ready" in result.stdout and "idle" in result.stdout
+    assert "choose" in result.stdout and "work" in result.stdout
+    assert "minutes" in result.stdout and "retries" in result.stdout
+    assert "shorter" in result.stdout and "budget" in result.stdout
 
 
 def test_handle_run_mode_reports_waiting_input_honestly():
@@ -566,7 +564,7 @@ def test_project_start_resolves_unique_project_name_and_runs_with_project_contex
             list_tasks_async=AsyncMock(return_value=[ready_task]),
             get_ready_tasks_async=AsyncMock(return_value=[ready_task]),
         ),
-        start_run_mode=AsyncMock(return_value=None),
+        start_run_mode=AsyncMock(return_value={"status": "idle"}),
     )
 
     with patch.object(cli_module, "_initialize_core_components_globally", AsyncMock()),          patch.object(cli_module, "_core", core),          patch.object(cli_module, "console"):
@@ -574,7 +572,12 @@ def test_project_start_resolves_unique_project_name_and_runs_with_project_contex
 
     core.start_run_mode.assert_awaited_once()
     _, kwargs = core.start_run_mode.await_args
-    assert kwargs["context"] == {"project_id": project.id}
+    assert kwargs["context"] == {
+        "project_id": project.id,
+        "session_id": None,
+        "conversation_id": None,
+        "directory": None,
+    }
     assert kwargs["continuous"] is True
     assert kwargs["time_limit"] == 15
     assert kwargs["mode_type"] == "project"

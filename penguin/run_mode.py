@@ -18,9 +18,20 @@ from penguin.config import (
     NEED_USER_CLARIFICATION_PHRASE,
 )
 from penguin.project.claims import scheduled_task
+from penguin.project.exceptions import StateTransitionError
+from penguin.project.turns import ProjectTurnError, project_turn
+from penguin.runtime.clarification_view import shared_status, turn_metadata
 from penguin.runtime.clarifications import record_question
 from penguin.runtime.evidence import observed_changes
-from penguin.runtime.execution import execute_attempt, execute_claim, ready_for_review
+from penguin.runtime.execution import RunStopped, execute_attempt, execute_claim, ready_for_review
+from penguin.runtime.runmode_outcome import RunModeOutcome
+from penguin.runtime.time_limits import (
+    InvocationExpired,
+    InvocationLimit,
+    invocation,
+    remaining_seconds,
+    validate_minutes,
+)
 from penguin.system.state import MessageCategory
 
 logger = logging.getLogger(__name__)
@@ -89,7 +100,7 @@ class RunMode:
             core: PenguinCore instance to use
             max_iterations: Optional explicit iteration limit per task. ``None``
                 means no Penguin-local iteration limit.
-            time_limit: Optional time limit in minutes for continuous mode
+            time_limit: Optional invocation time limit in positive whole minutes
             event_callback: Optional callback for emitting events to UI
             api_client_override: Optional request-scoped API client.
             model_config_override: Optional request-scoped model configuration.
@@ -109,6 +120,7 @@ class RunMode:
         self.start_time = datetime.now()
         self.last_health_check = datetime.now()
         self.health_check_interval = timedelta(seconds=30)
+        validate_minutes(time_limit)
         self.time_limit = timedelta(minutes=time_limit) if time_limit else None
 
         # Task completion settings from config
@@ -259,13 +271,12 @@ class RunMode:
 
     async def _on_task_needs_input(self, data):
         """Handle task needs input event."""
-        prompt = data.get("prompt", "Task needs input")
-        logger.warning(f"Event: Task needs user input - {prompt}.")
+        logger.info("Task needs user input")
         await self._emit_event(
             {
                 "type": "status",
                 "status_type": "clarification_needed_eventbus",
-                "data": {"prompt": prompt, **data},
+                "data": shared_status("clarification_needed_eventbus", data),
             }
         )
 
@@ -324,8 +335,9 @@ class RunMode:
                     await self.core.emit_ui_event(event_type, event_data)
 
             # Also use callback if provided AND it's not the same handler already reached
-            if self.event_callback and self.event_callback is not getattr(
-                self.core, "_handle_run_mode_event", None
+            if self.event_callback and (
+                not hasattr(self.core, "emit_ui_event")
+                or self.event_callback is not getattr(self.core, "_handle_run_mode_event", None)
             ):
                 await self.event_callback(event_data)
 
@@ -349,8 +361,41 @@ class RunMode:
         Returns:
             Dictionary with task execution results
         """
-        self.current_task_name = name
+        project_id = (context or {}).get("project_id")
+        try:
+            async with invocation(
+                getattr(self.core, "project_manager", None), project_id, self.time_limit
+            ) as limit:
+                return await self._start_one(name, description, context, limit)
+        except InvocationExpired as exc:
+            outcome = RunModeOutcome(
+                project_id, reason=str(exc), task_id=(context or {}).get("task_id")
+            )
+            await self._report_time_limit(outcome)
+            return outcome.view()
 
+    async def _report_time_limit(self, outcome: RunModeOutcome) -> None:
+        await self._emit_event(
+            {
+                "type": "status",
+                "status_type": "time_limit_reached",
+                "data": {
+                    "summary": outcome.view()["message"],
+                    "reason": outcome.reason,
+                    "task_id": outcome.task_id,
+                    "project_id": outcome.project_id,
+                },
+            }
+        )
+
+    async def _start_one(
+        self,
+        name: str,
+        description: str | None,
+        context: dict[str, Any] | None,
+        limit: InvocationLimit,
+    ) -> dict[str, Any]:
+        self.current_task_name = name
         try:
             if not self._is_session_goal_context(context):
                 self._setup_event_handlers()
@@ -437,6 +482,8 @@ class RunMode:
                 }
 
             # Use task description if found and none was provided
+            if task and not project_id:
+                await limit.include_project(project_manager, getattr(task, "project_id", None))
             if task and not description:
                 description = task.description
 
@@ -546,17 +593,12 @@ class RunMode:
         if not task_id or task_id == "user_specified":
             return None
 
-        remaining_seconds = None
-        if self.continuous_mode and self.time_limit is not None:
-            remaining_seconds = (
-                self.time_limit - (datetime.now() - self.start_time)
-            ).total_seconds()
         return await asyncio.to_thread(
             record_question,
             project_manager.storage,
             task_id,
             prompt,
-            remaining_seconds=remaining_seconds,
+            remaining_seconds=remaining_seconds(),
         )
 
     async def resume_with_clarification(
@@ -636,7 +678,7 @@ class RunMode:
         resumed_context = {
             "task_id": task.id,
             "project_id": getattr(task, "project_id", None),
-            "metadata": metadata,
+            "internal_prompt": True,
             "clarification_answer": answer,
             "clarification_prompt": clarification.get("prompt"),
             "clarification_answered_by": answered_by,
@@ -645,7 +687,7 @@ class RunMode:
         async def resume_task() -> Dict[str, Any]:
             resumed_context.update(
                 phase=task.phase, phase_value=task.phase.value,
-                status=task.status.value, metadata=task.metadata,
+                status=task.status.value, metadata=turn_metadata(task.metadata),
             )
             await self._emit_event(
                 {
@@ -653,9 +695,8 @@ class RunMode:
                     "status_type": "clarification_answered",
                     "data": {
                         "task_id": task.id,
-                        "prompt": clarification.get("prompt"),
-                        "answer": answer,
-                        "answered_by": answered_by,
+                        "question_id": clarification.get("question_id"),
+                        "run_id": clarification.get("run_id"),
                     },
                 }
             )
@@ -686,7 +727,9 @@ class RunMode:
         task_description: Optional[str] = None,
         project_id: Optional[str] = None,
         use_dag: bool = True,
-    ) -> None:
+        *,
+        single_selection: bool = False,
+    ) -> dict[str, Any]:
         """
         Start continuous operation mode.
 
@@ -695,7 +738,37 @@ class RunMode:
             task_description: Optional description/message if no specific task
             project_id: Optional project ID to scope task selection (enables DAG scheduling)
             use_dag: If True and project_id is set, use DAG-based task selection
+            single_selection: Stop after one project claim without scheduling another
         """
+        if single_selection and not project_id:
+            raise ValueError("Single project selection requires a project ID")
+        outcome = RunModeOutcome(project_id)
+        try:
+            async with invocation(
+                getattr(self.core, "project_manager", None), project_id, self.time_limit
+            ) as limit:
+                await self._select_tasks(
+                    specified_task_name, task_description, project_id, use_dag,
+                    single_selection, outcome, limit,
+                )
+        except InvocationExpired as exc:
+            outcome.reason = str(exc)
+            await self._report_time_limit(outcome)
+        finally:
+            logger.debug("RunMode: Entering graceful shutdown for continuous mode.")
+            await self._graceful_shutdown(outcome.view())
+        return outcome.view()
+
+    async def _select_tasks(
+        self,
+        specified_task_name: str | None,
+        task_description: str | None,
+        project_id: str | None,
+        use_dag: bool,
+        single_selection: bool,
+        outcome: RunModeOutcome,
+        limit: InvocationLimit,
+    ) -> None:
         try:
             self._setup_event_handlers()
             self.continuous_mode = True
@@ -711,8 +784,8 @@ class RunMode:
                     f"DAG scheduling: {'enabled' if use_dag and project_id else 'disabled'}\n"
                 )
                 + (
-                    f"Time limit: {self.time_limit.total_seconds() / 60:.1f} minutes\n"
-                    if self.time_limit
+                    f"Time remaining: {limit.remaining() / 60:.1f} minutes\n"
+                    if limit.end is not None
                     else ""
                 )
                 + "Press Ctrl+C to initiate graceful shutdown"
@@ -743,8 +816,12 @@ class RunMode:
                         if not project_id and task.project_id:
                             project_id = task.project_id
                             self._active_project_id = project_id
+                            outcome.project_id = project_id
                 except Exception as e:
                     logger.debug(f"Could not find task '{specified_task_name}': {e}")
+
+            if project_id and specified_task_name:
+                await limit.include_project(self.core.project_manager, project_id)
 
             # If user specified a description but no task name, create a temporary task
             if task_description and not specified_task_name:
@@ -758,28 +835,9 @@ class RunMode:
                     f"RunMode: Continuous mode loop - shutdown_requested: {self._shutdown_requested}"
                 )
 
-                # Check time limit
-                if (
-                    self.time_limit
-                    and (datetime.now() - self.start_time) >= self.time_limit
-                ):
-                    logger.debug("RunMode: Time limit reached")
-                    await self._emit_event(
-                        {
-                            "type": "message",
-                            "role": "system",
-                            "content": "RunMode: Time limit reached, initiating shutdown...",
-                            "category": MessageCategory.SYSTEM,
-                        }
-                    )
-                    await self._emit_event(
-                        {
-                            "type": "status",
-                            "status_type": "time_limit_reached",
-                            "data": {"mode": "continuous"},
-                        }
-                    )
-                    self._shutdown_requested = True
+                if limit.remaining() <= 0:
+                    outcome.reason = limit.source
+                    await self._report_time_limit(outcome)
                     break
 
                 # Check for interrupts using Core's state
@@ -817,6 +875,7 @@ class RunMode:
                             if blocked_candidates
                             else "no_project_tasks_available"
                         )
+                        outcome.reason = idle_reason
                         await self._emit_event(
                             {
                                 "type": "status",
@@ -859,11 +918,13 @@ class RunMode:
                     if not claim.acquired:
                         # A stale selection must never enter the Engine. Re-select
                         # the frontier without racing the successful claimant.
-                        if specified_task_name:
+                        if specified_task_name or single_selection:
+                            outcome.reason = "task_unavailable"
                             self._shutdown_requested = True
                             break
                         await asyncio.sleep(0.1)
                         continue
+                    outcome.task_id = task_id
                     task_result = await execute_claim(
                         project_manager,
                         task_id,
@@ -883,17 +944,22 @@ class RunMode:
                     )
                     review_ready = project_task and not waiting and self._ready_for_review(task_result)
                     if review_ready and project_manager:
-                        await project_manager.mark_task_execution_ready_for_review_async(
-                            task_id=task_id,
-                            executor_id="runmode",
-                            response=task_result.get("message", ""),
-                            task_prompt=f"RunMode execution: {task_data['name']}",
-                            context={
-                                "source": "runmode_continuous",
-                                **observed_changes(task_result),
-                            },
-                            **({"claim_id": claim.owner} if claim.owner else {}),
-                        )
+                        try:
+                            await project_manager.mark_task_execution_ready_for_review_async(
+                                task_id=task_id,
+                                executor_id="runmode",
+                                response=task_result.get("message", ""),
+                                task_prompt=f"RunMode execution: {task_data['name']}",
+                                context={
+                                    "source": "runmode_continuous",
+                                    **observed_changes(task_result),
+                                },
+                                **({"claim_id": claim.owner} if claim.owner else {}),
+                            )
+                        except StateTransitionError:
+                            outcome.reason = "review_rejected"
+                            break
+                        outcome.submitted += 1
                 if waiting or (
                     not self._ready_for_review(task_result)
                     and (
@@ -902,6 +968,9 @@ class RunMode:
                     )
                 ):
                     reason = "waiting_input" if waiting else "unfinished_execution"
+                    outcome.reason = reason
+                    if waiting and isinstance(task_result.get("message"), str):
+                        outcome.question = task_result["message"]
                     await self._emit_event(
                         {
                             "type": "status",
@@ -923,6 +992,18 @@ class RunMode:
                             },
                         }
                     )
+                    if single_selection:
+                        outcome.reason = "pending_review"
+                        break
+                if single_selection and not review_ready:
+                    status = task_result.get("status")
+                    if task_result.get("completion_type") == "emergency_stop":
+                        outcome.reason = "emergency_stop"
+                    elif status in self.TERMINAL_TASK_STATUSES | self.RETRYABLE_TASK_ERROR_STATUSES:
+                        outcome.reason = status
+                    else:
+                        outcome.reason = "unfinished_execution"
+                    break
                 # Check if we got an LLM empty response error - retry instead of stopping
                 if task_result.get("status") == "llm_empty_response_error":
                     consecutive_empty_responses += 1
@@ -935,6 +1016,7 @@ class RunMode:
                             "ending continuous mode.",
                             consecutive_empty_responses,
                         )
+                        outcome.reason = "llm_empty_response_error"
                         await self._emit_event(
                             {
                                 "type": "message",
@@ -966,6 +1048,7 @@ class RunMode:
 
                 # The model asked for an emergency stop.
                 if task_result.get("completion_type") == "emergency_stop":
+                    outcome.reason = "emergency_stop"
                     logger.warning("RunMode: emergency stop requested by the model.")
                     await self._emit_event(
                         {
@@ -981,6 +1064,7 @@ class RunMode:
 
                 # The next task cannot do better: end instead of spinning.
                 if task_status in self.TERMINAL_TASK_STATUSES:
+                    outcome.reason = task_status
                     logger.warning(
                         "RunMode: task ended with status %s; ending continuous mode.",
                         task_status,
@@ -1003,6 +1087,7 @@ class RunMode:
                         f"Error during task execution: {task_result.get('message')}"
                     )
                     if consecutive_task_errors >= self.MAX_CONSECUTIVE_TASK_ERRORS:
+                        outcome.reason = task_status
                         await self._emit_event(
                             {
                                 "type": "message",
@@ -1040,7 +1125,8 @@ class RunMode:
                     continue
 
                 # Check if we should exit continuous mode based on the result
-                if task_result.get("completion_type") == "user_specified":
+                if not project_task and task_result.get("completion_type") == "user_specified":
+                    outcome.reason = "user_specified"
                     msg_content = "RunMode: User-specified task completed, waiting for further instructions."
                     await self._emit_event(
                         {
@@ -1060,6 +1146,12 @@ class RunMode:
                     self._shutdown_requested = True
                     break
 
+                if project_task and task_status not in self.RETRYABLE_TASK_ERROR_STATUSES:
+                    # An unrecognized engine outcome cannot release and immediately
+                    # re-run the same project task indefinitely.
+                    outcome.reason = "unfinished_execution"
+                    break
+
                 # If this was the user-specified task, clear it after execution
                 # so we can move on to other tasks
                 if specified_task_name and task_data["name"] == specified_task_name:
@@ -1071,8 +1163,11 @@ class RunMode:
 
             logger.debug("RunMode: Exiting continuous mode main loop")
 
+        except RunStopped as exc:
+            outcome.reason = exc.decision.status
         except KeyboardInterrupt:
             logger.info("RunMode: Keyboard interrupt received during continuous mode.")
+            outcome.reason = "interrupted"
             self._shutdown_requested = True
             await self._emit_event(
                 {
@@ -1090,6 +1185,7 @@ class RunMode:
                 }
             )
         except Exception as e:
+            outcome.reason = "error"
             logger.error(
                 f"RunMode: Continuous operation error: {str(e)}", exc_info=True
             )
@@ -1102,9 +1198,6 @@ class RunMode:
                 }
             )
             raise
-        finally:
-            logger.debug("RunMode: Entering graceful shutdown for continuous mode.")
-            await self._graceful_shutdown()
 
     async def _get_next_task_data(
         self,
@@ -1181,6 +1274,8 @@ class RunMode:
 
         except Exception as e:
             logger.debug(f"Error getting next task: {e}")
+            if project_id:
+                raise
 
         return None
 
@@ -1205,7 +1300,7 @@ class RunMode:
                 "id": task.id,
                 "project_id": task.project_id,
                 "priority": task.priority,
-                "metadata": getattr(task, "metadata", {}),
+                "metadata": turn_metadata(getattr(task, "metadata", {})),
                 "status": task.status.value,
                 "progress": getattr(task, "progress", 0),
                 "due_date": task.due_date,
@@ -1273,7 +1368,7 @@ class RunMode:
                     {"type": "error", "source": "health_check", "message": str(e)}
                 )
 
-    async def _graceful_shutdown(self) -> None:
+    async def _graceful_shutdown(self, outcome: dict[str, Any] | None = None) -> None:
         """Perform graceful shutdown of RunMode."""
         logger.debug("Starting graceful shutdown")
         await self._emit_event(
@@ -1309,7 +1404,15 @@ class RunMode:
             }
         )
         await self._emit_event(
-            {"type": "status", "status_type": "shutdown_completed", "data": {}}
+            {
+                "type": "status", "status_type": "shutdown_completed",
+                "data": {
+                    "summary": (
+                        "Waiting for an answer."
+                        if outcome["status"] == "waiting_input" else outcome["message"]
+                    )
+                } if outcome else {},
+            }
         )
 
     async def _execute_task(
@@ -1498,7 +1601,10 @@ class RunMode:
                 "task_id": task_id,
                 "task_name": name,
                 "completion_phrases": completion_phrases,
-                "enable_events": not self._is_session_goal_context(context),
+                # The Engine's generic event bus includes the full task prompt
+                # and context. A resumed turn contains a private operator reply.
+                "enable_events": not self._is_session_goal_context(context)
+                and "clarification_answer" not in (context or {}),
                 "message_callback": message_callback,
                 "agent_id": agent_override,
                 "agent_role": agent_role,
@@ -1510,49 +1616,49 @@ class RunMode:
                 run_task_kwargs["api_client_override"] = self.api_client_override
             if self.model_config_override is not None:
                 run_task_kwargs["model_config_override"] = self.model_config_override
-            result = await self.core.engine.run_task(**run_task_kwargs)
-            provider_error_emitted = await self._emit_provider_error_message(result)
+            async with project_turn(self.core, run_task_kwargs):
+                result = await self.core.engine.run_task(**run_task_kwargs)
+                provider_error_emitted = await self._emit_provider_error_message(result)
+                completion_type = self._determine_completion_type(name, context, result)
 
-            # Non-streaming providers return the final assistant text without
-            # invoking message_callback. Forward that result once so transcript
-            # consumers see the same final message as streaming providers.
-            final_assistant_response = result.get("assistant_response", "")
-            if (
-                isinstance(final_assistant_response, str)
-                and final_assistant_response
-                and not assistant_chunk_forwarded
-                and not provider_error_emitted
-            ):
+                # Non-streaming providers return the final assistant text without
+                # invoking message_callback. Forward that result once so transcript
+                # consumers see the same final message as streaming providers.
+                final_assistant_response = result.get("assistant_response", "")
+                if (
+                    isinstance(final_assistant_response, str)
+                    and final_assistant_response
+                    and not assistant_chunk_forwarded
+                    and not provider_error_emitted
+                    and completion_type != "clarification_needed"
+                ):
+                    try:
+                        await self.core._handle_stream_chunk(
+                            final_assistant_response,
+                            message_type="assistant",
+                            role="assistant",
+                        )
+                    except Exception:
+                        pass  # Never break RunMode on UI errors
+                    else:
+                        assistant_chunk_forwarded = True
+
+                # Ensure any active streaming message is finalised so UI gets a single completed panel
                 try:
-                    await self.core._handle_stream_chunk(
-                        final_assistant_response,
-                        message_type="assistant",
-                        role="assistant",
-                    )
-                except Exception:
-                    pass  # Never break RunMode on UI errors
-                else:
-                    assistant_chunk_forwarded = True
-
-            # Ensure any active streaming message is finalised so UI gets a single completed panel
-            try:
-                finalized_msg = self.core.finalize_streaming_message()
-                if finalized_msg:
-                    logger.debug(
-                        f"Finalized streaming message: {finalized_msg.get('content', '')[:50]}..."
-                    )
-            except Exception as e:
-                logger.warning(
-                    f"Error finalizing streaming message: {e}"
-                )  # Log the error instead of silently passing
+                    finalized_msg = self.core.finalize_streaming_message()
+                    if finalized_msg:
+                        logger.debug(
+                            f"Finalized streaming message: {finalized_msg.get('content', '')[:50]}..."
+                        )
+                except Exception as e:
+                    logger.warning(
+                        f"Error finalizing streaming message: {e}"
+                    )  # Log the error instead of silently passing
 
             # Log completion
             logger.info(
                 f"Task '{name}' finished with Engine - status: {result.get('status')}"
             )
-
-            # Determine completion type
-            completion_type = self._determine_completion_type(name, context, result)
 
             if completion_type == "clarification_needed":
                 prompt = (
@@ -1567,13 +1673,11 @@ class RunMode:
                     {
                         "type": "status",
                         "status_type": "clarification_needed",
-                        "data": {
-                            "task_name": name,
+                        "data": shared_status("clarification_needed", {
                             "task_id": (context or {}).get("task_id")
                             or (context or {}).get("id"),
-                            "prompt": prompt,
                             "clarification": clarification,
-                        },
+                        }),
                     }
                 )
 
@@ -1606,6 +1710,9 @@ class RunMode:
                 "recoverable": result.get("recoverable"),
             }
 
+        except ProjectTurnError as exc:
+            logger.warning("Project task admission failed: %s", type(exc.__cause__).__name__)
+            return {"status": "failed", "message": str(exc), "completion_type": "error"}
         except Exception as e:
             # Handle LLMEmptyResponseError with specific user guidance
             from penguin.utils.errors import LLMEmptyResponseError

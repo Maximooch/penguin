@@ -29,19 +29,23 @@ def runtime() -> Iterator[ProcessRuntime]:
         instance.cleanup()
 
 
-def _wait_for_stdout(
-    runtime: ProcessRuntime, process_id: str, sequence: int = 1
-) -> None:
-    """Synchronize with the child without consuming its output."""
+def _wait_for_stdout(runtime: ProcessRuntime, process_id: str, expected: str) -> None:
+    """Wait for content without advancing a cursor or assuming pipe boundaries."""
     record = runtime._processes[process_id]
+
+    def captured() -> bool:
+        return expected in "".join(
+            event.text for event in record.events if event.stream == "stdout"
+        )
+
     with record.changed:
-        assert record.changed.wait_for(lambda: record.next_sequence > sequence, 3)
+        assert record.changed.wait_for(captured, 5)
 
 
 def test_first_default_poll_recovers_ready_output(runtime: ProcessRuntime) -> None:
     started = runtime.start(python_command("print('hello'); input()"), stdin=True)
     process_id = started["process_id"]
-    _wait_for_stdout(runtime, process_id)
+    _wait_for_stdout(runtime, process_id, "hello")
 
     polled = runtime.poll(process_id)
 
@@ -62,15 +66,15 @@ def test_returned_cursor_does_not_skip_output(
     cursor = started["next_sequence"]
     if after_output:
         runtime.write_stdin(process_id, "go\n")
-        _wait_for_stdout(runtime, process_id)
+        _wait_for_stdout(runtime, process_id, "first")
         first = runtime.poll(process_id)
         assert "first" in first["output"]
         cursor = first["next_sequence"]
 
     runtime.write_stdin(process_id, "go\n")
-    _wait_for_stdout(runtime, process_id, 2 if after_output else 1)
-    polled = runtime.poll(process_id, since_sequence=cursor)
     expected = "second" if after_output else "first"
+    _wait_for_stdout(runtime, process_id, expected)
+    polled = runtime.poll(process_id, since_sequence=cursor)
 
     # Prove the bytes were captured before asserting cursor-based delivery.
     assert expected in runtime.poll(process_id, since_sequence=0)["output"]

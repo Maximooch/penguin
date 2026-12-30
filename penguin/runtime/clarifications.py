@@ -20,10 +20,12 @@ from penguin.project.clarification_policy import (
 )
 from penguin.project.exceptions import StateTransitionError, ValidationError
 from penguin.project.models import TaskPhase, TaskStatus
+from penguin.security.approval_owner import approval_owner
 from penguin.system.execution_context import get_current_execution_context
 from penguin.system.process_owner import local_process_owner
 
 from .attempts import active_run, begin_attempt, claim_attempt, settle_attempt
+from .clarification_view import audience_tag
 from .lifecycle.decisions import active_seconds
 from .persistence import append_event, write_job
 
@@ -77,6 +79,9 @@ def _scope(db: sqlite3.Connection, task: Task) -> str:
         )
     }
     fields["conversation_id"] = fields["conversation_id"] or fields["session_id"]
+    if owner := approval_owner():
+        # Store only the hash of the complete scope, never a caller's credential.
+        fields["credential_owner"] = owner
     fields["require_existing_session"] = getattr(
         context, "require_existing_session", False
     )
@@ -167,6 +172,7 @@ def record_question(
             "reason": "input_required",
             "options": [],
         }
+        question["_audience"] = audience_tag(question["question_id"])
         due_at = deadline(task, question).isoformat(timespec="microseconds")
         question["due_at"] = due_at
         task.metadata.setdefault("clarification_requests", []).append(question)

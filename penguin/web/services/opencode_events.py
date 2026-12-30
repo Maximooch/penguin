@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from penguin.runtime.clarification_view import session_status
 from penguin.system.runtime_events import (
     opencode_payload_from_runtime_event,
     runtime_event_from_opencode,
@@ -171,6 +172,9 @@ def normalize_opencode_event(
 
 def sse_event_frame(event: dict[str, Any]) -> str:
     """Serialize a normalized OpenCode event as one SSE frame."""
+    properties = event.get("properties")
+    if event.get("type") == "session.status" and isinstance(properties, dict):
+        event = {**event, "properties": session_status(properties)}
     event_id = event.get("id")
     prefix = f"id: {event_id}\n" if isinstance(event_id, str) and event_id else ""
     return f"{prefix}data: {json.dumps(event)}\n\n"
@@ -193,6 +197,9 @@ def record_opencode_event(
     runtime_event = runtime_event_from_opencode(data)
     if runtime_event is None:
         return None
+    payload = runtime_event.get("payload")
+    if runtime_event.get("type") == "session.status" and isinstance(payload, dict):
+        runtime_event["payload"] = session_status(payload)
 
     if persist:
         from penguin.system.runtime_event_ledger import get_runtime_event_ledger

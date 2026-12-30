@@ -20,7 +20,7 @@ from penguin.runtime.verification import recheck_approval
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
 from .runtime_jobs import RuntimeJobRecord
-from .exceptions import StateTransitionError, StorageError
+from .exceptions import StateTransitionError, StorageError, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -226,9 +226,16 @@ class ProjectStorage:
 
     # Project operations
     
-    def create_project(self, project: Project) -> None:
-        """Create a new project in the database."""
+    def create_project(
+        self, project: Project, *, tasks: list[Task] | None = None
+    ) -> None:
+        """Publish a project and any imported tasks in the same transaction."""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM projects WHERE name=?", (project.name,)
+            ).fetchone():
+                raise ValidationError("Project name already exists", field="name")
             conn.execute("""
                 INSERT INTO projects (
                     id, name, description, status, created_at, updated_at,
@@ -246,6 +253,10 @@ class ProjectStorage:
                 project.budget_tokens, project.budget_minutes,
                 project.start_date, project.due_date
             ))
+            for task in tasks or []:
+                if task.project_id != project.id:
+                    raise ValidationError("Initial task belongs to another project")
+                self._insert_task(conn, task)
             conn.commit()
     
     def get_project(self, project_id: str) -> Optional[Project]:
@@ -263,14 +274,13 @@ class ProjectStorage:
     def get_project_by_name(self, name: str) -> Optional[Project]:
         """Get a project by name."""
         with self._get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM projects WHERE name = ?", (name,)
-            ).fetchone()
+            rows = conn.execute(
+                "SELECT * FROM projects WHERE name = ? LIMIT 2", (name,)
+            ).fetchall()
             
-            if not row:
+            if len(rows) != 1:
                 return None
-            
-            return self._row_to_project(row)
+            return self._row_to_project(rows[0])
     
     def update_project(self, project: Project) -> None:
         """Update an existing project."""
@@ -316,57 +326,76 @@ class ProjectStorage:
             rows = conn.execute(query, params).fetchall()
             return [self._row_to_project(row) for row in rows]
 
+    @staticmethod
+    def projects_with_counts(db_path: Path) -> list[dict[str, Any]]:
+        """Read project summaries in one query without initializing or migrating."""
+        if not db_path.exists():
+            return []
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                "SELECT p.id,p.name,p.status,p.created_at,COUNT(t.id) AS task_count "
+                "FROM projects p LEFT JOIN tasks t ON t.project_id=p.id "
+                "GROUP BY p.id ORDER BY p.created_at DESC,p.id"
+            )]
+        finally:
+            conn.close()
+
     # Task operations
 
     def create_task(self, task: Task) -> None:
         """Create a new task in the database."""
+        with self._get_connection() as conn:
+            self._insert_task(conn, task)
+            conn.commit()
+
+    def _insert_task(self, conn: sqlite3.Connection, task: Task) -> None:
+        """Validate and insert one task in the caller's transaction."""
         task.validate_state()
         if task.status == TaskStatus.PENDING_REVIEW:
             raise StateTransitionError(
                 "Create the task before submitting review evidence",
                 "new", "pending_review", task.id,
             )
-        with self._get_connection() as conn:
-            conn.execute("""
-                INSERT INTO tasks (
-                    id, title, description, status, phase, phase_started_at,
-                    created_at, updated_at, priority, project_id, parent_task_id,
-                    tags, dependencies, due_date, progress, metadata, artifact_evidence,
-                    review_notes, reviewed_by, reviewed_at, budget_tokens,
-                    budget_minutes, allowed_tools, acceptance_criteria,
-                    definition_of_done, blueprint_id, blueprint_source, dependency_specs, recipe
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                task.id, task.title, task.description, task.status.value,
-                task.phase.value, task.phase_started_at,
-                task.created_at, task.updated_at, task.priority,
-                task.project_id, task.parent_task_id,
-                json.dumps(task.tags) if task.tags else None,
-                json.dumps(task.dependencies) if task.dependencies else None,
-                task.due_date, task.progress,
-                json.dumps(task.metadata) if task.metadata else None,
-                json.dumps([artifact.to_dict() for artifact in task.artifact_evidence]) if task.artifact_evidence else None,
-                task.review_notes, task.reviewed_by, task.reviewed_at,
-                task.budget_tokens, task.budget_minutes,
-                json.dumps(task.allowed_tools) if task.allowed_tools else None,
-                json.dumps(task.acceptance_criteria) if task.acceptance_criteria else None,
-                task.definition_of_done, task.blueprint_id, task.blueprint_source,
-                json.dumps([spec.to_dict() for spec in task.dependency_specs]) if task.dependency_specs else None,
-                task.recipe
-            ))
+        conn.execute("""
+            INSERT INTO tasks (
+                id, title, description, status, phase, phase_started_at,
+                created_at, updated_at, priority, project_id, parent_task_id,
+                tags, dependencies, due_date, progress, metadata, artifact_evidence,
+                review_notes, reviewed_by, reviewed_at, budget_tokens,
+                budget_minutes, allowed_tools, acceptance_criteria,
+                definition_of_done, blueprint_id, blueprint_source, dependency_specs, recipe
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            task.id, task.title, task.description, task.status.value,
+            task.phase.value, task.phase_started_at,
+            task.created_at, task.updated_at, task.priority,
+            task.project_id, task.parent_task_id,
+            json.dumps(task.tags) if task.tags else None,
+            json.dumps(task.dependencies) if task.dependencies else None,
+            task.due_date, task.progress,
+            json.dumps(task.metadata) if task.metadata else None,
+            json.dumps([artifact.to_dict() for artifact in task.artifact_evidence]) if task.artifact_evidence else None,
+            task.review_notes, task.reviewed_by, task.reviewed_at,
+            task.budget_tokens, task.budget_minutes,
+            json.dumps(task.allowed_tools) if task.allowed_tools else None,
+            json.dumps(task.acceptance_criteria) if task.acceptance_criteria else None,
+            task.definition_of_done, task.blueprint_id, task.blueprint_source,
+            json.dumps([spec.to_dict() for spec in task.dependency_specs]) if task.dependency_specs else None,
+            task.recipe
+        ))
 
-            if (task.metadata or {}).get("clarification_requests"):
-                conn.execute(
-                    "UPDATE tasks SET clarification_due_at='' WHERE id=?", (task.id,)
-                )
+        if (task.metadata or {}).get("clarification_requests"):
+            conn.execute(
+                "UPDATE tasks SET clarification_due_at='' WHERE id=?", (task.id,)
+            )
 
-            for record in task.execution_history:
-                self._insert_execution_record(conn, record)
+        for record in task.execution_history:
+            self._insert_execution_record(conn, record)
 
-            for transition in task.transition_history:
-                self._insert_state_transition(conn, task.id, transition)
-
-            conn.commit()
+        for transition in task.transition_history:
+            self._insert_state_transition(conn, task.id, transition)
 
     def get_task(self, task_id: str) -> Optional[Task]:
         """Get a task by ID with full execution history."""

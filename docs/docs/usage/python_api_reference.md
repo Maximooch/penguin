@@ -113,8 +113,10 @@ separate. Clarification summaries omit prior answers and private scope data.
 
 `run_task(task_id=..., project_id=...)` starts one **existing** project task
 through RunMode. The positional `task_description` is a title selector and
-must be unambiguous. Supply a session and directory when your caller has a
-specific execution scope. Use the same scope when submitting the answer.
+must be unambiguous. Named sessions must exist before execution. A directory
+must be inside a configured runtime root and match the session's directory.
+Penguin checks the saved agent, mode and allowed roots before dispatch. Supply
+the same scope when submitting the answer.
 
 ```python
 from penguin import PenguinAPI
@@ -147,6 +149,20 @@ A pending clarification has `status="waiting_input"` and
 a person so a delayed reply cannot answer a later question. The first valid
 answer resumes the original run. Stale, duplicate and out-of-scope answers
 return an error result. `pending_review` still requires a separate review.
+
+When an embedding host uses Penguin's HTTP authentication middleware, the
+SDK inherits the verified caller. The same credential can resume that run
+through `POST /api/v1/tasks/{task_id}/clarification/resume` after a restart
+if the credential identity key and session are still valid. A session ID,
+question ID or `answered_by` label alone grants no authority. Keep a plain
+local SDK invocation on the SDK for both steps.
+
+Shared status events carry task, question and run IDs. Fetch the task using
+the original credential to read the question. Credentials that do not own the
+question see its status only. Older persisted questions without a verifiable
+reader keep their status but omit their text. The operator's answer goes to
+the resumed model turn and stays in the local task record. HTTP task and
+project views, SDK snapshots and status events omit the answer.
 
 ## ProjectManager
 

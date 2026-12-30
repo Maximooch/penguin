@@ -534,7 +534,12 @@ async def test_start_project_threads_session_and_directory_into_runmode(tmp_path
     project = make_project()
     project.workspace_path = str(tmp_path / "fallback")
     ready_task = make_task("task-ready")
+    session = SimpleNamespace(id="session-test", metadata={"directory": str(tmp_path)})
     core = SimpleNamespace(
+        runtime_config=SimpleNamespace(project_root=tmp_path),
+        conversation_manager=SimpleNamespace(
+            session_manager=SimpleNamespace(sessions={session.id: (session, None)})
+        ),
         project_manager=SimpleNamespace(
             get_project=Mock(return_value=project),
             get_project_by_name=Mock(return_value=None),
@@ -712,21 +717,18 @@ async def test_run_project_from_inline_markdown_parses_then_starts_project():
     }
     core = SimpleNamespace(project_manager=SimpleNamespace())
 
-    with patch('penguin.web.services.projects.parse_project_specification_from_markdown', AsyncMock(return_value=parse_result)) as parse_mock, patch('penguin.web.services.projects.start_project_execution', AsyncMock(return_value=execution_result)) as start_mock:
+    with patch('penguin.project.commands.parse_project_specification_from_markdown', AsyncMock(return_value=parse_result)) as parse_mock, patch('penguin.project.commands.ProjectCommand.start', autospec=True, return_value=execution_result) as start_mock:
         response = await run_project(
             ProjectRunRequest(markdown_content='# Demo\n\n## Tasks\n- One', continuous=True, time_limit=15),
             core=core,
         )
 
     parse_mock.assert_awaited_once()
-    start_mock.assert_awaited_once_with(
-        core=core,
-        project_identifier='project-1',
-        continuous=True,
-        time_limit=15,
-        session_id=None,
-        directory=None,
-    )
+    start_mock.assert_awaited_once()
+    command, project_id = start_mock.await_args.args
+    assert command.core is core
+    assert command.continuous is True and command.time_limit == 15
+    assert project_id == 'project-1'
     assert response['source'] == 'inline_markdown'
     assert response['parse']['creation_result']['project']['id'] == 'project-1'
     assert response['execution']['execution']['result']['status'] == 'completed'
@@ -740,7 +742,7 @@ async def test_run_project_reports_parse_failures_as_400():
     parse_result = {'status': 'error', 'message': 'No tasks found'}
     core = SimpleNamespace(project_manager=SimpleNamespace())
 
-    with patch('penguin.web.services.projects.parse_project_specification_from_markdown', AsyncMock(return_value=parse_result)):
+    with patch('penguin.project.commands.parse_project_specification_from_markdown', AsyncMock(return_value=parse_result)):
         with pytest.raises(HTTPException) as exc_info:
             await run_project(ProjectRunRequest(markdown_content='# Empty'), core=core)
 

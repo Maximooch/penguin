@@ -778,35 +778,31 @@ class TestParallelExecution:
     """Verify that agents actually run in parallel."""
 
     @pytest.mark.asyncio
-    async def test_parallel_execution_is_faster(self, mock_core):
-        """Test that parallel execution completes faster than sequential."""
-        task_duration = 0.05  # 50ms per task
-        num_tasks = 4
+    async def test_all_workers_can_run_concurrently(self, mock_core: MagicMock) -> None:
+        """Require all four workers to enter before any worker can finish."""
+        agents = [f"parallel-{i}" for i in range(4)]
+        entered: set[str] = set()
+        all_running = asyncio.Event()
+        release = asyncio.Event()
 
-        async def timed_process(*args, **kwargs):
-            await asyncio.sleep(task_duration)
+        async def blocked_process(*, agent_id: str, input_data: dict[str, Any]) -> str:
+            entered.add(agent_id)
+            if entered == set(agents):
+                all_running.set()
+            await release.wait()
             return "Done"
 
-        mock_core.process = AsyncMock(side_effect=timed_process)
-        executor = AgentExecutor(mock_core, max_concurrent=4)
-
-        import time
-
-        start = time.time()
-
-        # Spawn all agents
-        for i in range(num_tasks):
-            await executor.spawn_agent(f"parallel-{i}", f"Task {i}")
-
-        # Wait for all
-        await executor.wait_for_all(timeout=5.0)
-
-        elapsed = time.time() - start
-
-        # Sequential would take ~200ms (4 * 50ms)
-        # Parallel should take ~50ms (+ overhead)
-        # Allow for overhead, but should be much faster than sequential
-        assert elapsed < (num_tasks * task_duration)  # Should be faster than sequential
+        mock_core.process = AsyncMock(side_effect=blocked_process)
+        executor = AgentExecutor(mock_core, max_concurrent=len(agents))
+        try:
+            for agent in agents:
+                await executor.spawn_agent(agent, "Task")
+            await asyncio.wait_for(all_running.wait(), timeout=5)
+            assert executor.running_count == len(agents)
+        finally:
+            release.set()
+            results = await executor.wait_for_all(timeout=5)
+        assert results == dict.fromkeys(agents, "Done")
 
 
 if __name__ == "__main__":

@@ -51,12 +51,7 @@ class OrchestrationConfig:
     temporal: TemporalConfig = field(default_factory=TemporalConfig)
     
     # ITUV phase timeouts (seconds)
-    phase_timeouts: Dict[str, int] = field(default_factory=lambda: {
-        "implement": 600,
-        "test": 300,
-        "use": 180,
-        "verify": 120,
-    })
+    phase_timeouts: Dict[str, int] = field(default_factory=dict)
     
     # Default retry settings
     default_max_retries: int = 3
@@ -64,6 +59,18 @@ class OrchestrationConfig:
     
     # Cleanup settings
     cleanup_completed_after_days: int = 30
+
+    def __post_init__(self) -> None:
+        """Share phase defaults across native workers and Temporal scheduling."""
+        from penguin.project.phase_limits import (
+            default_phase_limits,
+            validate_phase_limits,
+        )
+
+        self.phase_timeouts = {
+            **default_phase_limits(),
+            **validate_phase_limits(self.phase_timeouts),
+        }
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "OrchestrationConfig":
@@ -91,12 +98,7 @@ class OrchestrationConfig:
             backend=data.get("backend", "native"),
             storage_path=storage_path,
             temporal=temporal_config,
-            phase_timeouts=data.get("phase_timeouts", {
-                "implement": 600,
-                "test": 300,
-                "use": 180,
-                "verify": 120,
-            }),
+            phase_timeouts=data.get("phase_timeouts", {}),
             default_max_retries=data.get("default_max_retries", 3),
             default_retry_delay_sec=data.get("default_retry_delay_sec", 5),
             cleanup_completed_after_days=data.get("cleanup_completed_after_days", 30),

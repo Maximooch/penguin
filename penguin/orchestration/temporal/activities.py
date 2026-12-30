@@ -67,10 +67,15 @@ class WorkflowActivities:
 
         runner = None
         claimed = False
+        operator_seconds = None
         try:
             if activity is not None and activity.in_activity():
-                if activity.info().workflow_id != request.workflow_id:
+                info = activity.info()
+                if info.workflow_id != request.workflow_id:
                     raise ValidationError("Workflow identity mismatch")
+                # Use the broker's activity timeout, never a task's input payload.
+                if info.start_to_close_timeout is not None:
+                    operator_seconds = int(info.start_to_close_timeout.total_seconds())
             runner = ITUVRunner.from_core(
                 self.core, request.task_id, request.workflow_id
             )
@@ -84,7 +89,11 @@ class WorkflowActivities:
                 if name == "implement":
                     await runner.claim()
                     claimed = True
-                artifacts = await runner.execute(WorkflowPhase(name), request.evidence)
+                artifacts = await runner.execute(
+                    WorkflowPhase(name),
+                    request.evidence,
+                    operator_seconds=operator_seconds,
+                )
             return PhaseOutput(True, artifacts, request.context_snapshot_id)
         except asyncio.CancelledError:
             if runner and claimed:

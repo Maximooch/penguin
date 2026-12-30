@@ -34,12 +34,11 @@ async def start_run_mode(
     mode_type: str = "task",
     stream_callback_for_cli: Callable[[str], Awaitable[None]] | None = None,
     ui_update_callback_for_cli: Callable[[], Awaitable[None]] | None = None,
-    websocket_event_callback: Callable[[dict[str, Any]], Awaitable[None]]
-    | None = None,
+    websocket_event_callback: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     run_mode_factory: Callable[..., Any],
     log_error: Callable[..., None],
     logger: Any,
-) -> None:
+) -> dict[str, Any]:
     """Start and clean up RunMode against a core-like owner.
 
     Raises:
@@ -73,17 +72,19 @@ async def start_run_mode(
         owner.run_mode = run_mode
         owner._continuous_mode = continuous
 
-        if continuous:
-            project_id = (
-                (context or {}).get("project_id") if mode_type == "project" else None
-            )
-            await run_mode.start_continuous(
+        project_id = (
+            (context or {}).get("project_id") if mode_type == "project" else None
+        )
+        if mode_type == "project" and not project_id:
+            raise ValueError("Project execution requires an existing project ID")
+        if continuous or project_id:
+            return await run_mode.start_continuous(
                 specified_task_name=None if project_id else name,
                 task_description=None if project_id else description,
                 project_id=project_id,
+                **({"single_selection": True} if not continuous else {}),
             )
-        else:
-            await run_mode.start(name=name, description=description, context=context)
+        return await run_mode.start(name=name, description=description, context=context)
 
     except Exception as exc:
         owner._continuous_mode = False

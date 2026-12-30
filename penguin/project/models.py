@@ -15,6 +15,11 @@ from typing import Any, Dict, List, Optional, Union
 import json
 
 from penguin.project.exceptions import StateTransitionError
+from penguin.project.phase_limits import (
+    PHASE_LIMITS_KEY,
+    default_phase_limits,
+    phase_limit,
+)
 from penguin.utils.events import TaskEvent  ## type: ignore
 from penguin.utils.serialization import to_dict, from_dict  ## type: ignore
 
@@ -423,12 +428,7 @@ class Blueprint:
     
     # ITUV lifecycle defaults
     ituv_enabled: bool = True
-    phase_timebox_sec: Dict[str, int] = field(default_factory=lambda: {
-        "implement": 600,
-        "test": 300,
-        "use": 180,
-        "verify": 120
-    })
+    phase_timebox_sec: Dict[str, int] = field(default_factory=default_phase_limits)
     
     # Default agent routing
     default_agent_role: str = "implementer"
@@ -557,6 +557,8 @@ class Task:
             self.dependency_specs,
         )
         self.artifact_evidence = _normalize_artifact_evidence(self.artifact_evidence)
+        if PHASE_LIMITS_KEY in (self.metadata or {}):
+            self.phase_timebox_sec = phase_limit(self.metadata, self.phase.value)
     
     def can_transition_to(self, new_status: TaskStatus) -> bool:
         """Check if transition to new status is valid."""
@@ -608,6 +610,7 @@ class Task:
         vars(self).update(
             status=status,
             phase=phase,
+            phase_timebox_sec=phase_limit(self.metadata or {}, phase.value),
             phase_started_at=now if phase != self.phase else self.phase_started_at,
             updated_at=now,
         )

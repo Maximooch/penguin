@@ -14,6 +14,7 @@ from penguin.system.execution_context import get_current_execution_context
 from penguin.system.process_owner import local_process_owner
 
 from .persistence import append_event, write_job
+from .time_limits import attempt_seconds, invocation_expired
 
 if TYPE_CHECKING:
     import sqlite3
@@ -41,7 +42,7 @@ def active_run() -> str | None:
 
 
 def _environment_id() -> str | None:
-    """Read the active lease without booting an optional provider in a DB transaction."""
+    """Read the lease without booting optional providers in a DB transaction."""
     provider = sys.modules.get("penguin.environments.manager")
     lookup = getattr(provider, "active_environment", None)
     current = lookup() if callable(lookup) else None
@@ -98,7 +99,7 @@ def begin_attempt(
         status="running",
         parent_run_id=parent or (prior["job_id"] if prior else None),
         attempt_number=prior["attempt_number"] + 1 if prior else 1,
-        timeout_seconds=int(task.budget_minutes * 60) if task.budget_minutes else None,
+        timeout_seconds=attempt_seconds(db, task),
         claim_id=transition.user_id if transition else None,
         claim_started_at=transition.timestamp if transition else None,
         process_owner=local_process_owner(),
@@ -178,6 +179,8 @@ def record_task_transition(
         "pending_review": ("completed", "review_requested"),
         "completed": ("completed", "review_approved"),
     }.get(status)
+    if status == "active" and invocation_expired():
+        outcome = ("timed_out", "execution_deadline")
     if outcome:
         settle_attempt(db, run, *outcome)
         append_event(

@@ -128,6 +128,10 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         return environment_main(argv[1:])
 
     args = _normalize_argv(argv)
+    if args[:2] == ["project", "list"]:
+        from penguin.cli.project_list import main as project_list_main
+
+        return project_list_main(args[2:])
     if _first_arg(args) == "agent" and len(args) > 1:
         from penguin.cli.agent_runtime import AGENT_RUNTIME_COMMANDS, main as agent_main
 

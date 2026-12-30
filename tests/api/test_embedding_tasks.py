@@ -9,21 +9,69 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 
+from penguin.core_runtime.process_lifecycle import get_session_request_gate
 from penguin.project.manager import ProjectManager
 from penguin.project.models import TaskStatus
-from penguin.system.execution_context import ExecutionContext, execution_context_scope
+from penguin.security.approval_owner import approval_owner, approval_owner_scope
+from penguin.system.execution_context import (
+    ExecutionContext,
+    execution_context_scope,
+    get_current_execution_context,
+)
+from penguin.system.session_manager import SessionManager
+from penguin.system.state import Session
 from penguin.web.app import PenguinAPI
-from penguin.web.routes import ClarificationAnswerRequest, resume_task_clarification
+from penguin.web.middleware.auth import AuthConfig, AuthenticationMiddleware
+from penguin.web.routes import (
+    ClarificationAnswerRequest,
+    get_core,
+    resume_task_clarification,
+    router,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def _api(manager: ProjectManager, responses: Any) -> PenguinAPI:
+    sessions = SessionManager(
+        str(manager.workspace_path / "sessions"), auto_save_interval=0
+    )
+
+    def conversation_manager(actor: str) -> Any:
+        view = SimpleNamespace(session=Session(id="scratch"))
+
+        def load(target: str, *, require_existing_session: bool) -> bool:
+            assert require_existing_session
+            view.session = sessions.read_session(target, refresh=True).session
+            return view.session is not None
+
+        view.load = load
+        return SimpleNamespace(conversation=view)
+
+    def prime(actor: str, view: Any) -> None:
+        current = get_current_execution_context()
+        assert current is not None
+        target = view.conversation.session.id
+        assert get_session_request_gate(core, target).locked()
+        if current.session_id:
+            assert current.session_id == current.conversation_id == target
+            assert current.agent_id == actor
+            assert current.require_existing_session
+        core.admissions.append((current, approval_owner()))
+
     core = SimpleNamespace(
         project_manager=manager,
+        runtime_config=SimpleNamespace(project_root=manager.workspace_path),
+        conversation_manager=SimpleNamespace(session_manager=sessions),
+        admissions=[],
         engine=SimpleNamespace(
+            get_conversation_manager=conversation_manager,
+            prime_scoped_conversation_manager=prime,
+            default_agent_id="default",
             settings=SimpleNamespace(streaming_default=False),
             run_task=AsyncMock(side_effect=responses),
         ),
@@ -34,6 +82,20 @@ def _api(manager: ProjectManager, responses: Any) -> PenguinAPI:
         finalize_streaming_message=Mock(return_value=None),
     )
     return PenguinAPI(core)
+
+
+def _save_session(api: PenguinAPI, name: str = "session-1") -> None:
+    root = str(api.core.project_manager.workspace_path)
+    session = Session(
+        id=name,
+        metadata={
+            "agent_id": "default",
+            "agent_mode": "build",
+            "directory": root,
+            "execution_allowed_roots": [root],
+        },
+    )
+    assert api.core.conversation_manager.session_manager.save_session(session)
 
 
 def _waiting(question: str = "Which format?") -> dict[str, Any]:
@@ -104,10 +166,13 @@ async def test_wait_then_answer_in_original_scope_after_restarting_core(
     project = manager.create_project("Release", "Choose format")
     task = manager.create_task("Package", "Build archive", project.id)
     api = _api(manager, [_waiting()])
+    _save_session(api)
     scope = {"session_id": "session-1", "directory": str(tmp_path)}
-    waiting = await api.run_task(
-        "package", max_iterations=4, project_id=project.id, **scope
-    )
+    owner = "preauthorized-caller" if route_resume else None
+    with approval_owner_scope(owner):
+        waiting = await api.run_task(
+            "package", max_iterations=4, project_id=project.id, **scope
+        )
     assert waiting["status"] == "waiting_input"
     assert waiting["completion_type"] == "clarification_needed"
     assert waiting["task_id"] == task.id and waiting["project_id"] == project.id
@@ -117,7 +182,8 @@ async def test_wait_then_answer_in_original_scope_after_restarting_core(
     assert "private-provider-preamble" not in json.dumps(waiting)
     assert api.core.engine.run_task.await_args.kwargs["max_iterations"] == 4
     restarted = _api(ProjectManager(tmp_path), [_finished()])
-    prior = await restarted.get_task(task.id)
+    with approval_owner_scope(owner):
+        prior = await restarted.get_task(task.id)
     assert prior["clarification_requests"][0]["question"] == "Which format?"
     assert "scope" not in json.dumps(prior)
     refused = await restarted.resume_with_clarification(
@@ -146,9 +212,15 @@ async def test_wait_then_answer_in_original_scope_after_restarting_core(
         **scope,
     )
     if route_resume:
-        response = await resume_task_clarification(
-            task.id, ClarificationAnswerRequest(**answer), core=restarted.core
-        )
+        request = ClarificationAnswerRequest(**answer)
+        with pytest.raises(HTTPException) as denied:
+            await resume_task_clarification(task.id, request, core=restarted.core)
+        assert denied.value.status_code == 409
+        restarted.core.engine.run_task.assert_not_awaited()
+        with approval_owner_scope(owner):
+            response = await resume_task_clarification(
+                task.id, request, core=restarted.core
+            )
         result = response["result"]
         assert response["task_id"] == task.id
     else:
@@ -161,10 +233,24 @@ async def test_wait_then_answer_in_original_scope_after_restarting_core(
     assert result["status"] == "pending_review"
     assert result["completion_type"] == "pending_review"
     assert result["message"] == "Implementation ready."
+    [(before, first_owner)] = api.core.admissions
+    [(after, second_owner)] = restarted.core.admissions
+    assert first_owner == second_owner == owner
+    assert before.agent_mode == after.agent_mode == "build"
+    assert before.allowed_roots == after.allowed_roots == (str(tmp_path),)
+    assert before.request_id != after.request_id
     restarted.core.engine.run_task.assert_awaited_once()
     resumed = restarted.core.engine.run_task.await_args.kwargs["task_context"]
     assert resumed["clarification_answer"] == "operator-private-reply"
     assert resumed["task_id"] == task.id
+    assert resumed["internal_prompt"] is True
+    assert "operator-private-reply" not in json.dumps(resumed["metadata"])
+    assert not restarted.core.engine.run_task.await_args.kwargs["enable_events"]
+    for runtime in (api, restarted):
+        events = str(runtime.core.emit_ui_event.await_args_list)
+        assert "operator-private-reply" not in events
+        assert "Which format?" not in events
+        assert "_audience" not in events
     latest = await restarted.get_task(task.id)
     assert latest["status"] != "completed"
     assert latest["clarification_requests"][0]["status"] == "answered"
@@ -236,3 +322,166 @@ async def test_task_exceptions_are_safe_and_cancellation_propagates(
     manager.get_task_async = AsyncMock(side_effect=asyncio.CancelledError())
     with pytest.raises(asyncio.CancelledError):
         await api.run_task(task_id=task.id)
+
+
+def _authenticated_app(api: PenguinAPI, task_id: str) -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(AuthenticationMiddleware, config=AuthConfig())
+    app.include_router(router)
+    app.dependency_overrides[get_core] = lambda: api.core
+
+    @app.post("/embedded-task")
+    async def start_embedded_task() -> dict[str, Any]:
+        # A trusted host already authenticated the caller. It supplies only the
+        # task and transcript to the SDK, never client-authored identity data.
+        return await api.run_task(task_id=task_id, session_id="session-1")
+
+    return app
+
+
+@pytest.mark.asyncio
+async def test_verified_credential_crosses_sdk_to_http_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PENGUIN_AUTH_ENABLED", "true")
+    monkeypatch.setenv("PENGUIN_API_KEYS", "first-secret,other-secret")
+    monkeypatch.setenv("PENGUIN_SESSION_SECRET", "test-profile-signing-secret")
+    manager = ProjectManager(tmp_path)
+    project = manager.create_project("Release", "Package")
+    task = manager.create_task("Package", "Build", project.id)
+    api = _api(manager, [_waiting()])
+    _save_session(api)
+    _save_session(api, "other-session")
+    first = {"X-API-Key": "first-secret"}
+    second = {"X-API-Key": "other-secret"}
+    path = f"/api/v1/tasks/{task.id}/clarification/resume"
+
+    async with AsyncClient(
+        transport=ASGITransport(app=_authenticated_app(api, task.id)),
+        base_url="http://localhost",
+    ) as client:
+        response = await client.post("/embedded-task", headers=first)
+    assert response.status_code == 200
+    pending = response.json()
+    assert pending["status"] == "waiting_input"
+    [(initial, owner)] = api.core.admissions
+    assert owner and "first-secret" not in owner
+    assert approval_owner() is None
+    assert get_current_execution_context() is None
+    api.core.conversation_manager.session_manager.close()
+
+    restarted = _api(ProjectManager(tmp_path), [_finished()])
+    reply = {
+        "answer": "operator-private-reply",
+        "answered_by": "human",
+        "question_id": pending["question_id"],
+        "session_id": "session-1",
+    }
+    async with AsyncClient(
+        transport=ASGITransport(app=_authenticated_app(restarted, task.id)),
+        base_url="http://localhost",
+    ) as client:
+        assert (await client.post(path, json=reply)).status_code == 401
+        inspections = (
+            f"/api/v1/tasks/{task.id}",
+            f"/api/v1/tasks?project_id={project.id}",
+            f"/api/v1/projects/{project.id}",
+        )
+        for endpoint in inspections:
+            original = await client.get(endpoint, headers=first)
+            other = await client.get(endpoint, headers=second)
+            assert original.status_code == other.status_code == 200
+            assert "Which format?" in original.text
+            assert "Which format?" not in other.text
+            assert pending["question_id"] in other.text
+            assert "_audience" not in original.text + other.text
+            assert owner not in original.text + other.text
+        assert "Which format?" not in json.dumps(await restarted.get_task(task.id))
+        for headers, changes, code in [
+            (second, {}, 409),
+            (first, {"session_id": "other-session"}, 409),
+            (first, {"session_id": "missing"}, 404),
+            (first, {"directory": str(tmp_path.parent)}, 422),
+        ]:
+            refused = await client.post(
+                path, headers=headers, json={**reply, **changes}
+            )
+            assert refused.status_code == code, refused.text
+        child = tmp_path / "other"
+        child.mkdir()
+        for restriction, code in (
+            (ExecutionContext(agent_id="other"), 409),
+            (ExecutionContext(agent_mode="plan"), 409),
+            (ExecutionContext(approval_policy={"ask": "always"}), 409),
+            (ExecutionContext(permission_mode="restricted"), 409),
+            (ExecutionContext(subagents_enabled=False), 409),
+            (ExecutionContext(allowed_roots=(str(child),)), 403),
+        ):
+            with execution_context_scope(restriction):
+                refused = await client.post(path, headers=first, json=reply)
+            assert refused.status_code == code
+        restarted.core.engine.run_task.assert_not_awaited()
+        assert not restarted.core.admissions
+        assert (await restarted.get_task(task.id))["clarification_requests"][0][
+            "status"
+        ] == "open"
+        accepted = await client.post(path, headers=first, json=reply)
+        assert accepted.status_code == 200, accepted.text
+        result = accepted.json()["result"]
+        assert result["run_id"] == pending["run_id"]
+        assert result["status"] == "pending_review"
+        assert "operator-private-reply" not in accepted.text
+        assert "_audience" not in accepted.text
+        for endpoint in inspections:
+            visible = await client.get(endpoint, headers=first)
+            other = await client.get(endpoint, headers=second)
+            assert "operator-private-reply" not in visible.text + other.text
+            assert "Which format?" not in other.text
+            assert "answered" in other.text
+        restarted.core.engine.run_task.assert_awaited_once()
+        [(resumed, current_owner)] = restarted.core.admissions
+        assert current_owner == owner
+        assert resumed.agent_id == initial.agent_id == "default"
+        assert resumed.agent_mode == initial.agent_mode == "build"
+        assert resumed.allowed_roots == initial.allowed_roots == (str(tmp_path),)
+        assert resumed.request_id != initial.request_id
+        assert approval_owner() is None
+        assert get_current_execution_context() is None
+    restarted.core.conversation_manager.session_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_sdk_scope_validates_before_claim_or_engine_execution(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Scoped", "Restricted")
+    api = _api(manager, [_waiting()])
+    _save_session(api)
+    child = tmp_path / "child"
+    child.mkdir()
+    selected = {"session_id": "session-1"}
+    for scope, arguments in (
+        (ExecutionContext(), {"session_id": ""}),
+        (ExecutionContext(), {"session_id": "missing"}),
+        (ExecutionContext(), {"session_id": "../session-1"}),
+        (ExecutionContext(), {**selected, "directory": str(child)}),
+        (ExecutionContext(), {"directory": str(tmp_path.parent)}),
+        (ExecutionContext(agent_id="other"), selected),
+        (ExecutionContext(agent_mode="plan"), selected),
+        (ExecutionContext(project_root=str(child)), selected),
+        (ExecutionContext(allowed_roots=(str(child),)), selected),
+        (
+            ExecutionContext(session_id="unrelated", conversation_id="session-1"),
+            selected,
+        ),
+        (ExecutionContext(require_existing_session=True), {}),
+    ):
+        with execution_context_scope(scope):
+            refused = await api.run_task(task_id=task.id, **arguments)
+            assert get_current_execution_context() is scope
+        assert refused["status"] == "error"
+    assert manager.get_task(task.id).status == TaskStatus.ACTIVE
+    assert not manager.runs.list()
+    assert not api.core.admissions
+    api.core.engine.run_task.assert_not_awaited()
