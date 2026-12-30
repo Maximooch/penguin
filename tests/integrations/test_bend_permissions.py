@@ -163,7 +163,7 @@ def test_invalid_boundary_rejected(binaries: dict[str, Path], text: str) -> None
         ("disabled_deny", "ask", ["0"]),
         ("disabled_all", "allow", []),
         ("yolo", "allow", []),
-        ("allowlist", "allow", []),
+        ("remembered", "deny", ["0", "1"]),
         # A policy that raises denies and stops evaluation (SM-03).
         ("exception_only", "deny", ["error"]),
         ("exception_then_ask", "deny", ["error"]),
@@ -183,8 +183,17 @@ def test_python_boundary_characterization(
             policy.disable()
     elif mode == "yolo":
         enforcer.set_yolo(True)
-    elif mode == "allowlist":
-        enforcer.add_session_allowlist("filesystem.write:experiment.txt")
+    elif mode == "remembered":
+        from penguin.security.approval import get_approval_manager
+
+        approvals = get_approval_manager()
+        approvals.pre_approve("filesystem.write", "experiment.txt", "bend")
+        try:
+            decision = enforcer.check(
+                Operation.FILESYSTEM_WRITE, "experiment.txt", {"session_id": "bend"}
+            )
+        finally:
+            approvals.clear_session_approvals("bend")
     elif mode.startswith("exception"):
         original = enforcer._policies
         enforcer._policies = []
@@ -198,7 +207,9 @@ def test_python_boundary_characterization(
         enforcer._policies = enforcer._policies[:1]
         deny.priority = 10
         enforcer.add_policy(deny)
-    assert check(enforcer).value == expected
+    if mode != "remembered":
+        decision = check(enforcer)
+    assert decision.value == expected
     assert calls == visited
     enforcer._log_check.assert_called_once()
 

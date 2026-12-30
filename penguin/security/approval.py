@@ -14,6 +14,7 @@ Key concepts:
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import logging
 import threading
@@ -21,7 +22,16 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional
+
+__all__ = [
+    "ApprovalManager",
+    "ApprovalRequest",
+    "ApprovalScope",
+    "ApprovalStatus",
+    "SessionApproval",
+    "get_approval_manager",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +40,7 @@ class ApprovalScope(Enum):
     """Scope of an approval decision."""
     
     ONCE = "once"  # Just this specific request
-    SESSION = "session"  # All similar operations this session
+    SESSION = "session"  # Same operation and literal target in this session
     PATTERN = "pattern"  # Match a glob pattern (e.g., "*.py")
 
 
@@ -116,14 +126,32 @@ class SessionApproval:
     session_id: str = ""
     created_at: datetime = field(default_factory=datetime.utcnow)
     expires_at: Optional[datetime] = None
-    
-    def matches(self, operation: str, resource: str) -> bool:
+    resource: str | None = None
+    tool_name: str | None = None
+    authority: dict[str, Any] | None = field(default=None, repr=False)
+
+    def matches(
+        self,
+        operation: str,
+        resource: str,
+        *,
+        tool_name: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> bool:
         """Check if this approval matches the given operation and resource."""
         if self.operation != operation and self.operation != "*":
             return False
+        if tool_name is not None and self.tool_name not in (None, tool_name):
+            return False
+        if self.authority is not None and any(
+            (context or {}).get(key) != value for key, value in self.authority.items()
+        ):
+            return False
+        if self.resource is not None:
+            return self.resource == resource
         if self.pattern is None:
             return True
-        return fnmatch.fnmatch(resource, self.pattern)
+        return fnmatch.fnmatchcase(resource, self.pattern)
     
     def is_expired(self) -> bool:
         """Check if this approval has expired."""
@@ -316,7 +344,7 @@ class ApprovalManager:
                 # Record the scope that is actually granted. A wider scope that
                 # lacks what it needs (a session, a pattern) grants this call only.
                 granted = scope
-                if scope == ApprovalScope.SESSION and not request.session_id:
+                if scope != ApprovalScope.ONCE and not request.session_id:
                     granted = ApprovalScope.ONCE
                 elif scope == ApprovalScope.PATTERN and not pattern:
                     granted = ApprovalScope.ONCE
@@ -330,18 +358,12 @@ class ApprovalManager:
                 request.resolution_scope = granted
                 self._record_resolved(request, ApprovalStatus.APPROVED)
 
-                if granted == ApprovalScope.SESSION:
+                if granted != ApprovalScope.ONCE:
                     self._add_session_approval(
                         request.session_id,
                         request.operation,
-                        pattern=None,
-                    )
-                elif granted == ApprovalScope.PATTERN:
-                    session_id = request.session_id or "__global__"
-                    self._add_session_approval(
-                        session_id,
-                        request.operation,
-                        pattern=pattern,
+                        pattern=pattern if granted == ApprovalScope.PATTERN else None,
+                        request=request,
                     )
 
         if expired:
@@ -394,10 +416,12 @@ class ApprovalManager:
     
     def _add_session_approval(
         self,
-        session_id: str,
+        session_id: str | None,
         operation: str,
         pattern: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
+        *,
+        request: ApprovalRequest | None = None,
     ) -> SessionApproval:
         """Add a session-level approval."""
         expires_at = None
@@ -407,12 +431,23 @@ class ApprovalManager:
         approval = SessionApproval(
             operation=operation,
             pattern=pattern,
-            session_id=session_id,
+            session_id=session_id or "",
             expires_at=expires_at,
+            resource=request.resource if request and pattern is None else None,
+            tool_name=request.tool_name if request else None,
+            authority=(
+                {
+                    key: copy.deepcopy(request.context.get(key))
+                    for key in (
+                        "agent_id", "agent_mode", "approval_policy", "permission_mode"
+                    )
+                }
+                if request else None
+            ),
         )
         
         with self._data_lock:
-            if session_id == "__global__":
+            if session_id is None:
                 self._global_approvals.append(approval)
             else:
                 if session_id not in self._session_approvals:
@@ -443,9 +478,8 @@ class ApprovalManager:
         Returns:
             The created SessionApproval
         """
-        target_session = session_id or "__global__"
         return self._add_session_approval(
-            target_session,
+            session_id,
             operation,
             pattern=pattern,
             ttl_seconds=ttl_seconds,
@@ -456,6 +490,9 @@ class ApprovalManager:
         operation: str,
         resource: str,
         session_id: Optional[str] = None,
+        *,
+        tool_name: str | None = None,
+        context: dict[str, Any] | None = None,
     ) -> bool:
         """Check if an operation is pre-approved.
         
@@ -468,23 +505,15 @@ class ApprovalManager:
             True if pre-approved, False otherwise
         """
         with self._data_lock:
-            # Check global approvals
-            for approval in self._global_approvals:
-                if not approval.is_expired() and approval.matches(operation, resource):
-                    logger.debug(f"Operation pre-approved (global): {operation} on {resource}")
-                    return True
-            
-            # Check session approvals
-            if session_id and session_id in self._session_approvals:
-                for approval in self._session_approvals[session_id]:
-                    if not approval.is_expired() and approval.matches(operation, resource):
-                        logger.debug(
-                            f"Operation pre-approved (session={session_id}): "
-                            f"{operation} on {resource}"
-                        )
-                        return True
-        
-        return False
+            local = self._session_approvals.get(session_id, ()) if session_id else ()
+            return any(
+                not approval.is_expired()
+                and approval.matches(
+                    operation, resource, tool_name=tool_name, context=context
+                )
+                for group in (self._global_approvals, local)
+                for approval in group
+            )
     
     def clear_session_approvals(self, session_id: str) -> int:
         """Clear all approvals for a session.
