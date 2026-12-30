@@ -31,9 +31,12 @@ __all__ = ["RecoveryResult", "recovery_sweep"]
 
 logger = logging.getLogger(__name__)
 _PAGE_SIZE = 128
+# Scheduled Runs are recovered with their delivery reservation under the
+# scheduler's project lock. A workspace sweep cannot claim that authority.
 _CANDIDATES = """
 WITH candidates(id) AS (
-    SELECT rowid FROM runtime_jobs WHERE rowid > ?1 AND status IN
+    SELECT rowid FROM runtime_jobs
+    WHERE rowid > ?1 AND kind != 'scheduled_job' AND status IN
         ('pending','queued','starting','running','cancelling','cancel_requested')
     UNION
     SELECT r.rowid FROM tasks t

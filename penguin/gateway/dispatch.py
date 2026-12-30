@@ -20,9 +20,11 @@ from penguin.gateway.channels import (
     GatewayError,
     InboundContext,
     OutboundMessage,
+    ScheduledResult,
     WebhookAdapter,
     session_prefix,
 )
+from penguin.runtime.attempts import active_run
 from penguin.system.bootstrap import main_session
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 from penguin.system.message_bus import MessageBus, ProtocolMessage
@@ -163,6 +165,14 @@ class Dispatcher:
                         message_id=scope.request_id,
                     )
                 )
+                if channel == "job" and (run_id := active_run()):
+                    return ScheduledResult(
+                        session_id=session_id,
+                        agent_id=agent,
+                        text=text,
+                        run_id=run_id,
+                        review_required=result.get("status") == "pending_review",
+                    )
                 return OutboundMessage(session_id=session_id, agent_id=agent, text=text)
             except Exception:
                 # Report the failure without exposing prompts or provider exceptions.
@@ -275,6 +285,9 @@ class Dispatcher:
 
     async def deliver(self, result: OutboundMessage, delivery: DeliveryConfig) -> None:
         """Route a completed job without running the receiving agent or retrying it."""
+        metadata = {"job_id": result.job_id}
+        if isinstance(result, ScheduledResult):
+            metadata["run_id"] = result.run_id
         envelope = ProtocolMessage(
             sender=result.agent_id,
             recipient=delivery.target or "human",
@@ -282,7 +295,7 @@ class Dispatcher:
             channel=delivery.channel,
             content=result.text,
             session_id=result.session_id,
-            metadata={"job_id": result.job_id},
+            metadata=metadata,
         )
         if delivery.channel == "human":
             if not await self.bus.send(envelope):
@@ -310,7 +323,7 @@ class Dispatcher:
                         agent_id=result.agent_id,
                         message_type="scheduled_result",
                         metadata={
-                            "job_id": result.job_id,
+                            **metadata,
                             "source_session": result.session_id,
                         },
                     ),

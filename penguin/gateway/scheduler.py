@@ -10,8 +10,16 @@ from typing import TYPE_CHECKING
 
 from filelock import FileLock, Timeout
 
-from penguin.gateway.channels import GatewayError, InboundContext, WebhookAdapter
+from penguin.gateway.channels import (
+    GatewayError,
+    InboundContext,
+    ScheduledResult,
+    WebhookAdapter,
+)
 from penguin.gateway.jobs import Claim, JobStore, ScheduledJob
+from penguin.gateway.run_journal import utc_time
+from penguin.runtime.execution import RunStopped, monitor_attempt
+from penguin.runtime.lifecycle import LifecyclePolicy
 from penguin.system.message_bus import ProtocolMessage
 
 if TYPE_CHECKING:
@@ -34,6 +42,7 @@ class SchedulerService:
         *,
         clock: Callable[[], float] = time.time,
         concurrency: int = 4,
+        policy: LifecyclePolicy = LifecyclePolicy(heartbeat_seconds=1),
     ) -> None:
         if concurrency < 1:
             raise ValueError("Scheduler concurrency must be positive")
@@ -41,6 +50,7 @@ class SchedulerService:
         self.dispatcher = dispatcher
         self.clock = clock
         self.concurrency = concurrency
+        self.policy = policy
         self.paused = False
         self._loop: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -164,8 +174,32 @@ class SchedulerService:
         try:
             if self._closing.is_set():
                 raise asyncio.CancelledError
-            async with asyncio.timeout(job.timeout_seconds):
-                result = await self.dispatcher.run("job", request, session)
+            remaining = job.timeout_seconds - max(0, self.clock() - claim.started)
+            async with asyncio.timeout(remaining):
+                result = await monitor_attempt(
+                    self.store.storage,
+                    claim.run_id,
+                    lambda: self.dispatcher.run("job", request, session),
+                    policy=self.policy,
+                    clock=lambda: utc_time(self.clock()),
+                )
+                committing = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.store.begin_delivery,
+                        claim,
+                        self.clock(),
+                        isinstance(result, ScheduledResult) and result.review_required,
+                    )
+                )
+                try:
+                    allowed = await asyncio.shield(committing)
+                except asyncio.CancelledError:
+                    # Never race settlement against an outstanding SQLite write.
+                    await committing
+                    raise
+                if not allowed:
+                    status = "cancelled"
+                    return
                 status = "delivery_failed"
                 await self.dispatcher.deliver(
                     result.model_copy(update={"job_id": job.id}), job.delivery
@@ -176,6 +210,9 @@ class SchedulerService:
             raise
         except TimeoutError:
             status = "timed_out"
+        except RunStopped as exc:
+            status = exc.decision.status
+            error = exc.decision.reason
         except GatewayError as exc:
             error = exc.code
             logger.warning("Job %s failed (%s)", job.id, error)
@@ -188,18 +225,23 @@ class SchedulerService:
                 asyncio.to_thread(self.store.finish, claim, self.clock(), status, error)
             )
             try:
-                await asyncio.shield(finalizer)
+                outcome = await asyncio.shield(finalizer)
             except asyncio.CancelledError:
                 await finalizer
                 raise
-            await self.dispatcher.bus.publish(
-                ProtocolMessage(
-                    sender=job.agent_id,
-                    recipient=None,
-                    channel="job",
-                    content=None,
-                    message_type=f"gateway.job.{status}",
-                    session_id=session,
-                    metadata={"job_id": job.id, "error": error},
+            if outcome is not None:
+                await self.dispatcher.bus.publish(
+                    ProtocolMessage(
+                        sender=job.agent_id,
+                        recipient=None,
+                        channel="job",
+                        content=None,
+                        message_type=f"gateway.job.{outcome}",
+                        session_id=session,
+                        metadata={
+                            "job_id": job.id,
+                            "run_id": claim.run_id,
+                            "error": error,
+                        },
+                    )
                 )
-            )

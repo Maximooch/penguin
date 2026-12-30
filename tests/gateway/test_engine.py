@@ -171,7 +171,8 @@ async def test_scheduled_task_delivers_to_chat_without_turn_replay(
     job_store.add(job, 0)
     await asyncio.wait_for(asyncio.gather(*await scheduler.tick()), timeout=10)
     (run,) = job_store.history("daily")
-    assert run["status"] == "completed", run
+    assert run["status"] == "succeeded", run
+    assert run["delivery_status"] == "delivered"
     requests = core.api_client.requests
     assert len(requests) == 2
     session, prompt = requests[-1]
@@ -226,9 +227,14 @@ async def test_heartbeat_with_explicit_task_completion(
         assert run["error"] == expected_error
         if expected_error:
             assert run["status"] == "failed"
+            assert run["delivery_status"] == "not_attempted"
         else:
-            assert run["status"] == "completed"
-            assert results.get_nowait()["text"] == outcome["summary"]
+            assert run["status"] == "pending_review"
+            assert run["delivery_status"] == "delivered"
+            delivery = results.get_nowait()
+            assert delivery["text"] == outcome["summary"]
+            assert delivery["run_id"] == run["run_id"]
+            assert "review_required" not in delivery
         assert results.empty()
         assert not await scheduler.tick()
     assert transcript(core, run["session_id"])[-1]["text"] == outcome["summary"]

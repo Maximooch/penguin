@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -23,6 +22,7 @@ from penguin.web.services.gateway_activity import Activity, overview
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
 
     from fastapi import FastAPI
 
@@ -44,9 +44,8 @@ class Gateway:
         self.watcher = RuntimeWatcher(config_root, bootstrap)
         self.activity = Activity(core)
         self.dispatcher = Dispatcher(core, project, MessageBus.get_instance())
-        database = Path(core.project_manager.storage.db_path)
         self.scheduler = SchedulerService(
-            JobStore(database, project),
+            JobStore(core.project_manager.storage, project),
             self.dispatcher,
             concurrency=settings.concurrency,
         )

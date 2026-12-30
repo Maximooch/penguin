@@ -157,7 +157,13 @@ class Runs:
             if (
                 decision is None
                 or record.process_owner is None
-                or record.kind not in {"task_execution", "runmode_task", "automation"}
+                or record.kind
+                not in {
+                    "task_execution",
+                    "runmode_task",
+                    "automation",
+                    "scheduled_job",
+                }
             ):
                 raise ValueError("This attempt cannot accept cancellation")
             record = replace(

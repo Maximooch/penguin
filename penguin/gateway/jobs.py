@@ -16,6 +16,7 @@ from uuid import uuid4
 from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from penguin.gateway import run_journal
 from penguin.gateway.channels import (
     AgentId,
     DeliveryConfig,
@@ -23,6 +24,8 @@ from penguin.gateway.channels import (
     Text,
     session_prefix,
 )
+from penguin.project.storage import ProjectStorage
+from penguin.runtime.runs import public_status
 from penguin.system.atomic_storage import atomic_write_text
 
 if TYPE_CHECKING:
@@ -95,13 +98,19 @@ class Claim:
 class JobStore:
     """Short-lived SQLite connections, scoped to the operator's project root."""
 
-    def __init__(self, database: Path, project: Path) -> None:
-        self.database = database
+    def __init__(self, database: Path | ProjectStorage, project: Path) -> None:
+        self.storage = (
+            database
+            if isinstance(database, ProjectStorage)
+            else ProjectStorage(database)
+        )
+        self.database = self.storage.db_path
         self.project = project.resolve()
         self.scope = hashlib.sha256(str(self.project).encode()).hexdigest()[:24]
-        self.logs = database.parent / "server-logs" / "jobs" / self.scope
+        self.logs = self.database.parent / "server-logs" / "jobs" / self.scope
         with self._connection() as db:
             db.executescript("""
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS gateway_jobs (
                     scope TEXT NOT NULL, id TEXT NOT NULL, definition TEXT NOT NULL,
                     due REAL NOT NULL, PRIMARY KEY(scope, id)
@@ -110,13 +119,14 @@ class JobStore:
                 CREATE TABLE IF NOT EXISTS gateway_runs (
                     run_id TEXT PRIMARY KEY, scope TEXT NOT NULL, job_id TEXT NOT NULL,
                     due REAL NOT NULL, started REAL NOT NULL, finished REAL,
-                    session_id TEXT, status TEXT NOT NULL, error TEXT
+                    session_id TEXT, delivery_status TEXT NOT NULL, delivery_error TEXT
                 );
                 CREATE INDEX IF NOT EXISTS gateway_runs_lookup
                     ON gateway_runs(scope, job_id, started DESC);
                 CREATE UNIQUE INDEX IF NOT EXISTS gateway_running
                     ON gateway_runs(scope, job_id) WHERE finished IS NULL;
             """)
+            run_journal.import_history(db)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -168,12 +178,25 @@ class JobStore:
     def recover(self, now: float) -> None:
         """Close orphaned runs only while holding the scheduler ownership lock."""
         with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                "UPDATE gateway_runs SET status='interrupted', finished=? "
-                "WHERE scope=? AND finished IS NULL RETURNING job_id",
-                (now, self.scope),
+                "SELECT run_id, job_id FROM gateway_runs "
+                "WHERE scope=? AND finished IS NULL",
+                (self.scope,),
             ).fetchall()
             for row in rows:
+                outcome = run_journal.close_occurrence(
+                    db,
+                    self.storage,
+                    self.scope,
+                    row["job_id"],
+                    row["run_id"],
+                    now,
+                    "interrupted",
+                    None,
+                )
+                if outcome is None:
+                    raise ValueError("Open schedule reservation has no matching Run")
                 self._prune(db, row["job_id"])
         for row in rows:
             self._export(row["job_id"])
@@ -211,23 +234,49 @@ class JobStore:
                 )
                 db.execute(
                     """INSERT INTO gateway_runs
-                       (run_id, scope, job_id, due, started, session_id, status)
-                       VALUES (?, ?, ?, ?, ?, ?, 'running')""",
+                       (run_id, scope, job_id, due, started, session_id,
+                        delivery_status)
+                       VALUES (?, ?, ?, ?, ?, ?, 'not_attempted')""",
                     (claim.run_id, self.scope, job.id, row["due"], now, session),
                 )
+                run_journal.record_claim(db, claim, self.scope)
                 claims.append(claim)
         return claims
 
-    def finish(self, claim: Claim, now: float, status: str, error: str | None) -> None:
+    def begin_delivery(self, claim: Claim, now: float, review_required: bool) -> bool:
+        """Return permission to send only after committing the execution outcome."""
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return run_journal.begin_delivery(
+                db,
+                self.storage,
+                self.scope,
+                claim,
+                now,
+                review_required=review_required,
+            )
+
+    def finish(
+        self, claim: Claim, now: float, status: str, error: str | None
+    ) -> str | None:
         """Record terminal state once and keep a bounded metadata-only history."""
         with self._connection() as db:
-            db.execute(
-                """UPDATE gateway_runs SET finished=?, status=?, error=?
-                   WHERE scope=? AND run_id=? AND finished IS NULL""",
-                (now, status, error, self.scope, claim.run_id),
+            db.execute("BEGIN IMMEDIATE")
+            outcome = run_journal.close_occurrence(
+                db,
+                self.storage,
+                self.scope,
+                claim.job.id,
+                claim.run_id,
+                now,
+                status,
+                error,
             )
+            if outcome is None:
+                return None
             self._prune(db, claim.job.id)
         self._export(claim.job.id)
+        return outcome
 
     def _prune(self, db: sqlite3.Connection, job_id: str) -> None:
         """Bound completed and interrupted history in the same transaction."""
@@ -244,12 +293,25 @@ class JobStore:
         """Return most recent occurrences first, without prompts or output."""
         with self._connection() as db:
             rows = db.execute(
-                """SELECT run_id,job_id,due,started,finished,session_id,status,error
-                   FROM gateway_runs WHERE scope=? AND job_id=?
-                   ORDER BY started DESC,rowid DESC LIMIT ?""",
+                """SELECT g.run_id,g.job_id,g.due,g.started,g.finished,
+                          r.session_id,r.agent_id,r.status,r.status_reason,
+                          g.delivery_status,g.delivery_error
+                   FROM gateway_runs g JOIN runtime_jobs r ON r.job_id=g.run_id
+                     AND r.session_id IS g.session_id AND r.kind='scheduled_job'
+                   WHERE g.scope=? AND g.job_id=?
+                   ORDER BY g.started DESC,g.rowid DESC LIMIT ?""",
                 (self.scope, job_id, _KEEP_RUNS),
             )
-            return [dict(row) for row in rows]
+            return [
+                {
+                    **dict(row),
+                    "status": public_status(row["status"]),
+                    "error": row["status_reason"]
+                    if row["status"] == "failed"
+                    else None,
+                }
+                for row in rows
+            ]
 
     def _export(self, job_id: str) -> None:
         """Mirror bounded history as JSONL. SQLite remains authoritative."""

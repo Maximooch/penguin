@@ -78,12 +78,15 @@ def append_event(
     )
 
 
-def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
+def write_job(
+    db: sqlite3.Connection, record: RuntimeJobRecord, *, imported: bool = False
+) -> bool:
     """Insert or advance an attempt. Callers must hold the SQLite writer lock.
 
     The initial write fixes the task, generation, process and idempotency identity.
     In-flight progress must not resurrect a terminal attempt or drop a pending
     cancellation. The executor may report the actual outcome after a request.
+    An imported observation records no synthetic execution transitions.
     """
     from penguin.project.runtime_jobs import TERMINAL_RUNTIME_JOB_STATUSES
 
@@ -92,6 +95,8 @@ def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
         (record.job_id,),
     ).fetchone()
     if current is not None:
+        if imported:
+            raise ValueError("Cannot import over an existing Run")
         if current["status"] in TERMINAL_RUNTIME_JOB_STATUSES:
             return False
         if current["cancel_requested"] and not (
@@ -147,7 +152,7 @@ def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
         append_event(
             db,
             record.job_id,
-            f"run.{public_status(record.status)}",
+            "run.imported" if imported else f"run.{public_status(record.status)}",
             record.status,
             record.updated_at,
             record.status_reason,

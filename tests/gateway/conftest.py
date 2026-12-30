@@ -10,6 +10,8 @@ import pytest
 
 from penguin.cli.events import EventBus as UIEvents
 from penguin.gateway.dispatch import Dispatcher
+from penguin.project.storage import ProjectStorage
+from penguin.runtime.runs import Runs
 from penguin.system.bootstrap import WorkspaceBootstrap
 from penguin.system.execution_context import get_current_execution_context
 from penguin.system.message_bus import MessageBus
@@ -66,6 +68,7 @@ def core(project: Path, tmp_path: Path) -> Any:
 
     agent = SimpleNamespace(api_client=object())
     manager = SessionManager(tmp_path / "conversations", auto_save_interval=0)
+    storage = ProjectStorage(tmp_path / "projects.db")
     return SimpleNamespace(
         config=SimpleNamespace(workspace_path=tmp_path),
         engine=SimpleNamespace(
@@ -82,7 +85,8 @@ def core(project: Path, tmp_path: Path) -> Any:
             list_all_conversations=lambda **kw: manager.list_sessions(),
         ),
         project_manager=SimpleNamespace(
-            storage=SimpleNamespace(db_path=tmp_path / "projects.db"),
+            storage=storage,
+            runs=Runs(storage),
             list_tasks=Mock(return_value=[]),
             list_projects=Mock(return_value=[]),
         ),

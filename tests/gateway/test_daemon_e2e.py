@@ -203,10 +203,12 @@ async def _receive_heartbeat() -> dict[str, Any]:
     async with asyncio.timeout(5):
         while True:
             (run,) = await rpc("jobs.runs", {"id": "morning"})
-            if run["status"] != "running":
+            if run["finished"] is not None:
                 break
             await asyncio.sleep(0.05)
-    assert run["status"] == "completed"
+    assert run["status"] == "pending_review"
+    assert run["delivery_status"] == "delivered"
+    assert run["run_id"] == result["run_id"]
     assert run["session_id"] == result["session_id"]
     messages = await rpc("sessions.get", {"id": run["session_id"]})
     assert messages[-1]["text"] == result["text"]
@@ -234,6 +236,25 @@ def test_detached_heartbeat_uses_token_cache_and_private_delivery(
         (workspace / "SYSTEM.md").write_text("changed-instructions")
         run = asyncio.run(_receive_heartbeat())
         assert run["session_id"].startswith("gw_job_")
+        _, key = connect_info()
+        path = f"/api/v1/runs/{run['run_id']}"
+        with httpx.Client(base_url=info.url, trust_env=False) as http:
+            assert http.get(path).status_code in {401, 403}
+            http.headers["X-API-Key"] = key
+            status = http.get(path).raise_for_status().json()
+            assert status["kind"] == "scheduled_job"
+            for field in ("run_id", "status", "session_id", "agent_id"):
+                assert status[field] == run[field]
+            events = http.get(status["links"]["events"]).raise_for_status().json()
+            assert [entry["type"] for entry in events["events"]] == [
+                "run.running",
+                "run.pending_review",
+                "delivery.pending",
+                "delivery.delivered",
+            ]
+            assert http.get(status["links"]["evidence"]).json() == {"evidence": []}
+            for sensitive in ("monitor-check", "local-reply-1", key):
+                assert sensitive not in json.dumps([status, events, run])
         assert len(provider) == 1
         prompt = json.dumps(provider[0])
         assert "changed-instructions" in prompt
@@ -304,6 +325,7 @@ def test_detach_auth_rpc_reload_persistence_and_shutdown(
             status = asyncio.run(rpc("status"))
             assert status["packages"] == ["sample"] and "mcp" in status["channels"]
             result = asyncio.run(rpc("chat", {"text": "first-question"}))
+            assert "run_id" not in result
             assert result["text"] == "local-reply-1"
             usage = [
                 event

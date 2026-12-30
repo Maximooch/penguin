@@ -102,7 +102,7 @@ def test_transactional_claim_and_restart(
     store.finish(catch_up, 340, "completed", None)
     store.finish(catch_up, 341, "failed", "DOUBLE")
     assert [r["status"] for r in second.history("check")] == [
-        "completed",
+        "succeeded",
         "interrupted",
     ]
     assert not second.claim(600, 1)
@@ -173,10 +173,12 @@ async def test_new_execution_sessions_and_metadata_only_events(
     assert first.kwargs["conversation_id"] != second.kwargs["conversation_id"]
     assert first.kwargs["conversation_id"] == delivered[0].session_id
     assert delivered[0].content == f"Reply to {heartbeat.prompt}"
-    assert delivered[0].metadata == {"job_id": "check"}
+    rows = store.history("check")
+    assert delivered[0].metadata == {"job_id": "check", "run_id": rows[1]["run_id"]}
     assert observed[-1]["message_type"] == "gateway.job.completed"
     assert observed[-1]["content"] is None
-    assert [r["status"] for r in store.history("check")] == ["completed"] * 2
+    assert [r["status"] for r in rows] == ["succeeded"] * 2
+    assert [r["delivery_status"] for r in rows] == ["delivered"] * 2
     await scheduler.remove_job(heartbeat.id)
     assert not await scheduler.list_jobs()
 
@@ -200,11 +202,14 @@ async def test_execution_and_delivery_errors_are_distinct_and_never_retried(
     now = 120
     await asyncio.gather(*await service.tick())
     rows = store.history("check")
-    assert [(row["status"], row["error"]) for row in rows] == [
-        ("completed", None),
-        ("delivery_failed", "DELIVERY_FAILED"),
-        ("failed", "EXECUTION_FAILED"),
-        ("failed", "RuntimeError"),
+    assert [
+        (r["status"], r["error"], r["delivery_status"], r["delivery_error"])
+        for r in rows
+    ] == [
+        ("succeeded", None, "delivered", None),
+        ("succeeded", None, "failed", "DELIVERY_FAILED"),
+        ("failed", "EXECUTION_FAILED", "not_attempted", None),
+        ("failed", "RuntimeError", "not_attempted", None),
     ]
     assert "credentials" not in json.dumps(rows)
     assert core.process.await_count == 4
@@ -266,7 +271,7 @@ async def test_paused_scheduler_does_not_claim_work(
     assert store.entries()[0]["next_run"] == 30
     service.paused = False
     await asyncio.gather(*await service.tick())
-    assert store.history("check")[0]["status"] == "completed"
+    assert store.history("check")[0]["status"] == "succeeded"
 
 
 async def test_concurrency_timeout_and_shutdown_release(

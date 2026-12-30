@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from penguin.utils.errors import PenguinError
 
@@ -28,6 +28,7 @@ __all__ = [
     "InboundContext",
     "MCPAdapter",
     "OutboundMessage",
+    "ScheduledResult",
     "SendResult",
     "SessionId",
     "WebhookAdapter",
@@ -93,6 +94,13 @@ class OutboundMessage(BaseModel):
     text: str
     target: str | None = None
     job_id: str | None = None
+
+
+class ScheduledResult(OutboundMessage):
+    """Identify one scheduled result without changing one-shot chat envelopes."""
+
+    run_id: str
+    review_required: bool = Field(default=False, exclude=True)
 
 
 class SendResult(BaseModel):
