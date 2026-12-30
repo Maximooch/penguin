@@ -57,10 +57,14 @@ Other entrypoints:
 - `ptui` - direct TUI alias
 - `penguin-cli` - headless CLI for automation and scripts
 - `penguin-web` - FastAPI server for web/API usage
+- [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
+  optional per-user supervision on Linux and macOS
 
 ### Web Server Logs
 
 `penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Check `GET /api/v1/health` for `ready: true` before submitting work. The
+[web interface guide](docs/docs/usage/web_interface.md) describes startup responses.
 Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
@@ -99,7 +103,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   web workflows, and UI testing.
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running
   task continuity.
-- Project and task orchestration backed by SQLite, including todo tracking and Run Mode.
+- Project and task orchestration backed by SQLite, including todo tracking, Run Mode,
+  and [workflow checks before review](docs/docs/system/orchestration.md).
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 
 ## Interfaces
@@ -111,6 +116,7 @@ Penguin exposes the same runtime through several surfaces:
 - `penguin-cli` - scriptable CLI interface for prompts, tasks, config, and automation.
 - `penguin-web` - REST + WebSocket/SSE backend for the TUI and custom integrations.
 - Python API - `PenguinAgent`, `PenguinClient`, and `PenguinAPI` for embedding Penguin in code.
+- [Workspace notes](docs/docs/usage/workspace_notes.md) can supply a persona and private context for an approved local session and model.
 
 ### Web/API Surface Notes
 
@@ -119,6 +125,9 @@ Penguin exposes the same runtime through several surfaces:
 - Isolated runtimes can use [run-scoped Link inference](docs/docs/api/link-runtime-inference.md) without a server-wide service secret.
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
+- Inspect durable [Run history](docs/docs/usage/task_management.md#run-history) at `GET /api/v1/runs` or through `ProjectManager.runs`.
+- [Answer a suspended task](docs/docs/usage/task_management.md#answering-a-question) with `penguin project task answer TASK_ID` to resume its original Run.
+- Use [local automations](docs/docs/usage/task_management.md#local-automations) to deduplicate task deliveries and limit concurrent Runs and spending.
   - Task payloads include `status`, `phase`, `dependencies`, `dependency_specs`, `artifact_evidence`, `recipe`, `metadata`, and `clarification_requests` where relevant.
 - `POST /api/v1/tasks/{task_id}/execute` now routes through `RunMode`, so non-terminal outcomes like `waiting_input` and clarification-needed results are preserved instead of being flattened into fake completion/failure states.
 - `POST /api/v1/tasks/{task_id}/clarification/resume` answers the latest open clarification request and resumes execution through the same `RunMode` lifecycle.
@@ -136,9 +145,10 @@ Penguin exposes the same runtime through several surfaces:
   require an opt-in in the user configuration. Unregistered agents and
   unclassified tools are denied. A subagent's `default_tools` list limits its
   visible and executable tools, and an empty list disables all tools.
-- `PenguinAPI.run_task(...)` and `PenguinAPI.resume_with_clarification(...)` are aligned with the web route behavior so programmatic callers see the same lifecycle truth.
-
-These surfaces are still under active audit, but the current direction is explicit: web/API consumers should receive the same task/clarification truth that the backend runtime uses internally.
+- [PenguinAPI](docs/docs/usage/python_api_reference.md#penguinapi) can inspect
+  projects and tasks, run an existing task by ID, and resume a pending
+  clarification with the original question ID. A task awaiting review still
+  requires separate approval.
 
 ### Quick Python Example
 
@@ -146,9 +156,11 @@ These surfaces are still under active audit, but the current direction is explic
 from penguin import PenguinAgent
 
 with PenguinAgent() as agent:
-    response = agent.chat("Summarize the current task charter")
-    print(response["assistant_response"])
+    print(agent.chat("Summarize the current task charter", tools_enabled=False))
 ```
+
+Use [PenguinClient](docs/docs/api_reference/python_api_reference.md) or
+`PenguinAgentAsync` in an application with a running event loop.
 
 ## Installation
 
@@ -277,13 +289,14 @@ You can also override the release endpoint for staging/testing with `PENGUIN_TUI
 
 Session goals require a persisted session. `/goal <objective>` stores durable
 lifecycle state, then starts RunMode execution. With no user-configured
-`max_iterations`, `timeout_seconds`, or goal `token_budget`, Penguin adds no
+`max_iterations`, `timeout_seconds`, `time_budget_seconds` or goal `token_budget`, Penguin adds no
 local iteration, wall-clock, or token stop. Replacing an unfinished goal requires
 `--replace`. `/247` is only a slash-command alias for `/goal`; the headless
 `--247` / `--continuous` flag still means continuous RunMode and is a different
-interface. Session-goal run ownership is process-local in this release, so a
-shared conversation store must be served by one Penguin web process rather than
-multiple workers.
+interface. To continue work across daemon restarts, attach an explicit
+[wall-clock budget](docs/docs/usage/daemon.md#timed-session-goals) through
+the goal API or send `/time 5h` through HTTP chat. A single daemon owns the
+workspace. Pauses and downtime count against the deadline.
 
 Penguin prompts for
 `Co-authored-by: penguin-agent[bot] <penguin-agent[bot]@users.noreply.github.com>`

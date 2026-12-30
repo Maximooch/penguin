@@ -1908,6 +1908,7 @@ def _model_visible_tool_output(action_result: dict[str, Any]) -> str:
     if (
         action
         in {
+            "analyze_project",
             "conversation_search",
             "conversation_open",
             "read_ref",

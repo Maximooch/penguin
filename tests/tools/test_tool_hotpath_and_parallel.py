@@ -2,7 +2,7 @@
 
 Covers:
 1. Cached ``ToolManager.get_tool_runtime_metadata()``, bounded INFO previews,
-   and background ``schedule_search_indexing()``.
+   and dispatch without copying tool output into a search index.
 2. Per-model ``parallel_tool_calls`` allowlist in ``llm/runtime.py`` +
    concurrent read-only/disjoint-write waves via ``ResourceArbiter``.
 3. ``L0FatalReflex`` + ``run_watched_process`` on real ``ProcessRuntime`` jobs.
@@ -79,25 +79,15 @@ def test_runtime_metadata_cache_avoids_rescanning_schemas() -> None:
     assert calls == 2
 
 
-def test_background_search_indexing_does_not_block_caller() -> None:
-    tm = ToolManager.__new__(ToolManager)
-    indexed = threading.Event()
-    recorded: list[dict[str, Any]] = []
-
-    def _slow_index(msg: dict[str, Any]) -> None:
-        time.sleep(0.08)
-        recorded.append(msg)
-        if len(recorded) >= 2:
-            indexed.set()
-
-    tm.add_message_to_search = _slow_index  # type: ignore[method-assign]
-
-    t0 = time.perf_counter()
-    tm.schedule_search_indexing("read_file", "x" * 500)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 50.0
-    assert indexed.wait(timeout=2.0)
-    assert len(recorded) == 2
+def test_file_dispatch_does_not_create_a_search_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tm = ToolManager({}, lambda *_args: None, fast_startup=True)
+    content = "x" * 500
+    monkeypatch.setattr(tm, "_execute_file_operation", lambda *a, **kw: content)
+    assert tm.execute_tool("read_file", {"path": "source.py"}) == content
+    assert "_search_index_executor" not in vars(tm)
+    assert not tm._lazy_initialized["grep_search"]
 
 
 def test_parallel_tool_calls_allowlist_and_env_override(

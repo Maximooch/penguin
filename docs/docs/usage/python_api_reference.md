@@ -1,144 +1,178 @@
 # Penguin Python API Reference
 
-This page documents the **public APIs that ship today**.  Anything not listed here is work-in-progress and tracked in the [future considerations](../advanced/future_considerations.md) roadmap.
+Install Penguin in your application with `uv add penguin-ai`. In a source
+checkout, use `uv sync --locked` and run scripts with `uv run`. Configure a
+[model provider](../configuration.md) before making a model request.
 
----
+## Choosing a client
 
-## Installation
-```bash
-pip install penguin-ai   # includes CLI and Python package
-```
-
----
-
-## Quick-start
-```python
-from penguin.agent import PenguinAgent
-
-agent = PenguinAgent()
-print(agent.chat("Hello Penguin!"))
-```
-
----
-
-## Modules & Classes
-
-| Import path | Exists? | Notes |
-|-------------|---------|-------|
-| `penguin.agent.PenguinAgent` | ✅ | Synchronous wrapper around `PenguinCore` – chat, stream, run_task |
-| `penguin.agent.PenguinAgentAsync` | ✅ | Async variant with identical method names (returning coroutines) |
-| `penguin.project.manager.ProjectManager` | ✅ | SQLite-backed project CRUD and basic task helpers |
-| `penguin.web.app.PenguinAPI` | ✅ | Programmatic wrapper aligned with current RunMode/task clarification truth |
-| `penguin.core.PenguinCore` | ✅ | Low-level runtime object; advanced/compatibility surface |
-| `penguin.tools.ToolManager` | ✅ | Runtime registry & execution of tools |
-
-Anything else you may have seen in earlier drafts (Memory providers, BatchProcessor, PerformanceMonitor, custom plugin framework, etc.) has **not** landed yet.
-
----
+| Interface | Use it for | Who owns the runtime |
+| --- | --- | --- |
+| `from penguin import PenguinAgent` | Blocking single turns, text streams and free-form tasks | The agent owns one event loop on its creating thread. Use `with`. |
+| `from penguin.agent import PenguinAgentAsync` | The same operations in a running event loop | `await PenguinAgentAsync.create()` owns a core. `PenguinAgentAsync(core)` borrows it. Use `async with`. |
+| `from penguin import PenguinClient` | An async client with [chat options, checkpoints and model selection](../api_reference/python_api_reference.md) | `async with PenguinClient()` starts and closes one core. |
+| `from penguin import PenguinAPI` | Chat results, persisted conversations, project tasks and clarification | `PenguinAPI(core)` borrows your core. `PenguinAPI()` borrows the shared web core. Neither starts an HTTP server. |
+| `from penguin import ProjectManager` | Create, edit and inspect project data directly | The manager uses the workspace supplied at construction. |
 
 ## PenguinAgent
 
 ```python
-from penguin.agent import PenguinAgent
+from penguin import PenguinAgent
 
-agent = PenguinAgent()
+with PenguinAgent() as agent:
+    reply = agent.chat("Explain the project", tools_enabled=False)
+    print(reply)
 ```
 
-### Methods
-| Method | Description |
-|--------|-------------|
-| `chat(message: str, *, context: dict | None = None) -> str` | Single turn – returns assistant reply. |
-| `stream(message: str, *, context: dict | None = None) -> Iterator[str]` | Yields chunks of the assistant reply. |
-| `run_task(prompt: str, *, max_iterations: int \| None = None) -> dict` | Multi-step reasoning/action loop using core.run_mode; a limit is applied only when supplied. |
-| `new_conversation() -> str` | Start fresh conversation, returns session id. |
-| `load_conversation(session_id: str) -> bool` | Load a saved session into memory. |
+`chat(message, *, streaming=False, tools_enabled=True)` returns one string.
+The streaming flag controls provider delivery. To read partial text, iterate
+`stream(message)`. Use `contextlib.closing` if you might stop early. Use
+`run_task(prompt, max_iterations=...)` to send a free-form task to the Engine.
+It returns the Engine result dictionary.
 
-> All other attributes or methods are considered **internal** and may change without notice.
+Use `new_conversation()` to get a session ID. `load_conversation(id)`
+requires an existing session. `list_conversations(limit=20, offset=0)`,
+`conversation_stats()` and `delete_conversation(id)` operate on saved sessions.
+`checkpoint()`, `list_checkpoints()`, `branch(checkpoint_id)` and
+`rollback(checkpoint_id)` delegate to the core's checkpoint manager.
 
-#### Example
-```python
-conv = agent.new_conversation()
-agent.chat("Explain asyncio in Python", context={"conversation_id": conv})
-```
-
----
+`list_models()`, `current_model()` and `switch_model(model_id)` concern the
+active runtime. `max_output_tokens` gives the output limit. `max_tokens`
+is its compatibility alias. `token_usage()` reports current usage.
 
 ## PenguinAgentAsync
 
 ```python
-from penguin.agent import PenguinAgentAsync
-agent = await PenguinAgentAsync.create()
-```
-* Same public surface as `PenguinAgent`, but every method is `async` and returns an awaitable.
+from contextlib import aclosing
 
----
+from penguin.agent import PenguinAgentAsync
+
+
+async def display_answer(message: str) -> None:
+    async with await PenguinAgentAsync.create() as agent:
+        async with aclosing(agent.stream(message)) as chunks:
+            async for chunk in chunks:
+                print(chunk, end="")
+```
+
+Await the other agent methods directly. Closing a wrapper around a borrowed
+core closes its streams while leaving the core available to its owner. Explicit
+`close()` is safe to repeat. Close the blocking agent on the thread that
+created it before leaving that thread.
 
 ## PenguinAPI
 
-```python
-from penguin.web.app import PenguinAPI
+This asynchronous interface accepts the core from a running client. That lets
+multiple pieces of one application share the same configured workspace and
+project manager.
 
-api = PenguinAPI()
+```python
+from penguin import PenguinAPI, PenguinClient
+
+
+async def chat_once(message: str) -> str:
+    async with PenguinClient() as client:
+        api = PenguinAPI(client.core)
+        session_id = await api.create_conversation("Example")
+        result = await api.chat(
+            message, conversation_id=session_id, tools_enabled=False
+        )
+        if result.get("error"):
+            raise RuntimeError(result["message"])
+        return result["assistant_response"]
 ```
 
-### Methods
-| Method | Description |
-|--------|-------------|
-| `chat(...) -> dict` | Chat through the same backend core used by the web surface. |
-| `run_task(task_description: str, max_iterations: int | None = None, project_id: str | None = None) -> dict` | Run a task through `RunMode`; non-terminal outcomes like `waiting_input` are preserved. |
-| `resume_with_clarification(task_id: str, answer: str, answered_by: str | None = None) -> dict` | Answer the latest open clarification and resume execution through `RunMode`. |
+### Conversations and streams
 
-This is the current lightweight Python embedding surface for clarification-aware task execution. A deeper audit/ergonomics pass is intentionally tracked separately because this surface is still thinner and less polished than the CLI and web/API paths.
+- `chat` returns a dictionary with `assistant_response`, `status`,
+  `message`, `completion_type`, `iterations` and `action_results`. Check
+  `error` for a public provider failure or a short message. A named
+  conversation must already exist.
+- `tools_enabled=False` requests one turn, omits native tool schemas and
+  disables action execution. `image_path` accepts one image. Use
+  `max_iterations` for tool-enabled multi-step turns.
+- `on_chunk` accepts a sync or async callback taking `text` or
+  `(text, message_type)`. Set `include_reasoning=True` to collect the reasoning
+  text in the final result when available. `stream_chat` is an async iterator yielding
+  `(message_type, text)`, with `PenguinError` on terminal failure. A model
+  returning only a final answer yields one assistant event.
+- `list_conversations(limit=100, offset=0, search_term=None)` returns
+  summaries. `get_conversation_history(id, limit=None)` excludes system
+  messages and leaves the active session unchanged. A malformed ID raises
+  `ValueError`. An unknown ID raises `KeyError`.
+- `get_health()` is synchronous. It reports local readiness without a
+  provider request.
 
----
+### Project tasks and clarifications
+
+`list_projects(status=...)`, `get_project(id, include_tasks=True)`,
+`get_task(id)` and `list_tasks(project_id=..., status=..., parent_task_id=...)`
+return detached snapshots. A missing lookup returns `None`. Task status accepts
+a `TaskStatus` or its string value. Keep task `status` and processing `phase`
+separate. Clarification summaries omit prior answers and private scope data.
+
+`run_task(task_id=..., project_id=...)` starts one **existing** project task
+through RunMode. The positional `task_description` is a title selector and
+must be unambiguous. Supply a session and directory when your caller has a
+specific execution scope. Use the same scope when submitting the answer.
+
+```python
+from penguin import PenguinAPI
+
+
+async def start_task(api: PenguinAPI, task_id: str, session_id: str) -> dict:
+    result = await api.run_task(task_id=task_id, session_id=session_id)
+    if result["status"] == "waiting_input":
+        print(result["clarification"]["question"])
+    return result
+
+
+async def answer_task(
+    api: PenguinAPI, pending: dict, session_id: str, answer: str
+) -> dict:
+    return await api.resume_with_clarification(
+        pending["task_id"],
+        answer,
+        question_id=pending["question_id"],
+        session_id=session_id,
+        answered_by="human",
+    )
+```
+
+Both methods return `status`, `completion_type`, `message`, `iterations`
+and `action_results`, with `task_id`, `project_id` and `run_id` when known.
+A pending clarification has `status="waiting_input"` and
+`completion_type="clarification_needed"`. The current question supplies
+`question_id` and `clarification`. Keep its ID when handing the question to
+a person so a delayed reply cannot answer a later question. The first valid
+answer resumes the original run. Stale, duplicate and out-of-scope answers
+return an error result. `pending_review` still requires a separate review.
 
 ## ProjectManager
-Basic project / task operations. `ProjectManager` is the current documented entry point; earlier references to `AsyncProjectManager` were premature and should not be treated as shipped public API.
 
-```python
-from pathlib import Path
-
-from penguin.project.manager import ProjectManager
-from penguin.project.models import TaskStatus
-
-pm = ProjectManager(Path("./penguin-workspace"))
-project = pm.create_project(name="Demo", description="Example project")
-print("Project id:", project.id)
-
-# Tasks
-task = pm.create_task(
-    title="Initial research",
-    description="Map the repository and identify entry points",
-    project_id=project.id,
-)
-pm.update_task_status(task.id, TaskStatus.ACTIVE)
-pm.update_task_status(task.id, TaskStatus.COMPLETED)
-```
-
-Implemented high-level methods:
-* `create_project(name, description="", ...)`
-* `list_projects(status: str | None = None)`
-* `delete_project(project_id)`
-* `create_task(title, description, project_id=None, parent_task_id=None, priority=0, ...)`
-* `list_tasks(project_id: str | None = None, status: TaskStatus | None = None)`
-* `update_task_status(task_id, status: TaskStatus)`
-* `delete_task(task_id)`
-
-Dependency graphs, Blueprint diagnostics, typed dependency policies, and clarification-aware execution exist deeper in the runtime/backend, but the Python library surface for them is intentionally narrower today. Broader library-surface polish is tracked separately.
-
----
+Use [project management](project_management.md#python-api) for direct creation,
+status changes and workspace rules. Keep a single runtime owner when combining
+project changes with `PenguinAPI` so that both use the same manager.
 
 ## PenguinCore (advanced)
-For power-users that need direct access to the orchestration layer.
+
+Use the core owned by your client for access to the underlying managers.
 
 ```python
-from penguin.core import PenguinCore
-core = await PenguinCore.create(enable_cli=False)
-resp = await core.process("Summarise this repository in 3 points")
-print(resp["assistant_response"])
+from penguin import PenguinClient
+
+
+async def summarize() -> str:
+    async with PenguinClient() as client:
+        result = await client.core.process(
+            "Summarize this repository in three points",
+            context={"tools_enabled": False},
+        )
+        return result["assistant_response"]
 ```
 
-Key async methods you can rely on:
+Key asynchronous methods include the following.
+
 * `process(input_data, *, streaming=False, stream_callback=None)`
 * `start_run_mode(name, description=None, continuous=False, time_limit=None)`
 * `run_session_goal(session_id, *, max_iterations=None, timeout_seconds=None, directory=None)`
@@ -152,13 +186,17 @@ stored directory, the first valid explicit directory is durably bound as its
 root; after that it must resolve to the same persisted directory.
 
 ```python
-result = await core.run_session_goal(
-    "session_20260709_193237_076f3c0d",
-    max_iterations=8,
-    timeout_seconds=600,
-)
-print(result["status"])
-print(result["goal"]["objective"])
+from penguin import PenguinCore
+
+
+async def run_goal(core: PenguinCore, session_id: str) -> None:
+    result = await core.run_session_goal(
+        session_id,
+        max_iterations=8,
+        timeout_seconds=600,
+    )
+    print(result["status"])
+    print(result["goal"]["objective"])
 ```
 
 The target must be a saved session with an active goal. When omitted,
@@ -167,6 +205,9 @@ remain `None`; Penguin supplies no local default or hard maximum. Positive
 values explicitly supplied by the caller are enforced. Usage is known only
 after a provider response, so the last billed turn can cross an explicitly
 configured threshold before the runtime refuses another turn.
+If the goal has an explicit [wall-clock budget](daemon.md#timed-session-goals),
+each attempt is also limited by the original UTC deadline. On exhaustion the
+result reports `time_budget_reached` and includes an evidence summary.
 Missing state, lifecycle conflicts, and validation failures are exposed as
 typed goal exceptions at this low-level surface and as `404`, `409`, and `422`
 through HTTP.
@@ -181,34 +222,12 @@ client APIs unless you specifically need this compatibility surface.
 
 ## ToolManager
 
-```python
-from penguin.tools import ToolManager
+Use `agent.list_tools()` for the schema names available to the current caller.
+`agent.run_tool(name, arguments)` invokes the manager's permission-aware async
+dispatcher. A listed tool may still require approval for its arguments.
+`list_context_files()` lists available files, and `attach_context_file(path)`
+returns whether attachment succeeded.
 
-manager = ToolManager()
-print([t.name for t in manager.list_tools()])
-```
-
-You can register custom tools via the decorator:
-```python
-@manager.register("my_tool")
-def my_tool(**kwargs):
-    return {"echo": kwargs}
-```
-
----
-
-## Deprecated / Future APIs
-The following names appeared in earlier documentation but **do not exist in the current public release**. They are tracked on the roadmap and should not be imported yet:
-
-* `BatchProcessor`
-* `PerformanceMonitor`
-* `ErrorRecovery`
-* `Plugin` / `plugin_hook`
-* `MemoryProvider` subclasses beyond default SQLite provider
-* `AgentBuilder`
-
-See the "Python API Roadmap" section in [future considerations](../advanced/future_considerations.md) for planned timelines.
-
----
-
-*Last updated: May 27th 2026*
+For an external tool, configure a [trusted MCP server](../system/mcp.md).
+For a built-in change, follow the repository's tool schema, policy and handler
+contracts. There is no public `ToolManager.register` decorator.

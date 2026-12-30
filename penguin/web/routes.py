@@ -47,6 +47,7 @@ from penguin.llm.runtime import (
     resolve_reasoning_payload,
 )
 from penguin.run_mode import RunMode
+from penguin.runtime.task_scope import TaskScopeError, task_scope
 from penguin.core_runtime.session_goals import (
     GoalConflictError,
     GoalNotFoundError,
@@ -89,6 +90,7 @@ from penguin.web.services.external_subscription import (
     validate_external_subscription_execution,
 )
 from penguin.web.services.file_search import get_file_search_service
+from penguin.web.services.workspace_prompt import local_workspace_session
 from penguin.web.services.link_inference import (
     LinkExecutionRequest,
     resolve_link_inference_runtime,
@@ -122,6 +124,7 @@ from penguin.web.services.session_view import (
 )
 from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
+    SessionGoalTimeRequest,
     SessionGoalUpdateRequest,
 )
 from penguin.web.services import memory as memory_service
@@ -131,6 +134,7 @@ from penguin.web.services.provider_chat import chat_failure, process_chat_turn
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
+    is_session_goal_command,
     parse_session_goal_command,
 )
 from penguin.web.services.session_events import (
@@ -3560,6 +3564,11 @@ async def handle_chat_message(
                 detail="Link execution or policy requires an authenticated HTTP request.",
             )
         authenticate_link_service_request(http_request)
+        if is_session_goal_command(request.text):
+            raise HTTPException(
+                status_code=403,
+                detail="A Link turn cannot authorize durable goal commands",
+            )
     if request.permission_mode is not None and not has_link_execution_authority:
         raise HTTPException(
             status_code=403,
@@ -3776,7 +3785,10 @@ async def _process_chat_message(
             resolved_agent_mode,
         )
 
-        goal_command = parse_session_goal_command(request.text)
+        try:
+            goal_command = parse_session_goal_command(request.text)
+        except GoalValidationError as exc:
+            _raise_goal_http_error(exc)
         if goal_command is not None:
             if not request_session_id:
                 raise HTTPException(
@@ -3784,7 +3796,9 @@ async def _process_chat_message(
                     detail="/goal commands require a persisted session",
                 )
 
-        if request_session_id:
+        # The goal runtime takes this same session gate and registers the task
+        # itself. A second reservation here would reject its own HTTP request.
+        if request_session_id and goal_command is None:
             request_task = asyncio.current_task()
             if process_lifecycle.track_session_task(
                 core, request_session_id, request_task
@@ -4056,23 +4070,28 @@ async def _process_chat_message(
                 request.client_message_id or "",
             )
             try:
-                goal_result = await execute_session_goal_command(
-                    core,
-                    request_session_id,
-                    goal_command,
-                    client_message_id=request.client_message_id,
-                    client_part_id=request.client_part_id,
-                    directory=bound_directory or request.directory,
-                )
+                with execution_context_scope(execution_context):
+                    goal_result = await execute_session_goal_command(
+                        core,
+                        request_session_id,
+                        goal_command,
+                        client_message_id=request.client_message_id,
+                        client_part_id=request.client_part_id,
+                        directory=bound_directory or request.directory,
+                    )
             except Exception as exc:
                 _raise_goal_http_error(exc)
 
-            assistant_response = str(goal_result.get("assistant_response") or "")
+            outcome = goal_result.get("result") or {}
+            assistant_response = str(
+                goal_result.get("assistant_response") or outcome.get("message") or ""
+            )
             return {
                 "response": assistant_response,
                 "action_results": goal_result.get("action_results", []),
                 "aborted": bool(goal_result.get("aborted")),
                 "goal": goal_result.get("goal"),
+                "result": outcome,
                 "iterations": goal_result.get("iterations"),
                 "status": goal_result.get("status", "ok"),
                 "usage": goal_result.get("usage", {}),
@@ -4096,7 +4115,9 @@ async def _process_chat_message(
             )
 
         # Process the message with all available options
-        with execution_context_scope(execution_context):
+        with execution_context_scope(execution_context), local_workspace_session(
+            http_request, message=request
+        ):
             request_gate = _get_session_request_gate(core, request_session_id)
             gate_locked_before = request_gate.locked()
             gate_wait_started = time.perf_counter()
@@ -4721,7 +4742,9 @@ async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) ->
                         reasoning_payload,
                     )
                 try:
-                    with execution_context_scope(execution_context):
+                    with execution_context_scope(execution_context), local_workspace_session(
+                        websocket
+                    ):
                         process_task = asyncio.create_task(
                             process_chat_turn(
                                 core,
@@ -4996,6 +5019,7 @@ class TaskCreateRequest(BaseModel):
 class ClarificationAnswerRequest(BaseModel):
     answer: str
     answered_by: Optional[str] = None
+    question_id: Optional[str] = None
     session_id: Optional[str] = None
     directory: Optional[str] = None
 
@@ -5264,15 +5288,10 @@ async def resume_task_clarification(
         project = None
         if task.project_id and hasattr(core.project_manager, "get_project_async"):
             project = await core.project_manager.get_project_async(task.project_id)
-        resolved_directory = normalize_directory(
-            request.directory
-        ) or normalize_directory(getattr(project, "workspace_path", None))
-        execution_context = ExecutionContext(
+        execution_context = task_scope(
+            project,
             session_id=request.session_id,
-            conversation_id=request.session_id,
-            directory=resolved_directory,
-            project_root=resolved_directory,
-            workspace_root=resolved_directory,
+            directory=request.directory,
             request_id=f"task-resume:{task_id}",
         )
 
@@ -5282,6 +5301,7 @@ async def resume_task_clarification(
                 task_id=task_id,
                 answer=request.answer,
                 answered_by=request.answered_by,
+                **({"question_id": request.question_id} if request.question_id else {}),
             )
 
         updated_task = await core.project_manager.get_task_async(task_id)
@@ -5294,6 +5314,8 @@ async def resume_task_clarification(
         }
     except HTTPException:
         raise
+    except TaskScopeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error resuming task clarification: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -5348,36 +5370,22 @@ async def start_task(task_id: str, core: PenguinCore = Depends(get_core)):
 @router.post("/api/v1/tasks/{task_id}/complete")
 async def complete_task(task_id: str, core: PenguinCore = Depends(get_core)):
     """Approve a review-ready task into completed status."""
+    from penguin.project.exceptions import StateTransitionError, TaskNotFoundError
+
     try:
-        from penguin.project.models import TaskStatus
-
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        if task.status == TaskStatus.COMPLETED:
-            approved_task = task
-        elif task.status == TaskStatus.PENDING_REVIEW:
-            task.approve("api", notes="Approved via API")
-            core.project_manager.storage.update_task(task)
-            approved_task = await core.project_manager.get_task_async(task_id)
-        else:
-            raise HTTPException(
-                status_code=409,
-                detail="Task must be pending_review before it can be approved",
-            )
-
-        return {
-            "id": approved_task.id,
-            "title": approved_task.title,
-            "status": approved_task.status.value,
-            "message": "Task approved successfully",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error completing task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        task = await core.project_manager.approve_task_async(
+            task_id, reviewer="api", notes="Approved via API"
+        )
+    except TaskNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except StateTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "id": task.id,
+        "title": task.title,
+        "status": task.status.value,
+        "message": "Task approved successfully",
+    }
 
 
 @router.post("/api/v1/tasks/{task_id}/execute")
@@ -5407,15 +5415,10 @@ async def execute_task_from_project(
                 if asyncio.iscoroutine(project_candidate)
                 else project_candidate
             )
-        resolved_directory = normalize_directory(
-            payload.directory
-        ) or normalize_directory(getattr(project, "workspace_path", None))
-        execution_context = ExecutionContext(
+        execution_context = task_scope(
+            project,
             session_id=payload.session_id,
-            conversation_id=payload.session_id,
-            directory=resolved_directory,
-            project_root=resolved_directory,
-            workspace_root=resolved_directory,
+            directory=payload.directory,
             request_id=f"task-execute:{task_id}",
         )
 
@@ -5430,9 +5433,9 @@ async def execute_task_from_project(
                     "task_id": task_id,
                     "project_id": task.project_id,
                     "priority": task.priority,
-                    "session_id": payload.session_id,
-                    "conversation_id": payload.session_id,
-                    "directory": resolved_directory,
+                    "session_id": execution_context.session_id,
+                    "conversation_id": execution_context.conversation_id,
+                    "directory": execution_context.directory,
                 },
             )
 
@@ -5447,6 +5450,8 @@ async def execute_task_from_project(
 
     except HTTPException:
         raise
+    except TaskScopeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error executing task: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -6146,6 +6151,38 @@ async def session_goal_update(
     request = _goal_request(SessionGoalUpdateRequest, payload)
     try:
         goal = await session_goal_service.update_goal(core, session_id, request)
+    except Exception as exc:
+        _raise_goal_http_error(exc)
+    return {"goal": goal, "status": "ok"}
+
+
+@router.post("/api/v1/session/{session_id}/goal/pause")
+@router.post("/session/{session_id}/goal/pause")
+async def session_goal_pause(session_id: str, core: PenguinCore = Depends(get_core)):
+    """Fence late completion and disable future goal attempts."""
+    return await session_goal_update(
+        session_id, SessionGoalUpdateRequest(status="paused"), core=core
+    )
+
+
+@router.post("/api/v1/session/{session_id}/goal/resume")
+@router.post("/session/{session_id}/goal/resume")
+async def session_goal_resume(session_id: str, core: PenguinCore = Depends(get_core)):
+    """Resume an eligible goal without replenishing an expired budget."""
+    return await session_goal_update(
+        session_id, SessionGoalUpdateRequest(status="active"), core=core
+    )
+
+
+@router.post("/api/v1/session/{session_id}/goal/time")
+@router.post("/session/{session_id}/goal/time")
+async def session_goal_time(
+    session_id: str, payload: SessionGoalTimeRequest, core: PenguinCore = Depends(get_core)
+):
+    """Apply a wall-clock allowance to a saved goal."""
+    request = _goal_request(SessionGoalTimeRequest, payload)
+    try:
+        goal = await session_goal_service.set_goal_time(core, session_id, request.duration)
     except Exception as exc:
         _raise_goal_http_error(exc)
     return {"goal": goal, "status": "ok"}

@@ -7,6 +7,7 @@ import pytest
 from hypothesis import given, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
 
+from penguin.project.exceptions import StateTransitionError
 from penguin.project.manager import ProjectManager
 from penguin.project.models import (
     ExecutionResult,
@@ -108,6 +109,12 @@ TestTaskLifecycleStateMachine = TaskLifecycleStateMachine.TestCase
 )
 def test_start_execution_never_leaves_task_in_non_running_terminal_state(status, phase):
     task = make_task(status=status, phase=phase)
+    if phase == TaskPhase.BLOCKED:
+        with pytest.raises(StateTransitionError):
+            task.start_execution()
+        assert (task.status, task.phase) == (status, phase)
+        assert task.get_current_execution() is None
+        return
     task.start_execution()
 
     assert task.status in {TaskStatus.ACTIVE, TaskStatus.RUNNING}
@@ -228,4 +235,7 @@ def test_artifact_ready_only_unlocks_on_matching_valid_artifact(
             ]
 
         satisfied = manager._is_dependency_satisfied(dependency, task)
-        assert satisfied is matching_key
+        expected = matching_key and status not in {
+            TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.ARCHIVED,
+        }
+        assert satisfied is expected

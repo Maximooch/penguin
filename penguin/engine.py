@@ -80,6 +80,7 @@ from penguin.llm.runtime import (
 from penguin.tools import ToolManager  # type: ignore
 from penguin.core_runtime.process_notifications import process_session_scope
 from penguin.core_runtime.process_streaming import stream_callback_scope
+from penguin.core_runtime.stream_cleanup import stop_producer
 from penguin.core_runtime.stream_scope import StreamScope, resolve_stream_scope
 from penguin.tools.inspection_progress import (
     InspectionProgress,
@@ -2442,8 +2443,11 @@ class Engine:
 
     async def stream(self, prompt: str, *, agent_id: Optional[str] = None):
         """Yield chunks as they arrive (if provider supports streaming)."""
-        async for chunk in self._llm_stream(prompt, agent_id=agent_id):
-            yield chunk
+        from contextlib import aclosing
+
+        async with aclosing(self._llm_stream(prompt, agent_id=agent_id)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def run_response(
         self,
@@ -4206,6 +4210,7 @@ class Engine:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[Any] = asyncio.Queue()
         done = object()
+        closing = False
 
         async def run() -> None:
             try:
@@ -4218,7 +4223,8 @@ class Engine:
                 # Queue chunks directly so they keep their order and cannot
                 # land after the end marker.
                 def _cb(chunk: str, *_args: Any, **_kwargs: Any) -> None:
-                    queue.put_nowait(chunk)
+                    if not closing:
+                        queue.put_nowait(chunk)
 
                 # Call provider with streaming enabled
                 packet = build_context_packet(
@@ -4234,6 +4240,8 @@ class Engine:
                     stream=True,
                     stream_callback=_cb,
                 )
+                if closing:
+                    return
 
                 # Persist full assistant response now that streaming done
                 # add_assistant_message automatically strips action tags
@@ -4253,8 +4261,8 @@ class Engine:
             # Surface a provider failure to the consumer.
             await producer
         finally:
-            if not producer.done():
-                producer.cancel()
+            closing = True
+            await stop_producer(producer)
 
     async def _check_stop(self) -> bool:
         for cond in self.stop_conditions:

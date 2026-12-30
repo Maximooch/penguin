@@ -19,6 +19,7 @@ import httpx
 from PIL import Image  # type: ignore
 
 from penguin.constants import get_default_max_history_tokens
+from penguin.prompt.workspace import add_workspace_context
 from penguin.utils.callbacks import adapt_stream_callback
 
 from .adapters import get_adapter  # Keep for native preference
@@ -640,7 +641,9 @@ class APIClient(RequestStateOwner):
         use_streaming = (
             stream if stream is not None else self.model_config.streaming_enabled
         )
-        prepared_messages = self._prepare_messages_with_system_prompt(messages)
+        prepared_messages = add_workspace_context(
+            self, self._prepare_messages_with_system_prompt(messages)
+        )
         preparer = getattr(self.client_handler, "prepare_request", None)
         if not callable(preparer):
             raise RuntimeError(
@@ -804,7 +807,9 @@ class APIClient(RequestStateOwner):
             max_output_tokens = legacy_max_tokens
         if stream is None:
             stream = self.model_config.streaming_enabled
-        prepared_messages = self._prepare_messages_with_system_prompt(messages)
+        prepared_messages = add_workspace_context(
+            self, self._prepare_messages_with_system_prompt(messages)
+        )
         allowance = self._output_allowance(prepared_messages, max_output_tokens)
         callback = adapt_stream_callback(stream_callback) if stream else None
         visible = False

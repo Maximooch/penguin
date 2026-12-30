@@ -172,6 +172,7 @@ Tasks are namespaced under a project:
 | `penguin-cli project task create <PROJECT_ID> <TITLE>` | Create a task |
 | `penguin-cli project task list [<PROJECT_ID>] [--status/-s STATUS]` | List tasks (optionally filtered) |
 | `penguin-cli project task start <TASK_ID>` | Move task into the **active** state |
+| `penguin-cli project task answer <TASK_ID> [REPLY] [--question-id ID]` | [Answer a question](task_management.md#answering-a-question) and resume the same Run. Omit the reply to be prompted. |
 | `penguin-cli project task complete <TASK_ID>` | Approve a task that is **pending review** and mark it completed |
 | `penguin-cli project task delete <TASK_ID> [--force/-f]` | Delete task |
 
@@ -302,6 +303,11 @@ starting duplicate work.
 
 `/247` is branding for the same session-goal state and commands. It does not
 mean the `--247` / `--continuous` CLI flag described above.
+
+The HTTP chat parser also accepts `/time 5h` on a saved goal, or a trailing
+`/time 5h` on a new objective. See [timed session goals](daemon.md#timed-session-goals)
+for automatic continuation, pause behavior and expiry evidence. Use the API
+for these controls when your terminal client handles slash commands locally.
 
 ### Run Mode (Autonomous Execution)
 ```text

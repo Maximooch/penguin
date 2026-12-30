@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import logging
-from typing import Any, Optional
+import hashlib
+import uuid
+from typing import Any
 
 from penguin.integrations.mcp.server_tools.base import MCPServerTool
-from penguin.project.models import ArtifactEvidence, DependencyPolicy, TaskPhase, TaskStatus
+from penguin.project.exceptions import (
+    StateTransitionError,
+    TaskNotFoundError,
+    ValidationError,
+)
+from penguin.project.models import (
+    ArtifactEvidence,
+    DependencyPolicy,
+    TaskPhase,
+    TaskStatus,
+)
+from penguin.system.execution_context import get_current_execution_context
 from penguin.web.services.project_payloads import (
     serialize_project_payload,
     serialize_task_payload,
 )
 
-logger = logging.getLogger(__name__)
+__all__ = ["build_ituv_tools"]
 
 
 def build_ituv_tools(core: Any) -> list[MCPServerTool]:
@@ -21,6 +32,29 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
     project_manager = getattr(core, "project_manager", None)
     if project_manager is None:
         return []
+
+    # A caller-supplied user_id is never a worker credential. Keep claims scoped
+    # to this server and the local execution identity across multiple calls.
+    server_id = uuid.uuid4().hex
+
+    def worker() -> str:
+        context = get_current_execution_context()
+        scope = (
+            (context.session_id, context.agent_id, context.workspace_root)
+            if context
+            else None
+        )
+        digest = hashlib.sha256(f"{server_id}:{scope!r}".encode()).hexdigest()
+        return f"mcp-{digest}"
+
+    def claim_for(task: Any) -> str | None:
+        if (
+            task.status == TaskStatus.RUNNING
+            and task.transition_history
+            and task.transition_history[-1].user_id
+        ):
+            return worker()
+        return None
 
     def capabilities(_arguments: dict[str, Any]) -> dict[str, Any]:
         return _capabilities_payload()
@@ -43,6 +77,8 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
         if task_id:
             task = project_manager.get_task(task_id)
             if task is None:
+                return {"error": "task_not_found", "task_id": task_id}
+            if project_id and project_id != task.project_id:
                 return {"error": "task_not_found", "task_id": task_id}
             project_id = project_id or getattr(task, "project_id", None)
         if project_id:
@@ -99,124 +135,104 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
             )
         return payload
 
-
+    def scoped_task(arguments: dict[str, Any]) -> Any:
+        task = project_manager.get_task(_required_str(arguments, "task_id"))
+        project_id = _optional_str(arguments.get("project_id"))
+        return (
+            task if task and (not project_id or task.project_id == project_id) else None
+        )
 
     def signal(arguments: dict[str, Any]) -> dict[str, Any]:
         task_id = _required_str(arguments, "task_id")
         action = (_optional_str(arguments.get("action")) or "").lower()
-        dry_run = _optional_bool(arguments.get("dry_run"), True)
+        dry_run = arguments.get("dry_run") is not False
         reason = _optional_str(arguments.get("reason")) or "MCP ITUV signal"
-        user_id = _optional_str(arguments.get("user_id")) or "mcp"
-        task = project_manager.get_task(task_id)
+        task = scoped_task(arguments)
         if task is None:
             return {"error": "task_not_found", "task_id": task_id}
 
         before = serialize_task_payload(task)
+        claim_id = claim_for(task)
         try:
             if action == "set_status":
                 status = _parse_status(_required_str(arguments, "status"))
-                validation_error = _validate_status_transition(task, status)
-                if validation_error:
-                    return _mutation_rejected(
-                        task_id=task_id,
-                        action=action,
-                        reason=validation_error,
-                        before=before,
+                if status == TaskStatus.COMPLETED:
+                    raise ValidationError(
+                        "Approval requires the local review command or API"
                     )
+                if status == TaskStatus.PENDING_REVIEW:
+                    raise ValidationError("Use penguin_ituv_mark_ready_for_review")
+                project_manager.validate_status_transition(
+                    task, status, claim_id=claim_id
+                )
                 if dry_run:
-                    return _dry_run_payload(
-                        task_id,
-                        action,
-                        before,
-                        {"status": status.value},
-                    )
-                project_manager.update_task_status(
+                    changes = {"status": status.value}
+                    if status == TaskStatus.RUNNING:
+                        changes["phase"] = TaskPhase.IMPLEMENT.value
+                    elif status == TaskStatus.ACTIVE:
+                        changes["phase"] = TaskPhase.PENDING.value
+                    return _dry_run_payload(task_id, action, before, changes)
+                applied = project_manager.update_task_status(
                     task_id,
                     status,
                     reason=reason,
-                    user_id=user_id,
+                    user_id=worker(),
+                    claim_id=claim_id,
+                    expected_updated_at=task.updated_at,
                 )
-            elif action == "set_phase":
-                phase = _parse_phase(_required_str(arguments, "phase"))
-                validation_error = _validate_phase_transition(task, phase)
-                if validation_error:
-                    return _mutation_rejected(
-                        task_id=task_id,
-                        action=action,
-                        reason=validation_error,
-                        before=before,
+            elif action in {"set_phase", "block", "unblock"}:
+                if action == "block":
+                    phase = TaskPhase.BLOCKED
+                elif action == "unblock":
+                    if task.phase != TaskPhase.BLOCKED:
+                        raise ValidationError("Task is not currently in blocked phase")
+                    phase = (
+                        TaskPhase.IMPLEMENT
+                        if task.status == TaskStatus.RUNNING
+                        else TaskPhase.PENDING
                     )
+                else:
+                    phase = _parse_phase(_required_str(arguments, "phase"))
+                project_manager.validate_phase_transition(
+                    task, phase, claim_id=claim_id
+                )
                 if dry_run:
-                    return _dry_run_payload(
-                        task_id,
-                        action,
-                        before,
-                        {"phase": phase.value},
-                    )
-                project_manager.update_task_phase(task_id, phase, reason=reason)
-            elif action == "block":
-                validation_error = _validate_phase_transition(task, TaskPhase.BLOCKED)
-                if validation_error:
-                    return _mutation_rejected(
-                        task_id=task_id,
-                        action=action,
-                        reason=validation_error,
-                        before=before,
-                    )
-                if dry_run:
-                    return _dry_run_payload(
-                        task_id,
-                        action,
-                        before,
-                        {"phase": TaskPhase.BLOCKED.value},
-                    )
-                project_manager.update_task_phase(
+                    changes = {"phase": phase.value}
+                    if (
+                        phase == TaskPhase.IMPLEMENT
+                        and task.status == TaskStatus.ACTIVE
+                    ):
+                        changes["status"] = TaskStatus.RUNNING.value
+                    return _dry_run_payload(task_id, action, before, changes)
+                applied = project_manager.update_task_phase(
                     task_id,
-                    TaskPhase.BLOCKED,
+                    phase,
                     reason=reason,
+                    claim_id=claim_id,
+                    owner=worker(),
+                    expected_updated_at=task.updated_at,
                 )
-            elif action == "unblock":
-                if task.phase != TaskPhase.BLOCKED:
-                    return _mutation_rejected(
-                        task_id=task_id,
-                        action=action,
-                        reason="Task is not currently in blocked phase.",
-                        before=before,
-                    )
-                if dry_run:
-                    return _dry_run_payload(
-                        task_id,
-                        action,
-                        before,
-                        {"phase": TaskPhase.PENDING.value},
-                    )
-                project_manager.update_task_phase(task_id, TaskPhase.PENDING, reason=reason)
             else:
                 return {
                     "error": "unsupported_action",
-                    "supported_actions": ["set_status", "set_phase", "block", "unblock"],
+                    "supported_actions": [
+                        "set_status",
+                        "set_phase",
+                        "block",
+                        "unblock",
+                    ],
                 }
-        except (ValueError, RuntimeError) as exc:
-            return {
-                "status": "rejected",
-                "task_id": task_id,
-                "action": action,
-                "reason": str(exc),
-                "before": before,
-            }
-        except Exception:  # pragma: no cover - defensive server boundary
-            logger.exception(
-                "Unexpected ITUV signal failure for task %s action %s",
-                task_id,
-                action,
+            if not applied:
+                raise ValidationError("Task changed or is unavailable")
+        except (
+            ValueError,
+            StateTransitionError,
+            ValidationError,
+            TaskNotFoundError,
+        ) as exc:
+            return _mutation_rejected(
+                task_id=task_id, action=action, reason=str(exc), before=before
             )
-            return {
-                "status": "rejected",
-                "task_id": task_id,
-                "action": action,
-                "reason": "internal error",
-                "before": before,
-            }
         updated = project_manager.get_task(task_id)
         return {
             "status": "applied",
@@ -229,42 +245,40 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
 
     def mark_ready_for_review(arguments: dict[str, Any]) -> dict[str, Any]:
         task_id = _required_str(arguments, "task_id")
-        dry_run = _optional_bool(arguments.get("dry_run"), True)
-        task = project_manager.get_task(task_id)
+        dry_run = arguments.get("dry_run") is not False
+        task = scoped_task(arguments)
         if task is None:
             return {"error": "task_not_found", "task_id": task_id}
         before = serialize_task_payload(task)
-        validation_error = _validate_mark_ready(task)
-        if validation_error:
+        try:
+            updated = project_manager.mark_task_execution_ready_for_review(
+                task_id=task.id,
+                executor_id=_optional_str(arguments.get("executor_id")) or "mcp",
+                response=_optional_str(arguments.get("response"))
+                or "Marked ready by MCP ITUV tool.",
+                task_prompt=_optional_str(arguments.get("task_prompt")),
+                context=_optional_dict(arguments.get("context")),
+                claim_id=claim_for(task),
+                expected_updated_at=task.updated_at,
+                dry_run=dry_run,
+            )
+        except (StateTransitionError, ValidationError, TaskNotFoundError) as exc:
             return _mutation_rejected(
-                task_id=task_id,
+                task_id=task.id,
                 action="mark_ready_for_review",
-                reason=validation_error,
+                reason=str(exc),
                 before=before,
             )
         if dry_run:
             return _dry_run_payload(
-                task_id,
+                task.id,
                 "mark_ready_for_review",
                 before,
-                {
-                    "status": TaskStatus.PENDING_REVIEW.value,
-                    "phase": TaskPhase.DONE.value,
-                },
+                {"status": updated.status.value, "phase": updated.phase.value},
             )
-        updated = project_manager.mark_task_execution_ready_for_review(
-            task_id=task_id,
-            executor_id=_optional_str(arguments.get("executor_id")) or "mcp",
-            response=(
-                _optional_str(arguments.get("response"))
-                or "Marked ready by MCP ITUV tool."
-            ),
-            task_prompt=_optional_str(arguments.get("task_prompt")),
-            context=_optional_dict(arguments.get("context")),
-        )
         return {
             "status": "applied",
-            "task_id": task_id,
+            "task_id": task.id,
             "action": "mark_ready_for_review",
             "dry_run": False,
             "before": before,
@@ -273,48 +287,51 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
 
     def record_artifact(arguments: dict[str, Any]) -> dict[str, Any]:
         task_id = _required_str(arguments, "task_id")
-        dry_run = _optional_bool(arguments.get("dry_run"), True)
-        task = project_manager.get_task(task_id)
+        dry_run = arguments.get("dry_run") is not False
+        task = scoped_task(arguments)
         if task is None:
             return {"error": "task_not_found", "task_id": task_id}
-        artifact = ArtifactEvidence(
-            key=_required_str(arguments, "key"),
-            kind=_required_str(arguments, "kind"),
-            path=_optional_str(arguments.get("path")),
-            producer_task_id=_optional_str(arguments.get("producer_task_id")) or task_id,
-            created_at=_optional_str(arguments.get("created_at"))
-            or datetime.now(timezone.utc).isoformat(),
-            valid=_optional_bool(arguments.get("valid"), False),
-            metadata=_optional_dict(arguments.get("metadata")),
-        )
         before = serialize_task_payload(task)
-        if dry_run:
-            return {
-                "status": "dry_run",
-                "task_id": task_id,
-                "action": "record_artifact",
-                "dry_run": True,
-                "before": before,
-                "artifact": artifact.to_dict(),
-            }
-        normalized_artifacts = []
-        for item in task.artifact_evidence:
-            if isinstance(item, ArtifactEvidence):
-                normalized_artifacts.append(item)
-            elif isinstance(item, dict):
-                normalized_artifacts.append(ArtifactEvidence(**item))
-        task.artifact_evidence = normalized_artifacts
-        task.artifact_evidence.append(artifact)
-        task.updated_at = datetime.now(timezone.utc).isoformat()
-        project_manager.storage.update_task(task)
-        updated = project_manager.get_task(task_id)
+        try:
+            artifact = ArtifactEvidence(
+                key=_required_str(arguments, "key"),
+                kind=_required_str(arguments, "kind"),
+                path=arguments.get("path"),
+                producer_task_id=arguments.get("producer_task_id"),
+                created_at=arguments.get("created_at"),
+                valid=False if arguments.get("valid") is None else arguments["valid"],
+                metadata={}
+                if arguments.get("metadata") is None
+                else arguments["metadata"],
+            )
+            updated = project_manager.record_artifact(
+                task.id,
+                artifact,
+                claim_id=claim_for(task),
+                expected_updated_at=task.updated_at,
+                dry_run=dry_run,
+            )
+        except (
+            ValueError,
+            StateTransitionError,
+            ValidationError,
+            TaskNotFoundError,
+        ) as exc:
+            return _mutation_rejected(
+                task_id=task.id,
+                action="record_artifact",
+                reason=str(exc),
+                before=before,
+            )
         return {
-            "status": "applied",
-            "task_id": task_id,
+            "status": "dry_run" if dry_run else "applied",
+            "task_id": task.id,
             "action": "record_artifact",
-            "dry_run": False,
-            "artifact": artifact.to_dict(),
-            "after": serialize_task_payload(updated) if updated else None,
+            "dry_run": dry_run,
+            "artifact": updated.artifact_evidence[-1].to_dict(),
+            "before" if dry_run else "after": before
+            if dry_run
+            else serialize_task_payload(updated),
         }
 
     return [
@@ -353,6 +370,7 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
             input_schema=_schema(
                 {
                     "task_id": {"type": "string"},
+                    "project_id": {"type": "string"},
                     "action": {"type": "string"},
                     "status": {"type": "string"},
                     "phase": {"type": "string"},
@@ -373,6 +391,7 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
             input_schema=_schema(
                 {
                     "task_id": {"type": "string"},
+                    "project_id": {"type": "string"},
                     "executor_id": {"type": "string"},
                     "response": {"type": "string"},
                     "task_prompt": {"type": "string"},
@@ -392,6 +411,7 @@ def build_ituv_tools(core: Any) -> list[MCPServerTool]:
             input_schema=_schema(
                 {
                     "task_id": {"type": "string"},
+                    "project_id": {"type": "string"},
                     "key": {"type": "string"},
                     "kind": {"type": "string"},
                     "path": {"type": "string"},
@@ -461,9 +481,9 @@ def _capabilities_payload() -> dict[str, Any]:
             ),
         },
         "known_gaps": [
-            "Mutation tools default to dry_run=true and require explicit dry_run=false to apply.",
+            "Mutations default to dry_run=true. Set dry_run=false to apply.",
             "Task-specific readiness uses current ProjectManager dependency semantics.",
-            "Durable runtime job records are deferred to Slice 5.",
+            "Approval requires the local review command or API.",
         ],
     }
 
@@ -488,8 +508,12 @@ def _task_readiness(project_manager: Any, task: Any) -> dict[str, Any]:
             "message": str(exc),
         }
     return {
-        "ready_for_runmode": task.status == TaskStatus.ACTIVE and not blockers,
-        "blocked": bool(blockers),
+        "ready_for_runmode": project_manager.can_schedule(task) and not blockers,
+        "blocked": bool(blockers)
+        or task.phase == TaskPhase.BLOCKED
+        or (
+            task.status == TaskStatus.ACTIVE and not project_manager.can_schedule(task)
+        ),
         "blockers": blockers,
         "status": task.status.value,
         "phase": task.phase.value,
@@ -510,44 +534,6 @@ def _parse_phase(value: str) -> TaskPhase:
     except ValueError as exc:
         valid = ", ".join(phase.value for phase in TaskPhase)
         raise ValueError(f"Invalid phase '{value}'. Valid phases: {valid}") from exc
-
-
-def _validate_status_transition(task: Any, status: TaskStatus) -> Optional[str]:
-    if status in {TaskStatus.PENDING_REVIEW, TaskStatus.COMPLETED} and task.phase != TaskPhase.DONE:
-        return (
-            f"Cannot set status {status.value} while phase is {task.phase.value}. "
-            "Use penguin_ituv_mark_ready_for_review for the review bridge."
-        )
-    if not task.can_transition_to(status):
-        return f"Invalid status transition from {task.status.value} to {status.value}."
-    return None
-
-
-def _validate_phase_transition(task: Any, phase: TaskPhase) -> Optional[str]:
-    if phase == task.phase:
-        return None
-    if phase == TaskPhase.DONE and task.status not in {
-        TaskStatus.PENDING_REVIEW,
-        TaskStatus.COMPLETED,
-    }:
-        return (
-            f"Cannot set phase {phase.value} while status is {task.status.value}. "
-            "Use penguin_ituv_mark_ready_for_review for successful execution."
-        )
-    if not task.phase.can_transition_to(phase):
-        return f"Invalid phase transition from {task.phase.value} to {phase.value}."
-    return None
-
-
-def _validate_mark_ready(task: Any) -> Optional[str]:
-    if task.status in {TaskStatus.PENDING_REVIEW, TaskStatus.COMPLETED}:
-        return None
-    if task.status not in {TaskStatus.ACTIVE, TaskStatus.RUNNING}:
-        return (
-            "Only active/running tasks can be marked ready for review; "
-            f"current status is {task.status.value}."
-        )
-    return None
 
 
 def _mutation_rejected(
@@ -580,7 +566,7 @@ def _optional_dict(value: Any) -> dict[str, Any]:
 
 
 def _schema(
-    properties: dict[str, dict[str, Any]], *, required: Optional[list[str]] = None
+    properties: dict[str, dict[str, Any]], *, required: list[str] | None = None
 ) -> dict[str, Any]:
     return {
         "type": "object",
@@ -597,7 +583,7 @@ def _required_str(arguments: dict[str, Any], key: str) -> str:
     return value.strip()
 
 
-def _optional_str(value: Any) -> Optional[str]:
+def _optional_str(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, str):
@@ -616,7 +602,7 @@ def _optional_bool(value: Any, default: bool = False) -> bool:
     return bool(value)
 
 
-def _optional_int(value: Any, default: Optional[int] = None) -> Optional[int]:
+def _optional_int(value: Any, default: int | None = None) -> int | None:
     if value is None:
         return default
     return int(value)

@@ -95,3 +95,91 @@ async def test_a_good_task_resets_the_error_count() -> None:
     await asyncio.wait_for(run_mode.start_continuous(project_id=None), timeout=5)
 
     assert run_mode._execute_task.await_count == 3 + RunMode.MAX_CONSECUTIVE_TASK_ERRORS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"status": "waiting_input", "completion_type": "task"},
+        {"status": "running", "completion_type": "clarification_needed"},
+        {"status": "needs_input", "completion_type": "user_specified"},
+    ],
+)
+async def test_waiting_stops_continuous_without_another_model_call(result) -> None:
+    run_mode = _run_mode([result])
+    events = []
+    run_mode._emit_event = AsyncMock(side_effect=events.append)
+    await asyncio.wait_for(run_mode.start_continuous(), timeout=3)
+    run_mode._execute_task.assert_awaited_once()
+    ending = [e for e in events if e.get("status_type") == "continuous_mode_ending"]
+    assert len(ending) == 1 and ending[0]["data"]["reason"] == "waiting_input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", [None, "partial", "blocked"])
+async def test_incomplete_finish_cannot_submit_or_loop(finish) -> None:
+    engine = _run_mode(
+        [
+            {
+                "status": "pending_review",
+                "completion_type": "pending_review",
+                "finish_status": finish,
+            }
+        ]
+    )
+    engine._get_next_task_data = AsyncMock(
+        return_value={
+            "name": "Check",
+            "description": "Check task",
+            "context": {"id": "task"},
+        }
+    )
+    await asyncio.wait_for(engine.start_continuous(project_id="project"), timeout=3)
+    engine._execute_task.assert_awaited_once()
+    engine.core.project_manager.mark_task_execution_ready_for_review_async.assert_not_called()
+
+
+def test_user_specified_clarification_precedes_regular_completion() -> None:
+    engine = _run_mode([])
+    assert (
+        engine._determine_completion_type(
+            "user_specified_task",
+            {},
+            {
+                "status": "running",
+                "assistant_response": "Need input NEED_USER_CLARIFICATION",
+            },
+        )
+        == "clarification_needed"
+    )
+    assert (
+        engine._determine_completion_type(
+            "task",
+            {},
+            {
+                "status": "provider_error",
+                "assistant_response": "NEED_USER_CLARIFICATION",
+            },
+        )
+        == "task"
+    )
+
+
+@pytest.mark.asyncio
+async def test_one_shot_reports_pending_execution_without_approval() -> None:
+    engine = _run_mode(
+        [
+            {
+                "status": "pending_review",
+                "completion_type": "pending_review",
+                "finish_status": "done",
+            }
+        ]
+    )
+    events = []
+    engine._emit_event = AsyncMock(side_effect=events.append)
+    await engine.start("Review", "Check")
+    statuses = [e.get("status_type") for e in events]
+    assert "execution_pending_review" in statuses
+    assert "task_completed" not in statuses and "task_pending_review" not in statuses

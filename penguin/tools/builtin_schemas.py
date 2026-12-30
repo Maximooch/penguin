@@ -342,7 +342,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "grep_search",
-            "description": "Perform a grep-like search on the conversation history and files.",
+            "description": (
+                "Search source files under the active directory by default. "
+                "Select conversation for visible dialogue in the current session, "
+                "or both for files followed by conversation matches."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -352,15 +356,19 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "k": {
                         "type": "integer",
-                        "description": "The number of results to return (default: 5)",
+                        "description": "Maximum matches (1–50, default 5).",
+                        "minimum": 1,
+                        "maximum": 50,
                     },
                     "case_sensitive": {
                         "type": "boolean",
                         "description": "Whether the search should be case-sensitive (default: false)",
                     },
-                    "search_files": {
-                        "type": "boolean",
-                        "description": "Whether to search in files as well as conversation history (default: true)",
+                    "scope": {
+                        "type": "string",
+                        "enum": ["files", "conversation", "both"],
+                        "default": "files",
+                        "description": "Where to search. Defaults to files.",
                     },
                 },
                 "required": ["pattern"],
@@ -1185,7 +1193,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "analyze_project",
-            "description": "Analyze Python project structure and dependencies using AST analysis. Shows file stats, imports, functions, and classes.",
+            "description": (
+                "Inventory project sources by language. Analyze Python syntax "
+                "trees and report skipped directories and parser diagnostics."
+            ),
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1195,7 +1206,15 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "include_external": {
                         "type": "boolean",
-                        "description": "Include external imports in analysis (default: false)",
+                        "description": (
+                            "Include external imports and reference repositories "
+                            "unless ignored by Git (default: false)"
+                        ),
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "json"],
+                        "description": "Return text (default) or structured JSON.",
                     },
                     "respect_gitignore": {
                         "type": "boolean",

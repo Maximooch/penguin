@@ -19,12 +19,13 @@ resume` and `/goal run` resume or restart eligible durable state.
 Session goals require a saved session and retain lifecycle state, revision,
 active run ID, token usage, and elapsed time across requests. Iteration,
 wall-clock, and cumulative token limits are optional and exist only when the
-user explicitly configures them. Penguin applies no hidden default or hard
-maximum. Usage is checked between provider turns, so the last billed response
+user explicitly configures them. Usage is checked between provider turns, so the last billed response
 may cross an explicit threshold before another turn is refused.
 
 An `active` goal may remain active after an explicit partial result until the
-user runs it again. `/247` is an exact slash-command alias for `/goal`; the
+user runs it again. A [timed session goal](../usage/daemon.md#timed-session-goals)
+can continue automatically through the daemon until acceptance or its fixed
+deadline. `/247` is an exact slash-command alias for `/goal`; the
 process-level `--247` / `--continuous` option enters continuous RunMode and is a
 different contract.
 
@@ -35,11 +36,10 @@ and blocked outcomes remain truthful non-complete states. Goal ID, run ID,
 revision, and active status fence late results so an old run cannot resurrect a
 paused, cleared, or replaced goal.
 
-Goal mutation locks and live-run ownership are process-local. Run a Penguin
-session store behind a single `penguin-web` process for this release; multiple
-worker processes sharing the same conversation files are not a supported
-high-availability configuration. Durable revisions protect normal retries and
-restarts, but they are not a cross-process lease service.
+Use a single server process for a conversation store. The daemon holds an OS
+lock per workspace. Timed goal claims also compare the persisted revision and
+owner under the session store lock. A missing or altered local authorization
+prevents automatic execution after restart.
 
 ```mermaid
 classDiagram

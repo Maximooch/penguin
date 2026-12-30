@@ -25,11 +25,232 @@ Think of task status and task phase as related but distinct:
 - status answers **where the task is in its lifecycle**
 - phase answers **where the task is in execution/verification flow**
 
+Claiming an eligible task sets `running` and `implement` together. Use
+`manager.validate_phase_transition(task, next_phase, claim_id=owner)` to check
+a proposed move and `manager.update_task_phase(task.id, next_phase, claim_id=owner)`
+to apply it. A named worker must still own the claim. An unsuccessful conditional
+write returns `False`. Reload before making another decision. Repeating the same
+phase preserves its start time.
+
+An eligible `active` task starts in `pending`. A `blocked` phase or open
+question prevents execution. Reopening a reviewed task restores `pending`.
+Only a successful evidence submission sets `done` and `pending_review`.
+Approve that submission with `penguin project task complete TASK_ID`,
+`POST /api/v1/tasks/{task_id}/complete` or
+`manager.approve_task(task.id, reviewer="alice")`. Approving an already
+completed task preserves the original reviewer and notes.
+
+### ITUV approvals and artifacts
+
+With MCP runtime tools enabled, `penguin_ituv_signal`,
+`penguin_ituv_record_artifact` and `penguin_ituv_mark_ready_for_review` preview
+the change by default. Pass the JSON boolean `"dry_run": false` to apply it.
+The server checks project membership when you supply `project_id`. A worker
+claim belongs to the originating server and execution identity. A `user_id`
+argument cannot take over another worker's task. The MCP tools stop at review.
+
+Python callers can preview an artifact with
+`manager.record_artifact(task.id, artifact, dry_run=True)`. Pass an
+`ArtifactEvidence` with a stable key, kind, matching producer and a
+workspace-relative path for a file. To avoid overwriting a newer snapshot,
+pass `expected_updated_at=task.updated_at` on submission. An updated declaration
+replaces the previous value for that key. Recording `valid=False` retracts it.
+A failed, cancelled or archived producer cannot unlock an artifact dependency.
+These declarations are independent of the five review evidence categories.
+
 For concrete, currently supported CLI commands, prefer:
 - `docs/docs/usage/cli_commands.md`
 - `docs/docs/usage/project_management.md`
 
 This page mixes current concepts with illustrative patterns. Many examples below are workflow guidance, not a promise that every shown CLI flag already exists as a literal command.
+
+## Run history
+
+A Run is one execution attempt. A task may need several attempts before a
+reviewer approves it. A successful Run has status `succeeded`. A Run waiting for
+input or review retains `waiting_input` or `pending_review`.
+
+The local workspace API provides four ways to inspect attempts.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/v1/runs?project_id=...&task_id=...&status=...&limit=50` | Newest attempts matching every supplied filter |
+| `GET /api/v1/runs/{run_id}` | Current status, timestamps, attempt and parent IDs, environment ID, cancellation intent and links |
+| `GET /api/v1/runs/{run_id}/events?after=0&limit=100` | Committed lifecycle events in ascending sequence order, plus a `next_after` cursor |
+| `GET /api/v1/runs/{run_id}/evidence` | Evidence categories, outcomes and counts without file paths or command text |
+
+Use the returned `next_after` value for the next page. Sequence numbers can have
+gaps because other Runs share the journal. Both lists accept limits from 1 to
+500. Existing databases upgrade in place. Existing attempts remain visible,
+with events recorded from the upgrade onward. The journal and status updates
+commit together. Each entry records a state change and a reason code when
+available. Heartbeats only advance timestamps.
+
+Python callers can use the same projections directly.
+
+```python
+from penguin.project import ProjectManager
+
+manager = ProjectManager("./workspace")
+for run in manager.runs.list(task_id="task_123"):
+    print(run.run_id, run.status, run.attempt_number)
+    for event in manager.runs.events(run.run_id, after=0):
+        print(event.sequence, event.type)
+```
+
+Use opaque identifiers for idempotency keys. The public projection omits raw
+results, prompts, job metadata, errors, cancellation text and process ownership.
+Link and A2A service credentials cannot enumerate local workspace Runs.
+
+Claiming a task creates its Run in the same database transaction. Native
+workflows, scheduled project tasks and one-shot RunMode executions update their
+heartbeat while they execute. A one-shot invocation returns its `run_id` and
+leaves task approval to the project workflow. If a Run asks a question,
+the scheduler waits for an explicit [answer](#answering-a-question).
+
+Send `POST /api/v1/runs/{run_id}/cancel` to request cooperative cancellation of a
+local project task or one-shot RunMode attempt. The worker observes the durable
+request at its next checkpoint and drains the operation. A request can race
+completion. Inspect the final status to see which outcome was recorded. Repeated
+requests return the existing state. The API returns 409 for an unsupported owner
+or a paused clarification. An execution budget in minutes limits the Run's
+active time. No elapsed limit applies by default.
+
+## Answering a question
+
+When a Run is `waiting_input`, use the original workspace and session to
+answer its open question. Omit the reply to enter it at a prompt.
+
+```shell
+penguin project task answer TASK_ID --question-id QUESTION_ID
+penguin project task answer TASK_ID "Use dry run" --session-id SESSION_ID --directory PROJECT_DIR
+```
+
+The HTTP equivalent is `POST /api/v1/tasks/{task_id}/clarification/resume`
+with a JSON body such as `{"answer":"Use dry run","question_id":"..."}`.
+Supply the question ID from `metadata.clarification_requests` to reject stale
+replies. Without an ID the command targets the current open question. The
+original execution scope and permissions must match. A reply can start model
+work immediately. Only the first valid reply resumes the suspended Run, and
+approval still requires a separate review.
+
+The recovery sweep marks the task phase `blocked` after 24 hours by default.
+Set a positive integer `clarification_timeout_seconds` in task metadata, on a
+blueprint task, or under the blueprint's `ituv` section, in that order of
+precedence. The deadline is fixed when the question is asked. Startup and
+periodic sweeps only escalate overdue questions. They never answer them or
+start work. Answering restores the original phase and excludes waiting time
+from its execution budget.
+
+## Review evidence
+
+Each new review submission commits five outcomes for one Run. The project
+manager rejects missing or contradictory evidence before recording
+`pending_review`. Human approval remains a separate step. Opening an older
+workspace leaves stored task states and approvals intact.
+
+| Evidence | Requirement |
+| --- | --- |
+| Run | The current task claim, an explicitly referenced successful one-shot Run, or the execution record submitted for manual review |
+| Change | Relative file paths and a summary, or an explanation of why file changes do not apply |
+| Test | A command, zero exit code, summary and timestamp, or an explicit `not_tested` reason |
+| Usage | A manual demonstration for user-facing changes, successful execution of a declared recipe, or a reason the check does not apply |
+| Acceptance | A check for each criterion, in order, or an explanation that the task has no criteria |
+
+Declare implementation work using `task_type="code"`, `"implementation"`,
+`"bugfix"`, `"refactor"`, `"feature"`, `"api"` or `"ui"`. The last three
+require usage evidence. Blueprint tasks and observed file edits also require
+change and test evidence. Tasks with criteria or usage checks require test
+evidence even when they have no file deliverable. The native workflow records
+its pytest result and the usage recipe's exit evidence against the exact claim.
+The validator labels criteria covered by tests. The reviewer still decides
+whether the tests establish the intended behavior.
+
+Manual reports retain the distinction between reported and validated results.
+For a manual task with no implementation, tests, usage requirements or criteria,
+the review record explains which checks do not apply and shows `not_tested`.
+For an externally verified change, supply the outcomes explicitly.
+
+```python
+task = manager.create_task(
+    "Filter Runs", "Add a project filter", task_type="api",
+    acceptance_criteria=["Other projects are excluded"],
+)
+manager.mark_task_execution_ready_for_review(
+    task.id,
+    executor_id="local-reviewer",
+    response="Checked the project filter with two projects.",
+    context={"task_evidence": {
+        "change": {"paths": ["app/runs.py"], "summary": "Filter by project ID"},
+        "not_tested": {"reason": "The local test fixture is unavailable."},
+        "usage": {"summary": "Requested /runs with each of two project IDs."},
+        "acceptance": {"checks": [{
+            "criterion": "Other projects are excluded",
+            "status": "pass",
+            "summary": "Each response included only its project's IDs.",
+        }]},
+    }},
+)
+```
+
+Use `context["run_id"]` to reference a one-shot Run. For a claimed task, the
+owner must pass its `claim_id`. Read full local details with
+`manager.runs.evidence(run_id)`. Keep secrets out of evidence. Excerpts and
+paths are stored in the workspace database.
+
+## Recovery after a process exits
+
+The web server checks project storage at startup and once per minute. It marks
+an interrupted Run stale after five minutes without a heartbeat when its local
+process has demonstrably exited. A pending cancellation has a one-minute grace
+period. Unknown, remote, inaccessible and reused process IDs do not establish
+owner death. Recovery records a skipped decision in the Run journal.
+
+Recovery only repairs the exact interrupted `running` task claim. The `active`
+queue remains available to its scheduler. A successful orphaned claim needs
+valid evidence for all five categories to reach review. An interrupted or
+unverified claim moves to `failed` for inspection. A cancelled claim moves to
+`cancelled`. Open questions, newer claims and active sibling attempts prevent
+automatic repair. Recovery never dispatches a model or retries a tool.
+
+## Local automations
+
+An operator can invoke a task through a configured `RunMode` that uses the same
+project manager. The caller supplies the delivery key and a conservative upper
+bound on the cost in millionths of a dollar. The task keeps the caller's
+permission scope, uses the normal task claim and stops for manual review.
+
+```python
+from penguin.runtime.automation_policy import AutomationPolicy
+
+control = manager.automations
+control.configure("checks", AutomationPolicy(
+    total_cost_micros=5_000_000,
+    max_run_cost_micros=250_000,
+    max_concurrent=1,
+    pause_after_failures=3,
+    timeout_seconds=600,
+))
+run = await control.run_task(
+    "checks", run_mode, task.id,
+    idempotency_key="build-174", maximum_micros=200_000,
+)
+state = control.state("checks")
+```
+
+A duplicate key for the same automation returns the existing Run, including a
+skipped delivery. Use a fresh key for a new attempt. A changed task or allowance
+on a duplicate key is an error. No scheduler or OS service starts automatically.
+Trusted local callbacks can use `control.trigger`, reserve each operation with
+`await budget.call(maximum_micros, callback)` and return an `AutomationOutcome`.
+
+Admission includes in-flight reservations in the cumulative budget. Unknown
+costs, including interrupted attempts, use the entire reservation. Provider
+charges can exceed the supplied bound. This check cannot stop a provider from
+billing a request already sent. A reported overrun records the charge and pauses
+future deliveries. Repeated failures also pause the automation. Review
+`state.pause_reason` before using `control.set_paused("checks", paused=False)`.
+Resuming resets the failure count. Reconfiguring preserves prior spend and keys.
 
 ## Creating Effective Tasks
 
