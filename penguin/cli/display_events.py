@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 @contextmanager
 def display_subscriptions(cli: Any) -> Iterator[None]:
     """Keep display mutations on the owner thread until this chat exits."""
+    if cli.core is None:
+        # A headless command loop can run without a core or event bus.
+        yield
+        return
     loop = asyncio.get_running_loop()
     owner = get_ident()
     active = True
