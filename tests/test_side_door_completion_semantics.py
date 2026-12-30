@@ -75,32 +75,28 @@ async def test_execute_task_from_project_reports_runmode_result_without_terminal
 
 
 @pytest.mark.asyncio
-async def test_native_verify_moves_success_to_pending_review():
-    from penguin.orchestration.native import NativeBackend, WorkflowPhase
+async def test_native_verify_moves_success_to_pending_review(tmp_path):
+    from penguin.orchestration.backend import WorkflowPhase
+    from penguin.orchestration.phases import ITUVRunner
+    from penguin.project.manager import ProjectManager
+    from penguin.project.models import TaskPhase
 
-    backend = NativeBackend.__new__(NativeBackend)
-    task = MagicMock()
-    task.id = "task-1"
-
-    backend._project_manager = MagicMock()
-    backend._project_manager.get_task = MagicMock(return_value=task)
-    backend._project_manager.storage.update_task = MagicMock()
-
-    state = SimpleNamespace(
-        task_id="task-1",
-        phase_results=[
-            SimpleNamespace(phase=WorkflowPhase.IMPLEMENT, success=True),
-            SimpleNamespace(phase=WorkflowPhase.TEST, success=True),
-            SimpleNamespace(phase=WorkflowPhase.USE, success=True),
-        ],
-    )
-
-    passed, artifacts = await backend._execute_verify(state, timeout=30)
-
-    assert passed is True
-    assert artifacts["verification"] == "All gates passed"
-    task.mark_pending_review.assert_called_once_with(
-        "ITUV workflow completed successfully",
-        reviewer="native",
-    )
-    backend._project_manager.storage.update_task.assert_called_once_with(task)
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Review me", "Verify the workflow boundary")
+    assert manager.claim_task(task.id, owner="workflow")
+    runner = ITUVRunner(manager, None, None, task.id, "workflow")
+    for phase in (TaskPhase.IMPLEMENT, TaskPhase.TEST, TaskPhase.USE):
+        assert manager.update_task_phase(task.id, phase, claim_id="workflow")
+    evidence = {
+        "implement": {"finished": True, "criteria_count": 0},
+        "test": {"executed": 1, "passed": True, "criteria_count": 0},
+        "use": {"applicable": False, "steps": 0},
+    }
+    evidence["verify"] = await runner.execute(WorkflowPhase.VERIFY, evidence)
+    assert evidence["verify"]["review_required"]
+    assert manager.get_task(task.id).status == TaskStatus.RUNNING
+    await runner.submit(evidence)
+    stored = manager.get_task(task.id)
+    assert stored.status == TaskStatus.PENDING_REVIEW
+    assert stored.phase == TaskPhase.DONE
+    assert stored.execution_history[-1].executor_id == "ituv"

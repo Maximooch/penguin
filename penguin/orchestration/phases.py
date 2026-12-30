@@ -1,0 +1,183 @@
+"""Evidence gates shared by native workflows and Temporal workers."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from penguin.project.claims import acquire_task
+from penguin.project.exceptions import ValidationError
+from penguin.project.gate_commands import CheckTools, run_recipe
+from penguin.project.models import Task, TaskPhase, TaskStatus
+from penguin.project.validation_manager import ValidationManager
+
+from .backend import WorkflowPhase
+
+if TYPE_CHECKING:
+    from penguin.project.manager import ProjectManager
+
+__all__ = ["PHASES", "ITUVRunner"]
+
+PHASES = (
+    WorkflowPhase.IMPLEMENT,
+    WorkflowPhase.TEST,
+    WorkflowPhase.USE,
+    WorkflowPhase.VERIFY,
+)
+
+
+@dataclass(frozen=True)
+class ITUVRunner:
+    """Bind immutable worker dependencies to one project task and claim."""
+
+    manager: ProjectManager
+    engine: Any
+    tools: CheckTools | None
+    task_id: str
+    owner: str
+
+    @classmethod
+    def from_core(cls, core: Any, task_id: str, owner: str) -> ITUVRunner:
+        """Capture the worker's runtime before any asynchronous handoff."""
+        manager = getattr(core, "project_manager", None)
+        if manager is None:
+            raise ValidationError("No project manager is available")
+        return cls(
+            manager,
+            getattr(core, "engine", None),
+            getattr(core, "tool_manager", None),
+            task_id,
+            owner,
+        )
+
+    async def claim(self) -> Task:
+        """Acquire an active, eligible task exactly once."""
+        if self.engine is None:
+            raise ValidationError("No engine is available for implementation")
+        task = await acquire_task(self.manager, self.task_id, self.owner)
+        if task is None:
+            raise ValidationError("Task is missing, blocked or already claimed")
+        return task
+
+    async def release(self, *, failed: bool) -> None:
+        """Never change a task that was already submitted or reassigned."""
+        await asyncio.to_thread(
+            self.manager.release_task_claim, self.task_id, self.owner, failed=failed
+        )
+
+    async def _owned_task(self) -> Task:
+        task = await self.manager.get_task_async(self.task_id)
+        if task is None or not self.manager.owns_task(task, self.owner):
+            raise ValidationError("Task claim no longer belongs to this workflow")
+        return task
+
+    async def execute(
+        self, phase: WorkflowPhase, evidence: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Advance only the current owner's task and collect compact evidence."""
+        if phase not in PHASES or set(evidence) != {
+            p.value for p in PHASES[: PHASES.index(phase)]
+        }:
+            raise ValidationError("Missing or out-of-order phase evidence")
+        task = await self._owned_task()
+        if not await self.manager.update_task_phase_async(
+            task.id, TaskPhase(phase.value), claim_id=self.owner
+        ):
+            raise ValidationError("Could not record the phase for this owner")
+        if phase == WorkflowPhase.IMPLEMENT:
+            return await self._implement(task)
+        if phase == WorkflowPhase.TEST:
+            return await self._test(task)
+        if phase == WorkflowPhase.USE:
+            if not task.recipe:
+                return {"applicable": False, "steps": 0}
+            recipe = await self.manager.resolve_task_recipe_async(task.id)
+            if not recipe or recipe.get("name") != task.recipe:
+                raise ValidationError("Declared usage recipe could not be resolved")
+            usage = await run_recipe(recipe, self.tools, self.manager.workspace_path)
+            if usage["success"] is not True:
+                raise ValidationError("A usage check failed")
+            return {"applicable": True, "passed": True, "steps": len(usage["steps"])}
+        return self._verify(task, evidence)
+
+    async def _implement(self, task: Task) -> dict[str, Any]:
+        criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
+        prompt = f"Implement the following task.\n{task.title}\n{task.description}"
+        if criteria:
+            prompt += f"\nAcceptance criteria\n{criteria}"
+        result = await self.engine.run_task(
+            task_prompt=prompt,
+            task_name=f"IMPLEMENT: {task.title}",
+            task_context={"phase": "implement", "task_id": task.id},
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("status") not in ("pending_review", "completed")
+            or result.get("finish_status") != "done"
+            or result.get("error")
+        ):
+            raise ValidationError("Engine did not signal completed implementation")
+        return {"finished": True, "criteria_count": len(task.acceptance_criteria)}
+
+    async def _test(self, task: Task) -> dict[str, Any]:
+        if self.tools is None:
+            raise ValidationError("Tests require a permission-aware tool manager")
+        validator = ValidationManager(self.manager.workspace_path, tools=self.tools)
+        # Engine text cannot declare a narrower test selection.
+        result = await validator.validate_task_completion(task, changed_files=[])
+        evidence = result.get("evidence") or {}
+        if (
+            result.get("validated") is not True
+            or result.get("acceptance_criteria_gate_passed") is not True
+            or evidence.get("pytest_exit_code") != 0
+            or evidence.get("tests_passed") is not True
+            or type(evidence.get("executed")) is not int
+            or evidence["executed"] <= 0
+        ):
+            raise ValidationError("Tests did not produce passing execution evidence")
+        return {
+            "executed": evidence["executed"],
+            "passed": True,
+            "criteria_count": len(result["acceptance_criteria_results"]),
+        }
+
+    @staticmethod
+    def _verify(task: Task, evidence: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        implementation, tests, usage = (evidence[p.value] for p in PHASES[:3])
+        if (
+            implementation.get("finished") is not True
+            or tests.get("passed") is not True
+            or tests.get("executed", 0) < 1
+            or implementation.get("criteria_count") != len(task.acceptance_criteria)
+            or tests.get("criteria_count") != len(task.acceptance_criteria)
+            or usage.get("applicable") is not bool(task.recipe)
+            or (
+                task.recipe
+                and (usage.get("passed") is not True or usage.get("steps", 0) < 1)
+            )
+        ):
+            raise ValidationError("Required workflow evidence is missing")
+        return {"review_required": True, "verified": True}
+
+    async def submit(self, evidence: dict[str, dict[str, Any]]) -> None:
+        """Stop at review. Only the project's review flow may approve a task."""
+        task = await self._owned_task()
+        self._verify(task, evidence)
+        if (
+            task.phase != TaskPhase.VERIFY
+            or evidence.get("verify", {}).get("verified") is not True
+        ):
+            raise ValidationError("Verification has not finished")
+        submitted = await self.manager.mark_task_execution_ready_for_review_async(
+            task.id,
+            executor_id="ituv",
+            claim_id=self.owner,
+            response="Implementation and automated checks passed. Review required.",
+            context={"workflow_id": self.owner, "evidence": evidence},
+        )
+        if (
+            submitted.status != TaskStatus.PENDING_REVIEW
+            or submitted.phase != TaskPhase.DONE
+        ):
+            raise ValidationError("The project rejected the review submission")

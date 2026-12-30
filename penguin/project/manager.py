@@ -452,6 +452,8 @@ class ProjectManager:
         target = TaskStatus.FAILED if failed else TaskStatus.ACTIVE
         if not task.transition_to(target, reason, owner):
             return False
+        if target == TaskStatus.ACTIVE:
+            task.set_phase(TaskPhase.PENDING)
         if not self.storage.update_task(
             task, expected_status=TaskStatus.RUNNING, expected_updated_at=version
         ):
@@ -697,7 +699,10 @@ class ProjectManager:
         if not blueprint_path.is_absolute():
             blueprint_path = self.workspace_path / blueprint_path
 
-        if not blueprint_path.exists():
+        blueprint_path = blueprint_path.resolve()
+        if not blueprint_path.is_relative_to(self.workspace_path.resolve()):
+            raise ValidationError("Blueprint lies outside the project workspace")
+        if not blueprint_path.is_file():
             raise ValidationError(
                 f"Blueprint source not found for task '{task.id}': {blueprint_path}",
                 field="blueprint_source",
