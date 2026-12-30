@@ -1429,57 +1429,83 @@ Approve a pending permission request.
 `session_id` is the session the reply comes from. See
 [Session ownership](#session-ownership-of-replies).
 
-**Scope Options:**
-- `once`: Approve this single request only
-- `session`: Approve similar operations for the current session
-- `pattern`: Approve operations matching the resource pattern
+Use `once` for a single call. Choose `session` to remember the same tool,
+operation and literal target for the current session and agent policy. Only
+`pattern` accepts a glob and requires a non-empty `pattern` field. Without
+a session the manager grants only the current call.
 
-**Response:**
+A successful reply includes the actual scope in the returned request. This
+example shows the relevant fields.
+
 ```json
 {
-  "status": "approved",
-  "request_id": "apr_xyz789",
-  "scope": "session"
+  "success": true,
+  "message": "Request approved with scope 'session'",
+  "request": {
+    "id": "apr_xyz789",
+    "status": "approved",
+    "resolution_scope": "session"
+  }
 }
 ```
 
 #### POST `/api/v1/approvals/{request_id}/deny`
 
-Deny a pending permission request.
+Deny a pending permission request. An optional `message` is visible to
+resolution listeners.
 
-**Request Body (optional):**
 ```json
 {
-  "session_id": "session_20261119_101500_ab12cd34"
+  "session_id": "session_20261119_101500_ab12cd34",
+  "message": "Keep this file unchanged."
 }
 ```
 
-**Response:**
+A successful reply includes `success: true`, `message: "Request denied"`
+and the resolved request with `status: "denied"`.
+
+#### POST `/api/v1/permission/{request_id}/reply`
+
+The OpenCode-compatible route also accepts `/permission/{request_id}/reply`.
+The `reply` values `once`, `always` and `reject` map to a single grant, a
+literal session grant and a denial respectively. A successful reply returns
+JSON `true`.
+
 ```json
 {
-  "status": "denied",
-  "request_id": "apr_xyz789"
+  "reply": "always",
+  "sessionID": "session_20261119_101500_ab12cd34"
 }
 ```
 
 #### Session ownership of replies
 
-A pending request belongs to the session that raised it. A reply names its
-session in one of these places:
+Use the credential that raised the prompt. Authentication scopes pending
+requests, approval details, approval events, remembered grants and local
+full-access settings. Browser sessions inherit their original API key or
+startup token. **Sign in once after upgrading** to replace cookies that lack
+a verified credential binding. Removing the source credential from the active
+configuration invalidates its cookie. A rotated bearer token has a new scope.
+Clients sharing a credential also share an approval identity. Disabling web
+authentication places ordinary local callers in one shared scope.
 
-- `session_id` in the body of `/api/v1/approvals/{request_id}/approve` and
-  `/deny`
-- `sessionID` in the body of `/api/v1/permission/{request_id}/reply`
-- the `X-Penguin-Session-Id` header, on any of the three
+Send the session ID as `session_id`, `sessionID` or the
+`X-Penguin-Session-Id` header. All supplied non-empty values must agree.
+The same rules apply on all three reply endpoints.
 
-If the reply names a different session than the request's, the server answers
-`403` and the request stays pending. If the reply names no session, the server
-accepts it, unless `PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION=true` is set; then
-it answers `400`.
+| HTTP status | Meaning |
+| --- | --- |
+| `400` | Invalid decision, missing pattern or missing required session |
+| `403` | Conflicting session claims or a session different from the prompt |
+| `404` | Unknown request or a request owned by another credential |
+| `409` | A retained request has already been resolved or expired |
 
-The session is a claim made by the client. All clients of one server share its
-credential, so this check stops a client from answering a request it was not
-shown; it is not authentication between clients.
+Set `PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION=true` to reject missing IDs on
+session-bound prompts. The compatibility default still accepts an omitted ID
+from the same owner. Switching the default waits for confirmation that Link
+sends a session ID on every reply. The dedicated Link execution credential
+cannot resolve interactive approvals. Delegated Link executions are isolated
+from one another and from local clients, even when general web auth is off.
 
 #### POST `/api/v1/approvals/pre-approve`
 
@@ -1503,35 +1529,15 @@ Pre-approve an operation pattern for a session.
 }
 ```
 
-#### WebSocket Approval Events
+#### Approval events
 
-When using WebSocket streaming, approval requests are sent as events:
-
-```json
-{
-  "event": "approval_required",
-  "data": {
-    "request_id": "apr_xyz789",
-    "tool_name": "bash",
-    "operation": "process.execute",
-    "resource": "rm -rf ./build",
-    "reason": "Destructive command requires approval",
-    "expires_at": "2024-01-01T12:05:00Z"
-  }
-}
-```
-
-After approval/denial:
-```json
-{
-  "event": "approval_resolved",
-  "data": {
-    "request_id": "apr_xyz789",
-    "status": "approved",
-    "scope": "session"
-  }
-}
-```
+Subscribe to `GET /api/v1/events/sse` using the credential for the HTTP or
+WebSocket chat. The `permission.asked` event carries an `id`, `sessionID`,
+`permission`, `patterns` and `metadata`. The terminal `permission.replied`
+event carries `requestID`, `sessionID` and `reply`. A denial or timeout
+produces `reject`. Reconnect clients can use `GET /api/v1/permission` to
+refresh pending prompts after a replay gap. Events whose owner can no longer
+be verified are omitted.
 
 ### File Upload and Multi-Modal Support
 

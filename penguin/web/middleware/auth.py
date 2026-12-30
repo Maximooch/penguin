@@ -1,29 +1,34 @@
-from __future__ import annotations
-
 """Authentication middleware and local session helpers for Penguin web API.
 
 Supports API key and JWT authentication for external clients plus a
 startup-token-to-cookie bootstrap flow for local browser sessions.
 """
 
+from __future__ import annotations
+
 import logging
 import os
+import re
 import secrets
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from ipaddress import ip_address
-import re
 from threading import Lock
 from typing import Any, Optional
 
+import jwt
 from fastapi import HTTPException, Request, WebSocket, WebSocketException, status
 from fastapi.responses import JSONResponse
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.base import BaseHTTPMiddleware
-import jwt
 
 from penguin.local_auth import is_web_auth_enabled
+from penguin.security.approval_owner import (
+    approval_owner_scope,
+    credential_owner,
+    isolated_approval_owner,
+)
 from penguin.system.session_paths import is_session_id
 
 logger = logging.getLogger(__name__)
@@ -288,6 +293,13 @@ def get_session_secret(config: Optional[AuthConfig] = None) -> str:
     return _load_or_create_secret(SESSION_SECRET_ENV, bytes_length=32)
 
 
+def _browser_owner(method: str, credential: str, config: AuthConfig) -> str:
+    """Proof of the source credential, valid across a restart with stable secrets."""
+    return credential_owner(
+        method, credential, key=get_session_secret(config).encode()
+    )
+
+
 def authenticate_local_session_token(
     token: str,
     config: Optional[AuthConfig] = None,
@@ -308,14 +320,21 @@ def authenticate_local_session_token(
         return {
             "method": "startup_token",
             "subject": "local_bootstrap",
-            "metadata": {"interactive": True},
+            "metadata": {
+                "interactive": True,
+                "approval_owner": _browser_owner(
+                    "startup_token", candidate, auth_config
+                ),
+            },
         }
 
     if validate_api_key(candidate, auth_config):
         return {
             "method": "api_key",
             "subject": "api_client",
-            "metadata": {"key_prefix": candidate[:8] + "..."},
+            "metadata": {
+                "approval_owner": _browser_owner("api_key", candidate, auth_config),
+            },
         }
 
     raise AuthenticationError("Invalid local authorization token")
@@ -364,6 +383,27 @@ def validate_session_token(token: str, config: Optional[AuthConfig] = None) -> d
 
     if claims.get("type") != "session":
         raise AuthenticationError("Invalid session token type")
+    # A cookie minted from a revoked credential must not remain an independent
+    # way to approve its requests. Legacy cookies only carried a key prefix.
+    method = claims.get("auth_method")
+    metadata = claims.get("metadata")
+    owner = metadata.get("approval_owner") if isinstance(metadata, dict) else None
+    if method == "api_key":
+        sources = auth_config.api_keys
+    elif method == "startup_token":
+        sources = {get_startup_auth_token(auth_config)}
+    else:
+        sources = set()
+    if not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{64}", owner):
+        raise AuthenticationError("Local authorization changed. Sign in again.")
+    if not any(
+        credential
+        and secrets.compare_digest(
+            owner, _browser_owner(method, credential, auth_config)
+        )
+        for credential in sources
+    ):
+        raise AuthenticationError("Local authorization changed. Sign in again.")
     return claims
 
 
@@ -548,6 +588,8 @@ def validate_jwt(token: str, config: AuthConfig) -> dict:
 
     try:
         claims = jwt.decode(token, config.jwt_secret, algorithms=[config.jwt_algorithm])
+        if claims.get("type") == "session":
+            raise AuthenticationError("A browser cookie cannot be used as a bearer")
 
         if "exp" in claims:
             exp_timestamp = claims["exp"]
@@ -560,6 +602,30 @@ def validate_jwt(token: str, config: AuthConfig) -> dict:
         raise AuthenticationError("Token has expired")
     except jwt.InvalidTokenError as e:
         raise AuthenticationError(f"Invalid token: {str(e)}")
+
+
+def connection_approval_owner(
+    connection: Any, auth: dict[str, Any] | None, config: AuthConfig | None = None
+) -> str | None:
+    """Bind grants to the credential actually selected by authentication.
+
+    A verified browser cookie inherits the API key or startup token exchanged
+    for it. Bearer tokens use their own credential identity. No session ID or
+    tool-provided context participates in authentication.
+    """
+    if not auth or auth.get("method") == "anonymous":
+        return None
+    method = auth["method"]
+    if method == "session":
+        return auth["metadata"]["metadata"]["approval_owner"]
+    if method in {"api_key", "startup_token"}:
+        return _browser_owner(
+            method, extract_api_key(connection) or "", config or AuthConfig()
+        )
+    if method == "jwt":
+        return credential_owner(method, extract_bearer_token(connection) or "")
+    # A service credential can represent multiple execution owners.
+    return secrets.token_hex(32)
 
 
 class AuthenticationMiddleware(BaseHTTPMiddleware):
@@ -585,7 +651,8 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
             request.state.authenticated = True
             request.state.auth_method = "a2a_service"
             request.state.auth_subject = "a2a_client"
-            return await call_next(request)
+            with isolated_approval_owner():
+                return await call_next(request)
         # Skip auth if disabled
         if not self.config.auth_enabled:
             return await call_next(request)
@@ -643,7 +710,9 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         request.state.auth_subject = auth_result.get("subject", "unknown")
         request.state.auth_metadata = auth_result.get("metadata", {})
 
-        return await call_next(request)
+        owner = connection_approval_owner(request, auth_result, self.config)
+        with approval_owner_scope(owner):
+            return await call_next(request)
 
     async def _authenticate_request(self, request: Request) -> dict:
         """Authenticate a request using available methods."""
@@ -736,7 +805,7 @@ def authenticate_connection(
             return {
                 "method": "api_key",
                 "subject": "api_client",
-                "metadata": {"key_prefix": api_key[:8] + "..."},
+                "metadata": {},
             }
 
         if validate_startup_token(api_key, auth_config, connection):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -17,7 +18,12 @@ if TYPE_CHECKING:
 
     from penguin.multi.inbox import MessageDeliveryRecord
 
-__all__ = ["accept_managed", "queue_managed_message", "send_messages"]
+__all__ = [
+    "accept_managed",
+    "delegate",
+    "queue_managed_message",
+    "send_messages",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +36,11 @@ def _sender() -> str:
 
 
 def accept_managed(
-    core: Any, recipient: str, request: Mapping[str, Any]
+    core: Any,
+    recipient: str,
+    request: Mapping[str, Any],
+    *,
+    allow_queue: bool = True,
 ) -> MessageDeliveryRecord | None:
     """Resolve the target's runtime and policy without trusting sender metadata."""
     tree = (
@@ -45,7 +55,7 @@ def accept_managed(
         ):
             raise ValueError("This delivery requires a managed recipient")
         return None
-    if mode not in ("message", "steer"):
+    if mode not in ("message", "steer", "follow_up"):
         raise ValueError("Unknown delivery mode")
     sender = _sender()
     source = current_agent_task()
@@ -61,18 +71,42 @@ def accept_managed(
     if not owner:
         raise ValueError("Sender is not registered on this root")
     mailbox = AgentInbox(tree.store, tree.root_id, spec.runtime_id)
-    return mailbox.accept(
-        spec,
-        sender=sender,
-        owner=owner,
-        source_task_id=source.task_id if source else None,
-        content=request.get("content"),
-        delivery_id=request.get("delivery_id"),
-        mode=mode,
-        channel=request.get("channel"),
-        expires_in=request.get("expires_in"),
-        target_task_id=request.get("target_task_id"),
-    )
+    reserved = None
+    try:
+        with tree.store.transaction():
+            receipt = mailbox.accept(
+                spec,
+                sender=sender,
+                owner=owner,
+                source_task_id=source.task_id if source else None,
+                content=request.get("content"),
+                delivery_id=request.get("delivery_id"),
+                mode=mode,
+                channel=request.get("channel"),
+                expires_in=request.get("expires_in"),
+                target_task_id=request.get("target_task_id"),
+                allow_queue=allow_queue,
+            )
+            if mode == "follow_up" and receipt.target_task_id:
+                previous = tree.executor.task_by_id(receipt.target_task_id)
+                if previous:
+                    from penguin.multi.aggregation import record_observations
+
+                    record_observations(tree.executor, {previous.task_id: previous})
+                elif receipt.state == "accepted" and not tree.store.tasks(
+                    tree.root_id, task_id=receipt.target_task_id
+                ):
+                    # Another server may already own this receipt's queued turn.
+                    reserved = tree.executor.followups.reserve(
+                        receipt, request["content"]
+                    )
+    except BaseException:
+        if reserved is not None:
+            tree.executor.discard(reserved)
+        raise
+    if reserved is not None:
+        tree.executor.followups.wake(recipient)
+    return receipt
 
 
 def queue_managed_message(core: Any, message: Any) -> bool | None:
@@ -95,6 +129,93 @@ def queue_managed_message(core: Any, message: Any) -> bool | None:
         return bool(record and record.state not in ("rejected", "expired"))
     except ValueError:
         return False
+
+
+async def delegate(core: Any, request: Mapping[str, Any]) -> dict[str, Any]:
+    """Delegate to a known recipient without silently queuing a busy second turn."""
+    from penguin.multi.executor import get_executor
+    from penguin.multi.outcomes import ChildExecutionOutcome
+
+    recipient = request.get("child")
+    content = request.get("content")
+    if not isinstance(recipient, str) or not recipient.strip() or not content:
+        return {"error": "delegate requires 'child' and 'content'"}
+    recipient = recipient.strip()
+    if core is None:
+        return {"error": "Core unavailable"}
+    sender = _sender()
+    if request.get("parent") not in (None, sender):
+        return {"error": "Parent does not match the caller"}
+    wait = request.get("wait", False)
+    background = request.get("background", False)
+    timeout = request.get("timeout")
+    if (
+        type(wait) is not bool
+        or type(background) is not bool
+        or (wait and not background)
+    ):
+        return {"error": "Waiting requires a background delegation"}
+    if timeout is not None and (
+        not wait
+        or type(timeout) not in (int, float)
+        or not math.isfinite(timeout)
+        or timeout < 0
+    ):
+        return {"error": "Timeout requires a bounded, non-negative wait"}
+    executor = get_executor(core, create=False)
+    busy = {
+        "code": "agent_busy",
+        "error": "The agent is already running a task",
+        "recovery": "Use send_message with mode follow_up or steer.",
+    }
+    if background and executor and not request.get("delivery_id"):
+        current = executor.latest(recipient)
+        if (current and not current.state.terminal) or executor.followups.has(
+            recipient
+        ):
+            return busy
+    try:
+        receipt = accept_managed(
+            core,
+            recipient,
+            {**request, "mode": "follow_up" if background else "message"},
+            allow_queue=False,
+        )
+    except ValueError as exc:
+        return {"error": str(exc), "code": "invalid_delegation"}
+    result: dict[str, Any] = {
+        "status": "ok",
+        "from": sender,
+        "delegated_to": recipient,
+        "background": background,
+    }
+    if receipt is None:
+        # Existing primary agents can receive ordinary messages, never new child work.
+        delivery = await send_messages(core, {**request, "target": recipient})
+        return {**result, **delivery}
+    result["receipt"] = receipt.to_dict()
+    if receipt.reason == "agent_busy":
+        return {**busy, "receipt": receipt.to_dict()}
+    if receipt.state in ("rejected", "expired"):
+        return {**result, "status": "error", "error": receipt.reason}
+    if not background or not receipt.target_task_id or not executor:
+        return result
+    task = executor.task_by_id(receipt.target_task_id)
+    result["task_id"] = receipt.target_task_id
+    if task is None:
+        return {**result, "status": "error", "error": "agent_task_not_found"}
+    if wait:
+        await executor.wait_for_records([task], timeout=timeout)
+        result["waited"] = True
+        if not task.state.terminal:
+            return {**result, "status": "timeout", "wait_timed_out": True}
+        observed = ChildExecutionOutcome.observe(task)
+        result.update(
+            status="ok" if observed.state == "completed" else "error",
+            outcome=observed.to_dict(public=True),
+            result=observed.summary,
+        )
+    return {**result, "state": task.state.value}
 
 
 async def _transient(

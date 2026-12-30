@@ -868,16 +868,16 @@ class ConversationManager:
                 if hasattr(self.api_client, "get_streaming_response"):
 
                     async def stream_generator():
+                        chunks = []
                         async for chunk in self.api_client.get_streaming_response(
                             messages=messages, stream_callback=stream_callback
                         ):
+                            chunks.append(chunk)
                             yield chunk
-                            last_chunk = chunk
 
-                        # After streaming completes, add the full response to conversation
-                        # add_assistant_message automatically strips action tags
-                        self.conversation.add_assistant_message(last_chunk)
-                        self.save()
+                        if chunks:
+                            self.conversation.add_assistant_message("".join(chunks))
+                            self.save()
 
                     return stream_generator()
                 else:

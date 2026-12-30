@@ -23,6 +23,7 @@ from . import (
     process_streaming as core_process_streaming,
     token_usage_runtime as core_token_usage_runtime,
 )
+from .conversation_gate import resolved_turn
 
 if TYPE_CHECKING:
     import logging
@@ -134,18 +135,61 @@ async def process(
     """Process a user request through PenguinCore-owned collaborators."""
 
     process_input = core_process_input.normalize_process_input(input_data)
-    message = process_input.message
-    image_paths = process_input.image_paths
-    client_message_id = process_input.client_message_id
-
     if process_input.is_empty:
         return {"assistant_response": "No input provided", "action_results": []}
 
-    conversation_manager = core_conversations.resolve_conversation_manager(
+    async with resolved_turn(
         owner,
         agent_id,
+        conversation_id,
+        core_conversations.resolve_conversation_manager,
         log=log,
-    )
+    ) as manager:
+        return await _process_turn(
+            owner,
+            conversation_manager=manager,
+            process_input=process_input,
+            input_data=input_data,
+            context=context,
+            conversation_id=conversation_id,
+            agent_id=agent_id,
+            max_iterations=max_iterations,
+            context_files=context_files,
+            streaming=streaming,
+            stream_callback=stream_callback,
+            multi_step=multi_step,
+            api_client_override=api_client_override,
+            model_config_override=model_config_override,
+            log=log,
+            trace_log_info=trace_log_info,
+            log_error_fn=log_error_fn,
+        )
+
+
+async def _process_turn(
+    owner: Any,
+    *,
+    conversation_manager: Any,
+    process_input: core_process_input.NormalizedProcessInput,
+    input_data: dict[str, Any] | str,
+    context: dict[str, Any] | None,
+    conversation_id: str | None,
+    agent_id: str | None,
+    max_iterations: int | None,
+    context_files: list[str] | None,
+    streaming: bool | None,
+    stream_callback: Callable[[str], None] | None,
+    multi_step: bool,
+    api_client_override: Any,
+    model_config_override: Any,
+    log: logging.Logger,
+    trace_log_info: Callable[..., None],
+    log_error_fn: Callable[..., None],
+) -> dict[str, Any]:
+    """Load, run and finalize one admitted conversation writer."""
+    message = process_input.message
+    image_paths = process_input.image_paths
+    client_message_id = process_input.client_message_id
 
     scoped_conversation = getattr(conversation_manager, "conversation", None)
     scoped_session_before = getattr(

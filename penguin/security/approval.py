@@ -24,6 +24,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
+from penguin.security.approval_owner import approval_owner
+
 __all__ = [
     "ApprovalManager",
     "ApprovalRequest",
@@ -84,7 +86,8 @@ class ApprovalRequest:
     resolved_at: Optional[datetime] = None
     resolution_scope: Optional[ApprovalScope] = None
     expires_at: Optional[datetime] = None
-    
+    owner: str | None = field(default_factory=approval_owner, repr=False)
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary for API responses."""
         return {
@@ -129,6 +132,7 @@ class SessionApproval:
     resource: str | None = None
     tool_name: str | None = None
     authority: dict[str, Any] | None = field(default=None, repr=False)
+    owner: str | None = field(default_factory=approval_owner, repr=False)
 
     def matches(
         self,
@@ -139,6 +143,8 @@ class SessionApproval:
         context: dict[str, Any] | None = None,
     ) -> bool:
         """Check if this approval matches the given operation and resource."""
+        if self.owner != approval_owner():
+            return False
         if self.operation != operation and self.operation != "*":
             return False
         if tool_name is not None and self.tool_name not in (None, tool_name):
@@ -279,11 +285,8 @@ class ApprovalManager:
         with self._data_lock:
             self._pending[request.id] = request
         
-        logger.info(
-            f"Approval request created: id={request.id}, "
-            f"tool={tool_name}, op={operation}, resource={resource}"
-        )
-        
+        logger.info("Approval request created: id=%s", request.id)
+
         # Notify listeners
         for callback in self._on_request_created:
             try:
@@ -313,6 +316,13 @@ class ApprovalManager:
             except Exception as e:
                 logger.error(f"Error in approval resolved callback: {e}")
     
+    def _take_pending(self, request_id: str) -> ApprovalRequest | None:
+        """Remove a request for its owner only. The caller holds _data_lock."""
+        request = self._pending.get(request_id)
+        if request is None or request.owner != approval_owner():
+            return None
+        return self._pending.pop(request_id)
+
     def approve(
         self,
         request_id: str,
@@ -330,9 +340,8 @@ class ApprovalManager:
             The resolved request, or None if not found/already resolved
         """
         with self._data_lock:
-            request = self._pending.pop(request_id, None)
+            request = self._take_pending(request_id)
             if request is None:
-                logger.warning(f"Approval request not found or already resolved: {request_id}")
                 return None
 
             expired = request.is_expired()
@@ -371,47 +380,28 @@ class ApprovalManager:
             self._notify_resolved(request)
             return None
 
-        logger.info(
-            f"Approval granted: id={request_id}, scope={request.resolution_scope.value}"
-        )
-        
-        # Notify listeners
-        for callback in self._on_request_resolved:
-            try:
-                callback(request)
-            except Exception as e:
-                logger.error(f"Error in approval resolved callback: {e}")
-        
+        logger.info("Approval granted: id=%s, scope=%s", request_id, granted.value)
+        self._notify_resolved(request)
         return request
-    
-    def deny(self, request_id: str) -> Optional[ApprovalRequest]:
-        """Deny a pending request.
-        
-        Args:
-            request_id: ID of the request to deny
-            
-        Returns:
-            The resolved request, or None if not found/already resolved
-        """
+
+    def deny(
+        self, request_id: str, *, message: str | None = None
+    ) -> ApprovalRequest | None:
+        """Resolve a pending denial with its message in a single transition."""
         with self._data_lock:
-            request = self._pending.pop(request_id, None)
+            request = self._take_pending(request_id)
             if request is None:
-                logger.warning(f"Approval request not found or already resolved: {request_id}")
                 return None
-            
-            self._record_resolved(request, ApprovalStatus.DENIED)
-        
-        logger.info(f"Approval denied: id={request_id}")
-        
-        # Notify listeners
-        for callback in self._on_request_resolved:
-            try:
-                callback(request)
-            except Exception as e:
-                logger.error(f"Error in approval resolved callback: {e}")
-        
-        return request
-    
+            expired = request.is_expired()
+            if not expired and message and message.strip():
+                request.context["message"] = message.strip()
+            self._record_resolved(
+                request, ApprovalStatus.EXPIRED if expired else ApprovalStatus.DENIED
+            )
+
+        self._notify_resolved(request)
+        return None if expired else request
+
     # --- Pre-approval & Session Approvals ---
     
     def _add_session_approval(
@@ -435,6 +425,7 @@ class ApprovalManager:
             expires_at=expires_at,
             resource=request.resource if request and pattern is None else None,
             tool_name=request.tool_name if request else None,
+            owner=request.owner if request else approval_owner(),
             authority=(
                 {
                     key: copy.deepcopy(request.context.get(key))
@@ -455,10 +446,6 @@ class ApprovalManager:
                     self._session_approvals[session_id] = []
                 self._session_approvals[session_id].append(approval)
         
-        logger.debug(
-            f"Session approval added: session={session_id}, "
-            f"op={operation}, pattern={pattern}"
-        )
         return approval
     
     def pre_approve(
@@ -526,11 +513,16 @@ class ApprovalManager:
             Number of approvals cleared
         """
         with self._data_lock:
-            approvals = self._session_approvals.pop(session_id, [])
-            count = len(approvals)
-        
+            approvals = self._session_approvals.get(session_id, [])
+            retained = [a for a in approvals if a.owner != approval_owner()]
+            count = len(approvals) - len(retained)
+            if retained:
+                self._session_approvals[session_id] = retained
+            else:
+                self._session_approvals.pop(session_id, None)
+
         if count > 0:
-            logger.info(f"Cleared {count} session approvals for session={session_id}")
+            logger.info("Cleared %d session approvals", count)
         return count
     
     # --- Query Methods ---
@@ -547,13 +539,12 @@ class ApprovalManager:
         self._expire_old_requests()
         
         with self._data_lock:
-            if session_id:
-                return [
-                    r for r in self._pending.values()
-                    if r.session_id == session_id
-                ]
-            return list(self._pending.values())
-    
+            return [
+                r for r in self._pending.values()
+                if r.owner == approval_owner()
+                and (session_id is None or r.session_id == session_id)
+            ]
+
     def get_request(self, request_id: str) -> Optional[ApprovalRequest]:
         """Get a specific request by ID.
         
@@ -564,10 +555,9 @@ class ApprovalManager:
             The request, or None if not found
         """
         with self._data_lock:
-            if request_id in self._pending:
-                return self._pending[request_id]
-            return self._resolved.get(request_id)
-    
+            request = self._pending.get(request_id) or self._resolved.get(request_id)
+            return request if request and request.owner == approval_owner() else None
+
     def get_session_approvals(self, session_id: str) -> List[SessionApproval]:
         """Get all active approvals for a session.
         
@@ -580,14 +570,18 @@ class ApprovalManager:
         with self._data_lock:
             approvals = self._session_approvals.get(session_id, [])
             # Filter out expired
-            return [a for a in approvals if not a.is_expired()]
+            return [
+                a
+                for a in approvals
+                if a.owner == approval_owner() and not a.is_expired()
+            ]
     
     # --- Expiration Handling ---
 
     def expire(self, request_id: str) -> bool:
         """Expire an unanswered request when its own waiter reaches a deadline."""
         with self._data_lock:
-            request = self._pending.pop(request_id, None)
+            request = self._take_pending(request_id)
             if request is None:
                 return False
             self._record_resolved(request, ApprovalStatus.EXPIRED)
@@ -596,29 +590,19 @@ class ApprovalManager:
     
     def _expire_old_requests(self) -> int:
         """Expire old pending requests. Returns count of expired."""
-        expired_ids = []
-        
         with self._data_lock:
-            for request_id, request in self._pending.items():
-                if request.is_expired():
-                    expired_ids.append(request_id)
-            
-            for request_id in expired_ids:
-                request = self._pending.pop(request_id)
+            expired = [
+                request for request in self._pending.values()
+                if request.is_expired()
+            ]
+            for request in expired:
+                self._pending.pop(request.id)
                 self._record_resolved(request, ApprovalStatus.EXPIRED)
-                
-                # Notify listeners
-                for callback in self._on_request_resolved:
-                    try:
-                        callback(request)
-                    except Exception as e:
-                        logger.error(f"Error in approval expired callback: {e}")
-        
-        if expired_ids:
-            logger.info(f"Expired {len(expired_ids)} approval requests")
-        
-        return len(expired_ids)
-    
+
+        for request in expired:
+            self._notify_resolved(request)
+        return len(expired)
+
     def cleanup_expired_sessions(self) -> int:
         """Clean up expired session approvals. Returns count removed."""
         removed = 0
@@ -647,19 +631,17 @@ class ApprovalManager:
     # --- Notification Callbacks ---
     
     def on_request_created(self, callback: Callable[[ApprovalRequest], None]) -> None:
-        """Register a callback for when requests are created.
-        
-        Used for WebSocket notifications.
-        """
-        self._on_request_created.append(callback)
-    
+        """Register a listener once, including across repeated app startups."""
+        with self._data_lock:
+            if callback not in self._on_request_created:
+                self._on_request_created.append(callback)
+
     def on_request_resolved(self, callback: Callable[[ApprovalRequest], None]) -> None:
-        """Register a callback for when requests are resolved.
-        
-        Used for WebSocket notifications.
-        """
-        self._on_request_resolved.append(callback)
-    
+        """Register a listener for terminal approval transitions."""
+        with self._data_lock:
+            if callback not in self._on_request_resolved:
+                self._on_request_resolved.append(callback)
+
     def remove_callback(self, callback: Callable) -> None:
         """Remove a callback."""
         if callback in self._on_request_created:
