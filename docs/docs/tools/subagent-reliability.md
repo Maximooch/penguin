@@ -173,6 +173,17 @@ outstanding. Use `?follow=false` to read available events without waiting.
 A closed connection carries no execution status. Use the child settlement
 event or the original chat receipt to determine the outcome.
 
+### Diagnostics
+
+`get_agent_status` without a selector includes the root executor's live
+`stats.scheduler` counts and cumulative `stats.metrics`. These count actual
+provider attempts, disconnects and retries, observed token and tool output
+totals, child settlements, and incomplete parent snapshots. A retry counts
+only when the provider attempt starts. Counters reset with the executor.
+Child tool arguments and answers are omitted from diagnostic previews and
+automatic search indexing. Use the local evidence controls for intentional
+inspection.
+
 ### Local conversation pages
 
 `conversation_open` pages raw persisted message indices, including tool,

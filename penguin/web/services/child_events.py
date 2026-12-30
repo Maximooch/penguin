@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from penguin.web.services.chat_requests import ChatRequestStore
 
 __all__ = ["child_event_capabilities", "stream_child_events"]
+
+logger = logging.getLogger(__name__)
 
 _STREAM_SECONDS = 25.0
 _POLL_SECONDS = 0.5
@@ -114,8 +117,18 @@ async def stream_child_events(
                 # the beginning or continue with another request's cursor.
                 break
 
+    async def measured_events() -> AsyncIterator[str]:
+        count = byte_count = 0
+        try:
+            async for frame in events():
+                count += 1
+                byte_count += len(frame.encode("utf-8"))
+                yield frame
+        finally:
+            logger.info("subagent.events count=%d bytes=%d", count, byte_count)
+
     return StreamingResponse(
-        events(),
+        measured_events(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )

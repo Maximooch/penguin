@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from penguin.multi.diagnostics import private_tool_diagnostics
 from penguin.multi.policy import AGENT_CONTROL_TOOLS
 from penguin.security.tool_approval import ToolGrant, wait_for_tool_approval
 from penguin.tools.dispatch_authorization import prepare_tool_call
@@ -230,9 +231,13 @@ class AsyncToolDispatcher:
                 return call
             requested_name = call.requested_name
             normalized_input = call.arguments
-            diagnostic_input = manager._redact_tool_input_for_diagnostics(
-                canonical_name,
-                normalized_input,
+            private = private_tool_diagnostics(canonical_name)
+            diagnostic_input = (
+                {"child": "<private>"}
+                if private
+                else manager._redact_tool_input_for_diagnostics(
+                    canonical_name, normalized_input
+                )
             )
             logger.info(
                 "Executing async tool: %s (canonical=%s) with input: %s",
@@ -244,6 +249,11 @@ class AsyncToolDispatcher:
                 result = await self._build_call(canonical_name, normalized_input)
                 if result is None or (isinstance(result, list) and not result):
                     result = {"result": "No results found or empty directory."}
+                if private:
+                    logger.info(
+                        "Child tool %s completed (content omitted)", canonical_name
+                    )
+                    return result
                 schedule_idx = getattr(manager, "schedule_search_indexing", None)
                 if callable(schedule_idx):
                     schedule_idx(canonical_name, result)
@@ -262,6 +272,13 @@ class AsyncToolDispatcher:
                 logger.debug("Tool %s full result: %s", canonical_name, result)
                 return result
             except Exception as exc:
+                if private:
+                    logger.warning(
+                        "Child tool failed tool=%s cause=%s",
+                        canonical_name,
+                        type(exc).__name__,
+                    )
+                    return {"error": f"Error executing tool {canonical_name}"}
                 error_message = f"Error executing tool {canonical_name}: {exc}"
                 logger.error(error_message)
                 manager.log_error(

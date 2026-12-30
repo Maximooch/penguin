@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from penguin.multi.aggregation import forget_child, record_child
+from penguin.multi.diagnostics import ChildAttempts, ChildMetrics
 from penguin.multi.outcomes import (
     AgentExecutionOutcome,
     AgentState,
     ChildExecutionOutcome,
     classify_agent_result,
 )
-from penguin.multi.progress import record_observation
+from penguin.multi.progress import execution_ids, record_observation
 from penguin.multi.records import AgentTaskRecord
 from penguin.multi.scheduler import ChildScheduler, ChildSlot
 
@@ -68,6 +69,10 @@ class AgentTask:
     slot: ChildSlot | None = field(default=None, repr=False)
     raw_result: Any = None
     ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    attempts: ChildAttempts = field(default_factory=ChildAttempts, repr=False)
+    execution_ids: tuple[str | None, str | None] = field(
+        default_factory=execution_ids, repr=False
+    )
 
     @property
     def task_id(self) -> str:
@@ -155,6 +160,7 @@ class AgentExecutor:
         self.owner: AgentTreeController | None = None
         self._closing = False
         self.scheduler = scheduler or ChildScheduler(max_concurrent)
+        self.metrics = ChildMetrics()
         self._max_concurrent = self.scheduler.limit
         self._tasks: dict[str, AgentTask] = {}
         self._history: dict[str, AgentTask] = {}
@@ -305,6 +311,14 @@ class AgentExecutor:
             record.persistence_error = True
             logger.error(
                 "Child task result pending persistence task_id=%s cause=%s",
+                record.task_id,
+                type(error).__name__,
+            )
+        try:
+            self.metrics.settle(record, self.scheduler.stats())
+        except Exception as error:
+            logger.warning(
+                "Child diagnostics unavailable task_id=%s cause=%s",
                 record.task_id,
                 type(error).__name__,
             )
@@ -471,13 +485,6 @@ class AgentExecutor:
             if isinstance(error, TimeoutError):
                 await self._stop_work(agent_task)
             self._settle(agent_task, classify_agent_result(error))
-            logger.error(
-                "Child task ended agent_id=%s task_id=%s state=%s cause=%s",
-                agent_task.agent_id,
-                agent_task.task_id,
-                agent_task.state.value,
-                type(error).__name__,
-            )
         finally:
             _CURRENT_AGENT_TASK.reset(token)
 
@@ -780,6 +787,7 @@ class AgentExecutor:
             "total_agents": len(self._tasks),
             "state_counts": state_counts,
             "scheduler": scheduler,
+            "metrics": self.metrics.snapshot(),
             "semaphore_value": scheduler["available"],
         }
 
