@@ -563,6 +563,21 @@ The resolved model config is produced by
 environment variables listed above, the `model:` block, and `model_configs:`.
 Use `penguin config test-routing` to debug provider/model routing.
 
+### Anthropic stream timeouts
+
+The native Anthropic client allows 5 seconds to connect and 10 seconds each
+to acquire a connection or write a request. Non-streaming requests retain a
+600-second read timeout. For streams, Penguin waits up to 600 seconds for
+response headers, each new provider event, or final message metadata.
+Keepalives do not reset this timer. A stream can run for as long as the
+provider keeps making progress. Time spent delivering chunks to a callback
+does not count against the provider.
+
+Set `PENGUIN_ANTHROPIC_STREAM_CHUNK_TIMEOUT_SECONDS` to a positive, finite
+number of seconds to change the idle limit. Invalid values use 600 seconds.
+An idle stream closes with a timeout error. Automatic retries stop once
+Penguin has delivered assistant text or observed a tool call.
+
 ## Project Management Configuration
 
 ```yaml
