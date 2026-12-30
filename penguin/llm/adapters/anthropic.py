@@ -28,7 +28,7 @@ from ..model_config import ModelConfig
 from ..provider_transform import build_llm_error, normalize_finish_reason
 from ..reasoning_variants import anthropic_reasoning_efforts
 from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
-from ..tool_call_accumulator import ToolCallAccumulator
+from ..request_state import RequestStateOwner, scoped_request
 
 from penguin.constants import get_default_max_output_tokens
 from penguin.tools.anthropic_async_tools import (
@@ -64,7 +64,7 @@ def _supported_messages_create_params() -> Set[str]:
     }
 
 
-class AnthropicAdapter(BaseAdapter):
+class AnthropicAdapter(RequestStateOwner, BaseAdapter):
     """Direct Anthropic SDK adapter"""
 
     def __init__(self, model_config: ModelConfig):
@@ -79,12 +79,6 @@ class AnthropicAdapter(BaseAdapter):
 
         # Initialize async client for message creation
         self.async_client = AsyncAnthropic(api_key=self.api_key)
-        self._last_usage: Dict[str, Any] = {}
-        self._last_error: Optional[LLMError] = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._tool_calls = ToolCallAccumulator()
-        self._last_request_lifecycle: Optional[LLMRequestLifecycle] = None
 
         # Add a logger for the adapter
         self.logger = logging.getLogger(__name__)
@@ -93,21 +87,14 @@ class AnthropicAdapter(BaseAdapter):
     def provider(self) -> str:
         return "anthropic"
 
-    def _reset_response_state(self) -> None:
-        self._last_usage = {}
-        self._last_error = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._tool_call_state().discard()
-
     def _set_last_error(self, error: Optional[LLMError]) -> None:
-        self._last_error = error
+        self._response.error = error
 
     def get_last_error(self) -> Optional[LLMError]:
-        return self._last_error if isinstance(self._last_error, LLMError) else None
+        return self._response.error if isinstance(self._response.error, LLMError) else None
 
     def get_last_request_lifecycle(self) -> Optional[LLMRequestLifecycle]:
-        return self._last_request_lifecycle
+        return self._response.lifecycle
 
     def _start_request_lifecycle(
         self,
@@ -116,7 +103,7 @@ class AnthropicAdapter(BaseAdapter):
         messages: List[Dict[str, Any]],
     ) -> None:
         now = time.time()
-        self._last_request_lifecycle = LLMRequestLifecycle(
+        self._response.lifecycle = LLMRequestLifecycle(
             request_id=f"anthropic-{int(now * 1000)}",
             provider=self.provider,
             model=getattr(self.model_config, "model", ""),
@@ -137,7 +124,7 @@ class AnthropicAdapter(BaseAdapter):
         event_type: Optional[str] = None,
         provider_response_id: Optional[str] = None,
     ) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.advance(
@@ -149,7 +136,7 @@ class AnthropicAdapter(BaseAdapter):
         )
 
     def _finish_request_lifecycle_from_state(self) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.finish(
@@ -158,11 +145,11 @@ class AnthropicAdapter(BaseAdapter):
         )
 
     def _set_last_finish_reason(self, finish_reason: Any) -> FinishReason:
-        self._last_finish_reason = normalize_finish_reason(finish_reason)
-        return self._last_finish_reason
+        self._response.finish_reason = normalize_finish_reason(finish_reason)
+        return self._response.finish_reason
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def _anthropic_stream_error_detail(self, chunk: Any) -> str:
         error_payload = getattr(chunk, "error", None)
@@ -201,15 +188,15 @@ class AnthropicAdapter(BaseAdapter):
         )
         self._set_last_error(error)
         self._set_last_finish_reason(FinishReason.ERROR)
-        self._tool_call_state().discard()
+        self._tool_calls.discard()
         return error
 
     def _append_reasoning(self, text: str) -> None:
         if text:
-            self._last_reasoning += text
+            self._response.reasoning += text
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
     def _usage_to_dict(self, usage: Any) -> Dict[str, Any]:
         if isinstance(usage, dict):
@@ -242,13 +229,13 @@ class AnthropicAdapter(BaseAdapter):
                 "total_tokens": payload.get("total_tokens"),
             }
         )
-        self._last_usage = normalized.to_dict()
+        self._response.usage = normalized.to_dict()
 
     def get_last_usage(self) -> Dict[str, Any]:
         """Return normalized usage from the most recent Anthropic request."""
-        if not isinstance(getattr(self, "_last_usage", None), dict):
+        if not isinstance(self._response.usage, dict):
             return {}
-        return dict(self._last_usage)
+        return dict(self._response.usage)
 
     def _prepare_request_tools(
         self,
@@ -405,21 +392,15 @@ class AnthropicAdapter(BaseAdapter):
             },
         )
 
-    def _tool_call_state(self) -> ToolCallAccumulator:
-        # Tests build the adapter with ``__new__``; create the state on demand.
-        if not isinstance(getattr(self, "_tool_calls", None), ToolCallAccumulator):
-            self._tool_calls = ToolCallAccumulator()
-        return self._tool_calls
-
     def has_pending_tool_call(self) -> bool:
-        return self._tool_call_state().has_pending()
+        return self._tool_calls.has_pending()
 
     def get_and_clear_last_tool_call(self) -> Optional[Dict[str, Any]]:
         pending = self.get_and_clear_pending_tool_calls()
         return pending[-1] if pending else None
 
     def get_and_clear_pending_tool_calls(self) -> List[Dict[str, Any]]:
-        return self._tool_call_state().drain()
+        return self._tool_calls.drain()
 
     def _remember_tool_use(
         self,
@@ -429,7 +410,7 @@ class AnthropicAdapter(BaseAdapter):
         arguments: str,
     ) -> None:
         """Record a complete tool_use block from a non-streaming response."""
-        if self._tool_call_state().add(
+        if self._tool_calls.add(
             {
                 "item_id": tool_id,
                 "call_id": tool_id,
@@ -445,7 +426,7 @@ class AnthropicAdapter(BaseAdapter):
             return
         tool_input = getattr(content_block, "input", {}) or {}
         tool_id = getattr(content_block, "id", None)
-        self._tool_call_state().open_call(
+        self._tool_calls.open_call(
             self._tool_use_key(chunk),
             call_id=tool_id,
             item_id=tool_id,
@@ -459,13 +440,13 @@ class AnthropicAdapter(BaseAdapter):
         delta = getattr(chunk, "delta", None)
         if delta is None or getattr(delta, "type", None) != "input_json_delta":
             return
-        self._tool_call_state().append_arguments(
+        self._tool_calls.append_arguments(
             self._tool_use_key(chunk), getattr(delta, "partial_json", "")
         )
 
     def _record_tool_use_stop(self, chunk: Any) -> None:
         key = self._tool_use_key(chunk)
-        state = self._tool_call_state()
+        state = self._tool_calls
         if not state.is_open(key):
             return  # a text or thinking block ended
         call = state.close_call(key)
@@ -677,6 +658,7 @@ class AnthropicAdapter(BaseAdapter):
             logger.error(f"Error in Anthropic API call: {str(e)}")
             raise
 
+    @scoped_request
     async def get_response(
         self,
         messages: List[Dict[str, Any]],
@@ -691,7 +673,6 @@ class AnthropicAdapter(BaseAdapter):
         - Streams via create_completion when stream=True and returns accumulated text
         - Non-streaming: calls create_completion and processes the response
         """
-        self._reset_response_state()
         self._start_request_lifecycle(stream=stream, messages=messages)
         try:
             if stream:
@@ -757,7 +738,6 @@ class AnthropicAdapter(BaseAdapter):
         callback: Optional[Callable[..., Any]] = None,
     ) -> str:
         """Handle streaming response from Anthropic API with enhanced error handling"""
-        self._reset_response_state()
         accumulated_response = []
         stream_start_time = time.time()
         final_response_object = None  # To store the final message object
@@ -793,7 +773,7 @@ class AnthropicAdapter(BaseAdapter):
                             saw_message_stop = True
                             # Blocks whose stop event never arrived end with
                             # the message.
-                            for key in self._tool_call_state().open_keys():
+                            for key in self._tool_calls.open_keys():
                                 self._record_tool_use_stop(
                                     SimpleNamespace(index=key)
                                 )
@@ -951,14 +931,14 @@ class AnthropicAdapter(BaseAdapter):
                 stream_error = self._record_anthropic_stream_incomplete(
                     stream_output_state(
                         pending_tool=self.has_pending_tool_call()
-                        or self._tool_call_state().has_open(),
+                        or self._tool_calls.has_open(),
                         has_text=bool(complete_response),
                     )
                 )
 
             if stream_error:
                 # A tool call from a failed stream may be partial.
-                self._tool_call_state().discard()
+                self._tool_calls.discard()
                 error_message = stream_error.message
                 self._set_last_error(stream_error)
                 self._set_last_finish_reason(FinishReason.ERROR)
@@ -1058,7 +1038,7 @@ class AnthropicAdapter(BaseAdapter):
             self._set_last_finish_reason(FinishReason.ERROR)
             # A tool call from a failed stream may be partial. The error is
             # reported through the recorded error, not as assistant text.
-            self._tool_call_state().discard()
+            self._tool_calls.discard()
 
             # Return partial response if we have any content
             if accumulated_response:

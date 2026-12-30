@@ -631,6 +631,10 @@ class LLMCallResult:
     streamed_assistant_chunks: bool = False
     pending_tool_call: bool = False
     provider_data: Dict[str, Any] = field(default_factory=dict)
+    finish_reason: FinishReason = FinishReason.UNKNOWN
+    usage: dict[str, Any] = field(default_factory=dict)
+    reasoning: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def succeeded(self) -> bool:

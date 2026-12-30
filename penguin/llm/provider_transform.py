@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Union
 
 from .contracts import ErrorCategory, FinishReason, LLMError
@@ -78,33 +79,21 @@ def canonicalize_native_model_name(
     return model_value
 
 
-def apply_model_config_transforms(model_config: "ModelConfig") -> "ModelConfig":
-    """Normalize provider/client/model fields in place for handler resolution."""
+def apply_model_config_transforms(model_config: ModelConfig) -> ModelConfig:
+    """Derive a private, normalized configuration for one runtime client.
 
-    setattr(
-        model_config,
-        "provider",
-        normalize_provider_name(str(getattr(model_config, "provider", "") or "")),
+    Copy the value instead of reconstructing it. Re-running ModelConfig's
+    initialization would re-read credentials and lose reasoning explicitness.
+    """
+    derived = deepcopy(model_config)
+    derived.provider = normalize_provider_name(getattr(model_config, "provider", ""))
+    derived.client_preference = normalize_client_preference(
+        getattr(model_config, "client_preference", "openrouter")
     )
-    setattr(
-        model_config,
-        "client_preference",
-        normalize_client_preference(
-            str(
-                getattr(model_config, "client_preference", "openrouter") or "openrouter"
-            )
-        ),
+    derived.model = canonicalize_native_model_name(
+        getattr(model_config, "model", ""), derived.provider, derived.client_preference
     )
-    setattr(
-        model_config,
-        "model",
-        canonicalize_native_model_name(
-            str(getattr(model_config, "model", "") or ""),
-            model_config.provider,
-            model_config.client_preference,
-        ),
-    )
-    return model_config
+    return derived
 
 
 def normalize_finish_reason(finish_reason: Any) -> FinishReason:
