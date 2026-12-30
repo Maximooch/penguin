@@ -237,6 +237,29 @@ Child tool arguments and answers are omitted from diagnostic previews and
 automatic search indexing. Use the local evidence controls for intentional
 inspection.
 
+### Verifying provider behavior
+
+Run the offline matrix with `uv run pytest -q tests/multi/test_responses_tree.py
+tests/multi/test_child_live.py`. It drives the real Engine and child sessions
+through scripted provider responses. The offline checks block network connections.
+They cover nested waits, concurrent siblings, cancellation, disconnects, retry
+counts, crash recovery, and retrieval of a private result after a parent failure.
+
+For an optional paid smoke test, select a single route below and supply the
+model and credential as environment variables in the test process. The suite
+ignores stored credentials and standard API keys. Each enabled route sends
+one fixed, tool-free prompt with retries disabled and a 256-token output limit.
+
+| Route | Enable | Model | Credential |
+| --- | --- | --- | --- |
+| Codex OAuth | `PENGUIN_LIVE_CHILD_CODEX=1` | `PENGUIN_LIVE_CHILD_CODEX_MODEL` | `PENGUIN_LIVE_CHILD_CODEX_TOKEN` |
+| OpenRouter | `PENGUIN_LIVE_CHILD_OPENROUTER=1` | `PENGUIN_LIVE_CHILD_OPENROUTER_MODEL` | `PENGUIN_LIVE_CHILD_OPENROUTER_TOKEN` |
+
+Codex accepts an optional `PENGUIN_LIVE_CHILD_CODEX_ACCOUNT_ID`. Use a current
+access token. The test never refreshes it. Keep credentials out of shell history.
+Run `uv run pytest -m live -q tests/multi/test_child_live.py` to test enabled
+routes. Each unselected route skips.
+
 ### Local conversation pages
 
 `conversation_open` pages raw persisted message indices, including tool,
