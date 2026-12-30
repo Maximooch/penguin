@@ -25,6 +25,12 @@ if TYPE_CHECKING:
 @pytest.fixture
 def manager(monkeypatch: pytest.MonkeyPatch) -> ToolManager:
     monkeypatch.delenv("PENGUIN_YOLO", raising=False)
+    # These tests exercise writes under the workspace policy, including a
+    # change of the active workspace while the manager is already running.
+    monkeypatch.setenv("PENGUIN_WRITE_ROOT", "workspace")
+    monkeypatch.setenv("PENGUIN_CWD", os.getcwd())
+    monkeypatch.setenv("PENGUIN_PROJECT_ROOT", os.getcwd())
+    monkeypatch.setenv("PENGUIN_WORKSPACE", os.environ["PENGUIN_WORKSPACE"])
     manager = ToolManager({}, lambda *_args: None, fast_startup=True)
     # A root change rescans the active root's file map; permissions ignore it.
     monkeypatch.setattr(manager, "_refresh_file_map", lambda: None)

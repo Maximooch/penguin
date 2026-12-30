@@ -107,9 +107,36 @@ def load_config(*, _include_resolution_metadata: bool = False):
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         logger.warning("Error loading user config %s: %s", user_config_path, exc)
 
-    def merge_project_settings(data: dict[str, Any]) -> None:
+    # An explicit file can also narrow the root strategy. Read it once now,
+    # but merge its contents last. Only root settings influence directory
+    # validation here. MCP and skills trust still come from the user file.
+    override_config: dict[str, Any] = {}
+    override = os.getenv("PENGUIN_CONFIG_PATH")
+    if override:
+        try:
+            override_path = Path(override).expanduser()
+            if override_path.exists():
+                with open(override_path) as f:
+                    layer = yaml.safe_load(f)
+                if isinstance(layer, dict):
+                    override_config = layer
+                    logger.debug("Loaded override config: %s", override_path)
+        except (OSError, ValueError, RuntimeError, yaml.YAMLError) as exc:
+            logger.warning("Error loading PENGUIN_CONFIG_PATH: %s", exc)
+    trusted_settings = deep_merge_dicts(
+        user_settings.copy(),
+        {
+            key: override_config[key]
+            for key in ("project", "workspace", "workspace_path", "defaults")
+            if key in override_config
+        },
+    )
+
+    def merge_project_settings(
+        data: dict[str, Any], *, project_root: Path | None = None
+    ) -> None:
         """Merge restrictions without replacing implicit security defaults."""
-        layer = project_settings(data, user_settings)
+        layer = project_settings(data, trusted_settings, project_root=project_root)
         if "security" in layer:
             existing = merged.setdefault("security", {})
             if isinstance(existing, dict):
@@ -144,32 +171,18 @@ def load_config(*, _include_resolution_metadata: bool = False):
         merge_explicit_model_settings(user_settings)
         logger.debug("Loaded user config: %s", user_config_path)
     # 4) Project config + local overrides
-    def find_git_root(start_path: Path) -> Optional[Path]:
-        path = start_path
-        while True:
-            if (path / '.git').exists():
-                return path
-            if path.parent == path:
-                return None
-            path = path.parent
-
-    try:
-        start_dir = Path(os.environ.get('PENGUIN_CWD', os.getcwd())).resolve()
-    except Exception:
-        start_dir = Path.cwd().resolve()
-
-    git_root = find_git_root(start_dir)
-    project_root_for_config = git_root or start_dir
-    project_config_dir = project_root_for_config / '.penguin'
-    project_config_path = project_config_dir / 'config.yml'
-    project_local_path = project_config_dir / 'settings.local.yml'
-
+    paths = get_project_config_paths()
+    project_root_for_config = paths["project_root"]
+    project_config_path = paths["project"]
+    project_local_path = paths["local"]
     try:
         if project_config_path.exists():
             with open(project_config_path) as f:
                 project_config = yaml.safe_load(f) or {}
                 if isinstance(project_config, dict):
-                    merge_project_settings(project_config)
+                    merge_project_settings(
+                        project_config, project_root=project_root_for_config
+                    )
                     merge_explicit_model_settings(project_config)
                 logger.debug(f"Loaded project config: {project_config_path}")
     except Exception as e:
@@ -180,25 +193,18 @@ def load_config(*, _include_resolution_metadata: bool = False):
             with open(project_local_path) as f:
                 project_local = yaml.safe_load(f) or {}
                 if isinstance(project_local, dict):
-                    merge_project_settings(project_local)
+                    merge_project_settings(
+                        project_local, project_root=project_root_for_config
+                    )
                     merge_explicit_model_settings(project_local)
                 logger.debug(f"Loaded project local overrides: {project_local_path}")
     except Exception as e:
         logger.warning(f"Error loading project local settings {project_local_path}: {e}")
 
     # 5) Explicit override (highest single-file override)
-    try:
-        if os.getenv('PENGUIN_CONFIG_PATH'):
-            override_path = Path(os.getenv('PENGUIN_CONFIG_PATH')).expanduser()
-            if override_path.exists():
-                with open(override_path) as f:
-                    override_config = yaml.safe_load(f) or {}
-                    if isinstance(override_config, dict):
-                        merged = deep_merge_dicts(merged, override_config)
-                        merge_explicit_model_settings(override_config)
-                    logger.debug(f"Loaded override config: {override_path}")
-    except Exception as e:
-        logger.warning(f"Error loading override config via PENGUIN_CONFIG_PATH: {e}")
+    if override_config:
+        merged = deep_merge_dicts(merged, override_config)
+        merge_explicit_model_settings(override_config)
 
     # If still empty, try setup wizard (skip in non-interactive/CI)
     if not merged:
@@ -260,10 +266,8 @@ def get_user_config_path() -> Path:
     return base / 'penguin' / 'config.yml'
 
 def get_project_config_paths(cwd_override: Optional[str] = None) -> Dict[str, Path]:
-    try:
-        start_dir = Path(cwd_override or os.environ.get('PENGUIN_CWD') or os.getcwd()).resolve()
-    except Exception:
-        start_dir = Path.cwd().resolve()
+    start_dir = Path(cwd_override or os.getenv("PENGUIN_CWD") or Path.cwd())
+    start_dir = start_dir.expanduser().resolve()
     git_root = _find_git_root(start_dir)
     project_root = git_root or start_dir
     cfg_dir = project_root / '.penguin'
@@ -340,6 +344,17 @@ def set_config_value(key: str, value: Any, scope: str = 'project', cwd_override:
     if scope not in ('project', 'global'):
         raise ValueError("scope must be 'project' or 'global'")
 
+    if (
+        scope == "project"
+        and list_op != "remove"
+        and key in {
+            "project.additional_directories",
+            "context.additional_paths",
+            "project.root_strategy",
+        }
+    ):
+        raise ValueError(f"Only user settings can change {key}. Use /config --global.")
+
     if scope == 'global':
         target_path = get_user_config_path()
     else:
@@ -399,48 +414,20 @@ class RuntimeConfig:
         startup_config = startup_config or {}
         
         # Import here to avoid circular dependency
-        from penguin.utils.path_utils import get_allowed_roots, get_default_write_root
-        
-        # Initialize project root (prefer env, then config, then auto-detect)
-        project_root_env = os.environ.get('PENGUIN_PROJECT_ROOT')
-        if project_root_env:
-            try:
-                self._project_root = str(Path(project_root_env).expanduser().resolve())
-                logger.info(f"RuntimeConfig: Using PENGUIN_PROJECT_ROOT={self._project_root}")
-            except Exception as e:
-                logger.warning(f"Invalid PENGUIN_PROJECT_ROOT: {e}")
-                project_root_env = None
-        
-        if not project_root_env:
-            try:
-                prj_root, _ws_root, *_ = get_allowed_roots()
-                self._project_root = str(prj_root)
-            except Exception:
-                # Fallback to current working directory
-                self._project_root = os.getcwd()
-                logger.warning(f"RuntimeConfig: Falling back to cwd as project_root: {self._project_root}")
-        
-        # Initialize workspace root (prefer env, then config, then default)
-        workspace_env = os.environ.get('PENGUIN_WORKSPACE')
-        if workspace_env:
-            try:
-                self._workspace_root = str(Path(workspace_env).expanduser().resolve())
-            except Exception:
-                self._workspace_root = str(WORKSPACE_PATH)
-        else:
-            self._workspace_root = str(WORKSPACE_PATH)
-        
-        # Initialize execution mode (project vs workspace)
-        root_pref_env = os.environ.get('PENGUIN_WRITE_ROOT', '').lower()
-        if root_pref_env in ('project', 'workspace'):
-            self._execution_mode = root_pref_env
-        else:
-            self._execution_mode = get_default_write_root()
+        from penguin.utils.path_utils import resolve_tool_roots
+
+        roots = resolve_tool_roots(startup_config)
+        self._project_root = str(roots.project)
+        self._workspace_root = str(roots.workspace)
+        self._execution_mode = roots.mode
 
         # Propagate defaults to env for components that rely on env hints.
         # Use setdefault so explicit env overrides still win.
         try:
             os.environ.setdefault("PENGUIN_WRITE_ROOT", self._execution_mode)
+            if self._execution_mode == "workspace" and not os.getenv("PENGUIN_CWD"):
+                # Preserve the original discovery result before moving the CWD.
+                os.environ["PENGUIN_PROJECT_ROOT"] = self._project_root
             os.environ.setdefault("PENGUIN_CWD", self.active_root)
         except Exception:
             logger.debug("RuntimeConfig: failed to set default env roots", exc_info=True)
@@ -546,9 +533,9 @@ class RuntimeConfig:
         
         logger.info(f"RuntimeConfig: Project root changed from {old_root} to {self._project_root}")
         
-        # path_utils security checks read the active root, which is the
-        # workspace in workspace mode.
-        os.environ['PENGUIN_CWD'] = self.active_root
+        # Keep both named roots distinct even while the workspace is active.
+        os.environ["PENGUIN_PROJECT_ROOT"] = self._project_root
+        os.environ["PENGUIN_CWD"] = self.active_root
         
         # Notify observers
         self._notify_observers('project_root', self._project_root)
@@ -581,8 +568,9 @@ class RuntimeConfig:
         self._workspace_root = str(resolved)
         
         logger.info(f"RuntimeConfig: Workspace root changed from {old_root} to {self._workspace_root}")
-        os.environ['PENGUIN_CWD'] = self.active_root
-        
+        os.environ["PENGUIN_WORKSPACE"] = self._workspace_root
+        os.environ["PENGUIN_CWD"] = self.active_root
+
         # Notify observers
         self._notify_observers('workspace_root', self._workspace_root)
         
@@ -611,8 +599,10 @@ class RuntimeConfig:
         
         # Update environment variable
         try:
-            os.environ['PENGUIN_WRITE_ROOT'] = mode_lower
-            os.environ['PENGUIN_CWD'] = self.active_root
+            os.environ["PENGUIN_PROJECT_ROOT"] = self._project_root
+            os.environ["PENGUIN_WORKSPACE"] = self._workspace_root
+            os.environ["PENGUIN_WRITE_ROOT"] = mode_lower
+            os.environ["PENGUIN_CWD"] = self.active_root
         except Exception:
             pass
         

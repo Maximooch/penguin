@@ -28,9 +28,10 @@ runtime_config.set_project_root("/new/path")
 The current project directory (typically a git repository).
 
 **Initial Value Priority:**
-1. `PENGUIN_PROJECT_ROOT` environment variable
-2. Auto-detected git root (if `project.root_strategy: git-root`)
-3. Current working directory (fallback)
+1. `PENGUIN_PROJECT_ROOT` names an exact project directory.
+2. Otherwise discovery starts at `PENGUIN_CWD` or the process working directory.
+   The default `git-root` strategy walks upward to the nearest Git repository.
+   The `cwd` strategy and directories outside a repository use the starting directory.
 
 **Changing at Runtime:**
 ```python
@@ -41,9 +42,12 @@ runtime_config.set_project_root("/path/to/project")
 The Penguin workspace directory (for conversations, notes, memory).
 
 **Initial Value Priority:**
-1. `PENGUIN_WORKSPACE` environment variable
-2. `workspace.path` in config file
-3. `~/penguin_workspace` (default)
+1. An SDK caller can pass an already selected `workspace_path` to
+   `RuntimeConfig` or `ToolManager`. A loaded `Config` has already applied
+   the environment and YAML settings below.
+2. `PENGUIN_WORKSPACE` environment variable
+3. `workspace.path` in config file
+4. `~/penguin_workspace` (default)
 
 **Changing at Runtime:**
 ```python
@@ -56,7 +60,7 @@ Current execution mode: `project` or `workspace`.
 Determines which root directory is used as the active root for file operations.
 
 **Initial Value Priority:**
-1. `PENGUIN_WRITE_ROOT` environment variable
+1. A valid `PENGUIN_WRITE_ROOT` environment variable (case insensitive)
 2. `defaults.write_root` in config file
 3. `project` (default)
 
@@ -69,6 +73,24 @@ runtime_config.set_execution_mode("workspace")
 The currently active root based on execution mode (read-only property).
 
 Returns `project_root` when in project mode, `workspace_root` when in workspace mode.
+
+### Request directories and permissions
+
+Penguin expands home-directory shortcuts and resolves paths before checking
+permissions. A request's `directory` takes precedence over its `project_root`,
+then `workspace_root`, then the manager's active root. Nested tool calls keep
+their caller's live directory. These per-request choices leave the process
+environment unchanged. Explicit runtime setters update the process defaults.
+
+A missing or invalid request directory blocks new work. For example, a process
+started in a deleted worktree fails before launch. The owner can still check
+and stop existing jobs. Start a new request in an existing directory to continue.
+
+By default the active root is the write boundary. A request can bind separate
+project and workspace roots. An out-of-bounds write normally prompts for
+approval and names the effective boundaries. Restricted executions such as
+managed worktrees retain their authorized roots even after an approval.
+Two directories that share a name prefix remain separate boundaries.
 
 ## Observer Pattern
 

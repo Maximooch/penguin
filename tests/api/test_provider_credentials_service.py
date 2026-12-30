@@ -4,24 +4,30 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from types import SimpleNamespace
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 from penguin.web.services import provider_credentials
+
+
+def _use_default_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("PENGUIN_PROVIDER_CREDENTIALS_STORE", raising=False)
+    monkeypatch.delenv("PENGUIN_PROVIDER_AUTH_STORE", raising=False)
+    # Assert containment before any test credential is written.
+    assert Path.home().resolve() == tmp_path.resolve()
+    assert provider_credentials._store_path().resolve().is_relative_to(tmp_path)
+    assert provider_credentials._legacy_store_path().resolve().is_relative_to(tmp_path)
 
 
 def test_credentials_default_store_path_and_permissions(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    monkeypatch.delenv("PENGUIN_PROVIDER_CREDENTIALS_STORE", raising=False)
-    monkeypatch.delenv("PENGUIN_PROVIDER_AUTH_STORE", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
+    _use_default_stores(tmp_path, monkeypatch)
 
     provider_credentials.set_provider_credential(
         "openrouter", {"type": "api", "key": "sk-test"}
@@ -32,18 +38,18 @@ def test_credentials_default_store_path_and_permissions(
     payload = json.loads(store_path.read_text(encoding="utf-8"))
     assert payload["providers"]["openrouter"]["key"] == "sk-test"
 
-    mode = os.stat(store_path).st_mode & 0o777
-    assert mode == 0o600
+    if os.name == "posix":
+        assert os.stat(store_path).st_mode & 0o777 == 0o600
+    else:
+        assert os.access(store_path, os.R_OK | os.W_OK)
 
 
 def test_credentials_reads_legacy_store_when_primary_missing(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    monkeypatch.delenv("PENGUIN_PROVIDER_CREDENTIALS_STORE", raising=False)
-    monkeypatch.delenv("PENGUIN_PROVIDER_AUTH_STORE", raising=False)
+    _use_default_stores(tmp_path, monkeypatch)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
 
     legacy_path = tmp_path / ".config" / "penguin" / "provider_auth.json"
     legacy_path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,13 +130,11 @@ def test_oauth_record_refresh_window_helpers() -> None:
 
 
 def test_openai_stored_oauth_beats_environment_api_key(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("PENGUIN_PROVIDER_CREDENTIALS_STORE", raising=False)
-    monkeypatch.delenv("PENGUIN_PROVIDER_AUTH_STORE", raising=False)
+    _use_default_stores(tmp_path, monkeypatch)
     monkeypatch.delenv("OPENAI_OAUTH_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("OPENAI_OAUTH_REFRESH_TOKEN", raising=False)
     monkeypatch.delenv("OPENAI_OAUTH_EXPIRES_AT_MS", raising=False)
     monkeypatch.delenv("OPENAI_ACCOUNT_ID", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
 
     provider_credentials.set_provider_credential(

@@ -22,17 +22,16 @@ YAML configuration is merged from multiple locations. Precedence is **lowest →
 | # | Source | Location |
 | --- | --- | --- |
 | 1 | Package default | `penguin/config.yml` (inside the installed package) |
-| 2 | Dev repo default | `<repo_root>/config.yml` (source checkouts only) |
+| 2 | Dev repo default | `<repo_root>/penguin/config.yml` (read once if it matches the package file) |
 | 3 | User config | `~/.config/penguin/config.yml` (or `%APPDATA%/penguin/config.yml`) |
 | 4 | Project config | `<project_root>/.penguin/config.yml` |
 | 5 | Project local overrides | `<project_root>/.penguin/settings.local.yml` |
 | 6 | Explicit override | `PENGUIN_CONFIG_PATH` (highest single-file override) |
 
-Each higher layer overrides the same keys in lower layers. The one exception:
-**security lists** (`security.allowed_paths`, `security.denied_paths`,
-`security.require_approval`) are merged **additively** (combined and
-deduplicated), so a project can always add to the deny list even when a
-lower-precedence layer set one.
+Higher layers normally override lower ones. Security lists merge additively.
+Automatically discovered project files can add denied paths or require more
+approvals. Only trusted configuration can expand allowed paths. The rules for
+[project roots](#project-management-configuration) also apply to local overrides.
 
 `/config set <key> <value>` writes to the project scope
 (`.penguin/settings.local.yml`); `/config --global set <key> <value>` writes to
@@ -619,10 +618,38 @@ project:
     - /path/to/extra/dir
 ```
 
-`project.root_strategy` controls how the project root is discovered: `git-root`
-climbs to the enclosing git repository, `cwd` uses the current working
-directory. `project.additional_directories` are extra directories the security
-layer permits access to.
+Set `project.root_strategy`, `project.additional_directories`, and
+`context.additional_paths` in your user config or a file you select with
+`PENGUIN_CONFIG_PATH`. The default `git-root` strategy locates the nearest
+enclosing repository. Use `cwd` to keep the starting directory as the root.
+Additional directories apply to guarded project or workspace helpers.
+Restricted sessions retain their own approved directories.
+
+After upgrading, move any of these settings from `.penguin/config.yml` or
+`.penguin/settings.local.yml` to your user config. For example,
+`/config --global add project.additional_directories "/opt/shared"` adds a
+trusted project directory. Review each directory first because the global
+setting applies across projects.
+
+A repository may choose an in-project workspace if you have not selected
+one. For example, these entries can live together in `.penguin/config.yml`.
+
+```yaml
+workspace:
+  path: .penguin/data
+defaults:
+  write_root: workspace
+```
+
+The path is relative to the repository root. Penguin resolves links and
+checks containment against the repository and any narrower project root.
+A project file can select workspace mode only alongside a valid contained
+workspace in that file. User-selected roots and write modes take priority.
+To use an external workspace, select it in user settings or export
+`PENGUIN_WORKSPACE` in the launching process. Automatically loaded `.env`
+files cannot change root selection or `PENGUIN_WRITE_ROOT`.
+See [RuntimeConfig](api_reference/runtime_config.md) for the complete order
+and per-request behavior.
 
 ## Security Configuration
 

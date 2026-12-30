@@ -610,8 +610,10 @@ def check_tool_permission(
         if agent_result == PermissionResult.ASK:
             agent_ask = agent_reason
         for operation in operations:
-            result = enforcer.check(operation, resource_candidate, ctx)
-            results.append((result, operation, resource_candidate))
+            result, detail = enforcer.check_with_reason(
+                operation, resource_candidate, ctx
+            )
+            results.append((result, operation, resource_candidate, detail))
 
             # Short-circuit on DENY
             if result == PermissionResult.DENY:
@@ -625,16 +627,15 @@ def check_tool_permission(
         return PermissionResult.ASK, request_policy_asks
 
     # If any ASK, return ASK
-    for result, operation, resource_candidate in results:
+    for result, operation, resource_candidate, detail in results:
         if result == PermissionResult.ASK and not request_policy_allows:
             message = (
                 f"Operation '{operation.value}' requires approval for "
                 f"'{resource_candidate}'"
             )
-            return (
-                result,
-                message,
-            )
+            if operation.category == "filesystem" and detail:
+                message = f"{message}. {detail}"
+            return result, message
 
     if agent_ask:
         return PermissionResult.ASK, agent_ask

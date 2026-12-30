@@ -26,6 +26,7 @@ def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     for path in paths.values():
         path.mkdir()
     monkeypatch.setenv("PENGUIN_PROJECT_ROOT", str(paths["project"]))
+    monkeypatch.setenv("PENGUIN_WORKSPACE", str(paths["workspace"]))
     monkeypatch.setenv("PENGUIN_CWD", str(paths["project"]))
     monkeypatch.setenv("PENGUIN_WRITE_ROOT", "project")
     return {name: path.resolve() for name, path in paths.items()}

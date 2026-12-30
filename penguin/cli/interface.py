@@ -1050,8 +1050,8 @@ class PenguinInterface:
           /config list
           /config get model.default
           /config set model.temperature 0.4
-          /config add project.additional_directories "/opt/shared"
-          /config remove project.additional_directories "/opt/shared"
+          /config --global add project.additional_directories "/opt/shared"
+          /config --global remove project.additional_directories "/opt/shared"
           /config --global set model.default "openai/gpt-5"
           /config --cwd /path/to/project get model.default
         """

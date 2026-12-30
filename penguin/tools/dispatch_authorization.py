@@ -64,10 +64,12 @@ def prepare_tool_call(
         return json.dumps(disabled_subagent_result(name))
     if "approval_policy" in ctx:
         ctx["approval_policy"] = copy.deepcopy(ctx["approval_policy"])
-    root = manager._file_root_for_context(ctx)
-    ctx["directory"] = root
-    ctx.setdefault("project_root", root)
-    ctx.setdefault("workspace_root", root)
+    try:
+        root = manager._bind_file_roots(ctx, name)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return json.dumps(
+            {"error": "permission_denied", "tool": name, "reason": str(exc)}
+        )
     if name == "ordered_tool_batch":
         try:
             tool_input = manager._normalize_ordered_batch_input(tool_input)
