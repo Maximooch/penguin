@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from PIL import Image
 
+from penguin.security.scoped_paths import active_read_filter
+from penguin.tools.core.file_reads import find_visible_paths, read_source_text
 from penguin.tools.core.project_analysis import analyze_sources, parse_python_source
 from penguin.tools.core.source_files import SKIP_DIRECTORIES
 from penguin.utils.path_utils import enforce_allowed_path, get_default_write_root
@@ -280,7 +282,12 @@ def list_files_filtered(
 
         # Collect files with metadata
         files_data = []
+        allowed = active_read_filter()
+        if allowed is not None and not allowed(target_path):
+            return "Error: File inspection denied"
         for item in target_path.iterdir():
+            if allowed is not None and not allowed(item):
+                continue
             # Skip hidden files unless requested
             if not show_hidden and item.name.startswith("."):
                 continue
@@ -476,8 +483,15 @@ def find_files_enhanced(
         # Use glob for pattern matching
         matches = []
 
-        # Search recursively
-        for item in target_path.rglob(pattern):
+        allowed = active_read_filter()
+        if allowed is not None and not allowed(target_path):
+            return "Error: File inspection denied"
+        candidates = (
+            find_visible_paths(target_path, pattern, allowed)
+            if allowed is not None
+            else target_path.rglob(pattern)
+        )
+        for item in candidates:
             # Skip hidden files unless requested
             if not include_hidden and any(part.startswith(".") for part in item.parts):
                 continue
@@ -1175,6 +1189,9 @@ def enhanced_read_file(
         # Log file reading for debugging (not shown to user)
         logging.getLogger(__name__).debug(f"Reading file: {target_path}")
 
+        allowed = active_read_filter()
+        if allowed is not None and not allowed(target_path):
+            return "Error: File inspection denied"
         if not target_path.exists():
             return f"Error: File does not exist: {target_path}"
 
@@ -1186,7 +1203,11 @@ def enhanced_read_file(
 
         for encoding in encodings:
             try:
-                content = target_path.read_text(encoding=encoding)
+                content = (
+                    read_source_text(target_path)
+                    if allowed is not None
+                    else target_path.read_text(encoding=encoding)
+                )
 
                 # Apply line limit if specified
                 if max_lines:

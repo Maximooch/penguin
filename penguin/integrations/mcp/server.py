@@ -116,9 +116,21 @@ class PenguinMCPServer:
         config: PenguinMCPServerConfig | None = None,
         core: Any = None,
     ) -> None:
-        self.tool_manager = tool_manager
         self.config = config or PenguinMCPServerConfig()
-        self.core = core or getattr(tool_manager, "_core", None)
+        if self.config.transport == "streamable-http":
+            from penguin.integrations.mcp.streamable_server import (
+                _FileTools,
+                _restricted,
+            )
+
+            self.tool_manager = _FileTools(tool_manager)
+            self.config = _restricted(self.config)
+            self.core = None
+        elif self.config.transport == "stdio":
+            self.tool_manager = tool_manager
+            self.core = core or getattr(tool_manager, "_core", None)
+        else:
+            raise ValueError("Expected stdio or streamable-http MCP transport")
         project_manager = getattr(self.core, "project_manager", None)
         self._runmode_job_registry = RunModeJobRegistry(project_manager)
         self._runtime_tools = self._build_runtime_tools()
@@ -130,6 +142,8 @@ class PenguinMCPServer:
 
     def create_fastmcp(self) -> Any:
         """Create and populate a FastMCP server instance."""
+        if self.config.transport != "stdio":
+            raise ValueError("Use create_http_app() for protected Streamable HTTP")
         if not HAS_MCP_SERVER_SDK or FastMCP is None:
             raise MCPServerUnavailableError(
                 "MCP server SDK is not installed. Install with `penguin-ai[mcp]` "
@@ -143,13 +157,26 @@ class PenguinMCPServer:
             register_penguin_resources_and_prompts(mcp, self)
         return mcp
 
-    def run(self, transport: str | None = None) -> None:
+    def run(
+        self,
+        transport: str | None = None,
+        *,
+        port: int | None = None,
+        token: str | None = None,
+    ) -> None:
         """Run the FastMCP server."""
         selected_transport = transport or self.config.transport
-        if selected_transport != "stdio":
-            raise ValueError(
-                "Phase 2A only supports stdio transport for Penguin MCP server."
-            )
+        if selected_transport != self.config.transport:
+            raise ValueError("Select the transport while building the MCP server")
+        if selected_transport == "streamable-http":
+            import asyncio
+
+            from penguin.integrations.mcp.streamable_server import serve_http
+
+            if port is None:
+                raise ValueError("Specify a loopback port for Streamable HTTP")
+            asyncio.run(serve_http(self, port=port, token=token))
+            return
         self.create_fastmcp().run(transport="stdio")
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
@@ -317,6 +344,7 @@ def build_penguin_mcp_server(
     allow_tools: Iterable[str] | None = None,
     deny_patterns: Iterable[str] | None = None,
     name: str = "penguin",
+    transport: str = "stdio",
     core: Any = None,
     expose_pm_tools: bool = True,
     expose_blueprint_tools: bool = True,
@@ -331,6 +359,7 @@ def build_penguin_mcp_server(
         tool_manager,
         PenguinMCPServerConfig(
             name=name,
+            transport=transport,
             allow_tools=(
                 tuple(allow_tools) if allow_tools is not None else DEFAULT_EXPOSED_TOOLS
             ),

@@ -303,6 +303,10 @@ def extract_resource_from_input(
         # Neither a regex nor an unadvertised "path" argument is a file target.
         return None
 
+    if tool_name == "find_file":
+        return str(tool_input.get("search_path") or ".")
+    if tool_name == "list_files":
+        return str(tool_input.get("path") or ".")
     if tool_name == "analyze_project":
         return str(tool_input.get("directory") or ".")
 
