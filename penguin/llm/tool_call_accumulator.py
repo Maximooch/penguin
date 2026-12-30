@@ -15,6 +15,7 @@ streaming apart from calls that are complete. The rule every adapter follows:
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Hashable
 from typing import Any, Optional
 
@@ -28,6 +29,43 @@ def _text(value: Any) -> Optional[str]:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject a key repeated at any depth, including escaped equivalents."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Repeated tool argument")
+        result[key] = value
+    return result
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite tool argument")
+    return value
+
+
+def _complete_arguments(raw: Any) -> str:
+    """Verify that execution can read the same unambiguous JSON object."""
+    try:
+        if isinstance(raw, dict):
+            raw = json.dumps(raw, separators=(",", ":"), allow_nan=False)
+        if isinstance(raw, str):
+            parsed = json.loads(
+                raw,
+                object_pairs_hook=_unique_keys,
+                parse_constant=_finite_number,
+                parse_float=_finite_number,
+            )
+            if isinstance(parsed, dict):
+                return raw
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        # A parser error can include the raw arguments. Use a fixed diagnostic.
+        raise ValueError("Invalid JSON object in tool completion") from None
+    raise ValueError("Tool completion requires JSON object arguments")
 
 
 class ToolCallAccumulator:
@@ -182,21 +220,12 @@ class ToolCallAccumulator:
             ):
                 raise ValueError("Tool completion has a missing or ambiguous identity")
             seen.add(call_id)
-            arguments = call.get("arguments")
-            if isinstance(arguments, dict):
-                arguments = json.dumps(
-                    arguments, separators=(",", ":"), allow_nan=False
-                )
-            if not isinstance(arguments, str) or not isinstance(
-                json.loads(arguments), dict
-            ):
-                raise ValueError("Tool completion requires JSON object arguments")
             validated.append(
                 {
                     "item_id": call_id,
                     "call_id": call_id,
                     "name": name,
-                    "arguments": arguments,
+                    "arguments": _complete_arguments(call.get("arguments")),
                 }
             )
         for call in validated:

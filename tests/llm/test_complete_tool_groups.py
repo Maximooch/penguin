@@ -171,6 +171,55 @@ async def test_nonstream_group_is_validated_before_eager_dispatch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", _CHAT)
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        '{"path":"first","path":"second"}',
+        r'{"nested":[{"key":1,"\u006bey":2}]}',
+        '{"number":NaN}',
+        '{"number":Infinity}',
+        '{"number":-Infinity}',
+        '{"number":1e999}',
+        '{"number":-1e999}',
+        '{"path":"unfinished"',
+        '{"nested":' + "[" * 3000 + "]" * 3000 + "}",
+    ],
+    ids=[
+        "duplicate",
+        "escaped-duplicate",
+        "nan",
+        "infinity",
+        "negative-infinity",
+        "overflow",
+        "negative-overflow",
+        "malformed",
+        "depth",
+    ],
+)
+async def test_invalid_second_argument_object_never_starts_first_tool(
+    route: str, arguments: str
+) -> None:
+    payload = _completion(route, None)
+    group = payload["choices"][0]["message"]["tool_calls"]
+    group[1]["function"]["arguments"] = arguments
+    adapter = _adapter(
+        route, httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    )
+    observed = []
+    adapter._tool_calls.set_on_call_ready(observed.append)
+    try:
+        with pytest.raises(LLMProviderError) as raised:
+            await adapter.get_response(_MESSAGES, stream=False)
+        assert raised.value.error.provider_data["tool_call_started"]
+        assert arguments not in str(raised.value)
+        assert observed == []
+        assert adapter.get_and_clear_pending_tool_calls() == []
+    finally:
+        await adapter.client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _CHAT)
 @pytest.mark.parametrize("fault", [None, "eof", "rate_limit"])
 async def test_chat_wire_matrix(
     route: str, fault: str | None, monkeypatch: pytest.MonkeyPatch
