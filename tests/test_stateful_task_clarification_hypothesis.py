@@ -235,4 +235,7 @@ def test_artifact_ready_only_unlocks_on_matching_valid_artifact(
             ]
 
         satisfied = manager._is_dependency_satisfied(dependency, task)
-        assert satisfied is matching_key
+        expected = matching_key and status not in {
+            TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.ARCHIVED,
+        }
+        assert satisfied is expected

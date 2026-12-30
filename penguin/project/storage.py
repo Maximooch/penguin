@@ -476,6 +476,7 @@ class ProjectStorage:
         expected_status: TaskStatus | None = None,
         expected_updated_at: str | None = None,
         review_context: dict[str, Any] | None = None,
+        preview_review: bool = False,
     ) -> bool:
         """Write a task and its history only if the supplied snapshot still owns it."""
         task.validate_state()
@@ -514,6 +515,11 @@ class ProjectStorage:
                     )
             if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
                 admit_review(conn, self, task, previous["status"], review_context)
+            if preview_review:
+                # Review gating may have created a provisional Run and evidence.
+                # Dry runs must leave no persistent task, Run or event behind.
+                conn.rollback()
+                return True
             updated = conn.execute("""
                 UPDATE tasks SET
                     title = ?, description = ?, status = ?, phase = ?,

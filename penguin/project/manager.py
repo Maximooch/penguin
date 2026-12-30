@@ -29,6 +29,7 @@ def _nx():
 
     return nx
 
+from .artifacts import prepare_artifact
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -500,6 +501,25 @@ class ProjectManager:
         self._publish_status_change(task, TaskStatus.RUNNING, reason)
         return True
 
+    def validate_status_transition(
+        self, task: Task, new_status: TaskStatus, *, claim_id: str | None = None
+    ) -> None:
+        """Check lifecycle, current owner and readiness before a status change."""
+        self._validate_owner(task, claim_id)
+        if (
+            not task.can_transition_to(new_status)
+            or new_status == TaskStatus.PENDING_REVIEW
+            or (new_status == TaskStatus.RUNNING and self._is_task_blocked(task))
+            or (
+                new_status == TaskStatus.ACTIVE
+                and (task.phase == TaskPhase.BLOCKED or self._waiting_for_answer(task))
+            )
+        ):
+            raise StateTransitionError(
+                f"Invalid status transition from {task.status.value} to {new_status.value}",
+                task.status.value, new_status.value, task.id,
+            )
+
     def update_task_status(
         self, 
         task_id: str, 
@@ -553,11 +573,11 @@ class ProjectManager:
                 return self.claim_task(
                     task_id, owner=user_id, reason=reason, expected_updated_at=task.updated_at
                 ) is not None
-        self._validate_owner(task, claim_id)
         if new_status == TaskStatus.ACTIVE and (
             task.phase == TaskPhase.BLOCKED or self._waiting_for_answer(task)
         ):
             return False
+        self.validate_status_transition(task, new_status, claim_id=claim_id)
         previous = task.status
         version = task.updated_at
         if not task.transition_to(new_status, reason, user_id):
@@ -619,6 +639,44 @@ class ProjectManager:
         """Run an approval outside the event loop."""
         return await asyncio.to_thread(self.approve_task, task_id, reviewer, notes)
 
+    def record_artifact(
+        self,
+        task_id: str,
+        artifact: ArtifactEvidence,
+        *,
+        claim_id: str | None = None,
+        expected_updated_at: str | None = None,
+        dry_run: bool = False,
+    ) -> Task:
+        """Replace one producer's evidence for a key without retaining stale truth."""
+        task = self.get_task(task_id)
+        if task is None:
+            raise TaskNotFoundError(f"Task '{task_id}' not found", task_id)
+        self._validate_owner(task, claim_id)
+        if task.status in {TaskStatus.ARCHIVED, TaskStatus.CANCELLED, TaskStatus.FAILED}:
+            raise ValidationError("Reopen the task before recording evidence")
+        if task.phase == TaskPhase.BLOCKED or self._waiting_for_answer(task):
+            raise ValidationError("Unblock the task before recording evidence")
+        version = task.updated_at
+        if expected_updated_at is not None and expected_updated_at != version:
+            raise ValidationError("Task changed before recording artifact")
+        item = prepare_artifact(task, artifact)
+        task.artifact_evidence = [
+            prior for prior in task.artifact_evidence if prior.key != item.key
+        ] + [item]
+        if dry_run:
+            return task
+        task.updated_at = datetime.utcnow().isoformat()
+        if not self.storage.update_task(
+            task, expected_status=task.status, expected_updated_at=version
+        ):
+            raise ValidationError("Task changed before recording artifact")
+        self._publish_event(
+            "task_artifact_recorded",
+            {"task_id": task.id, "key": item.key, "valid": item.valid},
+        )
+        return task
+
     def mark_task_execution_ready_for_review(
         self,
         task_id: str,
@@ -627,6 +685,9 @@ class ProjectManager:
         task_prompt: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
         claim_id: str | None = None,
+        *,
+        expected_updated_at: str | None = None,
+        dry_run: bool = False,
     ) -> Task:
         """Mark a successful task execution as DONE and ready for review.
 
@@ -639,6 +700,8 @@ class ProjectManager:
         if not task:
             raise TaskNotFoundError(f"Task '{task_id}' not found", task_id)
 
+        if expected_updated_at is not None and expected_updated_at != task.updated_at:
+            raise ValidationError("Task changed before submitting review")
         if task.status in {TaskStatus.PENDING_REVIEW, TaskStatus.COMPLETED}:
             if claim_id is not None and not any(
                 entry.to_state == TaskStatus.RUNNING and entry.user_id == claim_id
@@ -687,12 +750,14 @@ class ProjectManager:
 
         if not self.storage.update_task(
             task, expected_status=previous, expected_updated_at=version,
-            review_context=context or {},
+            review_context=context or {}, preview_review=dry_run,
         ):
             raise StateTransitionError(
                 "Task changed before review could be recorded",
                 previous.value, TaskStatus.PENDING_REVIEW.value, task_id,
             )
+        if dry_run:
+            return task
         self._publish_event("task_status_changed", {
             "task_id": task.id,
             "old_status": TaskStatus.RUNNING.value,
@@ -1083,18 +1148,24 @@ class ProjectManager:
             if not dependency.artifact_key:
                 return False
 
-            for artifact in dependency_task.artifact_evidence:
-                # Older storage round-trips and some tests can still surface raw dict evidence.
-                # Normalize defensively here so readiness semantics depend on artifact truth, not on the caller's representation details.
+            if dependency_task.status in {
+                TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.ARCHIVED,
+            }:
+                return False
+            for artifact in reversed(dependency_task.artifact_evidence):
                 if isinstance(artifact, dict):
-                    artifact = ArtifactEvidence.from_dict(artifact)
-
-                if (
-                    artifact.key == dependency.artifact_key
-                    and artifact.valid
-                    and artifact.producer_task_id == dependency.task_id
-                ):
-                    return True
+                    try:
+                        artifact = ArtifactEvidence.from_dict(artifact)
+                    except (KeyError, TypeError, ValueError):
+                        return False
+                if not isinstance(artifact, ArtifactEvidence):
+                    return False
+                if artifact.key == dependency.artifact_key:
+                    return (
+                        artifact.valid is True
+                        and artifact.producer_task_id == dependency.task_id
+                        and dependency_task.id == dependency.task_id
+                    )
             return False
 
         return False
