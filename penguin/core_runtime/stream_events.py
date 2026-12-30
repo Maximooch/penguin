@@ -877,6 +877,14 @@ def finalize_streaming_message(
 
         event_data["agent_id"] = resolved_agent_id
         event_data = owner._filter_internal_markers_from_event(event_data)
+        if event_data.get("is_final") and scoped_session_id:
+            # Delivery runs in the background. A new step may start before
+            # this accepted end reaches the UI bridge.
+            state = stream_state_for(owner, scoped_session_id)
+            if state.get("active") and state.get("stream_id") == event_data.get(
+                "stream_id"
+            ):
+                state["accepted"] = True
         _schedule_background_task(
             owner,
             owner.emit_ui_event(event.event_type, event_data),
@@ -1286,9 +1294,27 @@ async def handle_tui_stream_chunk(
 
     is_final = bool(data.get("is_final"))
     is_aborted = bool(data.get("aborted"))
-    if is_aborted and is_final and not state.get("active") and not chunk:
-        state["stream_id"] = None
-        state["part_id"] = None
+    if state.get("aborted_stream_id") == stream_id and stream_id != "unknown":
+        return
+    if is_final and state.get("active") and state.get("stream_id") != stream_id:
+        # A delayed end from a prior attempt must never end the next stream.
+        return
+    if is_aborted and is_final:
+        message_id = state.get("message_id")
+        part_id = state.get("part_id")
+        active = state.get("active")
+        state.update(
+            active=False, stream_id=None, part_id=None, aborted_stream_id=stream_id
+        )
+        state.pop("accepted", None)
+        if active and message_id and part_id:
+            state["message_id"] = None
+            owner._opencode_message_adapters.pop(message_id, None)
+            abort = getattr(adapter, "on_stream_abort", None)
+            if callable(abort):
+                await abort(message_id, part_id)
+        # Abort payloads may carry the buffered text for diagnostics. Never
+        # treat those bytes as the final content of an assistant message.
         return
 
     if (not state.get("active")) or state.get("stream_id") != stream_id:
@@ -1296,14 +1322,20 @@ async def handle_tui_stream_chunk(
         part_id = state.get("part_id")
         if state.get("active") and message_id and part_id:
             try:
-                await adapter.on_stream_end(message_id, part_id)
+                abort = getattr(adapter, "on_stream_abort", None)
+                if callable(abort) and not state.pop("accepted", False):
+                    state["aborted_stream_id"] = state.get("stream_id")
+                    await abort(message_id, part_id)
+                else:
+                    await adapter.on_stream_end(message_id, part_id)
             except Exception:
-                pass
+                logger.warning("Failed to close prior OpenCode stream", exc_info=True)
             owner._opencode_message_adapters.pop(message_id, None)
 
         # Nothing is active until the new message exists; the previous
         # message id stays as the session's latest message meanwhile.
         state.update(active=False, stream_id=None, part_id=None)
+        state.pop("accepted", None)
         model_state = owner._resolve_opencode_model_state(session_id=session_id)
 
         try:
@@ -1357,3 +1389,4 @@ async def handle_tui_stream_chunk(
         state["stream_id"] = None
         state["message_id"] = message_id
         state["part_id"] = None
+        state.pop("accepted", None)
