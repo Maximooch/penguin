@@ -36,6 +36,7 @@ from .chat_completions_protocol import (
     normalize_chat_usage,
     parse_chat_completions_body,
 )
+from .fallback import OpenRouterFallback
 from .responses_protocol import (
     build_responses_body,
     normalize_responses_usage,
@@ -58,6 +59,7 @@ class LinkProviderConfig:
     protocol: LinkProtocol = "responses"
     idle_timeout_seconds: float | None = None
     runtime_token: str | None = field(default=None, repr=False)
+    openrouter_fallback: OpenRouterFallback | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Reject missing, malformed, or mixed transport credentials.
@@ -65,6 +67,12 @@ class LinkProviderConfig:
         Raises:
             ValueError: Authentication is absent or ambiguous.
         """
+        if self.openrouter_fallback is not None and (
+            self.runtime_token is not None
+            or self.protocol != "chat_completions"
+            or not isinstance(self.openrouter_fallback, OpenRouterFallback)
+        ):
+            raise ValueError("Fallback requires an authorized Link service chat route.")
         if self.runtime_token is not None:
             if self.service_token or not re.fullmatch(
                 r"lk-run-[A-Za-z0-9_-]{43}", self.runtime_token
@@ -301,12 +309,18 @@ class LinkProvider(RequestStateOwner):
                     lifecycle=lifecycle,
                 )
             else:
-                response = await client.post(
+                async with client.stream(
+                    "POST",
                     f"{self.config.base_url}/{route}",
                     json=body,
                     headers=self._headers(invocation_id),
                     timeout=self.config.idle_timeout_seconds,
-                )
+                    follow_redirects=False,
+                ) as response:
+                    lifecycle.advance(
+                        ProviderRequestStatus.RUNNING, event_type="response_headers"
+                    )
+                    await response.aread()
                 await self._raise_for_link_error(response, lifecycle)
                 payload = response.json()
                 if not isinstance(payload, dict):
@@ -399,7 +413,17 @@ class LinkProvider(RequestStateOwner):
                     error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
                 )
                 and lifecycle.status is ProviderRequestStatus.RUNNING
+                and lifecycle.last_event_type is None
             )
+            fallback = self.config.openrouter_fallback
+            if (
+                fallback is not None
+                and not_started
+                and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+            ):
+                return await self._complete_fallback(
+                    fallback, lifecycle, body, stream_callback if stream else None
+                )
             llm_error = build_llm_error(
                 message=(
                     "Link inference connection failed before dispatch."
@@ -423,7 +447,7 @@ class LinkProvider(RequestStateOwner):
             raise LLMProviderError(llm_error) from error
         except Exception as error:
             llm_error = build_llm_error(
-                message=f"Link inference response handling failed: {error}",
+                message="Link inference response handling failed.",
                 provider="link",
                 model=str(self.model_config.model),
                 category=ErrorCategory.RUNTIME,
@@ -433,6 +457,72 @@ class LinkProvider(RequestStateOwner):
             self._response.error = llm_error
             lifecycle.finish(error=llm_error, finish_reason=None)
             raise LLMProviderError(llm_error) from error
+
+    async def _complete_fallback(
+        self,
+        fallback: OpenRouterFallback,
+        lifecycle: LLMRequestLifecycle,
+        body: dict[str, Any],
+        callback: StreamCallback | None,
+    ) -> str:
+        """Retain the Link invocation and release output only after settlement."""
+        lifecycle.transport = "link_openrouter_fallback"
+        try:
+            result = await fallback.complete(
+                context=self.context,
+                invocation_id=lifecycle.request_id,
+                original_hash=lifecycle.request_payload_hash or "",
+                body=body,
+                service_token=self.config.service_token,
+            )
+            self._response.usage = result.usage.to_dict()
+            self._response.reasoning = result.reasoning
+            self._response.finish_reason = result.finish
+            self._response.provider_data.update(
+                dispatch_state="accepted", settlement_mode=self.context.settlement_mode
+            )
+            await _emit(callback, result.reasoning, "reasoning")
+            await _emit(callback, result.text, "assistant")
+            self._tool_calls.add_complete_batch(result.calls)
+            lifecycle.terminal_event = "completion"
+            lifecycle.advance(
+                ProviderRequestStatus.COMPLETED,
+                finish_reason=result.finish,
+                provider_response_id=result.response_id,
+                provider_data=self._response.provider_data,
+            )
+            return result.text
+        except asyncio.CancelledError:
+            lifecycle.advance(ProviderRequestStatus.CANCELLED)
+            raise
+        except Exception:
+            # From reservation onward only Link can reconcile billing. Never
+            # expose provider bodies, opaque grants or raw integration errors.
+            settled = self._response.provider_data.get("dispatch_state") == "accepted"
+            error = build_llm_error(
+                message=(
+                    "Link fallback settled, but output delivery failed."
+                    if settled
+                    else "Link fallback could not be confirmed. Do not resubmit."
+                ),
+                provider="link",
+                model=lifecycle.model,
+                category=ErrorCategory.RUNTIME,
+                retryable=False,
+                finish_reason=FinishReason.ERROR,
+                provider_data=(
+                    {
+                        "dispatch_state": "accepted",
+                        "dispatch_outcome": "terminal_failure",
+                    }
+                    if settled
+                    else {"dispatch_outcome": "uncertain"}
+                ),
+            )
+            self._response.error = error
+            self._response.finish_reason = FinishReason.ERROR
+            lifecycle.finish(error=error, finish_reason=FinishReason.ERROR)
+            raise LLMProviderError(error) from None
 
     def count_tokens(self, content: Any) -> int:
         """Return a conservative local estimate; Link owns billing counts."""
@@ -580,7 +670,11 @@ class LinkProvider(RequestStateOwner):
             json=body,
             headers=headers,
             timeout=httpx.Timeout(self.config.idle_timeout_seconds),
+            follow_redirects=False,
         ) as response:
+            lifecycle.advance(
+                ProviderRequestStatus.RUNNING, event_type="response_headers"
+            )
             await self._raise_for_link_error(response, lifecycle)
             self._capture_response_headers(response.headers)
             lifecycle.advance(ProviderRequestStatus.STREAMING)
