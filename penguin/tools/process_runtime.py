@@ -255,7 +255,6 @@ class ProcessRuntime:
                         popen_cmd = base_argv
                 options = {
                     "cwd": resolved_cwd,
-                    "env": effective_env,
                     "stdin": subprocess.PIPE if stdin else subprocess.DEVNULL,
                     "stdout": subprocess.PIPE,
                     "stderr": subprocess.PIPE,
@@ -266,10 +265,15 @@ class ProcessRuntime:
                 if os.name == "nt":
                     from penguin.tools.windows_process_tree import start_in_job
 
-                    process, windows_job = start_in_job(popen_cmd, **options)
+                    process, windows_job = start_in_job(
+                        popen_cmd, env=effective_env, **options
+                    )
                 else:
                     process = subprocess.Popen(
-                        popen_cmd, start_new_session=os.name == "posix", **options
+                        popen_cmd,
+                        env=effective_env,
+                        start_new_session=os.name == "posix",
+                        **options,
                     )
             except OSError as exc:
                 if log_path:

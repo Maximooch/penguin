@@ -182,7 +182,7 @@ class WindowsJob:
 
 
 def start_in_job(
-    command: str, **kwargs: Any
+    command: str, *, env: dict[str, str], **kwargs: Any
 ) -> tuple[subprocess.Popen[str], WindowsJob]:
     """Assign a suspended shell before it can start any child processes."""
     job = WindowsJob()
@@ -190,6 +190,7 @@ def start_in_job(
     try:
         process = subprocess.Popen(
             command,
+            env=env,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED,
             **kwargs,
         )
