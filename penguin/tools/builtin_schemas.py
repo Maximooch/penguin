@@ -1512,8 +1512,8 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["message", "steer"],
-                        "description": "Queue for the next step, or steer only an active child task.",
+                        "enum": ["message", "steer", "follow_up"],
+                        "description": "Queue for the next model step (message), steer an active task, or request a new FIFO turn (follow_up).",
                     },
                     "delivery_id": {
                         "type": "string",
@@ -1748,6 +1748,10 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     "content": {
                         "type": "string",
                         "description": "Task content to delegate",
+                    },
+                    "delivery_id": {
+                        "type": "string",
+                        "description": "Retry a managed delegation idempotently.",
                     },
                     "parent": {
                         "type": "string",

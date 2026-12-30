@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -17,7 +18,6 @@ def approvals(monkeypatch: pytest.MonkeyPatch):
     # Listeners registered by earlier tests would deliver each event twice.
     manager._on_request_created.clear()
     manager._on_request_resolved.clear()
-    monkeypatch.setattr(routes, "_approval_callbacks_registered", False)
     events: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         routes,
@@ -40,20 +40,19 @@ def _request(manager):
     )
 
 
-def test_websocket_failure_does_not_swallow_permission_asked(
-    approvals, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_permission_events_register_once_without_a_worker_event_loop(approvals) -> None:
     manager, events = approvals
-
-    def broken(*_args: Any, **_kwargs: Any) -> None:
-        raise RuntimeError("no event loop for websocket send")
-
-    monkeypatch.setattr(routes._approval_ws_manager, "send_approval_required", broken)
+    routes._setup_approval_websocket_callbacks()
     routes._setup_approval_websocket_callbacks()
 
-    _request(manager)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        prompt = worker.submit(_request, manager).result(timeout=2)
+        worker.submit(manager.deny, prompt.id).result(timeout=2)
 
-    assert [event_type for event_type, _ in events] == ["permission.asked"]
+    assert [event_type for event_type, _ in events] == [
+        "permission.asked",
+        "permission.replied",
+    ]
 
 
 @pytest.mark.asyncio
@@ -74,7 +73,8 @@ async def test_reject_message_is_visible_to_resolution_listeners(approvals) -> N
     manager.on_request_resolved(lambda item: seen.append(item.context.get("message")))
 
     await routes.reply_permission_request(
-        request.id, routes.PermissionReplyAction(reply="reject", message="not this file")
+        request.id,
+        routes.PermissionReplyAction(reply="reject", message="not this file"),
     )
 
     assert manager.get_request(request.id).status == ApprovalStatus.DENIED

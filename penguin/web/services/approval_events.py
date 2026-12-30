@@ -1,137 +1,14 @@
-"""Approval WebSocket manager and OpenCode permission payload formatters.
-
-Extracted from ``penguin/web/routes.py`` to keep the HTTP routing layer thin.
-"""
+"""Format OpenCode approval events for session subscribers."""
 
 from __future__ import annotations
 
-import asyncio
-import logging
-from typing import Any, Dict, List, Optional
-
-from fastapi import WebSocket
+from typing import Any
 
 __all__ = [
-    "ApprovalWebSocketManager",
     "approval_request_to_permission_payload",
     "approval_request_to_permission_reply_payload",
     "permission_name_for_request",
 ]
-
-logger = logging.getLogger(__name__)
-
-
-class ApprovalWebSocketManager:
-    """Manages WebSocket connections for approval notifications.
-
-    Tracks active WebSocket connections and provides methods to
-    broadcast approval events to connected clients.
-
-    Note: The asyncio.Lock is lazily initialized on first async access
-    to avoid creating it before the event loop is running.
-    """
-
-    def __init__(self):
-        # Map of session_id -> list of WebSocket connections
-        self._connections: Dict[str, List[WebSocket]] = {}
-        # All connections (for broadcast)
-        self._all_connections: List[WebSocket] = []
-        # Lazy-initialized lock (created on first async access)
-        self._lock: Optional[asyncio.Lock] = None
-
-    def _get_lock(self) -> asyncio.Lock:
-        """Get or create the asyncio lock (must be called within event loop)."""
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
-
-    async def connect(self, websocket: WebSocket, session_id: Optional[str] = None):
-        """Register a WebSocket connection."""
-        async with self._get_lock():
-            self._all_connections.append(websocket)
-            if session_id:
-                if session_id not in self._connections:
-                    self._connections[session_id] = []
-                self._connections[session_id].append(websocket)
-        logger.debug(
-            f"WebSocket connected: session={session_id}, total={len(self._all_connections)}"
-        )
-
-    async def disconnect(self, websocket: WebSocket, session_id: Optional[str] = None):
-        """Unregister a WebSocket connection."""
-        async with self._get_lock():
-            if websocket in self._all_connections:
-                self._all_connections.remove(websocket)
-            if session_id and session_id in self._connections:
-                if websocket in self._connections[session_id]:
-                    self._connections[session_id].remove(websocket)
-                if not self._connections[session_id]:
-                    del self._connections[session_id]
-        logger.debug(
-            f"WebSocket disconnected: session={session_id}, total={len(self._all_connections)}"
-        )
-
-    async def update_session(
-        self, websocket: WebSocket, old_session_id: Optional[str], new_session_id: str
-    ):
-        """Atomically update a WebSocket's session mapping without disconnecting.
-
-        This prevents missed events during session transitions by keeping
-        the connection in _all_connections throughout the operation.
-        """
-        async with self._get_lock():
-            # Remove from old session mapping (but NOT from _all_connections)
-            if old_session_id and old_session_id in self._connections:
-                if websocket in self._connections[old_session_id]:
-                    self._connections[old_session_id].remove(websocket)
-                if not self._connections[old_session_id]:
-                    del self._connections[old_session_id]
-
-            # Add to new session mapping
-            if new_session_id not in self._connections:
-                self._connections[new_session_id] = []
-            if websocket not in self._connections[new_session_id]:
-                self._connections[new_session_id].append(websocket)
-
-        logger.debug(f"WebSocket session updated: {old_session_id} -> {new_session_id}")
-
-    async def send_to_session(self, session_id: str, event: str, data: dict):
-        """Send an event to all connections for a session."""
-        async with self._get_lock():
-            # Copy list to prevent race condition during iteration
-            connections = list(self._connections.get(session_id, []))
-
-        for ws in connections:
-            try:
-                await ws.send_json({"event": event, "data": data})
-            except Exception as e:
-                logger.warning(f"Failed to send to session {session_id}: {e}")
-
-    async def broadcast(self, event: str, data: dict):
-        """Broadcast an event to all connected clients."""
-        async with self._get_lock():
-            connections = list(self._all_connections)
-
-        for ws in connections:
-            try:
-                await ws.send_json({"event": event, "data": data})
-            except Exception as e:
-                logger.warning(f"Failed to broadcast: {e}")
-
-    async def send_approval_required(self, request_dict: dict):
-        """Send an approval_required event."""
-        session_id = request_dict.get("session_id")
-        if session_id:
-            await self.send_to_session(session_id, "approval_required", request_dict)
-        # Also broadcast to all (for monitoring/admin UIs)
-        await self.broadcast("approval_required", request_dict)
-
-    async def send_approval_resolved(self, request_dict: dict):
-        """Send an approval_resolved event."""
-        session_id = request_dict.get("session_id")
-        if session_id:
-            await self.send_to_session(session_id, "approval_resolved", request_dict)
-        await self.broadcast("approval_resolved", request_dict)
 
 
 def _permission_name_for_request(request_dict: dict[str, Any]) -> str:
@@ -196,7 +73,9 @@ def _approval_request_to_permission_payload(
     patterns = (
         resources
         if isinstance(resources, list) and resources
-        else [resource] if isinstance(resource, str) and resource.strip() else ["*"]
+        else [resource]
+        if isinstance(resource, str) and resource.strip()
+        else ["*"]
     )
 
     metadata: dict[str, Any] = {
@@ -252,7 +131,6 @@ def _approval_request_to_permission_reply_payload(
         "requestID": request_dict.get("id"),
         "reply": reply,
     }
-
 
 
 permission_name_for_request = _permission_name_for_request

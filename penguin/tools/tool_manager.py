@@ -11,7 +11,6 @@ from pathlib import Path
 import time
 import re
 import threading
-import uuid
 from collections import defaultdict
 
 # from utils.log_error import log_error
@@ -5146,213 +5145,17 @@ class ToolManager:
             return json.dumps({"error": f"Failed to sync context: {e}"})
 
     async def _execute_delegate(self, tool_input: Dict[str, Any]) -> str:
-        """Execute delegate tool.
+        """Use the shared recipient and delivery contract for delegated work."""
+        from penguin.multi.messaging import delegate
 
-        Args:
-            tool_input: Dict with child, content, parent, channel, metadata, background, wait, timeout
-
-        Returns:
-            JSON string with result
-        """
-        delegate_started_at = time.monotonic()
-        child = tool_input.get("child", "").strip()
-        content = tool_input.get("content")
-        if not child or content is None:
-            self._log_subagent_event(
-                "delegate.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                tool_input=tool_input,
-                error="missing_child_or_content",
-            )
-            return json.dumps({"error": "delegate requires 'child' and 'content'"})
-
-        if self._core is None:
-            self._log_subagent_event(
-                "delegate.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                tool_input=tool_input,
-                target_agent=child,
-                error="core_unavailable",
-            )
-            return json.dumps({"error": "Core unavailable"})
-
-        parent = tool_input.get("parent", "default")
-        channel = tool_input.get("channel")
-        metadata = tool_input.get("metadata", {})
-        background = bool(tool_input.get("background", False))
-        wait = bool(tool_input.get("wait", False))
-        timeout = tool_input.get("timeout")
-
+        started = time.monotonic()
+        result = await delegate(self._core, tool_input)
         self._log_subagent_event(
-            "delegate.request",
-            status="started",
-            elapsed_ms=0.0,
-            tool_input=tool_input,
-            target_agent=child,
-            parent_agent=parent,
-            background=background,
-            wait=wait,
-            timeout=timeout,
-            channel=channel,
+            "delegate.summary",
+            status="failed" if result.get("error") else result.get("status", "ok"),
+            elapsed_ms=(time.monotonic() - started) * 1000,
         )
-
-        try:
-            if background:
-                # Run delegated task in background using AgentExecutor
-                executor = self._get_agent_executor(create=True)
-
-                # Check if agent is already registered in executor
-                status = executor.get_status(child)
-                if status and status.get("state") in ("pending", "running"):
-                    self._log_subagent_event(
-                        "delegate.summary",
-                        status="failed",
-                        elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                        tool_input=tool_input,
-                        target_agent=child,
-                        parent_agent=parent,
-                        background=True,
-                        error="already_running",
-                    )
-                    return json.dumps(
-                        {
-                            "error": f"Agent '{child}' is already running a background task",
-                            "code": "agent_busy",
-                            "recovery": "Use send_message to steer the running child, get_agent_status to inspect it, or stop_sub_agent to cancel it."
-                        }
-                    )
-
-                # Spawn background task
-                await executor.spawn_agent(
-                    child,
-                    str(content),
-                    metadata={
-                        "parent": parent,
-                        "channel": channel,
-                        **(metadata or {}),
-                    },
-                )
-
-                if wait:
-                    # Wait for result
-                    try:
-                        result = await executor.wait_for(child, timeout=timeout)
-                        self._log_subagent_event(
-                            "delegate.summary",
-                            status="completed",
-                            elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                            tool_input=tool_input,
-                            target_agent=child,
-                            parent_agent=parent,
-                            background=True,
-                            wait=True,
-                        )
-                        return json.dumps(
-                            {
-                                "status": "ok",
-                                "delegated_to": child,
-                                "from": parent,
-                                "background": True,
-                                "waited": True,
-                                "result": result,
-                            }
-                        )
-                    except asyncio.TimeoutError:
-                        self._log_subagent_event(
-                            "delegate.summary",
-                            status="timeout",
-                            elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                            tool_input=tool_input,
-                            target_agent=child,
-                            parent_agent=parent,
-                            background=True,
-                            timeout=timeout,
-                        )
-                        return json.dumps(
-                            {
-                                "status": "timeout",
-                                "delegated_to": child,
-                                "from": parent,
-                                "background": True,
-                                "message": f"Agent '{child}' timed out after {timeout}s",
-                            }
-                        )
-                else:
-                    self._log_subagent_event(
-                        "delegate.summary",
-                        status="started",
-                        elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                        tool_input=tool_input,
-                        target_agent=child,
-                        parent_agent=parent,
-                        background=True,
-                        wait=False,
-                    )
-                    return json.dumps(
-                        {
-                            "status": "ok",
-                            "delegated_to": child,
-                            "from": parent,
-                            "background": True,
-                            "message": f"Task delegated to '{child}' running in background",
-                        }
-                    )
-            else:
-                # Synchronous delegation via message passing
-                if hasattr(self._core, "send_to_agent"):
-                    await self._core.send_to_agent(
-                        child,
-                        content,
-                        message_type="message",
-                        metadata=metadata,
-                        channel=channel,
-                    )
-                else:
-                    # Fallback via MessageBus
-                    from penguin.system.message_bus import MessageBus, ProtocolMessage
-
-                    bus = MessageBus.get_instance()
-                    msg = ProtocolMessage(
-                        sender=parent,
-                        recipient=child,
-                        content=content,
-                        message_type="message",
-                        metadata=metadata,
-                        channel=channel,
-                    )
-                    await bus.send(msg)
-
-                self._log_subagent_event(
-                    "delegate.summary",
-                    status="completed",
-                    elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                    tool_input=tool_input,
-                    target_agent=child,
-                    parent_agent=parent,
-                    background=False,
-                )
-
-                return json.dumps(
-                    {
-                        "status": "ok",
-                        "delegated_to": child,
-                        "from": parent,
-                    }
-                )
-        except Exception as e:
-            self._log_subagent_event(
-                "delegate.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                tool_input=tool_input,
-                target_agent=child,
-                parent_agent=parent,
-                background=background,
-                error=str(e),
-            )
-            return json.dumps({"error": f"Failed to delegate: {e}"})
+        return json.dumps(result)
 
     async def _execute_delegate_explore_task(self, tool_input: Dict[str, Any]) -> str:
         """Execute delegate_explore_task using haiku for autonomous exploration.
