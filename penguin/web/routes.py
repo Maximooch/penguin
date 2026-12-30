@@ -16,6 +16,7 @@ from fastapi import (
 from pydantic import BaseModel, ValidationError  # type: ignore
 from fastapi.responses import PlainTextResponse
 from fastapi.encoders import jsonable_encoder
+from penguin.web.services.task_review import approve_task, require_workspace_operator
 from datetime import datetime  # type: ignore
 import asyncio
 import base64
@@ -5389,39 +5390,15 @@ async def start_task(task_id: str, core: PenguinCore = Depends(get_core)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/api/v1/tasks/{task_id}/complete")
-async def complete_task(task_id: str, core: PenguinCore = Depends(get_core)):
+@router.post(
+    "/api/v1/tasks/{task_id}/complete",
+    dependencies=[Depends(require_workspace_operator)],
+)
+async def complete_task(
+    task_id: str, core: PenguinCore = Depends(get_core)
+) -> dict[str, str]:
     """Approve a review-ready task into completed status."""
-    try:
-        from penguin.project.models import TaskStatus
-
-        task = await core.project_manager.get_task_async(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-
-        if task.status == TaskStatus.COMPLETED:
-            approved_task = task
-        elif task.status == TaskStatus.PENDING_REVIEW:
-            task.approve("api", notes="Approved via API")
-            core.project_manager.storage.update_task(task)
-            approved_task = await core.project_manager.get_task_async(task_id)
-        else:
-            raise HTTPException(
-                status_code=409,
-                detail="Task must be pending_review before it can be approved",
-            )
-
-        return {
-            "id": approved_task.id,
-            "title": approved_task.title,
-            "status": approved_task.status.value,
-            "message": "Task approved successfully",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error completing task: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await approve_task(core.project_manager, task_id)
 
 
 @router.post("/api/v1/tasks/{task_id}/execute")

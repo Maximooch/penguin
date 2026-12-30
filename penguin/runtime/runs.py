@@ -265,10 +265,18 @@ class Runs:
         task_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
+        needs_attention: bool = False,
     ) -> list[Run]:
         """Filter before limiting, including legacy spellings of public statuses."""
         query = "SELECT * FROM runtime_jobs WHERE 1=1"
         params: list[Any] = []
+        if needs_attention:
+            query += (
+                " AND (EXISTS(SELECT 1 FROM run_actions a WHERE "
+                "a.run_id=runtime_jobs.job_id AND a.review_required=1) "
+                "OR EXISTS(SELECT 1 FROM verification_submissions s "
+                "WHERE s.run_id=runtime_jobs.job_id))"
+            )
         for column, value in (("project_id", project_id), ("task_id", task_id)):
             if value is not None:
                 query += f" AND {column}=?"
