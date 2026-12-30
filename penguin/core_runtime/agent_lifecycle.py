@@ -69,11 +69,30 @@ def _build_agent_manager(core: Any) -> Any:
 
 def get_agent_roster(core: Any) -> list[dict[str, Any]]:
     """Return registered agents with their conversation metadata."""
-    return _build_agent_manager(core).get_roster()
+    from penguin.multi.controller import pending_agents
+
+    pending = pending_agents(core)
+    roster = _build_agent_manager(core).get_roster()
+    if not pending:
+        return roster
+    return [
+        {
+            **entry,
+            "children": [c for c in entry.get("children", []) if c not in pending],
+        }
+        for entry in roster if entry.get("id") not in pending
+    ]
 
 
 def get_agent_profile(core: Any, agent_id: str) -> dict[str, Any] | None:
     """Return roster information for a single agent identifier."""
+    from penguin.multi.controller import pending_agents
+
+    if pending_agents(core):
+        return next(
+            (item for item in get_agent_roster(core) if item.get("id") == agent_id),
+            None,
+        )
     return _build_agent_manager(core).get_profile(agent_id)
 
 
@@ -402,6 +421,7 @@ def create_sub_agent(
     model_overrides: dict[str, Any] | None = None,
     model_output_max_tokens: int | None = None,
     default_tools: list[str] | None = None,
+    context_policy: str | None = None,
 ) -> None:
     """Create and register a child agent with its effective runtime model.
 
@@ -425,6 +445,7 @@ def create_sub_agent(
         "share_context_window": share_context_window,
     }
     optional_admission_values = {
+        "context_policy": context_policy,
         "persona": persona,
         "system_prompt": system_prompt,
         "shared_context_window_max_tokens": shared_context_window_max_tokens,
@@ -441,6 +462,7 @@ def create_sub_agent(
         }
     )
     validate_spawn_request(admission_payload)
+    context_options = {"context_policy": context_policy} if context_policy else {}
     policies = agent_registry_for(core)
     if policies is not None and policies.get(parent_agent_id) is None:
         raise ValueError(f"Agent '{parent_agent_id}' has no registered policy")
@@ -467,6 +489,7 @@ def create_sub_agent(
             share_session=share_session,
             share_context_window=share_context_window,
             shared_context_window_max_tokens=shared_context_window_max_tokens,
+            **context_options,
         )
         if policies is not None:
             policies.register(agent_id, parent_agent_id=parent_agent_id)
@@ -554,6 +577,7 @@ def create_sub_agent(
             share_session=share_session,
             share_context_window=share_context_window,
             shared_context_window_max_tokens=shared_context_window_max_tokens,
+            **context_options,
         )
         created = True
 
@@ -585,7 +609,8 @@ def create_sub_agent(
             effective_metadata["model"] = model_config_metadata(agent_model_config)
             effective_metadata["default_tools"] = resolved_tools
             conv._modified = True
-            conv.save()
+            if conv.save() is False:
+                raise OSError("Failed to persist child runtime configuration")
 
         context_windows = getattr(
             core.conversation_manager, "agent_context_windows", {}
@@ -601,6 +626,12 @@ def create_sub_agent(
                 agent_model_config, "max_context_window_tokens", None
             )
             if max_context_tokens is not None:
+                if shared_context_window_max_tokens is not None:
+                    max_context_tokens = min(
+                        max_context_tokens,
+                        shared_context_window_max_tokens,
+                        context_window.max_context_window_tokens,
+                    )
                 context_window.max_context_window_tokens = max_context_tokens
 
         if not hasattr(core, "_agent_api_clients"):
@@ -656,6 +687,10 @@ def create_sub_agent(
                 registry.pop(agent_id, None)
         if created:
             try:
+                if not share_session:
+                    from penguin.multi.rollback import discard_fresh_session
+
+                    discard_fresh_session(core.conversation_manager, agent_id)
                 core.conversation_manager.remove_agent(agent_id)
             except Exception:
                 logger.exception(

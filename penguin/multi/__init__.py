@@ -16,13 +16,16 @@ from penguin.multi.executor import (
     get_executor,
     set_executor,
 )
+from penguin.multi.spawn import AgentAdmissionService, SpawnReceipt
 
 __all__ = [
+    "AgentAdmissionService",
     "AgentExecutionOutcome",
     "AgentExecutor",
     "AgentState",
     "AgentTask",
     "AgentTreeController",
+    "SpawnReceipt",
     "agent_tree_for",
     "classify_agent_result",
     "get_executor",

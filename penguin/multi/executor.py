@@ -10,9 +10,11 @@ import os
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from penguin.multi.controller import AgentTreeController
@@ -23,6 +25,7 @@ __all__ = [
     "AgentState",
     "AgentTask",
     "classify_agent_result",
+    "current_agent_task",
     "get_executor",
     "set_executor",
 ]
@@ -88,6 +91,19 @@ class AgentTask:
     metadata: dict[str, Any] = field(default_factory=dict)
     started_at: float | None = None
     finished_at: float | None = None
+    task_id: str = field(default_factory=lambda: uuid4().hex)
+    raw_result: Any = None
+    ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+
+_CURRENT_AGENT_TASK: ContextVar[AgentTask | None] = ContextVar(
+    "penguin_agent_task", default=None
+)
+
+
+def current_agent_task() -> AgentTask | None:
+    """Identify the parent execution independently of display name or agent ID."""
+    return _CURRENT_AGENT_TASK.get()
 
 
 class AgentExecutor:
@@ -171,30 +187,43 @@ class AgentExecutor:
             ValueError: If agent_id already exists
         """
         async with self._lock:
-            if self._closing:
-                raise RuntimeError("Agent executor is shutting down")
-            if agent_id in self._tasks:
-                raise ValueError(f"Agent '{agent_id}' already exists")
+            record = self.prepare(agent_id, prompt, metadata)
+            self.register(record)
+            record.ready.set()
+        return agent_id
 
-            agent_task = AgentTask(
-                agent_id=agent_id,
-                prompt=prompt,
-                state=AgentState.PENDING,
-                metadata=metadata or {},
-            )
-            self._tasks[agent_id] = agent_task
-
-        # A child may switch its session ID. Its root's ownership stays fixed.
+    def prepare(
+        self, agent_id: str, prompt: str, metadata: dict[str, Any] | None = None
+    ) -> AgentTask:
+        """Reserve an event-loop task privately before publishing any child state."""
+        if self._closing:
+            raise RuntimeError("Agent executor is shutting down")
+        if agent_id in self._tasks:
+            raise ValueError(f"Agent '{agent_id}' already exists")
+        record = AgentTask(agent_id=agent_id, prompt=prompt, metadata=metadata or {})
         with self.owner.activate() if self.owner else nullcontext():
-            coroutine = self._run_agent(agent_task)
+            coroutine = self._run_agent(record)
             try:
-                agent_task.task = asyncio.create_task(coroutine)
+                record.task = asyncio.create_task(coroutine)
             except BaseException:
                 coroutine.close()
-                del self._tasks[agent_id]
                 raise
+        return record
 
-        return agent_id
+    def register(self, record: AgentTask) -> None:
+        """Publish a prepared task while execution is still gated by admission."""
+        self._tasks[record.agent_id] = record
+
+    def latest(self, agent_id: str) -> AgentTask | None:
+        """Return the current or most recently settled turn for this child."""
+        return self._tasks.get(agent_id)
+
+    def discard(self, record: AgentTask) -> None:
+        """Roll back an uncommitted admission without affecting another task."""
+        if self._tasks.get(record.agent_id) is record:
+            del self._tasks[record.agent_id]
+        if record.task is not None:
+            record.task.cancel()
 
     async def spawn_agents(
         self,
@@ -225,7 +254,9 @@ class AgentExecutor:
         Args:
             agent_task: The AgentTask to execute
         """
+        token = _CURRENT_AGENT_TASK.set(agent_task)
         try:
+            await agent_task.ready.wait()
             async with self._semaphore:
                 agent_task.state = AgentState.RUNNING
                 agent_task.started_at = time.time()
@@ -240,6 +271,12 @@ class AgentExecutor:
                         session_id=agent_task.metadata.get("session_id"),
                         directory=agent_task.metadata.get("directory"),
                         agent_mode=agent_task.metadata.get("agent_mode"),
+                    )
+                elif asyncio.iscoroutinefunction(
+                    getattr(self._core, "send_to_agent", None)
+                ):
+                    result = await self._core.send_to_agent(
+                        agent_task.agent_id, agent_task.prompt
                     )
                 elif hasattr(self._core, "process"):
                     process_kwargs = {
@@ -256,6 +293,7 @@ class AgentExecutor:
                     result = "Core does not have process or chat method"
 
                 outcome = classify_agent_result(result)
+                agent_task.raw_result = result
                 agent_task.result = str(result) if result else ""
                 agent_task.state = outcome.state
                 agent_task.error = outcome.error
@@ -275,6 +313,7 @@ class AgentExecutor:
             agent_task.state = AgentState.FAILED
             logger.error(f"Agent '{agent_task.agent_id}' failed: {e}")
         finally:
+            _CURRENT_AGENT_TASK.reset(token)
             agent_task.finished_at = time.time()
 
     async def wait_for(
@@ -380,6 +419,7 @@ class AgentExecutor:
         mailbox = getattr(getattr(self._core, "engine", None), "agent_mailbox", None)
         return {
             "agent_id": agent_task.agent_id,
+            "task_id": agent_task.task_id,
             "state": agent_task.state.value,
             "result": agent_task.result,
             "error": agent_task.error,

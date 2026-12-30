@@ -2295,243 +2295,56 @@ class ActionExecutor:
         return get_executor(core, create=create)
 
     async def _spawn_sub_agent(self, params: str) -> str:
-        """Spawn a sub-agent; defaults to isolated session and context-window.
-
-        JSON body:
-          - id (required), parent (optional, default current), persona/system_prompt (optional)
-          - share_session (bool, default False), share_context_window (bool, default False)
-          - shared_context_window_max_tokens (int, optional), model_* overrides (optional), default_tools (optional)
-          - initial_prompt (optional)
-          - background (bool, default False): Run agent in background with initial_prompt
-        """
-        spawn_started_at = time.monotonic()
+        """Project the common admission receipt as legacy ActionXML output."""
+        from penguin.multi.spawn import AgentAdmissionService
 
         try:
             payload = json.loads(params) if params.strip() else {}
-        except Exception as e:
-            self._log_subagent_event(
-                "spawn.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                tool_call_id=self._resolve_subagent_tool_call_id(),
-                error="invalid_json",
-            )
-            return f"Invalid JSON for spawn_sub_agent: {e}"
-
-        from penguin.multi.admission import validate_spawn_request
-
-        raw_agent_id = payload.get("id")
-        agent_id = raw_agent_id.strip() if isinstance(raw_agent_id, str) else ""
-        if not agent_id:
-            self._log_subagent_event(
-                "spawn.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                tool_call_id=self._resolve_subagent_tool_call_id(payload),
-                error="missing_id",
-            )
-            return "spawn_sub_agent requires 'id'"
-
-        try:
-            validate_spawn_request(payload)
-        except ValueError as error:
-            return f"Invalid spawn_sub_agent request: {error}"
-
+        except json.JSONDecodeError as error:
+            return f"Invalid JSON for spawn_sub_agent: {error}"
         conversation = self.conversation_system
         core = getattr(conversation, "core", None)
         if core is None:
-            self._log_subagent_event(
-                "spawn.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                target_agent=agent_id,
-                tool_call_id=self._resolve_subagent_tool_call_id(payload),
-                error="core_unavailable",
-            )
             return "Core unavailable for spawn_sub_agent"
-
-        parent_id = str(
-            payload.get("parent")
-            or getattr(conversation, "current_agent_id", None)
-            or "default"
-        ).strip()
-        share_session = bool(payload.get("share_session", False))
-        share_cw = bool(payload.get("share_context_window", False))
-        background = bool(payload.get("background", False))
-        tool_call_id = self._resolve_subagent_tool_call_id(payload)
-        self._log_subagent_event(
-            "spawn.request",
-            status="started",
-            elapsed_ms=0.0,
-            target_agent=agent_id,
-            parent_agent=parent_id,
-            tool_call_id=tool_call_id,
-            share_session=share_session,
-            share_context_window=share_cw,
-            background=background,
-        )
-        shared_context_window_max_tokens = payload.get(
-            "shared_context_window_max_tokens", payload.get("shared_cw_max_tokens")
-        )  # Accept both keys
-
-        kwargs: Dict[str, Any] = {}
-        for key in (
-            "persona",
-            "system_prompt",
-            "model_config_id",
-            "model_output_max_tokens",
-            "default_tools",
-        ):
-            if key in payload:
-                kwargs[key] = payload[key]
-        if payload.get("model_overrides") is not None:
-            kwargs["model_overrides"] = payload["model_overrides"]
-
+        parent = getattr(conversation, "current_agent_id", None) or "default"
         try:
-            core.create_sub_agent(
-                agent_id,
-                parent_agent_id=parent_id,
-                share_session=share_session,
-                share_context_window=share_cw,
-                shared_context_window_max_tokens=shared_context_window_max_tokens,
-                **kwargs,
+            receipt = await AgentAdmissionService(core).spawn(
+                payload, default_parent=parent
             )
-            self._log_subagent_event(
-                "spawn.created",
-                status="completed",
-                elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                target_agent=agent_id,
-                parent_agent=parent_id,
-                tool_call_id=tool_call_id,
-                share_session=share_session,
-                share_context_window=share_cw,
-            )
-        except Exception as e:
-            self._log_subagent_event(
-                "spawn.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                target_agent=agent_id,
-                parent_agent=parent_id,
-                tool_call_id=tool_call_id,
-                error=str(e),
-            )
-            return f"Failed to spawn sub-agent '{agent_id}': {e}"
-
-        session_info: Dict[str, Any] = {}
-        try:
-            publish = getattr(core, "publish_sub_agent_session_created", None)
-            if callable(publish):
-                info = await publish(
-                    agent_id,
-                    parent_agent_id=parent_id,
-                    share_session=share_session,
-                )
-                if isinstance(info, dict):
-                    session_info = dict(info)
-                    ui_metadata: Dict[str, Any] = {
-                        "summary": [
-                            {
-                                "id": str(info.get("id") or tool_call_id or agent_id),
-                                "tool": "subagent",
-                                "state": {
-                                    "status": "completed",
-                                    "title": str(info.get("title") or "").strip()
-                                    or "Subagent session ready",
-                                },
-                            }
-                        ],
-                        "sessionId": info.get("id"),
-                        "title": info.get("title") or f"Subagent session ({agent_id})",
-                    }
-                    self._record_ui_action_metadata(tool_call_id, ui_metadata)
-                    self._log_subagent_event(
-                        "spawn.session_event",
-                        status="completed",
-                        elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                        target_agent=agent_id,
-                        parent_agent=parent_id,
-                        tool_call_id=tool_call_id,
-                        event_type="session.created",
-                        child_session=info.get("id"),
-                    )
+        except ValueError as error:
+            return f"Invalid spawn_sub_agent request: {error}"
         except Exception:
-            logger.debug(
-                "Failed to emit session.created for spawned sub-agent '%s'",
-                agent_id,
-                exc_info=True,
-            )
-
-        initial_prompt = payload.get("initial_prompt")
-        if initial_prompt:
-            if background:
-                # Run agent in background using AgentExecutor
-                try:
-                    executor = self._agent_executor(core, create=True)
-
-                    await executor.spawn_agent(
-                        agent_id,
-                        initial_prompt,
-                        metadata={
-                            "parent": parent_id,
-                            "share_session": share_session,
-                            "share_context_window": share_cw,
-                            "session_id": session_info.get("id"),
-                            "directory": session_info.get("directory"),
-                            "agent_mode": session_info.get("agent_mode"),
+            logger.exception("Child admission failed")
+            return "Failed to spawn sub-agent"
+        result = receipt.payload()
+        agent_id = receipt.spec.agent_id
+        info = receipt.session_info
+        if info:
+            call_id = self._resolve_subagent_tool_call_id(payload)
+            self._record_ui_action_metadata(
+                call_id,
+                {
+                    "summary": [{
+                        "id": str(info.get("id") or call_id or agent_id),
+                        "tool": "subagent",
+                        "state": {
+                            "status": "completed",
+                            "title": str(info.get("title") or "").strip()
+                            or "Subagent session ready",
                         },
-                    )
-                    self._log_subagent_event(
-                        "spawn.summary",
-                        status="started",
-                        elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                        target_agent=agent_id,
-                        parent_agent=parent_id,
-                        tool_call_id=tool_call_id,
-                        background=True,
-                    )
-                    return f"Spawned sub-agent '{agent_id}' running in background (parent='{parent_id}')"
-                except Exception as e:
-                    self._log_subagent_event(
-                        "spawn.summary",
-                        status="failed",
-                        elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-                        target_agent=agent_id,
-                        parent_agent=parent_id,
-                        tool_call_id=tool_call_id,
-                        background=True,
-                        error=str(e),
-                    )
-                    return f"Failed to spawn background agent '{agent_id}': {e}"
-            else:
-                # Synchronous: run the child prompt in the child session and block
-                try:
-                    if hasattr(core, "run_agent_prompt_in_session"):
-                        await core.run_agent_prompt_in_session(
-                            agent_id,
-                            initial_prompt,
-                            session_id=session_info.get("id"),
-                            directory=session_info.get("directory"),
-                            agent_mode=session_info.get("agent_mode"),
-                        )
-                    else:
-                        await core.send_to_agent(agent_id, initial_prompt)
-                except Exception as e:
-                    logger.warning(f"Failed to send initial_prompt to {agent_id}: {e}")
-
-        self._log_subagent_event(
-            "spawn.summary",
-            status="completed",
-            elapsed_ms=(time.monotonic() - spawn_started_at) * 1000,
-            target_agent=agent_id,
-            parent_agent=parent_id,
-            tool_call_id=tool_call_id,
-            background=background,
-            share_session=share_session,
-            share_context_window=share_cw,
+                    }],
+                    "sessionId": info.get("id"),
+                    "title": info.get("title") or f"Subagent session ({agent_id})",
+                },
+            )
+        if "error" in result:
+            return json.dumps(result)
+        state = " running in background" if receipt.background and receipt.task else ""
+        return (
+            f"Spawned sub-agent '{agent_id}'{state} (parent='{result['parent']}', "
+            f"share_session={result['share_session']}, "
+            f"share_context_window={result['share_context_window']})"
         )
-
-        return f"Spawned sub-agent '{agent_id}' (parent='{parent_id}', share_session={share_session}, share_context_window={share_cw})"
 
     async def _delegate_explore_task(self, params: str) -> str:
         """Delegate an autonomous exploration task to haiku (later general sub agent) with tool access.

@@ -139,22 +139,27 @@ class AgentLifecycleCoreFacade:
         model_overrides: dict[str, Any] | None = None,
         model_output_max_tokens: int | None = None,
         default_tools: list[str] | None = None,
+        context_policy: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Create a sub-agent linked to a parent agent."""
+        from penguin.multi.spawn import AgentAdmissionService
+
         if shared_context_window_max_tokens is None:
             shared_context_window_max_tokens = kwargs.pop("shared_cw_max_tokens", None)
         if kwargs:
             unknown = ", ".join(sorted(kwargs))
             raise TypeError(f"Unknown create_sub_agent options: {unknown}")
         lifecycle_kwargs: dict[str, Any] = {
-            "parent_agent_id": parent_agent_id,
+            "id": agent_id,
+            "parent": parent_agent_id,
             "system_prompt": system_prompt,
             "share_session": share_session,
             "share_context_window": share_context_window,
             "shared_context_window_max_tokens": shared_context_window_max_tokens,
         }
         optional_values = {
+            "context_policy": context_policy,
             "persona": persona,
             "model_config_id": model_config_id,
             "model_overrides": model_overrides,
@@ -164,7 +169,11 @@ class AgentLifecycleCoreFacade:
         lifecycle_kwargs.update(
             {key: value for key, value in optional_values.items() if value is not None}
         )
-        core_agent_lifecycle.create_sub_agent(self, agent_id, **lifecycle_kwargs)
+        AgentAdmissionService(self).admit(lifecycle_kwargs)
+
+    def _build_child_runtime(self, agent_id: str, **kwargs: Any) -> None:
+        """Delegate runtime construction after the controller reserves the child."""
+        core_agent_lifecycle.create_sub_agent(self, agent_id, **kwargs)
 
     async def publish_sub_agent_session_created(
         self,

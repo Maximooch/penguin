@@ -7,17 +7,22 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import RLock
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from penguin.multi.executor import AgentExecutor
+from penguin.multi.store import store_for
 from penguin.system.execution_context import get_current_execution_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from penguin.multi.records import AgentRuntimeSpec
+
 __all__ = [
     "AgentTreeController",
     "agent_tree_for",
     "agent_trees_for",
+    "pending_agents",
     "shutdown_agent_trees",
 ]
 
@@ -32,9 +37,67 @@ class AgentTreeController:
     def __init__(self, core: Any, root_session_id: str | None) -> None:
         self.core = core
         self.root_session_id = root_session_id
+        self.root_id = root_session_id or f"runtime-{uuid4().hex}"
+        self.store = store_for(core)
+        self.runtimes: dict[str, AgentRuntimeSpec] = {}
+        self._requests: dict[tuple[str, str], AgentRuntimeSpec] = {}
         self.executor = AgentExecutor(core)
         self.executor.owner = self
         self._shutdown: asyncio.Task[int] | None = None
+
+    @contextmanager
+    def reserve(
+        self,
+        agent_id: str,
+        parent_execution_id: str,
+        request_id: str | None,
+        request_digest: str,
+    ) -> Iterator[AgentRuntimeSpec | None]:
+        """Serialize synchronous graph changes and reserve the local storage path.
+
+        The reservation must never span an await. Descendants can use duplicate
+        display names, but two live agent IDs cannot own the same session folder.
+        """
+        registry = _registry(self.core, create=True)
+        if registry is None:
+            raise RuntimeError("Agent admission requires a core")
+        with registry.lock:
+            if registry.closing or self._shutdown is not None:
+                raise RuntimeError("Agent trees are shutting down")
+            if request_id:
+                previous = self._requests.get((parent_execution_id, request_id))
+                if previous is not None:
+                    if previous.request_digest != request_digest:
+                        raise ValueError("Conflicting reuse of a spawn request ID")
+                    yield previous
+                    return
+            if agent_id in registry.pending or any(
+                agent_id in other.runtimes for other in registry.by_root.values()
+            ):
+                raise ValueError(f"Agent '{agent_id}' already exists")
+            registry.pending.add(agent_id)
+            try:
+                yield None
+            finally:
+                registry.pending.remove(agent_id)
+
+    def publish(self, spec: AgentRuntimeSpec) -> None:
+        """Install an admitted runtime and its immutable replay identity."""
+        if self.store is not None:
+            self.store.add(spec)
+        self.runtimes[spec.agent_id] = spec
+        if spec.request_id:
+            self._requests[(spec.parent_execution_id, spec.request_id)] = spec
+
+    def forget(self, spec: AgentRuntimeSpec) -> None:
+        """Dispose only the runtime this caller owns."""
+        if self.runtimes.get(spec.agent_id) is not spec:
+            return
+        if self.store is not None:
+            self.store.remove(spec.runtime_id)
+        self.runtimes.pop(spec.agent_id)
+        if spec.request_id:
+            self._requests.pop((spec.parent_execution_id, spec.request_id), None)
 
     @contextmanager
     def activate(self) -> Iterator[AgentTreeController]:
@@ -74,6 +137,7 @@ class _AgentTrees:
     def __init__(self) -> None:
         self.lock = RLock()
         self.by_root: dict[str | None, AgentTreeController] = {}
+        self.pending: set[str] = set()
         self.closing = False
 
 
@@ -122,6 +186,15 @@ def agent_trees_for(core: Any) -> tuple[AgentTreeController, ...]:
         return ()
     with registry.lock:
         return tuple(registry.by_root.values())
+
+
+def pending_agents(core: Any) -> frozenset[str]:
+    """Suppress in-progress admissions from public roster and lookup APIs."""
+    registry = _registry(core, create=False)
+    if registry is None:
+        return frozenset()
+    with registry.lock:
+        return frozenset(registry.pending)
 
 
 async def shutdown_agent_trees(core: Any) -> int:

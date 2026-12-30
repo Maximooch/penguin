@@ -1510,6 +1510,14 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Unique identifier for the sub-agent (required)",
                     },
+                    "display_name": {
+                        "type": "string",
+                        "description": "Optional label, which may be shared by siblings.",
+                    },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Replay key scoped to this parent execution.",
+                    },
                     "parent": {
                         "type": "string",
                         "description": "Parent agent ID (default: current agent)",
@@ -1530,6 +1538,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "boolean",
                         "description": "Share parent's context window (default: false)",
                     },
+                    "context_policy": {
+                        "type": "string",
+                        "enum": ["task", "inherit"],
+                        "description": "Use task for system instructions and the assignment only, or inherit to include parent context.",
+                    },
                     "shared_context_window_max_tokens": {
                         "type": "integer",
                         "description": "Token limit when using isolated context window",
@@ -1540,7 +1553,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "model_overrides": {
                         "type": "object",
-                        "description": "Model parameter overrides",
+                        "description": "Model parameters such as temperature, reasoning, and output limits. Select endpoints through a configured model.",
                     },
                     "model_output_max_tokens": {
                         "type": "integer",

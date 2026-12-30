@@ -285,42 +285,46 @@ class ConversationManager:
             auto_save_interval=self.session_manager.auto_save_interval,
         )
 
-        # Dedicated ContextWindowManager per agent (isolation by default)
-        agent_cw = ContextWindowManager(
-            model_config=self.model_config,
-            api_client=self.api_client,
-            config_obj=self._get_live_config(),
-        )
-
-        # Dedicated CheckpointManager per agent (separate folder tree)
-        agent_workspace = Path(self.workspace_path) / "agents" / agent_id
-        agent_workspace.mkdir(parents=True, exist_ok=True)
-        agent_cp: Optional[CheckpointManager] = None
-        if self.checkpoint_manager is not None:
-            try:
-                agent_cp = CheckpointManager(
-                    workspace_path=agent_workspace,
-                    session_manager=agent_sm,
-                    config=self.checkpoint_manager.config,
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Failed to init agent checkpoint manager for '{agent_id}': {e}"
-                )
-                agent_cp = None
-
-        # ConversationSystem for this agent (uses its own ContextWindowManager)
-        agent_conv = ConversationSystem(
-            context_window_manager=agent_cw,
-            session_manager=agent_sm,
-            system_prompt=self.conversation.system_prompt,
-            checkpoint_manager=agent_cp,
-        )
-        # Ensure the new agent's session is tagged with its owner for envelope routing
         try:
+            # Dedicated ContextWindowManager per agent (isolation by default)
+            agent_cw = ContextWindowManager(
+                model_config=self.model_config,
+                api_client=self.api_client,
+                config_obj=self._get_live_config(),
+            )
+
+            # Dedicated CheckpointManager per agent (separate folder tree)
+            agent_workspace = Path(self.workspace_path) / "agents" / agent_id
+            agent_workspace.mkdir(parents=True, exist_ok=True)
+            agent_cp: Optional[CheckpointManager] = None
+            if self.checkpoint_manager is not None:
+                try:
+                    agent_cp = CheckpointManager(
+                        workspace_path=agent_workspace,
+                        session_manager=agent_sm,
+                        config=self.checkpoint_manager.config,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to init agent checkpoint manager for '{agent_id}': {e}"
+                    )
+                    agent_cp = None
+
+            # ConversationSystem for this agent (uses its own ContextWindowManager)
+            agent_conv = ConversationSystem(
+                context_window_manager=agent_cw,
+                session_manager=agent_sm,
+                system_prompt=self.conversation.system_prompt,
+                checkpoint_manager=agent_cp,
+            )
             agent_conv.session.metadata.setdefault("agent_id", agent_id)
-        except Exception:
-            pass
+        except BaseException:
+            try:
+                if agent_sm.current_session is not None:
+                    agent_sm.delete_session(agent_sm.current_session.id)
+            finally:
+                agent_sm.close()
+            raise
 
         # Register
         self.agent_session_managers[agent_id] = agent_sm
@@ -438,7 +442,8 @@ class ConversationManager:
 
         child_conv._modified = True
         try:
-            child_conv.save()
+            if child_conv.save() is False:
+                raise OSError("Failed to persist sub-agent session linkage")
         except Exception:
             logger.error(
                 "Failed to persist sub-agent session linkage metadata for '%s'",
@@ -456,8 +461,13 @@ class ConversationManager:
         share_context_window: bool = True,
         shared_context_window_max_tokens: Optional[int] = None,
         shared_cw_max_tokens: Optional[int] = None,
+        context_policy: str = "inherit",
     ) -> None:
         """Create a sub-agent, honoring session/context-window sharing preferences."""
+        if context_policy not in {"task", "inherit"}:
+            raise ValueError("Unknown child context policy")
+        if context_policy == "task" and (share_session or share_context_window):
+            raise ValueError("Task-only context requires an isolated session and window")
         if agent_id == parent_agent_id:
             raise ValueError("A sub-agent cannot be its own parent")
         if agent_id in self.sub_agent_parent:
@@ -484,26 +494,25 @@ class ConversationManager:
             )
             share_context_window = True
 
-        if share_session:
-            parent_conv = self.agent_sessions[parent_agent_id]
-            self.agent_sessions[agent_id] = parent_conv
-            self.agent_session_managers[agent_id] = self.agent_session_managers[
-                parent_agent_id
-            ]
-            self.agent_checkpoint_managers[agent_id] = (
-                self.agent_checkpoint_managers.get(parent_agent_id)
-            )
-        else:
-            self._ensure_agent(agent_id)
+        try:
+            if share_session:
+                parent_conv = self.agent_sessions[parent_agent_id]
+                self.agent_sessions[agent_id] = parent_conv
+                self.agent_session_managers[agent_id] = self.agent_session_managers[
+                    parent_agent_id
+                ]
+                self.agent_checkpoint_managers[agent_id] = (
+                    self.agent_checkpoint_managers.get(parent_agent_id)
+                )
+            else:
+                self._ensure_agent(agent_id)
 
-        if share_context_window:
-            self.agent_context_windows[agent_id] = self.agent_context_windows[
-                parent_agent_id
-            ]
+            if share_context_window:
+                self.agent_context_windows[agent_id] = self.agent_context_windows[
+                    parent_agent_id
+                ]
 
-        # Configure child's CWM max_context_window_tokens from parent (optionally clamp) when not sharing the object
-        if not share_context_window:
-            try:
+            if not share_context_window:
                 parent_cw = self.agent_context_windows[parent_agent_id]
                 child_cw = self.agent_context_windows[agent_id]
                 if (
@@ -536,48 +545,35 @@ class ConversationManager:
                             content=note,
                             metadata={**meta, "audience": "child"},
                         )
-            except Exception as e:  # pragma: no cover - defensive logging
-                logger.warning(f"Failed to configure sub-agent CWM: {e}")
-
-        # When session is isolated, copy SYSTEM/CONTEXT messages for initial state
-        if not share_session:
-            try:
+            if not share_session:
+                categories = [MessageCategory.SYSTEM]
+                if context_policy == "inherit":
+                    categories.append(MessageCategory.CONTEXT)
                 self.partial_share_context(
                     parent_agent_id,
                     agent_id,
-                    categories=[MessageCategory.SYSTEM, MessageCategory.CONTEXT],
+                    categories=categories,
                     replace_child_context=False,
+                    strict=True,
                 )
-            except Exception as e:
-                logger.warning(f"Failed partial context share to '{agent_id}': {e}")
-
-        # Ensure conversation metadata reflects agent_id
-        try:
-            conv = self.agent_sessions[agent_id]
-            conv.session.metadata.setdefault("agent_id", agent_id)
-        except Exception:  # pragma: no cover - defensive
-            pass
-
-        if not share_session:
-            try:
                 self._link_sub_agent_session_metadata(
                     agent_id,
                     parent_agent_id,
                     overwrite_parent_id=True,
                 )
-            except Exception:
+        except BaseException:
+            try:
+                if previous_entries[0] is missing and not share_session:
+                    from penguin.multi.rollback import discard_fresh_session
+
+                    discard_fresh_session(self, agent_id)
+            finally:
                 for registry, previous in zip(registries, previous_entries):
                     if previous is missing:
                         registry.pop(agent_id, None)
                     else:
                         registry[agent_id] = previous
-                self.sub_agent_parent.pop(agent_id, None)
-                siblings = self.parent_sub_agents.get(parent_agent_id)
-                if siblings and agent_id in siblings:
-                    siblings.remove(agent_id)
-                    if not siblings:
-                        self.parent_sub_agents.pop(parent_agent_id, None)
-                raise
+            raise
 
         # Publish the relationship only after the child session is valid.
         self.sub_agent_parent[agent_id] = parent_agent_id
@@ -603,6 +599,7 @@ class ConversationManager:
         *,
         categories: Optional[List[MessageCategory]] = None,
         replace_child_context: bool = False,
+        strict: bool = False,
     ) -> None:
         """Copy selected categories (default: SYSTEM + CONTEXT) from parent to child.
 
@@ -634,6 +631,8 @@ class ConversationManager:
                         metadata=msg.metadata,
                     )
                 except Exception:
+                    if strict:
+                        raise
                     continue
 
         # Recompute usage under child's CWM
@@ -641,7 +640,8 @@ class ConversationManager:
             if child_conv.context_window:
                 child_conv.context_window.analyze_session(child_conv.session)
         except Exception:
-            pass
+            if strict:
+                raise
 
     def list_all_conversations(
         self, *, limit_per_agent: int = 1000, offset: int = 0
