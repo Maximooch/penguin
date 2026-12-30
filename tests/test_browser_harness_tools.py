@@ -38,7 +38,7 @@ def test_browser_harness_config_uses_skills_dir_name() -> None:
     env = adapter._base_env()
 
     assert env["BU_NAME"] == "session-one"
-    assert env["BH_AGENT_WORKSPACE"].endswith("context/browser_harness")
+    assert Path(env["BH_AGENT_WORKSPACE"]).parts[-2:] == ("context", "browser_harness")
     assert env["BH_DOMAIN_SKILLS"] == "1"
 
 
@@ -297,6 +297,7 @@ def test_browser_harness_actionxml_tools_parse() -> None:
 def test_browser_status_registers_and_reports_identity(monkeypatch) -> None:
     fake = _FakeBrowserHarnessModules(monkeypatch)
     manager = ToolManager(config={}, log_error_func=_dummy_log_error, fast_startup=True)
+    manager.agent_policies.register("agent.alpha", default_tools=["browser_status"])
     names = {schema["name"] for schema in manager.tools}
 
     with execution_context_scope(
@@ -322,6 +323,8 @@ def test_browser_tool_identity_is_derived_per_execution_context(monkeypatch) -> 
     _FakeBrowserHarnessModules(monkeypatch)
     manager = ToolManager(config={}, log_error_func=_dummy_log_error, fast_startup=True)
 
+    for agent in ("a1", "a2"):
+        manager.agent_policies.register(agent, default_tools=["browser_page_info"])
     with execution_context_scope(ExecutionContext(session_id="s1", agent_id="a1")):
         first = manager.execute_tool("browser_page_info", {})
     with execution_context_scope(ExecutionContext(session_id="s2", agent_id="a2")):
@@ -342,6 +345,10 @@ def test_browser_parallel_contexts_persist_separate_ownership(
         fast_startup=True,
     )
 
+    for agent in ("a1", "a2"):
+        manager.agent_policies.register(
+            agent, default_tools=["browser_open_tab", "browser_cleanup"]
+        )
     with execution_context_scope(ExecutionContext(session_id="s1", agent_id="a1")):
         first = manager.execute_tool("browser_open_tab", {"url": "https://one.test"})
     with execution_context_scope(ExecutionContext(session_id="s2", agent_id="a2")):
@@ -399,6 +406,9 @@ def test_browser_cleanup_stops_owned_daemon_and_removes_record(
         fast_startup=True,
     )
 
+    manager.agent_policies.register(
+        "a1", default_tools=["browser_page_info", "browser_cleanup"]
+    )
     with execution_context_scope(ExecutionContext(session_id="s1", agent_id="a1")):
         manager.execute_tool("browser_page_info", {})
         result = manager.execute_tool("browser_cleanup", {})
@@ -421,6 +431,9 @@ def test_browser_execute_tool_context_argument_is_used_for_harness_identity(
         fast_startup=True,
     )
 
+    manager.agent_policies.register(
+        "ctx-agent", default_tools=["browser_open_tab", "browser_cleanup"]
+    )
     context = {"session_id": "ctx-session", "agent_id": "ctx-agent"}
     result = manager.execute_tool(
         "browser_open_tab",
