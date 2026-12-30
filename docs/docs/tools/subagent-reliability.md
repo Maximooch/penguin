@@ -19,6 +19,38 @@ can run a nested child. A wait deadline returns immediately, and the parent
 rejoins the queue before its next model call. The `scheduler` section of
 `get_agent_status` shows running, queued and waiting turns.
 
+## Provider concurrency
+
+All Engine clients and direct `APIClient` calls in one process share a separate
+provider queue. Set the limits in the process environment before the first
+request. They apply independently of child slots and HTTP connection pools.
+
+| Setting | Example | Scope |
+| --- | --- | --- |
+| `PENGUIN_MAX_PROVIDER_CALLS` | `10` | All active model calls in this process. Defaults to 10. |
+| `PENGUIN_PROVIDER_LIMITS` | `{"openai":4,"openrouter":6}` | All clients of each named provider. |
+| `PENGUIN_PROVIDER_ACCOUNT_LIMITS` | `{"openai":2}` | Each credential bucket for that provider. |
+
+Use positive integers. The optional maps default to empty. Every applicable
+limit must have capacity before a call runs. OpenRouter and Link routes share
+the router's limit across upstream models. Configurations with the same
+explicit API key share an account bucket. Implicit credentials, including
+subscription clients, share one conservative bucket per provider. Multiple
+keys for a single account need an aggregate provider limit. Each worker
+process has its own limits.
+
+The oldest eligible request runs first. An account at capacity does not hold
+up other eligible accounts. Cancellation removes a waiter before dispatch.
+Each attempt releases its slot before retry backoff, tool work or a child
+wait. Start a nested request after the active stream ends if it would need the
+same last slot. The scheduler rejects that self-wait to prevent a deadlock.
+
+`get_agent_status` includes `stats.provider_scheduler` with active, queued,
+available and total capacity. Python callers can use
+`get_provider_scheduler().stats(client)` from `penguin.llm.provider_limiter`
+for the client's provider and account counts. No credential identifiers are
+included in those metrics.
+
 ## Spawning a child
 
 HTTP, native tools, ActionXML and the Python facade all reserve an agent ID
@@ -101,17 +133,29 @@ an unconfirmed process identity blocks a second runtime from taking ownership.
 
 ## Messaging and observation
 
-`send_message` queues messages for registered agents in the current runtime.
-Its `message_ids` receipt means the message was accepted, not that the model has
-read it. At the next model step, the child saves the message in its own session
-before building the provider request. Messages arriving during a tool call wait
-until the tool result has been recorded. A running multi-step child processes
-pending steering before accepting completion, within its existing budgets.
+For a managed child, `send_message` returns a receipt for each recipient and
+a `message_ids` map. Use `mode: "message"` to wait for the child's next model
+step, or `mode: "steer"` to address only a currently running attempt. Supply
+`target_task_id` to bind a steer to an exact attempt. Steering waits for a
+safe step boundary after any tool result. It expires when that attempt ends.
 
-`get_agent_status` includes start/finish timestamps and `messaging` diagnostics:
-queue depth, last progress time and phase, and last delivered message ID. Pending
-messages in a stopped or budget-limited child wait for its next model step.
-Queues are in memory and do not survive a backend restart.
+A stable `delivery_id` makes retries idempotent within one sender and child
+runtime. Conflicting reuse fails. Optional `expires_in` is a positive duration
+in seconds. The inbox persists across restarts. Deleting and recreating an
+agent does not transfer its pending mail. Primary agents and human recipients
+use their existing transport.
+
+`get_agent_status` exposes the queue depth and the 20 most recent receipts
+under `messaging`, including before the first task. An `accepted` message is
+waiting for the recipient. It becomes `delivered` after the recipient session
+is saved, then `processed` after the corresponding model step completes.
+`rejected` and `expired` receipts include the reason. These receipts contain
+no message body.
+
+Each terminal child task records one completion notice for the owning parent
+turn and session. The parent can see the outcome and evidence reference on
+its next step. Notifications do not start new model turns and cannot be
+delivered to a later parent attempt.
 
 `delegate` rejects a second background task for a busy child with `agent_busy`.
 Use `send_message` to steer it, `get_agent_status` to inspect it, or
@@ -148,6 +192,43 @@ assistant's full answer, use `get_agent_status` with the receipt's `task_id`
 and `include_result: true`. Pass each `next_offset` as `result_offset` until
 it is null. The original assignment and raw result remain private in the
 workspace database.
+
+### Link child progress
+
+Link can observe a durable chat with `POST /api/v1/link/child-events`. Use
+the dedicated Link credential and resend the original chat JSON in the
+request body. The server checks the complete request fingerprint against
+the original accepted receipt, including tenant, run, session and message
+identity. Missing receipts, mismatches and foreign cursors return HTTP 404.
+Observation never starts, retries or cancels work.
+
+The server sends a bounded SSE stream of `task.child.*` events. The phases
+are `announced`, `queued`, `running`, `waiting` for descendants, `checkpoint`
+on returning from a wait, and either `terminal` or `uncertain`. Each event
+identifies the provider execution, immediate parent execution and immutable
+child task. A provider execution identifies the admitted turn, which can
+have multiple provider attempts. Settlement includes the public outcome and
+evidence reference. The feed contains no assignments, answers, tool calls,
+provider bodies or reasoning.
+
+Send the last received SSE ID as `Last-Event-ID` for exclusive replay.
+Reconnect after the stream's 25-second observation window while work is
+outstanding. Use `?follow=false` to read available events without waiting.
+A closed connection carries no execution status. Use the child settlement
+event or the original chat receipt to determine the outcome.
+
+### Diagnostics
+
+`get_agent_status` without a selector includes the root executor's live
+`stats.scheduler` counts and cumulative `stats.metrics`. These count actual
+provider attempts, disconnects and retries, observed token and tool output
+totals, child settlements, and incomplete parent snapshots. A retry counts
+only when the provider attempt starts. Counters reset with the executor.
+Child tool arguments and answers are omitted from diagnostic previews and
+automatic search indexing. Use the local evidence controls for intentional
+inspection.
+
+### Local conversation pages
 
 `conversation_open` pages raw persisted message indices, including tool,
 assistant, user, and system records. `total_messages`, `message_start`, and
