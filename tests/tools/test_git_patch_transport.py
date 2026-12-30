@@ -199,3 +199,35 @@ def test_shadow_outside_git_never_rewrites_ordinary_files(
     result = _apply(tmp_path, _patch())
     assert result["status"] == "error"
     assert (tmp_path / "a.txt").read_bytes() == b"one\n"
+
+
+def test_shadow_checkpoint_does_not_invoke_hooks_or_inherit_git_overrides(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PENGUIN_PATCH_SHADOW", "true")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.bare")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    assert _apply(repo, _patch())["status"] == "success"
+    assert (repo / "a.txt").read_bytes() == b"one\n"
+
+
+@pytest.mark.parametrize("driver", ["filter.fixture.clean", "merge.fixture.driver"])
+def test_git_drivers_require_review_before_checkout_or_write(
+    repo: Path, calls: list[tuple[str, ...]], driver: str
+) -> None:
+    _run(repo, "config", driver, "fixture")
+    result = _apply(repo, _patch())
+    assert result["status"] == "error" and "requires review" in result["error"]
+    assert not any(cmd[0] in {"apply", "switch", "worktree"} for cmd in calls)
+
+
+def test_git_patch_in_nested_root_does_not_silently_skip_paths(repo: Path) -> None:
+    nested = repo / "subfolder"
+    nested.mkdir()
+    (nested / "a.txt").write_bytes(b"one\n")
+    assert _apply(nested, _patch())["status"] == "error"
+    assert (nested / "a.txt").read_bytes() == (repo / "a.txt").read_bytes() == b"one\n"

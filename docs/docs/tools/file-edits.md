@@ -39,7 +39,10 @@ target gets a single final write. The editor rejects conflicting paths,
 out-of-range insertions, malformed hunk lengths and ambiguous offsets.
 Failed edits no longer copy original files and patches to `errors_log/diffs`.
 
-Set `PENGUIN_PATCH_ROBUST=1` to use Git in a repository. Git checks and
+Set `PENGUIN_PATCH_ROBUST=1` to use Git from the repository root. The
+optional backend ignores inherited Git overrides, disables hooks and
+file-system monitors, and rejects repository-configured filter and merge
+drivers. Shadow checkpoints are unsigned. Git checks and
 applies the patch locally. A Git attempt ends with its own success, error or
 conflict. Penguin does not replay it through the ordinary file writer. With
 `PENGUIN_PATCH_THREEWAY=1`, Git can update the index for targeted files or

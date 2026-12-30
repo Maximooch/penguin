@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from penguin.system.tool_environment import build_tool_environment
+from penguin.system.tool_environment import build_tool_environment, hosted_tools_enabled
 
 from .transaction import FileSnapshot
 
@@ -58,18 +58,47 @@ def _git(
     root: Path, *args: str, data: bytes | None = None, check: bool = True
 ) -> subprocess.CompletedProcess[bytes]:
     """Run one local Git command with explicit environment and literal paths."""
-    env = build_tool_environment()
-    # Do not inherit an unrelated index, checkout, or remote transport.
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
-        env.pop(name, None)
-    env.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
-    result = subprocess.run(
-        ["git", "--literal-pathspecs", "-C", str(root), *args],
-        env=env,
-        input=data,
-        capture_output=True,
-        check=False,
+    env = {
+        key: value
+        for key, value in build_tool_environment().items()
+        if not key.upper().startswith("GIT_")
+    }
+    env.update(
+        GIT_ALLOW_PROTOCOL="",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_NO_REPLACE_OBJECTS="1",
     )
+    if hosted_tools_enabled():
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "--no-pager",
+                "--literal-pathspecs",
+                "-c",
+                "core.hooksPath=" + os.devnull,
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "submodule.recurse=false",
+                "-C",
+                str(root),
+                *args,
+            ],
+            env=env,
+            input=data if data is not None else b"",
+            capture_output=True,
+            timeout=90,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            "Git patch timed out. Inspect the checkout before retrying"
+        ) from exc
     if check and result.returncode:
         raise ValueError(_error(result))
     return result
@@ -146,6 +175,23 @@ def apply_git_patch(
         if shadow:
             raise ValueError("Shadow patches require a Git worktree")
         return None
+
+    if Path(_output(root, "rev-parse", "--show-toplevel")).resolve() != root.resolve():
+        raise ValueError("Select the repository root for Git patches")
+    # Repository filters and merge drivers can execute commands on checkout or
+    # conflict. A file-edit grant does not confer a command-execution grant.
+    drivers = _git(
+        root,
+        "config",
+        "--local",
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        r"^(filter[.].*[.](clean|smudge|process)|merge[.].*[.]driver)$",
+        check=False,
+    )
+    if drivers.returncode != 1:
+        raise ValueError("Git filter or merge driver configuration requires review")
 
     data = "".join(section.git_diff() for section in sections).encode("utf-8")
     extra: dict[str, Any] = {}
