@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property, wraps
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
@@ -18,7 +19,7 @@ from .contracts import FinishReason, LLMCallResult, LLMError, LLMRequestLifecycl
 from .tool_call_accumulator import ToolCallAccumulator
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
 __all__ = ["RequestStateOwner", "scoped_request"]
 
@@ -78,6 +79,25 @@ class RequestStateOwner:
         """Expose the current caller's accumulator to the eager read dispatcher."""
         return self._response.tools
 
+    @contextmanager
+    def independent_request(self) -> Iterator[None]:
+        """Keep a nested call visible until its caller captures the result.
+
+        A stream callback may use the same client to ask a second question on
+        this task. Restore the outer adapter view only after the nested client
+        has copied the nested adapter's result, including its pending calls.
+        """
+        owner = _caller()
+        prior = self._requests.get(owner)
+        if prior is None or not prior.active:
+            yield
+            return
+        del self._requests[owner]
+        try:
+            yield
+        finally:
+            self._requests[owner] = prior
+
     def snapshot_tool_calls(self) -> list[dict[str, Any]]:
         """Return detached pending records without consuming executable calls."""
         return self._tool_calls.snapshot()
@@ -102,7 +122,7 @@ def scoped_request(
             # The engine registers a callback on this task's accumulator
             # before dispatch and detaches it after all attempts finish.
             current.tools = prior.tools
-            current.tools.discard()
+            current.tools.begin_attempt()
         self._requests[owner] = current
         try:
             result = await method(self, *args, **kwargs)

@@ -6,29 +6,14 @@ import logging
 import os
 import time
 import traceback
-from types import SimpleNamespace
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Set, Union
+from uuid import uuid4
 
 import anthropic
+import httpx
 from anthropic import AsyncAnthropic
-
-from .base import BaseAdapter
-from ..contracts import (
-    ErrorCategory,
-    FinishReason,
-    LLMError,
-    LLMPreparedRequest,
-    LLMProviderCapabilities,
-    LLMRequestLifecycle,
-    LLMUsage,
-    ProviderRequestStatus,
-)
-from ..model_config import ModelConfig
-from ..provider_transform import build_llm_error, normalize_finish_reason
-from ..reasoning_variants import anthropic_reasoning_efforts
-from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
-from ..request_state import RequestStateOwner, scoped_request
 
 from penguin.constants import get_default_max_output_tokens
 from penguin.tools.anthropic_async_tools import (
@@ -36,6 +21,29 @@ from penguin.tools.anthropic_async_tools import (
     build_anthropic_wait_tool,
     supports_anthropic_async_tools,
 )
+
+from ..contracts import (
+    ErrorCategory,
+    FinishReason,
+    LLMError,
+    LLMPreparedRequest,
+    LLMProviderCapabilities,
+    LLMProviderError,
+    LLMRequestLifecycle,
+    LLMUsage,
+    ProviderRequestStatus,
+)
+from ..model_config import ModelConfig
+from ..provider_transform import (
+    build_llm_error,
+    extract_retry_after_seconds,
+    normalize_error_category,
+    normalize_finish_reason,
+)
+from ..reasoning_variants import anthropic_reasoning_efforts
+from ..request_state import RequestStateOwner, scoped_request
+from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
+from .base import BaseAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +86,7 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
         self.sync_client = anthropic.Anthropic(api_key=self.api_key)
 
         # Initialize async client for message creation
-        self.async_client = AsyncAnthropic(api_key=self.api_key)
+        self.async_client = AsyncAnthropic(api_key=self.api_key, max_retries=0)
 
         # Add a logger for the adapter
         self.logger = logging.getLogger(__name__)
@@ -104,7 +112,7 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
     ) -> None:
         now = time.time()
         self._response.lifecycle = LLMRequestLifecycle(
-            request_id=f"anthropic-{int(now * 1000)}",
+            request_id=f"anthropic-{uuid4().hex}",
             provider=self.provider,
             model=getattr(self.model_config, "model", ""),
             status=ProviderRequestStatus.RUNNING,
@@ -164,8 +172,17 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
         return str(error_payload or chunk)[:500]
 
     def _record_anthropic_stream_error(self, chunk: Any) -> LLMError:
+        payload = getattr(chunk, "error", None)
+        code = (
+            payload.get("type")
+            if isinstance(payload, dict)
+            else getattr(payload, "type", None)
+        )
+        detail = self._anthropic_stream_error_detail(chunk)
         error = build_llm_error(
-            message=self._anthropic_stream_error_detail(chunk),
+            message=detail,
+            category=normalize_error_category(detail=f"{code} {detail}"),
+            provider_data={"error_code": code},
             provider=self.provider,
             model=getattr(self.model_config, "model", None),
             finish_reason=FinishReason.ERROR,
@@ -562,499 +579,240 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
 
     async def create_completion(
         self,
-        messages: List[Dict[str, Any]],
-        max_output_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
         stream: bool = False,
-        stream_callback: Optional[Callable[[str], None]] = None,
+        stream_callback: Callable[..., Any] | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Create a completion request with optional streaming"""
-        try:
-            legacy_max_tokens = kwargs.pop("max_tokens", None)
-            if max_output_tokens is None and legacy_max_tokens is not None:
-                max_output_tokens = legacy_max_tokens
+        """Dispatch the same parameters exposed by prepare_request."""
+        prepared = await self.prepare_request(
+            messages,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            stream=stream,
+            **kwargs,
+        )
+        if self._response.lifecycle is not None:
+            self._response.lifecycle.request_payload_hash = prepared.request_payload_hash
+            self._response.lifecycle.transport = prepared.transport
+        if stream:
+            return await self._handle_streaming(prepared.body, stream_callback)
+        return await self._create_messages(prepared.body)
 
-            # Format messages for Anthropic
-            formatted_messages = self.format_messages(messages)
-
-            # Extract system message if present
-            system_message = None
-            for msg in messages:
-                if msg.get("role") == "system":
-                    system_message = msg.get("content", "")
-                    # Strip trailing whitespace from system message
-                    if system_message:
-                        system_message = system_message.rstrip()
-                    break
-
-            # Prepare request parameters. `temperature` is not forwarded; see
-            # the module note above the adapter class.
-            del temperature
-            request_params = {
-                "model": self.model_config.model,
-                "messages": formatted_messages,
-                "max_tokens": max_output_tokens
-                or self.model_config.max_output_tokens
-                or 4096,
-                "stream": stream,
-            }
-
-            # Add system message if found
-            if system_message:
-                request_params["system"] = system_message
-
-            prepared_tools = self._prepare_request_tools(
-                kwargs.get("tools"),
-                async_tools=kwargs.get("async_tools"),
-                max_wait_seconds=kwargs.get("max_wait_seconds"),
+    def _failure(self, exc: Exception) -> LLMProviderError:
+        """Classify transport failures even when an SDK exception has no text."""
+        if isinstance(exc, LLMProviderError):
+            error = exc.error
+        else:
+            category = None
+            if isinstance(
+                exc,
+                (asyncio.TimeoutError, httpx.TimeoutException, anthropic.APITimeoutError),
+            ):
+                category = ErrorCategory.TIMEOUT
+            elif isinstance(exc, (httpx.TransportError, anthropic.APIConnectionError)):
+                category = ErrorCategory.NETWORK
+            response = getattr(exc, "response", None)
+            error = build_llm_error(
+                message=str(exc) or type(exc).__name__,
+                provider=self.provider,
+                model=getattr(self.model_config, "model", None),
+                status_code=getattr(exc, "status_code", None),
+                retry_after_seconds=extract_retry_after_seconds(response),
+                category=category,
+                finish_reason=FinishReason.ERROR,
             )
-            if prepared_tools:
-                request_params["tools"] = prepared_tools
-            if kwargs.get("tool_choice"):
-                request_params["tool_choice"] = kwargs["tool_choice"]
-
-            reasoning_config = self.model_config.get_reasoning_config()
-            self._apply_output_effort(request_params, reasoning_config)
-
-            # Make sure no trailing whitespace in any message
-            self._ensure_no_trailing_whitespace(request_params)
-
-            # Log estimated input tokens before call
-            try:
-                input_tokens = self.count_tokens(messages)  # Count original messages
-                self.logger.debug(
-                    f"Estimated input tokens for Anthropic call: {input_tokens}"
-                )
-            except Exception as tk_err:
-                self.logger.warning(
-                    f"Could not estimate input tokens before call: {tk_err}"
-                )
-
-            # Make the API call
-            self.logger.debug(
-                f"Sending request to Anthropic: Model={request_params['model']}, MaxTokens={request_params['max_tokens']}, SystemPromptLength={len(request_params.get('system', ''))}, NumMessages={len(request_params['messages'])}, Stream={stream}"
-            )
-
-            if stream:
-                return await self._handle_streaming(request_params, stream_callback)
-            else:
-                response = await self._create_messages(request_params)
-                # Log the raw response object for non-streaming completion as well
-                try:
-                    import pprint
-
-                    raw_response_str = pprint.pformat(response.model_dump())
-                    self.logger.debug(
-                        f"Raw Anthropic non-streaming completion response object:\n{raw_response_str}"
-                    )
-                except Exception as log_err:
-                    self.logger.warning(
-                        f"Error logging raw Anthropic non-streaming completion response: {log_err}"
-                    )
-                return response
-
-        except Exception as e:
-            logger.error(f"Error in Anthropic API call: {str(e)}")
-            raise
+        if self._tool_calls.observed:
+            error.provider_data["tool_call_started"] = True
+        self._tool_calls.discard()
+        self._set_last_error(error)
+        self._set_last_finish_reason(error.finish_reason or FinishReason.ERROR)
+        self._finish_request_lifecycle_from_state()
+        return exc if isinstance(exc, LLMProviderError) else LLMProviderError(error)
 
     @scoped_request
     async def get_response(
         self,
-        messages: List[Dict[str, Any]],
-        max_output_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
+        messages: list[dict[str, Any]],
+        max_output_tokens: int | None = None,
+        temperature: float | None = None,
         stream: bool = False,
-        stream_callback: Optional[Callable[[str], None]] = None,
+        stream_callback: Callable[..., Any] | None = None,
         **kwargs: Any,
     ) -> str:
-        """Unified entrypoint to satisfy BaseAdapter interface.
-
-        - Streams via create_completion when stream=True and returns accumulated text
-        - Non-streaming: calls create_completion and processes the response
-        """
+        """Return assistant text or raise a typed provider failure."""
         self._start_request_lifecycle(stream=stream, messages=messages)
         try:
-            if stream:
-                # Ensure callback is callable; pass through directly
-                final_text = await self.create_completion(
-                    messages=messages,
-                    max_output_tokens=max_output_tokens,
-                    temperature=temperature,
-                    stream=True,
-                    stream_callback=stream_callback,
-                    **kwargs,
-                )
-                self._finish_request_lifecycle_from_state()
-                # create_completion returns a string when streaming
-                return final_text or ""
-
-            # Non-streaming path
             response = await self.create_completion(
                 messages=messages,
                 max_output_tokens=max_output_tokens,
                 temperature=temperature,
-                stream=False,
-                stream_callback=None,
+                stream=stream,
+                stream_callback=stream_callback,
                 **kwargs,
             )
-            content, _ = self.process_response(response)
-            self._finish_request_lifecycle_from_state()
-            return content or ""
+            text = response if stream else self.process_response(response)[0]
         except asyncio.CancelledError:
             error = build_llm_error(
                 message="Anthropic request was cancelled",
                 provider=self.provider,
-                model=getattr(self.model_config, "model", None),
+                model=self.model_config.model,
                 category=ErrorCategory.RUNTIME,
                 retryable=False,
                 finish_reason=FinishReason.ERROR,
             )
             self._set_last_error(error)
+            self._set_last_finish_reason(FinishReason.ERROR)
             self._update_request_lifecycle(
                 status=ProviderRequestStatus.CANCELLED,
                 finish_reason=FinishReason.ERROR,
                 error=error,
             )
             raise
-        except Exception as exc:
-            error = self.get_last_error() or build_llm_error(
-                message=str(exc),
-                provider=self.provider,
-                model=getattr(self.model_config, "model", None),
-                finish_reason=FinishReason.ERROR,
-            )
-            self._set_last_error(error)
-            self._update_request_lifecycle(
-                status=ProviderRequestStatus.FAILED,
-                finish_reason=error.finish_reason or FinishReason.ERROR,
-                error=error,
-            )
+        except LLMProviderError as exc:
+            if exc.error is not self.get_last_error():
+                self._failure(exc)
             raise
+        except Exception as exc:
+            raise self._failure(exc) from exc
+        self._finish_request_lifecycle_from_state()
+        return text or ""
+
+    def _settle_message(self, text: str, stop_reason: Any) -> str:
+        """A cut-off tool call never becomes an executable result."""
+        reason = normalize_finish_reason(stop_reason or FinishReason.STOP)
+        pending = self._tool_calls.has_pending() or self._tool_calls.has_open()
+        if reason in {FinishReason.LENGTH, FinishReason.CONTENT_FILTER}:
+            if pending or not text.strip():
+                raise LLMProviderError(
+                    build_llm_error(
+                        message=(
+                            "Anthropic response truncated at the output token limit"
+                            if reason is FinishReason.LENGTH
+                            else "Anthropic response blocked by the content filter"
+                        ),
+                        provider=self.provider,
+                        model=self.model_config.model,
+                        category=ErrorCategory.BAD_REQUEST,
+                        finish_reason=reason,
+                    )
+                )
+        elif pending:
+            for key in self._tool_calls.open_keys():
+                self._record_tool_use_stop(SimpleNamespace(index=key))
+            for call in self._tool_calls.snapshot():
+                if not isinstance(json.loads(call["arguments"] or "{}"), dict):
+                    raise ValueError("Anthropic tool input must be a JSON object")
+            if not self._tool_calls.has_pending():
+                raise ValueError("Anthropic response omitted a tool name")
+            reason = FinishReason.TOOL_CALLS
+        elif reason in {FinishReason.TOOL_CALLS, FinishReason.ERROR}:
+            raise ValueError("Anthropic response ended without a valid result")
+        self._set_last_finish_reason(reason)
+        return text
 
     async def _handle_streaming(
         self,
-        params: Dict[str, Any],
-        callback: Optional[Callable[..., Any]] = None,
+        params: dict[str, Any],
+        callback: Callable[..., Any] | None = None,
     ) -> str:
-        """Handle streaming response from Anthropic API with enhanced error handling"""
-        accumulated_response = []
-        stream_start_time = time.time()
-        final_response_object = None  # To store the final message object
-        stream_error = None  # To store any exception during streaming
-        stop_reason = None  # To store the stop reason if available
-        usage_info: Dict[str, Any] = {}  # Merged usage across stream events
-        chunk_count = 0
-        received_content = False
-        saw_message_stop = False
-
+        """Consume a message through message_stop, discarding failed fragments."""
+        parts: list[str] = []
+        usage: dict[str, Any] = {}
+        stop_reason = None
+        saw_stop = False
+        stream = None
         try:
-            # Create the streaming response
             stream = await self._create_messages(params)
-
-            # Process each chunk as it comes in
-            async for chunk in stream:
-                chunk_count += 1
+            async for event in stream:
+                kind = event.type
                 self._update_request_lifecycle(
-                    status=ProviderRequestStatus.STREAMING,
-                    event_type=str(getattr(chunk, "type", "")) or None,
+                    status=ProviderRequestStatus.STREAMING, event_type=kind
                 )
-
-                # Extract text content based on chunk type
-                content = None
-
-                try:
-                    # Handle different event types
-                    self.logger.debug(
-                        f"Received chunk type: {chunk.type} (Chunk {chunk_count})"
-                    )
-                    if hasattr(chunk, "type"):
-                        if chunk.type == "message_stop":
-                            saw_message_stop = True
-                            # Blocks whose stop event never arrived end with
-                            # the message.
-                            for key in self._tool_calls.open_keys():
-                                self._record_tool_use_stop(
-                                    SimpleNamespace(index=key)
-                                )
-                            # Capture the final response object from the stream if possible
-                            # Note: The structure might vary, need to check Anthropic docs/examples
-                            # For now, just log that we stopped. The final object might not be in the chunk itself.
-                            self.logger.debug(
-                                "Stream processing stopped due to 'message_stop' event."
-                            )
-                            # We might get the final message object *after* the loop, see below
-                        elif chunk.type == "error":
-                            stream_error = self._record_anthropic_stream_error(chunk)
-                            self.logger.error(
-                                "Anthropic stream error event: %s",
-                                stream_error.message,
-                            )
-                            break
-
-                        elif chunk.type == "content_block_delta" and hasattr(
-                            chunk, "delta"
-                        ):
-                            if chunk.delta.type == "text_delta" and hasattr(
-                                chunk.delta, "text"
-                            ):
-                                content = chunk.delta.text
-                            elif chunk.delta.type == "thinking_delta" and hasattr(
-                                chunk.delta, "thinking"
-                            ):
-                                content = chunk.delta.thinking
-                                if content:
-                                    self._append_reasoning(content)
-                                    if callback:
-                                        await self._safe_invoke_callback(
-                                            callback, content, "reasoning"
-                                        )
-                                    continue
-                            elif chunk.delta.type == "input_json_delta":
-                                self._record_tool_use_delta(chunk)
-                                continue
-
-                        elif chunk.type == "content_block_stop":
-                            self._record_tool_use_stop(chunk)
-
-                        elif chunk.type == "content_block_start" and hasattr(
-                            chunk, "content_block"
-                        ):
-                            if chunk.content_block.type == "text" and hasattr(
-                                chunk.content_block, "text"
-                            ):
-                                content = chunk.content_block.text
-                            elif chunk.content_block.type == "tool_use":
-                                self._record_tool_use_start(chunk)
-
-                        elif chunk.type == "message_start":
-                            start_message = getattr(chunk, "message", None)
-                            self._merge_usage(
-                                usage_info, getattr(start_message, "usage", None)
-                            )
-                            provider_message_id = getattr(start_message, "id", None)
-                            if provider_message_id:
-                                self._update_request_lifecycle(
-                                    status=ProviderRequestStatus.STREAMING,
-                                    provider_response_id=provider_message_id,
-                                )
-
-                        elif chunk.type == "message_delta":
-                            # Anthropic reports usage on the event and nests the
-                            # stop reason under `delta`; older SDK builds exposed
-                            # `stop_reason` directly on the event.
-                            self._merge_usage(usage_info, getattr(chunk, "usage", None))
-                            delta = getattr(chunk, "delta", None)
-                            event_stop_reason = getattr(delta, "stop_reason", None)
-                            if not event_stop_reason:
-                                event_stop_reason = getattr(chunk, "stop_reason", None)
-                            if event_stop_reason:
-                                stop_reason = event_stop_reason
-                                self._set_last_finish_reason(stop_reason)
-                            self.logger.debug(
-                                f"Received message_delta: stop_reason={stop_reason}, usage={usage_info}"
-                            )
-
-                    # Process extracted content
-                    if content:
-                        received_content = True
-                        # self.logger.debug(f"Extracted content from chunk {chunk_count}: {content[:20]}...") # Less verbose logging
-                        # Call the callback with the content
-                        if callback:
-                            await self._safe_invoke_callback(
-                                callback, content, "assistant"
-                            )
-                        # Add to accumulated response
-                        accumulated_response.append(content)
-
-                except Exception as e:
-                    error_msg = f"Error processing chunk {chunk_count}: {str(e)}"
-                    self.logger.error(f"{error_msg}\n{traceback.format_exc()}")
-
-            # ---- After the loop ----
-            # Try to get the final message object AFTER the stream completes.
-            # Raw SDK streams (`messages.create(stream=True)`) do not expose
-            # `get_final_message`; only the `messages.stream()` manager does.
-            try:
-                final_response_object = (
-                    await stream.get_final_message()
-                    if hasattr(stream, "get_final_message")
-                    else None
-                )
-                if final_response_object:
-                    # Log the raw final message object from the stream
-                    import pprint
-
-                    final_object_str = pprint.pformat(
-                        final_response_object.model_dump()
-                    )
-                    self.logger.debug(
-                        f"Raw Anthropic final message object from stream:\n{final_object_str}"
-                    )
-                    # Extract final stop reason and usage if not already captured
-                    if not stop_reason:
-                        stop_reason = final_response_object.stop_reason
+                text = None
+                if kind == "message_stop":
+                    saw_stop = True
+                    break
+                if kind == "error":
+                    raise LLMProviderError(self._record_anthropic_stream_error(event))
+                if kind == "message_start":
+                    message = getattr(event, "message", None)
+                    self._merge_usage(usage, getattr(message, "usage", None))
                     self._update_request_lifecycle(
                         status=ProviderRequestStatus.STREAMING,
-                        provider_response_id=getattr(
-                            final_response_object, "id", None
-                        ),
+                        provider_response_id=getattr(message, "id", None),
                     )
-                    self._set_last_finish_reason(stop_reason)
-                    self._merge_usage(
-                        usage_info,
-                        getattr(final_response_object, "usage", None),
+                elif kind == "message_delta":
+                    self._merge_usage(usage, getattr(event, "usage", None))
+                    stop_reason = (
+                        getattr(getattr(event, "delta", None), "stop_reason", None)
+                        or getattr(event, "stop_reason", None)
+                        or stop_reason
                     )
-            except Exception as e:
-                self.logger.warning(
-                    f"Could not get final message object from stream: {e}"
-                )
-
-            self._set_last_usage(usage_info)
-
-            # Log streaming stats
-            total_stream_time = time.time() - stream_start_time
-            self.logger.info(
-                f"Streaming complete: {chunk_count} chunks in {total_stream_time:.2f}s. Received content: {received_content}. Stop Reason: {stop_reason}. Usage: {usage_info}. Error: {stream_error}"
-            )
-
-            # Join all chunks to get the complete response
-            complete_response = "".join(accumulated_response)
+                elif kind == "content_block_start":
+                    block = event.content_block
+                    if block.type == "text":
+                        text = block.text
+                    elif block.type == "tool_use":
+                        self._record_tool_use_start(event)
+                elif kind == "content_block_stop":
+                    self._record_tool_use_stop(event)
+                elif kind == "content_block_delta":
+                    delta = event.delta
+                    if delta.type == "text_delta":
+                        text = delta.text
+                    elif delta.type == "input_json_delta":
+                        self._record_tool_use_delta(event)
+                    elif delta.type == "thinking_delta" and delta.thinking:
+                        self._append_reasoning(delta.thinking)
+                        if callback:
+                            await self._safe_invoke_callback(
+                                callback, delta.thinking, "reasoning"
+                            )
+                if text:
+                    parts.append(text)
+                    if callback:
+                        await self._safe_invoke_callback(callback, text, "assistant")
 
             end = classify_stream_end(
-                saw_error=stream_error is not None,
-                saw_terminal=saw_message_stop,
-                pending_tool=self.has_pending_tool_call(),
-                has_text=bool(complete_response),
+                saw_terminal=saw_stop,
+                pending_tool=self.has_pending_tool_call() or self._tool_calls.has_open(),
+                has_text=bool(parts),
             )
             if end is StreamEnd.INCOMPLETE:
-                stream_error = self._record_anthropic_stream_incomplete(
-                    stream_output_state(
-                        pending_tool=self.has_pending_tool_call()
-                        or self._tool_calls.has_open(),
-                        has_text=bool(complete_response),
-                    )
+                state = stream_output_state(
+                    pending_tool=self._tool_calls.observed,
+                    has_text=bool(parts),
                 )
-
-            if stream_error:
-                # A tool call from a failed stream may be partial.
-                self._tool_calls.discard()
-                error_message = stream_error.message
-                self._set_last_error(stream_error)
-                self._set_last_finish_reason(FinishReason.ERROR)
-                if complete_response:
-                    return (
-                        f"{complete_response}\n\n"
-                        f"[Error: Stream interrupted by Anthropic: {error_message}]"
-                    )
-                return f"[Error: {error_message}]"
-
-            if not complete_response.strip() and end is StreamEnd.TOOL_CALLS:
-                self._set_last_finish_reason(FinishReason.TOOL_CALLS)
-                return ""
-
-            # Validate the response
-            if not received_content or len(complete_response.strip()) <= 5:
-                # Handle suspiciously short responses
-                self.logger.warning(
-                    f"Suspiciously short response received: '{complete_response}'. Stop Reason: {stop_reason}, Usage: {usage_info}"
+                raise LLMProviderError(self._record_anthropic_stream_incomplete(state))
+            final_getter = getattr(stream, "get_final_message", None)
+            if callable(final_getter):
+                final = await final_getter()
+                self._merge_usage(usage, getattr(final, "usage", None))
+                stop_reason = stop_reason or getattr(final, "stop_reason", None)
+                self._update_request_lifecycle(
+                    status=ProviderRequestStatus.STREAMING,
+                    provider_response_id=getattr(final, "id", None),
                 )
-
-                # Check if it's effectively empty (just whitespace or minimal punctuation)
-                if (
-                    complete_response.strip() in ["", ".", "?", "!", ","]
-                    or len(complete_response.strip()) <= 1
-                ):
-                    error_message = f"I encountered an issue generating a response. The connection may have been interrupted or the response filtered. Stop Reason: {stop_reason}"
-                    self.logger.error(
-                        f"Empty response detected: '{complete_response}'. Stop Reason: {stop_reason}, Usage: {usage_info}"
-                    )
-                    self._set_last_error(
-                        build_llm_error(
-                            message=error_message,
-                            provider=self.provider,
-                            model=getattr(self.model_config, "model", None),
-                            finish_reason=stop_reason,
-                        )
-                    )
-
-                    # If we got nothing but have some chunks, try to salvage
-                    if chunk_count > 0:
-                        return error_message
-                    else:
-                        # Truly empty - raise exception to trigger retry
-                        raise ValueError(
-                            f"Stream produced no content. Stop Reason: {stop_reason}"
-                        )
-
-            # Add detailed debugging for very short responses
-            if 1 < len(complete_response.strip()) <= 5:
-                self.logger.warning(
-                    f"Very short but non-empty response: '{complete_response}', from {chunk_count} chunks. Stop Reason: {stop_reason}"
-                )
-
-            self.logger.debug(
-                f"Returning final accumulated streaming response (length {len(complete_response)} chars)"
-            )
-            self._set_last_finish_reason(stop_reason or FinishReason.STOP)
-            return complete_response
-
-        except asyncio.CancelledError as e:
-            self.logger.warning("Anthropic streaming was cancelled")
-            stream_error = e
-            # Return what we've accumulated so far or an error message
-            if accumulated_response:
-                self.logger.info(
-                    f"Returning partial response from cancelled stream ({len(accumulated_response)} chunks)"
-                )
-                return "".join(accumulated_response)
-            else:
-                raise  # Re-raise to properly handle cancellation
-
-        except Exception as e:
-            stream_error = e
-            error_msg = f"Error during Anthropic streaming: {str(e)}"
-            self.logger.error(f"{error_msg}\n{traceback.format_exc()}")
-
-            # Log more details about the streaming state
-            elapsed_time = time.time() - stream_start_time
-            self.logger.error(
-                f"Stream error details: elapsed_time={elapsed_time:.2f}s, chunks_received={chunk_count}, stop_reason={stop_reason}, usage={usage_info}"
-            )
-            timed_out = isinstance(e, (TimeoutError, asyncio.TimeoutError))
-            self._set_last_error(
-                build_llm_error(
-                    message=error_msg,
-                    provider=self.provider,
-                    model=getattr(self.model_config, "model", None),
-                    finish_reason=FinishReason.ERROR,
-                    **(
-                        {"category": ErrorCategory.TIMEOUT, "retryable": True}
-                        if timed_out
-                        else {}
-                    ),
-                )
-            )
-            self._set_last_finish_reason(FinishReason.ERROR)
-            # A tool call from a failed stream may be partial. The error is
-            # reported through the recorded error, not as assistant text.
+            return self._settle_message("".join(parts), stop_reason)
+        except asyncio.CancelledError:
             self._tool_calls.discard()
-
-            # Return partial response if we have any content
-            if accumulated_response:
-                self.logger.info(
-                    f"Returning partial response despite error ({chunk_count} chunks)"
-                )
-                return "".join(accumulated_response)
-
-            # Otherwise return an error message including stop reason if available
-            return f"[Error: {str(e)}. Stop Reason: {stop_reason}]"
+            raise
+        except LLMProviderError as exc:
+            self._failure(exc)
+            raise
+        except Exception as exc:
+            raise self._failure(exc) from exc
         finally:
-            # Log final state regardless of how we exited
-            total_stream_time = time.time() - stream_start_time
-            self.logger.info(
-                f"Exiting _handle_streaming: Time={total_stream_time:.2f}s, Chunks={chunk_count}, ReceivedContent={received_content}, StopReason={stop_reason}, Usage={usage_info}, Error={stream_error}"
-            )
+            self._set_last_usage(usage)
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    self.logger.warning("Failed to close Anthropic stream", exc_info=True)
 
     async def _safe_invoke_callback(
         self,
@@ -1118,146 +876,39 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
         extra_payload["output_config"] = output_payload
         request_params["extra_body"] = extra_payload
 
-    def process_response(self, response: Any) -> Tuple[str, List[Any]]:
-        """Process Anthropic API response into standardized format"""
-        try:
-            # Log the raw response object being processed
-            self.logger.debug(
-                f"Processing Anthropic response of type: {type(response)}"
+    def process_response(self, response: Any) -> tuple[str, list[Any]]:
+        """Extract text and native calls. Empty responses stay empty for recovery."""
+        if isinstance(response, str):
+            return response, []
+        if not hasattr(response, "content") or not hasattr(response, "stop_reason"):
+            raise ValueError("Anthropic response has no content or stop reason")
+        self._set_last_usage(getattr(response, "usage", None))
+        lifecycle = self._response.lifecycle
+        if lifecycle is not None:
+            lifecycle.terminal_event = "completion"
+            self._update_request_lifecycle(
+                status=ProviderRequestStatus.RUNNING,
+                provider_response_id=getattr(response, "id", None),
             )
-            if hasattr(response, "model_dump"):  # Check if pydantic model
-                try:
-                    import pprint
+        parts = []
+        for block in response.content or []:
+            def get(key: str) -> Any:
+                if isinstance(block, dict):
+                    return block.get(key)
+                return getattr(block, key, None)
 
-                    raw_response_str = pprint.pformat(response.model_dump())
-                    self.logger.debug(
-                        f"Raw response object received by process_response:\n{raw_response_str}"
-                    )
-                except Exception as log_err:
-                    self.logger.warning(
-                        f"Error logging raw response in process_response: {log_err}"
-                    )
-            else:
-                self.logger.debug(
-                    f"Response object received by process_response (non-pydantic): {str(response)[:500]}..."
-                )  # Log snippet if not easily dumpable
-
-            # Handle AsyncAnthropic Message object (from non-streaming calls)
-            if hasattr(response, "content") and hasattr(response, "stop_reason"):
-                stop_reason = response.stop_reason
-                self._set_last_finish_reason(stop_reason)
-                usage = getattr(response, "usage", None)
-                self._set_last_usage(usage)
-
-                # Extract text from content blocks
-                text_content = []
-                if response.content:  # Ensure content is not None or empty
-                    for block in response.content:
-                        # Check if block is a ContentBlock pydantic model or dict
-                        block_type = getattr(block, "type", None) or (
-                            isinstance(block, dict) and block.get("type")
-                        )
-                        block_text = getattr(block, "text", None) or (
-                            isinstance(block, dict) and block.get("text")
-                        )
-
-                        if block_type == "text" and block_text is not None:
-                            text_content.append(block_text)
-                        elif block_type == "tool_use":
-                            tool_input = (
-                                getattr(block, "input", None)
-                                or (isinstance(block, dict) and block.get("input"))
-                                or {}
-                            )
-                            tool_name = getattr(block, "name", None) or (
-                                isinstance(block, dict) and block.get("name")
-                            )
-                            tool_id = getattr(block, "id", None) or (
-                                isinstance(block, dict) and block.get("id")
-                            )
-                            self._remember_tool_use(
-                                tool_id=tool_id,
-                                name=tool_name,
-                                arguments=json.dumps(
-                                    tool_input,
-                                    separators=(",", ":"),
-                                ),
-                            )
-                        else:
-                            self.logger.warning(
-                                f"Skipping non-text or empty text block in response content: type={block_type}"
-                            )
-                else:
-                    # Content is empty, log the reason
-                    self.logger.warning(
-                        f"Response object has no content blocks. Stop Reason: {stop_reason}, Usage: {usage}"
-                    )
-
-                final_text = "\n".join(text_content)
-                self.logger.debug(
-                    f"Extracted text from non-streaming response (Length: {len(final_text)}): '{final_text[:100]}...' Stop Reason: {stop_reason}, Usage: {usage}"
+            kind = get("type")
+            if kind == "text" and get("text") is not None:
+                parts.append(get("text"))
+            elif kind == "thinking" and get("thinking"):
+                self._append_reasoning(get("thinking"))
+            elif kind == "tool_use":
+                self._remember_tool_use(
+                    tool_id=get("id"),
+                    name=get("name"),
+                    arguments=json.dumps(get("input") or {}, separators=(",", ":")),
                 )
-
-                # Check stop reason - handle empty content with normal stop_reason
-                if not final_text.strip() and stop_reason in [
-                    "end_turn",
-                    "stop_sequence",
-                ]:
-                    self.logger.warning(
-                        f"Empty content extracted despite normal stop_reason: {stop_reason}. Returning specific message."
-                    )
-                    # Return a more informative message instead of just empty string
-                    info_message = f"[Model finished ({stop_reason}) but produced no text content. Input Tokens: {usage.input_tokens if usage else 'N/A'}, Output Tokens: {usage.output_tokens if usage else 'N/A'}]"
-                    self._set_last_error(
-                        build_llm_error(
-                            message=info_message,
-                            provider=self.provider,
-                            model=getattr(self.model_config, "model", None),
-                            finish_reason=stop_reason,
-                        )
-                    )
-                    return info_message, []
-                elif not final_text.strip():
-                    if self.has_pending_tool_call():
-                        return "", []
-                    # Handle empty content due to other stop reasons (like max_tokens)
-                    self.logger.warning(
-                        f"Empty content extracted, likely due to stop_reason: {stop_reason}. Returning empty string."
-                    )
-                    # Could return specific messages based on other stop_reasons if needed
-                    # e.g., if stop_reason == 'max_tokens': return "[Response truncated due to token limit]", []
-
-                # TODO: Add tool use extraction if Anthropic starts returning tool calls here
-                tool_uses = []
-                return final_text, tool_uses
-
-            # Fallback for string response (likely from streaming completion or error handling)
-            if isinstance(response, str):
-                # Check if the string indicates an error or specific state from streaming
-                if (
-                    "[Model finished" in response
-                    and "produced no text content" in response
-                ):
-                    # Pass through the informative message from streaming
-                    self.logger.debug(
-                        f"Processing informative string response from streaming: '{response[:100]}...'"
-                    )
-                else:
-                    self.logger.debug(
-                        f"Processing generic string response (Length: {len(response)}): '{response[:100]}...'"
-                    )
-                return response, []
-
-            # Last resort - handle unexpected types
-            self.logger.warning(
-                f"Processing unexpected response type: {type(response)}. Converting to string."
-            )
-            return str(response), []
-
-        except Exception as e:
-            self.logger.error(f"Error processing Anthropic response: {str(e)}")
-            self.logger.error(f"Processing error details: {traceback.format_exc()}")
-            return f"Error processing response: {str(e)}", []
+        return self._settle_message("\n".join(parts), response.stop_reason), []
 
     def _parse_tool_input(self, raw_arguments: Any) -> Dict[str, Any]:
         if isinstance(raw_arguments, dict):
@@ -1468,8 +1119,9 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
                                     )
                                 elif image_path and os.path.exists(image_path):
                                     # For local files, read and encode as base64
-                                    from PIL import Image  # type: ignore
                                     import io
+
+                                    from PIL import Image  # type: ignore
 
                                     # Open and process the image
                                     with Image.open(image_path) as img:
@@ -1527,11 +1179,11 @@ class AnthropicAdapter(RequestStateOwner, BaseAdapter):
                                 elif image_url:
                                     # For other URLs (like file:// or unsupported), try to load and convert to base64
                                     try:
-                                        from PIL import Image  # type: ignore
-                                        import io
-
                                         # Import base64 again in this scope to avoid the variable shadowing issue
                                         import base64 as image_base64
+                                        import io
+
+                                        from PIL import Image  # type: ignore
 
                                         # Try to open as local file by removing file:// prefix if present
                                         local_path = image_url

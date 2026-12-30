@@ -5,12 +5,12 @@ import logging
 import pytest
 
 from penguin.llm.api_client import APIClient
-from penguin.llm.model_config import ModelConfig
 from penguin.llm.contracts import (
     LLMPreparedRequest,
     LLMProviderCapabilities,
     stable_payload_hash,
 )
+from penguin.llm.model_config import ModelConfig
 
 from .provider_contract_fixtures import (
     ANTHROPIC_USAGE,
@@ -283,11 +283,6 @@ async def test_api_client_does_not_synthesize_max_tokens_from_context_window() -
     client.system_prompt = None
     client.client_handler = handler
     client.logger = logging.getLogger(__name__)
-    client._last_error = None
-    client._last_response_result = None
-    client._clear_handler_error = lambda: None
-    client._get_handler_error = lambda: None
-    client._build_response_result = lambda **kwargs: None
     client._prepare_messages_with_system_prompt = lambda messages: messages
     client.count_tokens = lambda _messages: 46421
 
@@ -323,11 +318,6 @@ async def test_api_client_clamps_explicit_max_tokens_to_available_context() -> N
     client.system_prompt = None
     client.client_handler = handler
     client.logger = logging.getLogger(__name__)
-    client._last_error = None
-    client._last_response_result = None
-    client._clear_handler_error = lambda: None
-    client._get_handler_error = lambda: None
-    client._build_response_result = lambda **kwargs: None
     client._prepare_messages_with_system_prompt = lambda messages: messages
     client.count_tokens = lambda _messages: 225000
 
