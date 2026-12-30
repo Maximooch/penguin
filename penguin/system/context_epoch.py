@@ -1,4 +1,4 @@
-"""Request-local, append-only context selection; never owns durable history."""
+"""Request-local, append-only context selection with protected native exchanges."""
 
 from __future__ import annotations
 
@@ -8,11 +8,18 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from penguin.llm.contracts import stable_payload_hash
+from penguin.system.context_messages import (
+    message_tokens,
+    native_exchanges,
+    project_messages,
+    render_message,
+)
+from penguin.system.state import MessageCategory, Session
+from penguin.utils.errors import ContextWindowExceededError
 
 if TYPE_CHECKING:
     from penguin.system.context_window import ContextWindowManager
-    from penguin.system.state import Message, Session
-from penguin.utils.errors import ContextWindowExceededError
+    from penguin.system.state import Message
 
 __all__ = ["ContextEpoch"]
 logger = logging.getLogger(__name__)
@@ -20,136 +27,180 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ContextEpoch:
-    """Keep a budgeted selection stable until source edits or safety limits."""
+    """Freeze the model-visible prefix until source edits or safety limits."""
 
     session_id: str = ""
     source_signatures: list[str] = field(default_factory=list)
-    selected_messages: list[Message] = field(default_factory=list)
+    selected_messages: list[Message] = field(default_factory=list, repr=False)
+    prefix_ids: frozenset[str] = frozenset()
     generation: int = 0
     reason: str = "initial"
-    limits: tuple[int, int] | None = None
+    limits: str | None = None
+
+    @staticmethod
+    def _limits(manager: ContextWindowManager | None) -> str | None:
+        if manager is None:
+            return None
+        return stable_payload_hash(
+            {
+                "window": manager.max_context_window_tokens,
+                "images": manager.max_context_images,
+                "provider": getattr(manager.model_config, "provider", None),
+                "model": getattr(manager.model_config, "model", None),
+                "framing": manager.include_message_framing,
+                "policy": manager.policy.model_dump(),
+            }
+        )
+
+    @staticmethod
+    def _size(messages: list[Message], manager: ContextWindowManager) -> None:
+        # The raw transcript's cached counts can belong to a different model.
+        for message in messages:
+            message.tokens = message_tokens(
+                message,
+                manager.estimate_tokens,
+                include_framing=manager.include_message_framing,
+            )
 
     def select(self, source: Session, manager: ContextWindowManager | None) -> Session:
-        """Select copied messages, rebasing on edits, session changes or overflow."""
-        snapshot = copy.deepcopy(source)
+        """Select a detached request packet, leaving the durable session intact."""
+        projected = project_messages(source)
         signatures = [
             stable_payload_hash(
-                {
-                    "id": message.id,
-                    "role": message.role,
-                    "content": message.content,
-                    "category": message.category.name,
-                    "metadata": message.metadata,
-                    "timestamp": message.timestamp,
-                }
+                (message.id, message.category.name, render_message(message))
             )
-            for message in snapshot.messages
+            for message in projected
         ]
-        limits = (
-            (manager.max_context_window_tokens, manager.max_context_images)
-            if manager
-            else None
-        )
-        unchanged = (
-            self.limits == limits
-            and self.session_id == source.id
-            and signatures[: len(self.source_signatures)] == self.source_signatures
-            and len(signatures) >= len(self.source_signatures)
-        )
-        if unchanged and self.generation:
-            additions = snapshot.messages[len(self.source_signatures) :]
-            if any(
-                message.category.name in {"SYSTEM", "CONTEXT"} for message in additions
+        limits = self._limits(manager)
+        previous = len(self.source_signatures)
+        reason = "initial"
+        if self.generation:
+            if self.session_id != source.id:
+                reason = "session_changed"
+            elif self.limits != limits:
+                reason = "limits_changed"
+            elif signatures[:previous] != self.source_signatures:
+                reason = "source_changed"
+            elif any(
+                message.category is MessageCategory.SYSTEM
+                for message in projected[previous:]
             ):
-                return self._rebase(source, manager, signatures, "prefix_changed")
-            snapshot.messages = [*copy.deepcopy(self.selected_messages), *additions]
-            stats = manager.analyze_session(snapshot) if manager else None
-            if not manager or (
-                stats["total_tokens"] <= manager.max_context_window_tokens
-                and stats["image_count"] <= manager.max_context_images
-            ):
-                self.selected_messages = copy.deepcopy(snapshot.messages)
-                self.source_signatures = signatures
-                self.reason = "append"
-                if manager:
-                    manager.reset_usage()
-                    for message in snapshot.messages:
-                        manager.update_usage(message.category, message.tokens)
-                return snapshot
-            self.reason = "safety_limit"
-        else:
-            self.reason = "source_changed" if self.generation else "initial"
-        return self._rebase(source, manager, signatures, self.reason)
-
-    def _rebase(
-        self,
-        source: Session,
-        manager: ContextWindowManager | None,
-        signatures: list[str],
-        reason: str,
-    ) -> Session:
-        snapshot = copy.deepcopy(source)
-        self.reason = reason
-        if manager:
-            # Source edits and model switches invalidate cached token counts.
-            for message in snapshot.messages:
-                message.tokens = manager.token_counter(message.content)
-        if manager:
-            # Image-only overflow is not handled by process_session.
-            if (
-                manager.analyze_session(snapshot)["image_count"]
-                > manager.max_context_images
-            ):
-                snapshot = manager._handle_image_trimming(snapshot)
-            snapshot = manager.process_session(snapshot)
-            stats = manager.analyze_session(snapshot)
-            if stats["total_tokens"] > manager.max_context_window_tokens:
-                raise ContextWindowExceededError(
-                    "Context exceeds model limit after priority trimming"
+                reason = "prefix_changed"
+            elif (
+                0 < previous < len(projected)
+                and projected[previous].role == "tool"
+                and projected[previous - 1].role in {"assistant", "tool"}
+                and not any(
+                    message.id == projected[previous - 1].id
+                    for message in self.selected_messages
                 )
-        snapshot.messages = self._complete_tool_groups(
-            source.messages, snapshot.messages
+            ):
+                # A caller can inspect a still-incomplete multi-tool exchange.
+                # Once the missing result arrives, reconsider its omitted owner.
+                reason = "tool_group_completed"
+            else:
+                reason = "append"
+
+        # The packet only needs the projected tool fields. Never deep-copy raw
+        # tool artifacts, lifecycle events or session metadata on every step.
+        packet = Session(
+            id=source.id,
+            created_at=source.created_at,
+            last_active=source.last_active,
         )
-        order = {message.id: index for index, message in enumerate(source.messages)}
-        snapshot.messages.sort(key=lambda message: order[message.id])
-        self.limits = (
-            (manager.max_context_window_tokens, manager.max_context_images)
-            if manager
-            else None
-        )
-        logger.info(
-            "cwm.epoch.rebase generation=%s reason=%s "
-            "source_messages=%s selected_messages=%s",
-            self.generation + 1,
-            reason,
-            len(source.messages),
-            len(snapshot.messages),
-        )
+        if reason == "append":
+            additions = copy.deepcopy(projected[previous:])
+            if manager:
+                self._size(additions, manager)
+            packet.messages = [*copy.deepcopy(self.selected_messages), *additions]
+            if manager:
+                stats = manager.analyze_session(packet)
+                if stats["image_count"] > manager.max_context_images:
+                    reason = "image_limit"
+                elif stats["total_tokens"] > manager.max_context_window_tokens:
+                    reason = "safety_limit"
+
+        if reason != "append":
+            packet.messages = copy.deepcopy(projected)
+            if manager:
+                if (
+                    sum(
+                        manager._image_part_count(message.content)
+                        for message in packet.messages
+                    )
+                    > manager.max_context_images
+                ):
+                    packet = manager._handle_image_trimming(packet)
+                self._size(packet.messages, manager)
+                packet = manager.process_session(packet)
+                if packet.total_tokens > manager.max_context_window_tokens:
+                    raise ContextWindowExceededError(
+                        "Context exceeds model limit after priority trimming"
+                    )
+            # A safety rebase may replace an image or trim an exchange. It
+            # must not promote unrelated notes ahead of the current dialogue.
+            if reason in {
+                "initial",
+                "session_changed",
+                "prefix_changed",
+                "source_changed",
+            }:
+                self.prefix_ids = frozenset(
+                    message.id
+                    for message in packet.messages
+                    if message.category is MessageCategory.CONTEXT
+                )
+            self.generation += 1
+            logger.info(
+                "cwm.epoch.rebase generation=%s reason=%s "
+                "source_messages=%s selected_messages=%s",
+                self.generation,
+                reason,
+                len(projected),
+                len(packet.messages),
+            )
+
+        packet.messages = self._complete_tool_groups(projected, packet.messages)
+        if manager:
+            manager.reset_usage()
+            for message in packet.messages:
+                manager.update_usage(message.category, message.tokens)
+        self.reason = reason
+        self.limits = limits
         self.session_id = source.id
         self.source_signatures = signatures
-        self.selected_messages = copy.deepcopy(snapshot.messages)
-        self.generation += 1
-        return snapshot
+        self.selected_messages = copy.deepcopy(packet.messages)
+        return packet
 
     @staticmethod
     def _complete_tool_groups(
         source: list[Message], selected: list[Message]
     ) -> list[Message]:
-        """Drop partial native tool exchanges instead of orphaning results."""
-        groups: list[set[str]] = []
-        owners: dict[str, set[str]] = {}
-        for message in source:
-            calls = message.metadata.get("tool_calls", [])
-            if isinstance(calls, list) and calls:
-                group = {message.id}
-                groups.append(group)
-                for call in calls:
-                    if isinstance(call, dict) and call.get("id"):
-                        owners[str(call["id"])] = group
-            if message.role == "tool":
-                group = owners.get(str(message.metadata.get("tool_call_id", "")))
-                if group is not None:
-                    group.add(message.id)
+        """Drop incomplete native exchanges and keep legacy standalone results."""
         kept = {message.id for message in selected}
-        incomplete = set().union(*(group for group in groups if not group <= kept))
-        return [message for message in selected if message.id not in incomplete]
+        incomplete: set[str] = set()
+        declared: set[str] = set()
+        paired: set[str] = set()
+        for group, complete in native_exchanges(source):
+            members = {message.id for message in group}
+            declared.update(
+                str(call.get("id") or "").strip()
+                for call in group[0].metadata["tool_calls"]
+                if isinstance(call, dict)
+            )
+            if not complete or not members <= kept:
+                incomplete.update(members)
+            else:
+                paired.update(members)
+        # A result separated from its native owner by another role is invalid,
+        # even if some unrelated messages were later trimmed between them.
+        return [
+            message
+            for message in selected
+            if message.id not in incomplete
+            and not (
+                message.role == "tool"
+                and message.id not in paired
+                and (message.metadata or {}).get("tool_call_id") in declared
+            )
+        ]
