@@ -397,14 +397,35 @@ cli:
     show_metadata: false
 ```
 
-> **Note on sections not listed here:** earlier versions of this guide
-> documented `logging:`, `providers:` (with `api_key`/`models` lists),
-> `memory:`, `web:`, `paths:`, and `project.storage`/`project.execution`
-> blocks. The current code does **not** read those YAML sections — model
-> provider credentials come from environment variables, the web server is
-> configured via environment variables, and memory providers are configured in
-> code (see `penguin/memory/providers/factory.py`). Treat any such YAML from
-> older setups as inert.
+## Local memory
+
+Memory tools are enabled when these sections are omitted. The first memory
+operation opens a local SQLite full-text database under the active workspace.
+The default settings require no embedding model or network request.
+
+```yaml
+tools:
+  allow_memory_tools: true
+memory:
+  enabled: true
+  provider: sqlite
+  providers:
+    sqlite:
+      enable_fts: true
+      enable_embeddings: false
+```
+
+Set `memory.enabled: false` to disable the provider or
+`tools.allow_memory_tools: false` to hide and block the memory tools.
+Use YAML booleans. Project files can disable memory. Only trusted user or
+explicit configuration can select a provider, set a custom storage path or
+enable embeddings. Existing databases stay in place when you change providers.
+See [memory storage and access](system/memory-system.md) for scope, indexing
+and the effect of credential changes.
+
+Model credentials and web deployment options have their own configuration
+paths. The legacy `logging:`, `providers:`, `web:`, `paths:` and
+`project.storage` or `project.execution` examples do not configure them.
 
 ## Context budgets
 
