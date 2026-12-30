@@ -4796,13 +4796,6 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 )
 
                 failure = chat_failure(process_result, effective_session_id)
-                if failure is None and hasattr(core, "finalize_streaming_message"):
-                    core.finalize_streaming_message(
-                        agent_id=agent_id,
-                        session_id=effective_session_id,
-                        conversation_id=effective_session_id,
-                    )
-                    logger.debug("Finalized streaming message with reasoning")
 
                 # Signal sender task to finish *after* core.process is done
                 logger.debug("Putting stop signal (None) on queue for sender task.")
