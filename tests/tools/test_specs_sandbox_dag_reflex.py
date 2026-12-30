@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,7 +79,8 @@ def test_kernel_sandbox_profiles_and_argv(tmp_path: Path) -> None:
     )
     sb = build_seatbelt_profile(cfg)
     assert '(deny file-write* (subpath "/"))' in sb
-    assert str(tmp_path.resolve()) in sb
+    escaped = json.dumps(str(tmp_path.resolve()), ensure_ascii=False)
+    assert f"(allow file-write* (subpath {escaped}))" in sb
     assert "(deny network-outbound)" in sb
 
     bwrap = build_bwrap_argv(["bash", "-c", "echo hi"], cfg)
@@ -387,7 +389,7 @@ def test_l1_selective_test_picker_maps_changed_module_to_impacted_tests() -> Non
     from penguin.tools.test_selector import select_impacted_tests
 
     res = select_impacted_tests(
-        Path.cwd(),
+        Path(__file__).resolve().parents[2],
         changed_files=["penguin/security/kernel_sandbox.py"],
         max_tests=10,
     )
