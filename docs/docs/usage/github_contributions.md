@@ -71,3 +71,56 @@ to an owner and `penguin-test-repo`, and a dedicated `PENGUIN_GITHUB_TEST_TOKEN`
 The library probe takes `PENGUIN_GITHUB_TEST_CHECKOUT` and uses a disposable copy.
 The API probe takes a loopback `PENGUIN_GITHUB_TEST_SERVER` configured with that
 test checkout. Both confirm the actual draft and commit through GitHub.
+
+## Webhook commands
+
+Configure the managed web application with `GITHUB_WEBHOOK_SECRET` and a
+single `GITHUB_REPOSITORY` such as `owner/project`. Pin the numeric
+`PENGUIN_GITHUB_REPOSITORY_ID` and `GITHUB_APP_INSTALLATION_ID` where available.
+A local worker can use a configured GitHub App installation and protected key
+file, or an explicit `GITHUB_TOKEN`. A hosted application must supply its own
+trusted `app.state.github_authority`. A separate `app.state.github_fixes`
+provider can allocate isolated fix executions. No application private key is
+read in a hosted execution. A hosted authority must check the supplied
+`cancelled` event after authorization and immediately before submitting a
+comment. An HTTP request already in flight may still complete on shutdown.
+
+Use HTTPS and subscribe only to the events required for the integration.
+[GitHub's webhook guidance](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
+describes signature checks, prompt acknowledgement and delivery IDs. Preserve
+the original body through the proxy. With Penguin API authentication enabled,
+use a trusted relay or allow only the exact webhook path in
+`PENGUIN_PUBLIC_ENDPOINTS`. Signature validation always applies.
+
+A new human issue or PR comment must begin with a mention. The worker re-fetches
+the original issue and comment, matches the sender's ID, checks the body digest,
+then verifies current repository write access through the
+[collaborator permission API](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user).
+It checks those identities again before publishing. Bot comments and edited
+commands do not start new work.
+
+| Mention | Result |
+| --- | --- |
+| `@Penguin plan` | Ordered implementation and verification plan |
+| `@Penguin summarize` | Decisions, open questions and next steps |
+| `@Penguin review` | Review of the current PR head with bounded patch context |
+| `@Penguin fix` | Proposed fix, or a verified draft if a trusted fix execution is authorized |
+| Other leading `@Penguin` question | Answer grounded in the issue and discussion |
+
+Automatic review requires `PENGUIN_GITHUB_AUTO_REVIEW=true`. Open, reopen,
+ready-for-review and synchronization events are deduplicated by repository,
+PR and head. The sender must have write access. Review does not run code from
+a pull request. The selected model receives bounded issue text, up to twelve
+comments and up to thirty patch excerpts. Review privacy and model access before
+enabling this integration for private code.
+
+The queue uses `github/deliveries.db` under the user's Penguin configuration
+directory. Workers sharing the database claim pending work once. Rows store
+object identifiers and content hashes, with no raw payload, model response or
+access token. Only non-actionable receipt IDs expire automatically. The process
+owner must be confirmed dead to classify a running job as interrupted. A lost
+publication acknowledgement remains unknown until a matching provider comment
+can be confirmed. On restart the worker checks up to 32 recent unknown replies
+and at most 500 comments per issue. Inspect unresolved writes before issuing a
+new command. Multi-host deployments must coordinate admission in the host
+control plane.

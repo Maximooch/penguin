@@ -62,7 +62,7 @@ def create_app() -> FastAPI:
     # Initialize or reuse core instance
     core = get_or_create_core()
     router.core = core
-    github_webhook_router.core = core
+    app.state.core = core
 
     # Include API routes
     app.include_router(router)
@@ -569,34 +569,31 @@ Register an existing agent with a coordinator role.
 
 ### GitHub Integration Endpoints
 
-Penguin includes built-in GitHub webhook support for automated workflows.
-
 #### POST `/api/v1/integrations/github/webhook`
 
-Receive GitHub webhook events (configured in GitHub repository settings).
+The endpoint requires `GITHUB_WEBHOOK_SECRET`, a valid SHA-256 signature over
+the exact request bytes, and `X-GitHub-Delivery`. Set `GITHUB_REPOSITORY` to
+one owner and repository before enabling commands. Optional installation and
+numeric repository restrictions are described in the
+[GitHub configuration guide](../usage/github_contributions.md#webhook-commands).
 
-**Supported Events:**
-- `push`: Code push events
-- `pull_request`: PR creation, updates, and merges
-- `issues`: Issue creation and updates
-- `issue_comment`: Comments on issues
-- `pull_request_review`: PR reviews
-- `workflow_run`: GitHub Actions workflow results
+Only a new human `issue_comment` starting with `@Penguin` or an explicitly
+enabled review of a new pull request head can request work. Other signed events
+are acknowledged without running commands. Pending commands are checked against
+current GitHub permissions before any model call and again before posting.
 
-**Event Processing:**
-The webhook handler automatically:
-1. Validates webhook signatures (if `GITHUB_WEBHOOK_SECRET` is set)
-2. Routes events to appropriate agents based on configuration
-3. Triggers automated analysis, review, or response workflows
-4. Logs events for debugging and auditing
+| HTTP status | Meaning |
+| --- | --- |
+| 200 | Ping or ignored event |
+| 202 | Durable admission, with authorization and execution pending |
+| 400 / 401 / 403 | Invalid body or ID, signature failure, or wrong repository or actor |
+| 409 | The delivery or underlying comment or revision was already admitted |
+| 413 | Request exceeds the 2 MiB limit |
+| 503 | No active worker, admission capacity exhausted, or storage unavailable |
 
-**Configuration:**
-Set these environment variables:
-```bash
-GITHUB_WEBHOOK_SECRET=your-webhook-secret
-GITHUB_APP_ID=your-app-id  # Optional
-GITHUB_APP_PRIVATE_KEY_PATH=/path/to/key.pem  # Optional
-```
+A failed admission leaves the event available for redelivery. An admitted command
+has a durable identity across restarts. The worker does not retry an ambiguous
+write by sending a second comment.
 
 ### Conversation Endpoints
 
