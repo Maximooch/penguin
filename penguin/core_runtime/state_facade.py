@@ -28,6 +28,10 @@ class StateCoreFacade:
         """Register a callback for progress updates during multi-step processing."""
         core_state_runtime.register_progress_callback(self, callback)
 
+    def unregister_progress_callback(self, callback: Any) -> None:
+        """Detach a callback when its display is closed."""
+        core_state_runtime.unregister_progress_callback(self, callback)
+
     def notify_progress(
         self,
         iteration: int,
