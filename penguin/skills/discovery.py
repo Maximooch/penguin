@@ -14,6 +14,7 @@ from penguin.skills.packages import package_manifests
 from penguin.skills.parser import SkillParseError, parse_skill_file
 from penguin.skills.paths import (
     IGNORED_DIRECTORIES,
+    STAGING_NAME,
     directory_names,
     ordinary_directory,
 )
@@ -62,6 +63,8 @@ def _scan(
     root: Path, source: str, settings: SkillsConfig, diagnostics: list[SkillDiagnostic]
 ) -> Iterator[Path]:
     """Walk top-down and prune before descending into hostile or deep trees."""
+    if any(part.casefold() == STAGING_NAME for part in root.parts):
+        return
     remaining = min(100000, max(256, settings.max_skill_dirs * 32))
     queue = deque([(root, 0)])
     while queue:
@@ -96,7 +99,7 @@ def _scan(
         if "SKILL.md" in names:
             yield folder / "SKILL.md"
         for name in names:
-            if name in IGNORED_DIRECTORIES or name == "SKILL.md":
+            if name.casefold() in IGNORED_DIRECTORIES or name == "SKILL.md":
                 continue
             path = folder / name
             try:

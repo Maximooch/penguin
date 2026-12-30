@@ -31,6 +31,22 @@ _MAX_DESCRIPTION_CHARS = 1024
 _OPTIONAL_LIST_FIELDS = ("allowed-tools", "allowed_tools")
 
 
+def _validate_metadata(text: str) -> None:
+    """Keep YAML input and nested values safe to load, compare and serialize."""
+    if len(text) > 16384:
+        raise SkillParseError("Skill metadata exceeds limits or contains aliases")
+    depth = 0
+    for event in yaml.parse(text, Loader=_YAML_LOADER):
+        if getattr(event, "anchor", None) is not None:
+            raise SkillParseError("Skill metadata exceeds limits or contains aliases")
+        if isinstance(event, yaml.events.CollectionStartEvent):
+            depth += 1
+            if depth > 24:
+                raise SkillParseError("Skill metadata exceeds nesting limits")
+        elif isinstance(event, yaml.events.CollectionEndEvent):
+            depth -= 1
+
+
 def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     """Split YAML frontmatter from markdown body."""
     if not text.startswith("---\n") and text != "---":
@@ -46,11 +62,7 @@ def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         body_start += 1
 
     try:
-        if len(raw_frontmatter) > 16384 or any(
-            isinstance(token, (yaml.tokens.AliasToken, yaml.tokens.AnchorToken))
-            for token in yaml.scan(raw_frontmatter, Loader=_YAML_LOADER)
-        ):
-            raise SkillParseError("Skill metadata exceeds limits or contains aliases")
+        _validate_metadata(raw_frontmatter)
         frontmatter = yaml.load(raw_frontmatter, Loader=_YAML_LOADER) or {}
     except (yaml.YAMLError, RecursionError) as exc:
         raise SkillParseError("Invalid YAML frontmatter") from exc

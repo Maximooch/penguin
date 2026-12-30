@@ -169,6 +169,10 @@ Penguin exposes the same runtime through several surfaces:
 - [Protected file paths](docs/docs/advanced/security.md#sensitive-path-protection)
   take precedence over approval and full-access mode for structured file
   tools. This includes reads, comparisons, directory listings and searches.
+- Review [Agent Skills](docs/docs/usage/skills.md) with
+  `penguin skill install PATH --preview` and inspect installed scripts with
+  `penguin skill doctor`. GitHub imports require a matching SHA-256 digest
+  and owner confirmation at the local terminal.
 - [MCP desktop OAuth](docs/docs/system/mcp.md#desktop-oauth) supports
   explicitly configured HTTPS servers. Use `penguin mcp login NAME` for local
   sign-in and `penguin mcp logout NAME` to remove the encrypted local grant.

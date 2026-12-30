@@ -14,13 +14,24 @@ if TYPE_CHECKING:
 
 __all__ = [
     "IGNORED_DIRECTORIES",
+    "STAGING_NAME",
     "directory_names",
     "ordinary_directory",
     "read_skill_text",
 ]
 
+STAGING_NAME = ".skill-staging"
 IGNORED_DIRECTORIES = frozenset(
-    {".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv"}
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        "venv",
+        STAGING_NAME,
+    }
 )
 _MAX_MANIFEST = 256 * 1024
 
