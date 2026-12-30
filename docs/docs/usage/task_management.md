@@ -141,6 +141,21 @@ owner must pass its `claim_id`. Read full local details with
 `manager.runs.evidence(run_id)`. Keep secrets out of evidence. Excerpts and
 paths are stored in the workspace database.
 
+## Recovery after a process exits
+
+The web server checks project storage at startup and once per minute. It marks
+an interrupted Run stale after five minutes without a heartbeat when its local
+process has demonstrably exited. A pending cancellation has a one-minute grace
+period. Unknown, remote, inaccessible and reused process IDs do not establish
+owner death. Recovery records a skipped decision in the Run journal.
+
+Recovery only repairs the exact interrupted `running` task claim. The `active`
+queue remains available to its scheduler. A successful orphaned claim needs
+valid evidence for all five categories to reach review. An interrupted or
+unverified claim moves to `failed` for inspection. A cancelled claim moves to
+`cancelled`. Open questions, newer claims and active sibling attempts prevent
+automatic repair. Recovery never dispatches a model or retries a tool.
+
 ## Creating Effective Tasks
 
 ### Task Design Principles
