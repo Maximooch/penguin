@@ -63,7 +63,16 @@ def test_session_directory_binding_allows_equivalent_paths(
     target = tmp_path / "target"
     alias = tmp_path / "alias"
     target.mkdir()
-    alias.symlink_to(target, target_is_directory=True)
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # A directory junction exercises the same identity check on Windows
+        # without requiring Developer Mode or elevation.
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(alias))
 
     core = SimpleNamespace(_opencode_session_directories={})
     sid = "session_equivalent"
