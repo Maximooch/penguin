@@ -245,7 +245,9 @@ async def test_running_child_receives_steering_at_next_step(monkeypatch):
     monkeypatch.setattr(engine, "_persist_llm_request_lifecycle", lambda *args: None)
     provider_requests = []
 
-    async def provider(client, messages, *args):
+    async def provider(client, messages, *args, **kwargs):
+        if "cm" in kwargs:
+            assert kwargs["cm"] is cm
         provider_requests.append(messages)
         raise RuntimeError("fake provider boundary")
 
