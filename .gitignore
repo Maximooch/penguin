@@ -176,6 +176,10 @@ context/docs_cache/**/*
 
 # Local temp/test artifacts
 .tmp/
+/.crush/
+/context/bugs/raw/
+/context/bugs/*-logs.txt
+/context/bugs/regression-*.txt
 pytest-current
 projects.db
 
