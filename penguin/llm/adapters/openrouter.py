@@ -39,6 +39,7 @@ from penguin.llm.contracts import (
 from penguin.llm.openrouter_errors import openrouter_error
 from penguin.llm.openrouter_reasoning import ReasoningDetails
 from penguin.llm.provider_transform import build_llm_error, normalize_finish_reason
+from penguin.llm.tool_replay import repair_tool_replay
 from penguin.utils.callbacks import adapt_stream_callback
 
 from ..request_state import RequestStateOwner, scoped_request
@@ -1064,176 +1065,26 @@ class OpenRouterGateway(RequestStateOwner):
     def _clean_conversation_format(
         self, messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """
-        Prepare the conversation for the OpenAI SDK.
-
-        Preserve valid tool continuity for OpenRouter while repairing obviously
-        malformed tool context that can trigger SDK validation errors.
-        """
-        reformatted_messages = []
-        available_tool_call_ids: set[str] = set()
-
-        def _following_tool_result_ids(start_index: int) -> set[str]:
-            result_ids: set[str] = set()
-            cursor = start_index
-            while cursor < len(messages) and messages[cursor].get("role") == "tool":
-                tool_call_id = str(messages[cursor].get("tool_call_id") or "").strip()
-                if tool_call_id:
-                    result_ids.add(tool_call_id)
-                cursor += 1
-            return result_ids
-
-        def _tool_call_from_tool_message(
-            tool_message: dict[str, Any],
-        ) -> dict[str, Any] | None:
-            tool_call_id = str(tool_message.get("tool_call_id") or "").strip()
-            name = str(
-                tool_message.get("name") or tool_message.get("action_type") or ""
-            ).strip()
-            if not tool_call_id or not name:
-                return None
-            arguments = tool_message.get("tool_arguments")
-            if not isinstance(arguments, str) or not arguments.strip():
-                arguments = "{}"
-            return {
-                "id": tool_call_id,
-                "type": "function",
-                "function": {"name": name, "arguments": arguments},
-            }
-
-        for index, message in enumerate(messages):
-            reformatted_message = message.copy()
-
-            # Handle content field
-            if isinstance(message.get("content"), str):
-                content = message["content"]
-
-                # Remove orphaned references that can trigger validation.
-                if "call_" in content and ("tool_calls" not in message):
-                    # Replace call_id references with plain text to avoid SDK validation
-                    import re
-
-                    # Match call ids only: a standalone ``call_`` token whose
-                    # tail has a digit. Identifiers in code or prose such as
-                    # ``call_api`` or ``function_call_handler`` are left alone.
-                    content = re.sub(
-                        r"(?<![A-Za-z0-9_])call_(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]+",
-                        "[tool-call-reference]",
-                        content,
-                    )
-                    self.logger.debug("Reformatted tool call references in message")
-
-                reformatted_message["content"] = content
-
-            if message.get("role") == "assistant" and "tool_calls" in message:
-                tool_calls = message.get("tool_calls")
-                if not isinstance(tool_calls, list):
-                    tool_calls = []
-                valid_tool_calls = bool(tool_calls) and all(
-                    isinstance(tool_call, dict)
-                    and isinstance(tool_call.get("function"), dict)
-                    and str(tool_call.get("id") or "").strip()
-                    and str(tool_call.get("function", {}).get("name") or "").strip()
-                    for tool_call in tool_calls
+        """Render repaired history as Chat Completions messages."""
+        formatted = []
+        for message in repair_tool_replay(messages):
+            if message.get("role") != "tool":
+                formatted.append(message)
+            elif message.get("metadata", {}).get("async_tool_late_result"):
+                from penguin.tools.async_tool_bridge import (
+                    format_chat_completions_late_notification,
                 )
-                tool_call_ids = {
-                    str(tool_call.get("id") or "").strip()
-                    for tool_call in tool_calls
-                    if isinstance(tool_call, dict)
-                }
-                unique_tool_call_ids = len(tool_call_ids) == len(tool_calls)
-                following_tool_ids = _following_tool_result_ids(index + 1)
-                if (
-                    valid_tool_calls
-                    and unique_tool_call_ids
-                    and tool_call_ids.issubset(following_tool_ids)
-                ):
-                    self.logger.debug(
-                        "Preserving assistant tool_calls for OpenRouter continuity"
-                    )
-                    reformatted_message = {
-                        "role": "assistant",
-                        "content": message.get("content", ""),
-                        "tool_calls": tool_calls,
-                    }
-                    for key, value in message.items():
-                        if key not in ["role", "content", "tool_calls"]:
-                            reformatted_message[key] = value
-                    available_tool_call_ids.update(tool_call_ids)
-                else:
-                    self.logger.debug(
-                        "Flattening orphaned or malformed assistant tool calls"
-                    )
-                    reformatted_message = {
-                        "role": "assistant",
-                        "content": message.get("content", ""),
-                    }
-                    for key, value in message.items():
-                        if key not in ["role", "content", "tool_calls"]:
-                            reformatted_message[key] = value
 
-            elif message.get("role") == "tool":
-                tool_call_id = str(message.get("tool_call_id") or "").strip()
-                if tool_call_id and tool_call_id in available_tool_call_ids:
-                    self.logger.debug("Preserving OpenRouter tool message and call ID")
-                    reformatted_message = {
+                formatted.append(format_chat_completions_late_notification(message))
+            else:
+                formatted.append(
+                    {
                         "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": message.get("content", ""),
+                        "tool_call_id": message["tool_call_id"],
+                        "content": message["content"],
                     }
-                    available_tool_call_ids.discard(tool_call_id)
-                elif tool_call_id:
-                    from penguin.tools.async_tool_bridge import (
-                        format_chat_completions_late_notification,
-                        is_late_async_tool_message,
-                    )
-
-                    if is_late_async_tool_message(message):
-                        reformatted_message = format_chat_completions_late_notification(
-                            message
-                        )
-                    else:
-                        synthesized_tool_call = _tool_call_from_tool_message(message)
-                        if synthesized_tool_call:
-                            self.logger.debug(
-                                "Reconstructing an orphaned OpenRouter tool call"
-                            )
-                            reformatted_messages.append(
-                                {
-                                    "role": "assistant",
-                                    "content": "",
-                                    "tool_calls": [synthesized_tool_call],
-                                }
-                            )
-                            reformatted_message = {
-                                "role": "tool",
-                                "tool_call_id": tool_call_id,
-                                "content": message.get("content", ""),
-                            }
-                        else:
-                            self.logger.debug(
-                                "Flattening tool message without replay metadata"
-                            )
-                            reformatted_message = {
-                                "role": "user",
-                                "content": message.get("content", ""),
-                            }
-                else:
-                    self.logger.debug(
-                        "Flattening malformed tool message without tool_call_id"
-                    )
-                    reformatted_message = {
-                        "role": "user",
-                        "content": message.get("content", ""),
-                    }
-                    for key, value in message.items():
-                        if key not in ["role", "content", "tool_call_id"]:
-                            reformatted_message[key] = value
-
-            reformatted_messages.append(reformatted_message)
-
-        self.logger.debug("Processed %d messages for OpenRouter", len(messages))
-        return reformatted_messages
+                )
+        return formatted
 
     @scoped_request
     async def get_response(
