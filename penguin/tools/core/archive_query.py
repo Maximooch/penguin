@@ -9,7 +9,14 @@ from typing import Any
 
 from penguin.system.conversation import is_human_visible_message
 
-__all__ = ["ArchiveQuery", "MessageWindow", "archive_text", "bounded_limit", "visible"]
+__all__ = [
+    "ArchiveQuery",
+    "MessageWindow",
+    "archive_text",
+    "bounded_limit",
+    "dialog_text",
+    "visible",
+]
 
 _DIALOG_ROLES = frozenset({"user", "assistant"})
 _PAGE_SIZE = 30
@@ -89,6 +96,21 @@ def archive_text(content: Any) -> str:
     )
 
 
+def dialog_text(message: Any) -> str | None:
+    """Only index text that the local literal lookup is allowed to return."""
+    if not isinstance(message, dict):
+        return None
+    role = message.get("role")
+    if (
+        not isinstance(role, str)
+        or role not in _DIALOG_ROLES
+        or message.get("category", "DIALOG") != "DIALOG"
+        or not visible(message)
+    ):
+        return None
+    return archive_text(message.get("content"))
+
+
 def _original_offset(text: str, folded: str, offset: int) -> int:
     # Casefold can expand letters such as ß. Map the hit to the original
     # string before clipping so the excerpt still contains the match.
@@ -149,15 +171,8 @@ class ArchiveQuery:
 
     def match(self, message: Any, created_at: Any) -> tuple[float, int, str] | None:
         """Rank by occurrence count, breaking close matches by text density."""
-        if not isinstance(message, dict):
-            return None
-        role = message.get("role")
-        if (
-            not isinstance(role, str)
-            or role not in self.roles
-            or message.get("category", "DIALOG") != "DIALOG"
-            or not visible(message)
-        ):
+        text = dialog_text(message)
+        if text is None or message["role"] not in self.roles:
             return None
         if self.start is not None or self.end is not None:
             timestamp = _instant(message.get("timestamp") or created_at)
@@ -167,7 +182,6 @@ class ArchiveQuery:
                 return None
             if self.end is not None and timestamp > self.end:
                 return None
-        text = archive_text(message.get("content"))
         haystack = text if self.case_sensitive else text.casefold()
         offset = haystack.find(self.needle)
         if offset < 0:

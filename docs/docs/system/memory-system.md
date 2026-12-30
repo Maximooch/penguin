@@ -104,6 +104,29 @@ Detached child sessions and authenticated callers cannot use this local
 archive because older transcripts have no verifiable per-user owner. Shell
 and Python commands have their own execution permissions.
 
+### Optional local archive index
+
+Direct lookup works without an index. To speed up repeated searches of large
+archives, run `penguin archive refresh`. Pass `--workspace PATH` to select a
+different Penguin data workspace, or `--json` for counts. This local command
+requires a Python SQLite build with FTS5 trigram and in-memory database
+snapshot support. It does not contact a provider.
+
+The derived database, private integrity key and signature live under
+`~/.config/penguin/archive-index/`. The contentless index stores trigrams,
+relative file names and message positions. Treat it as sensitive even though
+it omits complete message bodies. It can contain terms from a deleted message
+until the next refresh. `penguin archive clear` removes this workspace's
+database, key and signature without changing transcripts. A coordination
+lock file can remain.
+
+Search verifies the database before opening it in memory. It reads each
+source through checked file handles and compares the exact bytes with the
+indexed digest. Unchanged files with no matches can skip JSON parsing. A
+changed or new file gets a direct scan, and results always come from the
+current JSON. Short queries, unsupported SQLite builds and failed integrity
+checks also use the direct scanner. A refresh never happens during a search.
+
 ## Access boundaries
 
 The local HTTP surface supports `POST /api/v1/memory/store`,

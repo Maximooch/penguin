@@ -6,6 +6,7 @@ truth. In particular, load_session can change current_session and restore backup
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import os
@@ -13,7 +14,11 @@ import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from penguin.security.approval_owner import approval_owner
+from penguin.system.execution_context import get_current_execution_context
 from penguin.system.session_paths import is_indirect_path, is_session_id
+from penguin.tools.core.archive_cache import ArchiveCache
+from penguin.tools.core.archive_index import build_index, load_plan
 from penguin.tools.core.archive_query import (
     ArchiveQuery,
     MessageWindow,
@@ -21,12 +26,15 @@ from penguin.tools.core.archive_query import (
     bounded_limit,
     visible,
 )
-from penguin.tools.core.file_reads import open_no_follow as _open_archive_file
+from penguin.tools.core.file_reads import (
+    open_no_follow as _open_archive_file,
+    pin_source_directory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-__all__ = ["open_session", "search"]
+__all__ = ["clear_index", "open_session", "refresh_index", "search"]
 
 _MAX_TEXT = 4000
 _MAX_SESSION_BYTES = 16 * 1024 * 1024
@@ -78,7 +86,7 @@ def _session_files(
                 yield agent, path
 
 
-def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
+def _read_bytes(root: Path, path: Path) -> tuple[bytearray | None, bool]:
     """Read bounded JSON through no-follow directory and file descriptors.
 
     Args:
@@ -86,7 +94,7 @@ def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
         path: Candidate root or direct-child session path.
 
     Returns:
-        Valid session data (if any) and whether the file exceeded the size cap.
+        Stable bytes (if any) and whether the file exceeded the size cap.
     """
     try:
         parts = path.relative_to(root).parts
@@ -112,18 +120,72 @@ def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
                 if not chunk:
                     break
                 raw.extend(chunk)
-        if len(raw) > _MAX_SESSION_BYTES:
-            return None, True
+            if len(raw) > _MAX_SESSION_BYTES:
+                return None, True
+            after = os.fstat(fd)
+            if (
+                len(raw) != info.st_size
+                or info.st_mtime_ns != after.st_mtime_ns
+                or after.st_nlink != 1
+                or (os.name != "nt" and not os.path.samestat(info, path.lstat()))
+            ):
+                return None, False
+            return raw, False
+    except (OSError, ValueError):
+        return None, False
+
+
+def _decode(path: Path, raw: bytearray) -> dict[str, Any] | None:
+    try:
         data = json.loads(raw)
         if (
             isinstance(data, dict)
             and isinstance(data.get("messages"), list)
             and data.get("id", path.stem) == path.stem
         ):
-            return data, False
-    except (OSError, ValueError, RecursionError):
-        pass
-    return None, False
+            return data
+    except (ValueError, RecursionError):
+        return None
+    return None
+
+
+def _local_root(workspace: str | Path, *, maintenance: bool = False) -> Path:
+    if approval_owner() is not None or (
+        maintenance and get_current_execution_context() is not None
+    ):
+        raise PermissionError("Archive maintenance requires a local operator")
+    return Path(workspace).expanduser().absolute() / "conversations"
+
+
+def refresh_index(workspace: str | Path) -> dict[str, int]:
+    """Explicitly rebuild the private, derived search index from JSON files."""
+    root = _local_root(workspace, maintenance=True)
+    skipped = 0
+
+    def sources() -> Iterator[tuple[str, bytes, list[Any]]]:
+        nonlocal skipped
+        with pin_source_directory(root):
+            for _, path in _session_files(root):
+                raw, _oversized = _read_bytes(root, path)
+                data = _decode(path, raw) if raw is not None else None
+                if raw is None or data is None:
+                    skipped += 1
+                    continue
+                yield (
+                    path.relative_to(root).as_posix(),
+                    hashlib.sha256(raw).digest(),
+                    data["messages"],
+                )
+
+    result = build_index(root, sources())
+    result["skipped"] += skipped
+    return result
+
+
+def clear_index(workspace: str | Path) -> bool:
+    """Remove only this workspace's derived search index and key."""
+    root = _local_root(workspace, maintenance=True)
+    return ArchiveCache.for_root(root).clear()
 
 
 def _label(value: Any, limit: int = 256) -> str | None:
@@ -186,7 +248,7 @@ def search(
         date_from=date_from,
         date_to=date_to,
     )
-    root = Path(workspace).expanduser().absolute() / "conversations"
+    root = _local_root(workspace)
     files = (
         _matches(root, session_id, agent_id)
         if session_id
@@ -194,12 +256,23 @@ def search(
     )
     skipped_large = 0
     count = bounded_limit(limit)
+    plan = load_plan(root, criteria.needle)
 
     def candidates() -> Iterator[tuple[tuple[float, int, str, int], dict[str, Any]]]:
         nonlocal skipped_large
         for agent, path in files:
-            data, too_large = _read(root, path)
+            raw, too_large = _read_bytes(root, path)
             skipped_large += too_large
+            if raw is None:
+                continue
+            selected = (
+                plan.candidates(path.relative_to(root).as_posix(), raw)
+                if plan
+                else None
+            )
+            if selected is not None and not selected:
+                continue
+            data = _decode(path, raw)
             if data is None:
                 continue
             try:
@@ -208,6 +281,8 @@ def search(
                 continue
             details = _session_details(agent, path, data)
             for index, message in enumerate(data["messages"]):
+                if selected is not None and index not in selected:
+                    continue
                 hit = criteria.match(message, details["created_at"])
                 if hit is None:
                     continue
@@ -254,7 +329,7 @@ def open_session(
     """
     if not isinstance(include_metadata, bool):
         raise ValueError("include_metadata must be a boolean")
-    root = Path(workspace).expanduser().absolute() / "conversations"
+    root = _local_root(workspace)
     matches = list(_matches(root, session_id, agent_id))
     if not matches:
         return {"error": "session_not_found", "session_id": session_id}
@@ -265,7 +340,8 @@ def open_session(
             "agent_ids": [agent for agent, _ in matches],
         }
     agent, path = matches[0]
-    data, too_large = _read(root, path)
+    raw, too_large = _read_bytes(root, path)
+    data = _decode(path, raw) if raw is not None else None
     if too_large:
         return {
             "error": "session_too_large",

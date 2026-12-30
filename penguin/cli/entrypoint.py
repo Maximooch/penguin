@@ -20,6 +20,7 @@ _DAEMON_COMMANDS = {"daemon", "maintenance", "schedule", "service"}
 _CLI_COMMANDS = {
     *_DAEMON_COMMANDS,
     "agent",
+    "archive",
     "chat",
     "config",
     "coord",
@@ -140,6 +141,10 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         from penguin.cli.project_list import main as project_list_main
 
         return project_list_main(args[2:])
+    if _first_arg(args) == "archive":
+        from penguin.cli.archive import main as archive_main
+
+        return archive_main(args[1:])
     if _first_arg(args) == "prompt":
         from penguin.cli.prompt_controls import main as prompt_main
 
