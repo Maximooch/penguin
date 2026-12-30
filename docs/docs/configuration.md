@@ -501,10 +501,7 @@ security:
   # Security mode: read_only, workspace, or full
   mode: workspace
 
-  # Enable/disable permission checks (set to false or use PENGUIN_YOLO=true to disable)
-  enabled: true
-
-  # Additional allowed paths beyond workspace/project (merged additively)
+  # Additional allowed paths in user settings
   allowed_paths:
     - /path/to/shared/resources
 
@@ -520,6 +517,12 @@ security:
     - git.push
     - git.force
 ```
+
+Permission checks start enabled. YAML and automatically loaded `.env` files
+cannot disable them. Only `PENGUIN_YOLO=true` in the launching process opts
+out. Project configuration can select `read_only`, add denied paths and
+require additional approvals. Broader modes and additional allowed paths
+belong in user settings.
 
 **Mode Descriptions:**
 - `read_only`: Agent can only read files, no modifications allowed

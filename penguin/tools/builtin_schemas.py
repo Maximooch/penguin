@@ -1549,7 +1549,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     "default_tools": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "List of tool names available to sub-agent (metadata only)",
+                        "description": "Restrict the child's tools by name. Parent and persona limits still apply. An empty list disables all tools.",
                     },
                     "initial_prompt": {
                         "type": "string",

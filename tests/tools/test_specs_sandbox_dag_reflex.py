@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,8 @@ from penguin.tools.spec_registry import ToolSpec, ToolSpecRegistry
 def test_tool_spec_registry_and_tool_manager_declarative_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from penguin.security.permission_engine import Operation
+    from penguin.security.tool_permissions import TOOL_OPERATION_MAP
     from penguin.tools.tool_manager import ToolManager
 
     called: list[dict[str, Any]] = []
@@ -60,8 +63,13 @@ def test_tool_spec_registry_and_tool_manager_declarative_registration(
     assert reg.runtime_metadata("ping_legacy")["parallel_safe"] is True
     assert reg.dispatch("ping_legacy", {"msg": "hi"}, {}) == {"result": "pong:hi"}
 
+    monkeypatch.delenv("PENGUIN_YOLO", raising=False)
     tm = ToolManager(config={}, log_error_func=lambda e, c: None, fast_startup=True)
     tm.register_tool_spec(spec)
+    denied = tm.execute_tool("ping_legacy", {"msg": "denied"})
+    assert json.loads(denied)["error"] == "permission_denied"
+    assert called == [{"msg": "hi"}]
+    monkeypatch.setitem(TOOL_OPERATION_MAP, "custom_ping", [Operation.MEMORY_READ])
     assert tm.execute_tool("ping_legacy", {"msg": "ok"}) == {"result": "pong:ok"}
 
     monkeypatch.setenv("PENGUIN_TOOL_PROFILE", "core")
@@ -78,7 +86,8 @@ def test_kernel_sandbox_profiles_and_argv(tmp_path: Path) -> None:
     )
     sb = build_seatbelt_profile(cfg)
     assert '(deny file-write* (subpath "/"))' in sb
-    assert str(tmp_path.resolve()) in sb
+    escaped = json.dumps(str(tmp_path.resolve()), ensure_ascii=False)
+    assert f"(allow file-write* (subpath {escaped}))" in sb
     assert "(deny network-outbound)" in sb
 
     bwrap = build_bwrap_argv(["bash", "-c", "echo hi"], cfg)

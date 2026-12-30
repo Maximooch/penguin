@@ -1635,7 +1635,11 @@ class ActionExecutor:
         end the task).
         """
 
-        policy = getattr(self.tool_manager, "tool_capability_policy", None)
+        policy = (
+            self.tool_manager.effective_tool_policy()
+            if hasattr(type(self.tool_manager), "effective_tool_policy")
+            else getattr(self.tool_manager, "tool_capability_policy", None)
+        )
         if policy is None or not policy.restricted:
             return None
         resolve = getattr(self.tool_manager, "_canonical_tool_name", None)

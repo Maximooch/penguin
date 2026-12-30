@@ -181,7 +181,7 @@ async def test_cancelling_a_stuck_process_tool_returns_within_the_grace(
         stuck.wait(10)
         return {"status": "completed"}
 
-    monkeypatch.setattr(manager, "execute_tool", blocked)
+    monkeypatch.setattr(manager, "_dispatch_granted", blocked)
     task = asyncio.create_task(
         manager.execute_tool_async("process_poll", {"process_id": "proc_x"})
     )

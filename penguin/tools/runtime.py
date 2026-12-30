@@ -866,6 +866,7 @@ def parse_ordered_tool_batch_plan(
     *,
     available_tool_names: Optional[set[str]] = None,
     available_tool_schemas: Optional[dict[str, dict[str, Any]]] = None,
+    can_use_tool: Optional[Callable[[str], bool]] = None,
 ) -> OrderedToolBatchPlan:
     """Parse and preflight a model-visible ordered batch call.
 
@@ -875,6 +876,7 @@ def parse_ordered_tool_batch_plan(
             calls. When supplied, each child must resolve to one of these names.
         available_tool_schemas: Optional tool schemas used for shallow required
             field validation before any child call executes.
+        can_use_tool: Optional capability check applied before name discovery.
 
     Returns:
         An `OrderedToolBatchPlan`. The `error` field is populated when preflight
@@ -935,6 +937,12 @@ def parse_ordered_tool_batch_plan(
                 parent_call_id=parent_call.id,
                 stop_on_error=stop_on_error,
                 error=f"child #{index + 1}: {name_error}",
+            )
+        if can_use_tool is not None and not can_use_tool(name):
+            return OrderedToolBatchPlan(
+                parent_call_id=parent_call.id,
+                stop_on_error=stop_on_error,
+                error=f"child #{index + 1}: tool_capability_denied for '{name}'",
             )
         if available_tool_names is not None and name not in available_tool_names:
             return OrderedToolBatchPlan(

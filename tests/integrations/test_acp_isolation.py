@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -285,11 +285,19 @@ async def test_actual_cli_isolated_mode_routes_two_sessions(tmp_path):
         assert {s["sessionId"] for s in sessions["sessions"]} == set(ids)
 
 
-def test_actual_core_construction_has_separate_engine_and_message_routes(tmp_path):
+def test_actual_core_construction_has_separate_engine_and_message_routes(
+    tmp_path, monkeypatch
+):
     from penguin.config import Config
     from penguin.core import PenguinCore
+    from penguin.core_runtime import agent_lifecycle
     from penguin.llm.model_config import ModelConfig
+    from penguin.system.execution_context import (
+        ExecutionContext,
+        execution_context_scope,
+    )
 
+    monkeypatch.setattr(agent_lifecycle, "APIClient", Mock())
     cores = []
     scopes = [RuntimeServices(), RuntimeServices()]
     for index, scope in enumerate(scopes):
@@ -326,6 +334,21 @@ def test_actual_core_construction_has_separate_engine_and_message_routes(tmp_pat
                 assert get_approval_manager() is not None
                 assert core.engine.conversation_manager is core.conversation_manager
         assert buses[0] is not buses[1]
+        allowed = ["read_file", "write_file"]
+        for core, scope, tool in zip(cores, scopes, allowed):
+            with scope.activate():
+                agent_lifecycle.create_sub_agent(
+                    core,
+                    "worker",
+                    parent_agent_id="default",
+                    share_session=False,
+                    default_tools=[tool],
+                )
+        with execution_context_scope(ExecutionContext(agent_id="worker")):
+            for core, scope, tool in zip(cores, scopes, allowed):
+                with scope.activate():
+                    names = {s["name"] for s in core.tool_manager.get_responses_tools()}
+                    assert names == {tool}
     finally:
         for core in cores:
             core.conversation_manager.session_manager._stop_auto_save.set()
@@ -488,6 +511,11 @@ async def test_same_named_native_children_messages_and_approvals_are_isolated(
         for root in ids:
             core = router.roots[root].agent.core
             core.emit_ui_event = core.event_bus.emit
+            # This fixture dispatches directly through the executor, bypassing
+            # the normal child admission which registers its tool policy.
+            core.tool_manager.agent_policies.register(
+                "worker", parent_agent_id="default", default_tools=["write_file"]
+            )
             core.tool_manager._permission_enabled = True
             core.tool_manager.check_tool_permission = lambda *_: (
                 PermissionResult.ASK,

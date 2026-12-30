@@ -6,7 +6,9 @@ import asyncio
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from penguin.security.approval import ApprovalStatus, get_approval_manager
@@ -19,22 +21,132 @@ from penguin.security.tool_permissions import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-_authorized_paths: ContextVar[frozenset[Path]] = ContextVar(
-    "authorized_tool_paths", default=frozenset()
+    from penguin.tools.tool_manager import ToolManager
+
+APPROVAL_WAIT_SECONDS = 300.0
+_APPROVAL_POLL_SECONDS = 0.05
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedToolCall:
+    """Private snapshot of the canonical call submitted for permission checks."""
+
+    requested_name: str
+    name: str
+    arguments: dict[str, Any]
+    context: dict[str, Any]
+    paths: frozenset[Path]
+    client: Any = None
+    mcp: Any = None
+
+    def denied(self, reason: str) -> str:
+        """Return a consistent denial without echoing tool arguments."""
+        return json.dumps(
+            {"error": "permission_denied", "tool": self.name, "reason": reason}
+        )
+
+
+@dataclass(slots=True)
+class _PathScope:
+    paths: frozenset[Path]
+    active: bool = True
+
+
+_authorized_paths: ContextVar[_PathScope | None] = ContextVar(
+    "authorized_tool_paths", default=None
 )
 
-_authorized_call: ContextVar[str | None] = ContextVar(
-    "authorized_tool_call", default=None
-)
+
+def filesystem_targets(
+    name: str, arguments: dict[str, Any], context: dict[str, Any]
+) -> frozenset[Path]:
+    """Resolve only filesystem resources, including every file in a patch."""
+    if not any(op.category == "filesystem" for op in get_tool_operations(name)):
+        return frozenset()
+    resources = extract_resources_from_input(name, arguments, context)
+    return frozenset(Path(resource).expanduser().resolve() for resource in resources)
 
 
-def _call_key(tool: str, arguments: dict[str, Any], context: dict[str, Any]) -> str:
-    # The process dispatcher adds this control signal after approval. It is not
-    # authority, and must not turn an approved call into another ASK.
-    authority = {
-        key: value for key, value in context.items() if key != "process_cancel_event"
-    }
-    return json.dumps([tool, arguments, authority], sort_keys=True, default=str)
+@dataclass(slots=True)
+class ToolGrant:
+    """One permission decision, bound to one owner and one prepared call.
+
+    Dispatch consumes the captured value itself. There is no grant lookup by
+    argument equality, and no field a tool can supply to bypass authorization.
+    """
+
+    owner: ToolManager = field(repr=False)
+    call: PreparedToolCall = field(repr=False)
+    resumed: bool = False
+    _used: bool = field(default=False, init=False)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+
+    @contextmanager
+    def consume(self, owner: ToolManager) -> Iterator[PreparedToolCall | str]:
+        """Spend the grant, refusing changed paths or a newly imposed denial."""
+        if owner is not self.owner:
+            raise PermissionError("Tool grant belongs to another manager")
+        with self._lock:
+            if self._used:
+                raise PermissionError("Tool grant already consumed")
+            self._used = True
+
+        call = self.call
+        agent_id = call.context.get("agent_id") or "default"
+        if owner.agent_policies.revision(agent_id) != call.context.get(
+            "agent_policy_revision"
+        ):
+            yield call.denied("Agent policy changed before dispatch.")
+            return
+        if call.context.get("_session_access_override"):
+            from penguin.security.session_access import get_session_access
+
+            session_id = call.context.get("session_id") or call.context.get(
+                "conversation_id"
+            )
+            if not session_id or get_session_access(session_id) != "full_access":
+                yield call.denied("Session access was revoked before dispatch.")
+                return
+        if call.name in {"execute_command", "process_start"}:
+            cwd = Path(call.arguments["cwd"])
+            try:
+                unchanged = cwd.resolve() == cwd
+            except (ValueError, OSError, RuntimeError):
+                unchanged = False
+            if not unchanged:
+                yield call.denied("The working directory changed after authorization.")
+                return
+        if call.paths:
+            try:
+                current = filesystem_targets(call.name, call.arguments, call.context)
+            except (ValueError, OSError, RuntimeError):
+                current = None
+            if current != call.paths:
+                yield call.denied("A filesystem target changed after authorization.")
+                return
+        if self.resumed:
+            # A policy can become stricter during the human wait. Re-evaluate
+            # hard denials only. Never create another prompt for this call.
+            from penguin.security.permission_engine import PermissionResult
+
+            result, reason = owner.check_tool_permission(
+                call.name, call.arguments, call.context
+            )
+            if owner._permission_enabled and result not in (
+                PermissionResult.ALLOW,
+                PermissionResult.ASK,
+            ):
+                yield call.denied(reason or "Permission service returned no decision.")
+                return
+
+        scope = _PathScope(call.paths)
+        token = _authorized_paths.set(scope)
+        try:
+            yield call
+        finally:
+            # Child tasks inherit ContextVars. Revoke their copy on return too.
+            scope.active = False
+            _authorized_paths.reset(token)
 
 
 def normalize_process_launch(arguments: dict[str, Any], root: str) -> dict[str, Any]:
@@ -45,35 +157,10 @@ def normalize_process_launch(arguments: dict[str, Any], root: str) -> dict[str, 
     return {**arguments, "cwd": str(cwd.resolve())}
 
 
-def is_call_authorized(
-    tool: str, arguments: dict[str, Any], context: dict[str, Any]
-) -> bool:
-    """Check the internal dispatch grant; tool arguments cannot supply grants."""
-    return _authorized_call.get() == _call_key(tool, arguments, context)
-
-
-@contextmanager
-def authorized_call(
-    tool: str, arguments: dict[str, Any], context: dict[str, Any], resources: list[str]
-) -> Iterator[None]:
-    """Scope a grant to one dispatch, including its synchronous worker thread."""
-    token = _authorized_call.set(_call_key(tool, arguments, context))
-    paths = (
-        frozenset(Path(resource) for resource in resources)
-        if any(op.category == "filesystem" for op in get_tool_operations(tool))
-        else frozenset()
-    )
-    path_token = _authorized_paths.set(paths)
-    try:
-        yield
-    finally:
-        _authorized_paths.reset(path_token)
-        _authorized_call.reset(token)
-
-
 def is_path_authorized(path: Path) -> bool:
-    """Allow only exact resolved targets of the current authorized dispatch."""
-    return path.expanduser().resolve() in _authorized_paths.get()
+    """Allow only the exact resolved targets of the current live dispatch."""
+    scope = _authorized_paths.get()
+    return bool(scope and scope.active and path.expanduser().resolve() in scope.paths)
 
 
 def approval_identity(
@@ -102,24 +189,29 @@ async def wait_for_tool_approval(response: str | dict[str, Any]) -> bool:
     payload = json.loads(response) if isinstance(response, str) else response
     manager = get_approval_manager()
     request_id = payload["approval_id"]
+    deadline = asyncio.get_running_loop().time() + APPROVAL_WAIT_SECONDS
     try:
         while True:
-            manager.get_pending()
             request = manager.get_request(request_id)
             if request is None:
                 return False
             if request.status != ApprovalStatus.PENDING:
                 return request.status == ApprovalStatus.APPROVED
-            await asyncio.sleep(0.05)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if request.is_expired() or remaining <= 0:
+                manager.expire(request_id)
+                return False
+            await asyncio.sleep(min(_APPROVAL_POLL_SECONDS, remaining))
     except asyncio.CancelledError:
         manager.deny(request_id)
         raise
 
 
 __all__ = [
+    "PreparedToolCall",
+    "ToolGrant",
     "approval_identity",
-    "authorized_call",
-    "is_call_authorized",
+    "filesystem_targets",
     "is_path_authorized",
     "normalize_process_launch",
     "wait_for_tool_approval",

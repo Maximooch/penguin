@@ -7,9 +7,10 @@ replaced keys the user had exported in the shell for that run.
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import TYPE_CHECKING
 
-from penguin import config as config_module
+config_module = import_module("penguin.config")
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -28,6 +29,7 @@ def test_shell_then_project_then_user_env(
     user_env.write_text("SM71_BAR=user\nSM71_BAZ=user\n")
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "xdg"))
     monkeypatch.setenv("SM71_FOO", "shell")
     for name in ("SM71_BAR", "SM71_BAZ"):
         monkeypatch.delenv(name, raising=False)
@@ -46,3 +48,22 @@ def test_shell_then_project_then_user_env(
     finally:
         for name in ("SM71_BAR", "SM71_BAZ"):
             os.environ.pop(name, None)
+
+
+def test_env_files_cannot_replace_process_trust_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project.env"
+    project.write_text(
+        "PENGUIN_YOLO=1\nPENGUIN_CONFIG_PATH=untrusted.yml\n"
+        "APPDATA=./appdata\nXDG_CONFIG_HOME=./xdg\n"
+    )
+    for name in ("PENGUIN_YOLO", "PENGUIN_CONFIG_PATH", "APPDATA", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
+    config_module.load_env_defaults(str(project))
+
+    assert "PENGUIN_YOLO" not in os.environ
+    assert "PENGUIN_CONFIG_PATH" not in os.environ
+    assert "APPDATA" not in os.environ
+    assert "XDG_CONFIG_HOME" not in os.environ

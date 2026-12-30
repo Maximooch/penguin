@@ -92,9 +92,6 @@ security:
   # Security mode: read_only, workspace, or full
   mode: workspace
   
-  # Enable/disable permission checks entirely
-  enabled: true
-  
   # Additional allowed paths (beyond workspace/project)
   allowed_paths:
     - /path/to/shared/resources
@@ -116,11 +113,15 @@ security:
 
 ### Environment Variables
 
-Security can be controlled via environment variables:
+Permission checks start enabled. To opt out for a trusted process, set
+`PENGUIN_YOLO=true` in the launching environment. YAML `security.enabled: false`
+and automatically loaded `.env` files cannot disable checks. Project files
+may request read-only mode, add denied paths and require extra approvals.
+Configure additional allowed paths or broader modes in your user settings.
 
 ```bash
-# Disable all permission checks (YOLO mode - use with caution!)
-PENGUIN_YOLO=true
+# Starts a local runtime with permission checks disabled. Use with caution.
+PENGUIN_YOLO=true uv run penguin-web
 ```
 
 > Note: `security.mode` itself is set from the YAML `security:` block or
@@ -129,8 +130,9 @@ PENGUIN_YOLO=true
 
 ### Runtime Configuration
 
-Security settings can be changed at runtime via the Web API or
-`RuntimeConfig` (`set_security_mode`, `set_security_enabled`):
+The Web API and `RuntimeConfig` can change the mode or restore checks after
+a YOLO startup. Attempts to disable checks through either endpoint return
+HTTP 400. A rejected update leaves the previous mode in effect.
 
 ```bash
 # Via API
@@ -138,8 +140,8 @@ curl -X PATCH http://127.0.0.1:9000/api/v1/security/config \
   -H "Content-Type: application/json" \
   -d '{"mode": "read_only"}'
 
-# Toggle YOLO mode (disables permission checks)
-curl -X POST "http://127.0.0.1:9000/api/v1/security/yolo?enable=true"
+# Restore permission checks
+curl -X POST "http://127.0.0.1:9000/api/v1/security/yolo?enable=false"
 
 # Read current security config
 curl http://127.0.0.1:9000/api/v1/security/config
@@ -179,6 +181,10 @@ TOOL_OPERATION_MAP = {
 ## Approval Flow
 
 When an operation returns `ASK`, the user must approve it before execution.
+An interactive call waits at most five minutes. A rejection, cancellation or
+timeout ends the request without running the tool. Approval resumes only the
+original call. A changed filesystem target or a newly imposed hard denial
+blocks dispatch.
 
 ### Web Interface
 
@@ -225,12 +231,49 @@ curl -X POST http://127.0.0.1:9000/api/v1/approvals/pre-approve \
 When approving a request, you can specify the scope:
 
 - `once` - Approve this single request only
-- `session` - Approve similar operations for the current session
+- `session` - Remember this tool, operation and literal resource in the current
+  session. The TUI's **always** reply uses this scope. A different agent, mode
+  or request policy requires a new decision. Process operations still require
+  a separate decision for each call.
 - `pattern` - Approve operations matching a resource pattern
 
 ## Multi-Agent Permissions
 
-When using multiple agents, each agent can have its own permission configuration.
+Penguin registers the default agent at startup. With permission checks enabled,
+an unknown agent or a tool without an operation classification is denied, even
+when the request supplies no policy. Each runtime has its own agent registry.
+Registering a custom tool schema alone does not authorize its handler. Include
+the tool's operations in `penguin.security.tool_permissions.TOOL_OPERATION_MAP`.
+
+For example, a custom tool that only reads an in-memory status value can
+declare its operation during trusted application startup.
+
+```python
+from penguin.security.permission_engine import Operation
+from penguin.security.tool_permissions import TOOL_OPERATION_MAP
+from penguin.tools.spec_registry import ToolSpec
+
+status = ToolSpec(
+    name="read_queue_status",
+    description="Return the current queue length.",
+    input_schema={"type": "object", "properties": {}},
+    handler=lambda args, context: {"queued": len(queue)},
+    mutates_state=False,
+    requires_approval=False,
+)
+TOOL_OPERATION_MAP[status.name] = [Operation.MEMORY_READ]
+tool_manager.register_tool_spec(status)
+```
+
+The operation map is process-wide. Use a unique name and list every operation
+the handler performs. File, process and network handlers need their respective
+operations and target checks.
+
+An agent's `default_tools` list limits both the model-visible tools and tool
+execution. An omitted list inherits the parent's tools. An empty list disables
+all tools. Persona, parent, explicit spawn and startup allowlists all apply,
+including to tool aliases. Operation and path restrictions apply independently.
+An agent's required approvals still apply when a request allows the operation.
 
 ### Agent Permission Configuration
 
@@ -241,10 +284,12 @@ Define permissions in your agent personas:
 agents:
   code-reviewer:
     persona: "Code Review Expert"
+    default_tools: [read_file, list_files, memory_search]
     permissions:
       mode: read_only
       operations:
         - filesystem.read
+        - filesystem.list
         - memory.read
       allowed_paths:
         - ./src

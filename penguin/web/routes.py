@@ -1643,7 +1643,7 @@ class SecurityConfigUpdate(BaseModel):
     """Request body for updating security configuration."""
 
     mode: Optional[str] = None  # read_only | workspace | full
-    enabled: Optional[bool] = None  # Toggle permission checks (YOLO mode)
+    enabled: Optional[bool] = None  # May restore checks after a YOLO startup.
 
 
 class ApprovalAction(BaseModel):
@@ -3627,9 +3627,9 @@ async def handle_chat_message(
             status_code=403,
             detail="Runtime permission overrides require Link execution authority.",
         )
-    if (
-        request.permission_mode is not None or request.approval_policy is not None
-    ) and os.environ.get("PENGUIN_YOLO", "").lower() in {"1", "true", "yes"}:
+    if (request.permission_mode is not None or has_link_assignment_policy) and not (
+        _runtime_security_enabled(core)
+    ):
         raise HTTPException(
             status_code=503,
             detail="Runtime permission enforcement is disabled by PENGUIN_YOLO.",
@@ -7819,6 +7819,15 @@ def _get_default_capabilities(mode: str, enabled: bool) -> Dict[str, Any]:
         }
 
 
+def _runtime_security_enabled(core: PenguinCore) -> bool:
+    """Prefer the effective runtime state after a user restores checks."""
+    from penguin.config_security import security_enabled
+
+    runtime = getattr(core, "runtime_config", None)
+    enabled = getattr(runtime, "security_enabled", None)
+    return enabled if isinstance(enabled, bool) else security_enabled()
+
+
 @router.get("/api/v1/security/config")
 async def get_security_config(core: PenguinCore = Depends(get_core)):
     """Get current security/permission configuration.
@@ -7837,7 +7846,7 @@ async def get_security_config(core: PenguinCore = Depends(get_core)):
         else:
             # Fallback to defaults
             mode = "workspace"
-            enabled = True
+            enabled = _runtime_security_enabled(core)
             workspace_root = str(WORKSPACE_PATH)
             project_root = os.getcwd()
 
@@ -7876,7 +7885,7 @@ async def update_security_config(
 
     Allows changing:
     - mode: Permission mode (read_only, workspace, full)
-    - enabled: Toggle permission checks (False = YOLO mode)
+    - enabled: Restore permission checks (True)
 
     Changes take effect immediately for new tool executions.
     """
@@ -7887,6 +7896,11 @@ async def update_security_config(
                 status_code=503, detail="Runtime configuration not available"
             )
 
+        if request.enabled is False:
+            raise HTTPException(
+                status_code=400,
+                detail="Only PENGUIN_YOLO at startup may disable security checks",
+            )
         results = []
 
         # Update mode if provided
@@ -7929,13 +7943,7 @@ async def update_security_config(
 
 @router.post("/api/v1/security/yolo")
 async def toggle_yolo_mode(enable: bool = True, core: PenguinCore = Depends(get_core)):
-    """Quick toggle for YOLO mode (disable/enable all permission checks).
-
-    Args:
-        enable: True to enable YOLO mode (disable checks), False to restore checks
-
-    This is a convenience endpoint equivalent to PATCH /api/v1/security/config with enabled=!enable
-    """
+    """Restore permission checks with enable=false after a YOLO startup."""
     try:
         runtime_config = getattr(core, "runtime_config", None)
         if not runtime_config:
@@ -7943,8 +7951,12 @@ async def toggle_yolo_mode(enable: bool = True, core: PenguinCore = Depends(get_
                 status_code=503, detail="Runtime configuration not available"
             )
 
-        # YOLO mode means checks are DISABLED
-        result = runtime_config.set_security_enabled(not enable)
+        if enable:
+            raise HTTPException(
+                status_code=400,
+                detail="Only PENGUIN_YOLO at startup may disable security checks",
+            )
+        result = runtime_config.set_security_enabled(True)
 
         return {
             "success": True,
@@ -8159,21 +8171,7 @@ async def reply_permission_request(
         elif reply == "once":
             resolved = manager.approve(request_id, scope=ApprovalScope.ONCE)
         elif reply == "always":
-            raw_pattern = existing_dict.get("resource")
-            pattern = (
-                raw_pattern.strip()
-                if isinstance(raw_pattern, str) and raw_pattern.strip()
-                else "*"
-            )
-            # A displayed literal target must not become a glob grant.
-            pattern = (
-                pattern.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
-            )
-            resolved = manager.approve(
-                request_id,
-                scope=ApprovalScope.PATTERN,
-                pattern=pattern,
-            )
+            resolved = manager.approve(request_id, scope=ApprovalScope.SESSION)
         else:
             raise HTTPException(
                 status_code=400,
@@ -8388,6 +8386,8 @@ async def get_session_approvals(session_id: str):
                 {
                     "operation": a.operation,
                     "pattern": a.pattern,
+                    "resource": a.resource,
+                    "tool_name": a.tool_name,
                     "created_at": a.created_at.isoformat(),
                     "expires_at": a.expires_at.isoformat() if a.expires_at else None,
                 }
@@ -8514,7 +8514,7 @@ async def approve_request(
 
         return {
             "success": True,
-            "message": f"Request approved with scope '{action.scope}'",
+            "message": f"Request approved with scope '{result.resolution_scope.value}'",
             "request": result.to_dict(),
         }
 

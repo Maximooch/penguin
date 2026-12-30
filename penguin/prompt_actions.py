@@ -786,7 +786,7 @@ Create a child agent for isolated or shared-session work.
 - `share_context_window` (optional, default: `false`)
 - `shared_context_window_max_tokens` (optional int)
 - `model_config_id`, `model_overrides`, `model_output_max_tokens` (optional)
-- `default_tools` (optional list; metadata only)
+- `default_tools` (optional tool allowlist, narrowed by parent and persona limits)
 - `initial_prompt` (optional)
 - `background` (optional, default: `false`)
 
