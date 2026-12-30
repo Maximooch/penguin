@@ -31,6 +31,7 @@ def _nx():
 
 from .artifacts import artifact_ready, prepare_artifact
 from .clarification_policy import blueprint_wait_policy, wait_seconds
+from .markdown import initial_tasks, save_import
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -140,6 +141,7 @@ class ProjectManager:
         budget_tokens: Optional[int] = None,
         budget_minutes: Optional[int] = None,
         workspace_path: Optional[Union[str, Path]] = None,
+        initial_task_titles: list[str] | None = None,
         **metadata
     ) -> Project:
         """Create a new project.
@@ -150,6 +152,7 @@ class ProjectManager:
             tags: Optional list of tags for categorization
             budget_tokens: Optional token budget limit
             budget_minutes: Optional time budget in minutes
+            initial_task_titles: Independent Markdown tasks to insert atomically
             **metadata: Additional project metadata
             
         Returns:
@@ -171,7 +174,11 @@ class ProjectManager:
         project_id = self._generate_id(name)
         
         # Set up workspace paths
-        if workspace_path is not None:
+        if initial_task_titles is not None:
+            if workspace_path is not None:
+                raise ValidationError("Markdown imports allocate their own project directory")
+            workspace_path = self.artifact_root / "projects" / project_id
+        elif workspace_path is not None:
             explicit_workspace_path = Path(workspace_path).expanduser().resolve()
             workspace_path = explicit_workspace_path
         else:
@@ -192,18 +199,26 @@ class ProjectManager:
             budget_minutes=budget_minutes
         )
         
-        # Create directories
-        workspace_path.mkdir(parents=True, exist_ok=True)
-        context_path.mkdir(parents=True, exist_ok=True)
-        
-        # Save to storage
-        self.storage.create_project(project)
+        tasks = (
+            initial_tasks(project, initial_task_titles, self._generate_id)
+            if initial_task_titles is not None else []
+        )
+        if tasks:
+            save_import(self.storage, project, tasks)
+        else:
+            workspace_path.mkdir(parents=True, exist_ok=True)
+            context_path.mkdir(parents=True, exist_ok=True)
+            self.storage.create_project(project)
         
         # Publish event
         self._publish_event("project_created", {
             "project_id": project.id,
             "project_name": project.name
         })
+        for task in tasks:
+            self._publish_event("task_created", {
+                "project_id": project.id, "task_id": task.id, "task_title": task.title,
+            })
         
         logger.info(f"Created project: {name} ({project.id})")
         return project

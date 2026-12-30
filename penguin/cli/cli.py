@@ -225,6 +225,7 @@ else:
 
 from penguin._version import __version__
 from penguin.cli.interface import PenguinInterface
+from penguin.cli.project_list import project_list
 from penguin.config import (
     DEFAULT_MODEL,
     DEFAULT_PROVIDER,
@@ -2576,61 +2577,7 @@ def project_create(
     asyncio.run(_async_project_create())
 
 
-@project_app.command("list")
-def project_list():
-    """List all projects"""
-
-    async def _async_project_list():
-        console.print("[bold cyan]🐧 Projects:[/bold cyan]")
-
-        await _initialize_core_components_globally()
-
-        if not _core or not _core.project_manager:
-            console.print("[red]Error: Project manager not available[/red]")
-            raise typer.Exit(code=1)
-
-        try:
-            projects = await _core.project_manager.list_projects_async()
-
-            if not projects:
-                console.print(
-                    "[yellow]No projects found. Create one with 'penguin project create <name>'[/yellow]"
-                )
-                return
-
-            from rich.table import Table
-
-            table = Table(show_header=True, header_style="bold magenta")
-            table.add_column("ID", style="dim", width=8)
-            table.add_column("Name", style="cyan")
-            table.add_column("Status", style="green")
-            table.add_column("Tasks", style="yellow")
-            table.add_column("Created", style="dim")
-
-            for project in projects:
-                # Get task count for this project
-                project_tasks = await _core.project_manager.list_tasks_async(
-                    project_id=project.id
-                )
-                task_count = len(project_tasks)
-
-                table.add_row(
-                    project.id[:8],
-                    project.name,
-                    project.status,  # Project status is a string, not an enum
-                    str(task_count),
-                    project.created_at[:16]
-                    if project.created_at
-                    else "Unknown",  # created_at is ISO string, take first 16 chars (YYYY-MM-DD HH:MM)
-                )
-
-            console.print(table)
-
-        except Exception as e:
-            console.print(f"[red]Error listing projects: {e}[/red]")
-            raise typer.Exit(code=1)
-
-    asyncio.run(_async_project_list())
+project_app.command("list")(project_list)
 
 
 
