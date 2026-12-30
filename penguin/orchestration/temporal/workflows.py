@@ -1,55 +1,40 @@
-"""Temporal workflow definitions for ITUV lifecycle.
+"""Deterministic ITUV orchestration. Only activities touch the project runtime."""
 
-The ITUVWorkflow orchestrates the four phases (IMPLEMENT, TEST, USE, VERIFY)
-with proper error handling, retries, signals, and queries.
-"""
+from __future__ import annotations
 
-import logging
+import asyncio
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Dict, List, Optional
-
-logger = logging.getLogger(__name__)
-
-# Check if temporalio is available
-try:
-    from temporalio import workflow
-    from temporalio.common import RetryPolicy
-    TEMPORAL_AVAILABLE = True
-except ImportError:
-    TEMPORAL_AVAILABLE = False
-    # Create dummy decorators
-    class workflow:
-        @staticmethod
-        def defn(cls):
-            return cls
-        @staticmethod
-        def run(func):
-            return func
-        @staticmethod
-        def signal(func):
-            return func
-        @staticmethod
-        def query(func):
-            return func
-    
-    class RetryPolicy:
-        def __init__(self, **kwargs):
-            pass
+from typing import Any
 
 from .activities import (
     PhaseInput,
     PhaseOutput,
     implement_activity,
+    release_activity,
+    submit_activity,
     test_activity,
     use_activity,
     verify_activity,
 )
 
+try:
+    from temporalio import workflow
+    from temporalio.common import RetryPolicy
+except ImportError:
+    workflow = None
+
+__all__ = ["ITUVWorkflow", "ITUVWorkflowInput", "ITUVWorkflowResult", "WorkflowPhase"]
+
+
+def _decorator(name: str):
+    return getattr(workflow, name) if workflow is not None else lambda fn: fn
+
 
 class WorkflowPhase(str, Enum):
-    """ITUV workflow phases."""
+    """Recorded phase identifiers retained for existing clients."""
+
     PENDING = "pending"
     IMPLEMENT = "implement"
     TEST = "test"
@@ -63,221 +48,199 @@ class WorkflowPhase(str, Enum):
 
 @dataclass
 class ITUVWorkflowInput:
-    """Input for ITUV workflow."""
+    """Project identifiers and operator limits."""
+
     task_id: str
-    blueprint_id: Optional[str] = None
-    config: Optional[Dict[str, Any]] = None
+    blueprint_id: str | None = None
+    config: dict[str, Any] | None = None
 
 
 @dataclass
 class ITUVWorkflowResult:
-    """Result of ITUV workflow."""
+    """Final workflow outcome and compact review evidence."""
+
     success: bool
     phase: WorkflowPhase
-    phase_results: List[Dict[str, Any]]
-    artifacts: Dict[str, Any]
-    error_message: Optional[str] = None
+    phase_results: list[dict[str, Any]]
+    artifacts: dict[str, Any]
+    error_message: str | None = None
 
 
-@workflow.defn
+@_decorator("defn")
 class ITUVWorkflow:
-    """Temporal workflow for ITUV lifecycle execution.
-    
-    This workflow:
-    1. Executes phases sequentially: IMPLEMENT → TEST → USE → VERIFY
-    2. Handles retries with backoff for each phase
-    3. Supports pause/resume/cancel signals
-    4. Provides status queries
-    5. Collects artifacts from each phase
-    """
-    
+    """Run a single claim to review or settle it on failure or cancellation."""
+
     def __init__(self):
         self._phase = WorkflowPhase.PENDING
         self._paused = False
         self._cancelled = False
-        self._feedback: Optional[Dict[str, Any]] = None
-        self._phase_results: List[Dict[str, Any]] = []
-        self._artifacts: Dict[str, Any] = {}
+        self._settling = False
+        self._feedback: dict[str, Any] | None = None
+        self._phase_results: list[dict[str, Any]] = []
+        self._artifacts: dict[str, Any] = {}
         self._progress = 0
-        self._error_message: Optional[str] = None
-        self._context_snapshot_id: Optional[str] = None
-    
-    @workflow.run
-    async def run(self, input: ITUVWorkflowInput) -> ITUVWorkflowResult:
-        """Execute the ITUV workflow.
-        
-        Args:
-            input: Workflow input with task_id and config.
-            
-        Returns:
-            Workflow result with phase results and artifacts.
-        """
-        config = input.config or {}
-        
-        # Default timeouts
-        phase_timeouts = config.get("phase_timeouts", {
-            "implement": 600,
-            "test": 300,
-            "use": 180,
-            "verify": 120,
-        })
-        
-        # Retry policy
-        retry_policy = RetryPolicy(
-            initial_interval=timedelta(seconds=config.get("initial_interval_sec", 1)),
-            maximum_interval=timedelta(seconds=config.get("max_interval_sec", 60)),
-            backoff_coefficient=config.get("backoff_coefficient", 2.0),
-            maximum_attempts=config.get("max_retries", 3) + 1,
+        self._error_message: str | None = None
+
+    def _now(self) -> str:
+        if workflow is None:
+            return datetime.utcnow().isoformat()
+        return workflow.now().replace(tzinfo=None).isoformat()
+
+    def _id(self) -> str:
+        if workflow is None:
+            return "unbound"
+        return workflow.info().workflow_id
+
+    async def _checkpoint(self) -> bool:
+        if self._paused and workflow is not None:
+            await workflow.wait_condition(lambda: not self._paused or self._cancelled)
+        return not self._cancelled and not self._paused
+
+    async def _invoke(self, fn: Any, request: PhaseInput, seconds: int) -> PhaseOutput:
+        if workflow is None:
+            return await fn(request)
+        # A missed completion may hide a successful external side effect.
+        # Only claim release is idempotent and safe to retry automatically.
+        attempts = 3 if fn is release_activity else 1
+        return await workflow.execute_activity(
+            fn,
+            request,
+            start_to_close_timeout=timedelta(seconds=seconds),
+            retry_policy=RetryPolicy(maximum_attempts=attempts),
         )
-        
-        phases = [
-            (WorkflowPhase.IMPLEMENT, implement_activity, phase_timeouts.get("implement", 600)),
-            (WorkflowPhase.TEST, test_activity, phase_timeouts.get("test", 300)),
-            (WorkflowPhase.USE, use_activity, phase_timeouts.get("use", 180)),
-            (WorkflowPhase.VERIFY, verify_activity, phase_timeouts.get("verify", 120)),
-        ]
-        
-        progress_per_phase = 100 // len(phases)
-        
-        for i, (phase, activity, timeout) in enumerate(phases):
-            # Check for cancellation
-            if self._cancelled:
-                self._phase = WorkflowPhase.CANCELLED
-                return ITUVWorkflowResult(
-                    success=False,
-                    phase=self._phase,
-                    phase_results=self._phase_results,
-                    artifacts=self._artifacts,
-                    error_message="Workflow cancelled",
-                )
-            
-            # Wait while paused
-            while self._paused:
-                if TEMPORAL_AVAILABLE:
-                    await workflow.wait_condition(lambda: not self._paused or self._cancelled)
-                if self._cancelled:
-                    break
-            
-            if self._cancelled:
-                continue
-            
-            # Update phase
-            self._phase = phase
-            
-            # Prepare activity input
-            phase_input = PhaseInput(
-                workflow_id=workflow.info().workflow_id if TEMPORAL_AVAILABLE else "native",
-                task_id=input.task_id,
-                blueprint_id=input.blueprint_id,
-                context_snapshot_id=self._context_snapshot_id,
-                config=config,
-            )
-            
-            # Execute activity
-            try:
-                if TEMPORAL_AVAILABLE:
-                    result: PhaseOutput = await workflow.execute_activity(
-                        activity,
-                        phase_input,
-                        start_to_close_timeout=timedelta(seconds=timeout),
-                        retry_policy=retry_policy,
-                    )
-                else:
-                    # Fallback for when Temporal is not available
-                    result = await activity(phase_input)
-                
-                # Record result
-                phase_result = {
-                    "phase": phase.value,
-                    "success": result.success,
-                    "artifacts": result.artifacts,
-                    "error_message": result.error_message,
-                }
-                self._phase_results.append(phase_result)
-                
-                # Update context snapshot
-                if result.context_snapshot_id:
-                    self._context_snapshot_id = result.context_snapshot_id
-                
-                # Merge artifacts
-                self._artifacts[phase.value] = result.artifacts
-                
-                # Update progress
-                self._progress = (i + 1) * progress_per_phase
-                
-                # Check for failure
-                if not result.success:
-                    self._phase = WorkflowPhase.FAILED
-                    self._error_message = result.error_message
-                    return ITUVWorkflowResult(
-                        success=False,
-                        phase=self._phase,
-                        phase_results=self._phase_results,
-                        artifacts=self._artifacts,
-                        error_message=result.error_message,
-                    )
-            
-            except Exception as e:
-                self._phase = WorkflowPhase.FAILED
-                self._error_message = str(e)
-                self._phase_results.append({
-                    "phase": phase.value,
-                    "success": False,
-                    "artifacts": {},
-                    "error_message": str(e),
-                })
-                return ITUVWorkflowResult(
-                    success=False,
-                    phase=self._phase,
-                    phase_results=self._phase_results,
-                    artifacts=self._artifacts,
-                    error_message=str(e),
-                )
-        
-        # All phases completed successfully
-        self._phase = WorkflowPhase.COMPLETED
-        self._progress = 100
-        
-        return ITUVWorkflowResult(
-            success=True,
-            phase=self._phase,
-            phase_results=self._phase_results,
-            artifacts=self._artifacts,
-        )
-    
-    # Signals
-    
-    @workflow.signal
-    async def pause(self) -> None:
-        """Pause workflow execution."""
-        self._paused = True
-        self._phase = WorkflowPhase.PAUSED
-        logger.info("Workflow paused")
-    
-    @workflow.signal
-    async def resume(self) -> None:
-        """Resume workflow execution."""
+
+    def _result(
+        self, phase: WorkflowPhase, error: str | None = None
+    ) -> ITUVWorkflowResult:
+        self._settling = True
+        self._phase = phase
         self._paused = False
-        # Phase will be updated when execution continues
-        logger.info("Workflow resumed")
-    
-    @workflow.signal
+        self._error_message = error
+        return ITUVWorkflowResult(
+            phase == WorkflowPhase.COMPLETED,
+            phase,
+            self._phase_results,
+            self._artifacts,
+            error,
+        )
+
+    @_decorator("run")
+    async def run(self, input: ITUVWorkflowInput) -> ITUVWorkflowResult:
+        """Execute four phases and submit for human review only after all pass."""
+        limits = (input.config or {}).get("phase_timeouts") or {}
+        phases = (
+            (WorkflowPhase.IMPLEMENT, implement_activity, 600),
+            (WorkflowPhase.TEST, test_activity, 300),
+            (WorkflowPhase.USE, use_activity, 180),
+            (WorkflowPhase.VERIFY, verify_activity, 120),
+        )
+        workflow_id = self._id()
+
+        def request() -> PhaseInput:
+            return PhaseInput(
+                workflow_id,
+                input.task_id,
+                input.blueprint_id,
+                None,
+                {},
+                evidence=dict(self._artifacts),
+                cancelled=self._cancelled,
+            )
+
+        attempted = False
+        try:
+            for i, (phase, fn, default_seconds) in enumerate(phases):
+                if not await self._checkpoint():
+                    break
+                self._phase = phase
+                started = self._now()
+                attempted = True
+                result = await self._invoke(
+                    fn, request(), limits.get(phase.value, default_seconds)
+                )
+                self._phase_results.append(
+                    {
+                        "phase": phase.value,
+                        "started_at": started,
+                        "completed_at": self._now(),
+                        "success": result.success,
+                        "artifacts": result.artifacts,
+                        "error_message": result.error_message,
+                    }
+                )
+                if result.success is not True:
+                    self._error_message = (
+                        result.error_message or f"{phase.value} failed"
+                    )
+                    break
+                self._artifacts[phase.value] = result.artifacts
+                self._progress = min(99, (i + 1) * 100 // len(phases))
+            else:
+                if await self._checkpoint():
+                    self._settling = True
+                    submission = await self._invoke(submit_activity, request(), 60)
+                    if (
+                        submission.success is True
+                        and submission.artifacts.get("review_submitted") is True
+                    ):
+                        self._progress = 100
+                        return self._result(WorkflowPhase.COMPLETED)
+                    self._error_message = (
+                        submission.error_message or "Review submission failed"
+                    )
+        except asyncio.CancelledError:
+            self._cancelled = True
+            raise
+        except Exception as exc:
+            self._error_message = (
+                f"{self._phase.value} activity failed ({type(exc).__name__})"
+            )
+        finally:
+            self._settling = True
+            if attempted and self._phase != WorkflowPhase.COMPLETED:
+                try:
+                    release = await self._invoke(release_activity, request(), 30)
+                    if release.success is not True:
+                        self._error_message = "Claim release could not be confirmed"
+                except Exception as exc:
+                    self._error_message = f"Claim release failed ({type(exc).__name__})"
+
+        if self._cancelled:
+            return self._result(
+                WorkflowPhase.CANCELLED, self._error_message or "Workflow cancelled"
+            )
+        return self._result(
+            WorkflowPhase.FAILED, self._error_message or "Workflow did not complete"
+        )
+
+    @_decorator("signal")
+    async def pause(self) -> None:
+        """Hold the next phase without replacing its current identity."""
+        if not self._settling and not self._cancelled:
+            self._paused = True
+
+    @_decorator("signal")
+    async def resume(self) -> None:
+        """Continue a paused workflow."""
+        if not self._settling:
+            self._paused = False
+
+    @_decorator("signal")
     async def cancel(self) -> None:
-        """Cancel workflow execution."""
-        self._cancelled = True
-        logger.info("Workflow cancellation requested")
-    
-    @workflow.signal
-    async def inject_feedback(self, feedback: Dict[str, Any]) -> None:
-        """Inject human feedback into workflow."""
-        self._feedback = feedback
-        logger.info(f"Feedback injected: {feedback}")
-    
-    # Queries
-    
-    @workflow.query
-    def get_status(self) -> Dict[str, Any]:
-        """Get current workflow status."""
+        """Cancel at a phase boundary before submission."""
+        if not self._settling:
+            self._cancelled = True
+            self._paused = False
+
+    @_decorator("signal")
+    async def inject_feedback(self, feedback: dict[str, Any]) -> None:
+        """Retain feedback separately from the worker command and evidence."""
+        if not self._settling:
+            self._feedback = feedback
+
+    @_decorator("query")
+    def get_status(self) -> dict[str, Any]:
+        """Return execution state for the client projection."""
         return {
             "phase": self._phase.value,
             "paused": self._paused,
@@ -285,19 +248,18 @@ class ITUVWorkflow:
             "progress": self._progress,
             "error_message": self._error_message,
         }
-    
-    @workflow.query
-    def get_progress(self) -> int:
-        """Get workflow progress percentage."""
-        return self._progress
-    
-    @workflow.query
-    def get_artifacts(self) -> Dict[str, Any]:
-        """Get collected artifacts."""
-        return self._artifacts
-    
-    @workflow.query
-    def get_phase_results(self) -> List[Dict[str, Any]]:
-        """Get results from completed phases."""
-        return self._phase_results
 
+    @_decorator("query")
+    def get_progress(self) -> int:
+        """Return the committed percentage."""
+        return self._progress
+
+    @_decorator("query")
+    def get_artifacts(self) -> dict[str, Any]:
+        """Return passing phase evidence."""
+        return self._artifacts
+
+    @_decorator("query")
+    def get_phase_results(self) -> list[dict[str, Any]]:
+        """Return completed phase results, including failures."""
+        return self._phase_results

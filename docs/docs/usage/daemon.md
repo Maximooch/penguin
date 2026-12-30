@@ -132,3 +132,87 @@ The preview reports the stores and whether ledger cleanup would run.
 To opt in to a daily pass at 03:15 local time, add `--maintenance` to
 `penguin service install`. This adds a systemd user timer or a scheduled
 LaunchAgent. Uninstalling removes those units along with the gateway.
+
+
+## Scheduled reports
+
+The local daemon can run a finite number of tool-free reports. Each report
+uses a fresh conversation with the primary agent and an explicitly selected
+model. It cannot claim a task, call tools, spawn agents or inherit interactive
+[workspace notes](workspace_notes.md). A normal web server does not run the
+scheduler. No OS scheduler or separate service is necessary.
+
+### Approve a schedule
+
+Prepare a JSON job file. This example requests up to five weekday reports
+when the set of ready tasks in a project changes.
+
+```json
+{
+  "id": "weekday-review",
+  "cron_expression": "0 9 * * 1-5",
+  "project_id": "proj_example",
+  "provider": "ollama",
+  "model": "my-local-model",
+  "api_base": "http://127.0.0.1:11434/v1",
+  "prompt": "Group ready tasks by area and identify the first item to review.",
+  "max_runs": 5,
+  "maximum_micros": 25000,
+  "timeout_seconds": 120,
+  "delivery": "human"
+}
+```
+
+Review the prompt, workspace, model, provider, endpoint, caps and cadence
+before running `add`. The command authorizes future model calls. Use the same
+`--workspace` and `PENGUIN_DAEMON_HOME` for all commands and the daemon.
+
+```bash
+penguin schedule add --spec report.json
+penguin schedule list
+penguin schedule history weekday-review --limit 10
+penguin schedule pause weekday-review
+penguin schedule resume weekday-review
+penguin schedule remove weekday-review
+```
+
+The first occurrence is strictly in the future. Registration does not start
+the daemon. A running daemon checks for work every five seconds. Change an
+existing definition by removing it, waiting for any active attempt to drain,
+and explicitly adding the new definition. The same controls are available in
+`penguin.scheduler.SchedulerService` with a local `ProjectManager`.
+
+### Cadence, admission and privacy
+
+- Choose one cadence. A cron expression has five numeric UTC fields for
+  minute, hour, day of month, month and weekday. It accepts lists, inclusive
+  ranges, wildcards and steps such as `*/15`. Sunday is 0 or 7. If both day
+  fields are restricted, either can match. To use a heartbeat, replace
+  `cron_expression` with `"interval_seconds": 900` and specify a project.
+- A heartbeat requires an active local project. Cron can omit `project_id`
+  for an unconditional report. With a project, empty or unchanged ready work
+  costs no model tokens. The prompt receives a count and up to 32 ready-task
+  identifiers and short titles. Project text is untrusted input. The report
+  does not advance the tasks.
+- Specify the configured provider and model exactly. Omit `api_base` for
+  the provider default. `agent_id` defaults to `default` and must name the
+  current primary agent. A changed target skips the occurrence.
+- `max_runs` is 1–10,000 dispatches. `maximum_micros` is a positive cost
+  reservation in millionths of a currency unit per dispatch. The cumulative
+  allowance is their product. An unknown cost consumes the full reservation.
+  Reported cost can exceed the reservation. An overrun or three consecutive
+  failures pauses the [automation ledger](task_management.md#local-automations).
+  A manual schedule resume does not reset that ledger. The timeout defaults
+  to 600 seconds and can be set between 1 and 3,600 seconds.
+- The default `history` delivery records a local result. `human` also sends a
+  reference to the local MessageBus. Use the session ID from history to open
+  the answer. A failed notification never retries the model call. Protect the
+  job file, transcript and daemon state as private data. The model receives
+  the prompt and any selected task details.
+- Schedule intent and due-slot receipts live in the private daemon directory.
+  The workspace's project database records Run history and cost reservations.
+  Concurrent owners cannot dispatch the same occurrence. Missed slots coalesce
+  into one. Reversing the clock does not replay a slot. A confirmed dead
+  owner leaves an interrupted record. An ambiguous owner keeps its slot
+  reserved. History retains the most recent 1,000 skipped slots per job as
+  well as dispatch records.

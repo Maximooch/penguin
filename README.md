@@ -51,6 +51,11 @@ penguin
 Python environment management simpler, and supports this repo's `exclude-newer` safety rail
 for dependency resolution in development workflows.
 
+To use a local model without a provider key, run
+`uv run python -m penguin.llm.local_setup ollama --discover` in this checkout.
+The [local inference guide](docs/docs/configuration.md#local-inference) also
+covers other Chat Completions servers and remote endpoints.
+
 Other entrypoints:
 
 - `penguin` - interactive Penguin TUI launcher
@@ -59,6 +64,8 @@ Other entrypoints:
 - `penguin-web` - FastAPI server for web/API usage
 - [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
   optional per-user supervision on Linux and macOS
+- [`penguin schedule`](docs/docs/usage/daemon.md#scheduled-reports) - finite UTC
+  schedules and project heartbeats that run inside the local daemon
 
 ### Web Server Logs
 
@@ -104,6 +111,7 @@ export PENGUIN_WEB_LOG_ENABLED=false
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running
   task continuity.
 - Project and task orchestration backed by SQLite, including todo tracking, Run Mode,
+  [checked task artifacts](docs/docs/usage/project_management.md#checked-task-artifacts)
   and [workflow checks before review](docs/docs/system/orchestration.md).
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 

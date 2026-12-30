@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
 
-__all__ = ["add_workspace_context", "workspace_session", "workspace_turn"]
+__all__ = [
+    "add_workspace_context",
+    "without_workspace_notes",
+    "workspace_session",
+    "workspace_turn",
+]
 
 logger = logging.getLogger(__name__)
 _P = ParamSpec("_P")
@@ -47,6 +52,17 @@ def workspace_session(*, enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _enabled.reset(token)
+
+
+@contextmanager
+def without_workspace_notes() -> Iterator[None]:
+    """Detach unattended work from interactive notes and admission markers."""
+    token = _current.set(None)
+    try:
+        with workspace_session(enabled=False):
+            yield
+    finally:
+        _current.reset(token)
 
 
 def _model_config(config: Any) -> _Model | None:

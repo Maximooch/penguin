@@ -25,6 +25,9 @@ async def test_validation_includes_acceptance_criteria_evidence(monkeypatch, tmp
             "CLI returns 200",
             "Response contains health payload",
         ],
+        metadata={
+            "acceptance_checks": {"CLI returns 200": {"pytest": "api::test_cli"}}
+        },
     )
 
     async def fake_create_subprocess_exec(*args, **kwargs):
@@ -32,7 +35,8 @@ async def test_validation_includes_acceptance_criteria_evidence(monkeypatch, tmp
             arg.split("=", 1)[1] for arg in args if arg.startswith("--junitxml=")
         )
         Path(report).write_text(
-            "<testsuites><testsuite><testcase/><testcase/></testsuite></testsuites>"
+            '<testsuites><testsuite><testcase classname="api" name="test_cli"/>'
+            '<testcase classname="api" name="test_unrelated"/></testsuite></testsuites>'
         )
         return FakeProcess(returncode=0, stdout="2 passed", stderr="")
 
@@ -51,10 +55,22 @@ async def test_validation_includes_acceptance_criteria_evidence(monkeypatch, tmp
     assert result["review_required"] is True
     assert result["acceptance_criteria_gate_passed"] is True
     assert len(result["acceptance_criteria_results"]) == 2
-    assert all(
-        item["status"] == "covered_by_test_evidence"
-        for item in result["acceptance_criteria_results"]
-    )
+    assert result["acceptance_criteria_results"] == [
+        {
+            "criterion": "CLI returns 200",
+            "source": "pytest",
+            "case": "api::test_cli",
+            "status": "verified",
+        },
+        {
+            "criterion": "Response contains health payload",
+            "source": "manual",
+            "status": "manual_review",
+        },
+    ]
+    assert not result["acceptance_fully_verified"]
+    assert result["manual_review_count"] == 1
+    assert result["evidence"]["passed_cases"] == ["api::test_cli"]
     assert result["evidence"]["tests_passed"] is True
     assert result["evidence"]["tests_run"] is True
 

@@ -98,7 +98,6 @@ def _normalize_model_id(provider_id: Optional[str], value: object) -> Optional[s
     if (provider_id or "").lower() in {
         "anthropic",
         "google",
-        "ollama",
         "openai",
         "openrouter",
     }:

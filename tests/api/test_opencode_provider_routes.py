@@ -715,7 +715,7 @@ async def test_config_update_accepts_provider_qualified_model_selector(
 
 
 @pytest.mark.asyncio
-async def test_provider_list_includes_env_connected_provider(
+async def test_provider_list_does_not_infer_reachability_from_ollama_host(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -733,7 +733,9 @@ async def test_provider_list_includes_env_connected_provider(
     providers = await opencode_provider_list(core=typed_core)
     all_ids = {item["id"] for item in providers["all"]}
     assert "ollama" in all_ids
-    assert "ollama" in providers["connected"]
+    assert "ollama" not in providers["connected"]
+    ollama = next(item for item in providers["all"] if item["id"] == "ollama")
+    assert ollama["local"]["state"] == "unprobed"
 
 
 @pytest.mark.asyncio

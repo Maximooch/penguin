@@ -29,7 +29,7 @@ def _nx():
 
     return nx
 
-from .artifacts import prepare_artifact
+from .artifacts import artifact_ready, prepare_artifact
 from .clarification_policy import blueprint_wait_policy, wait_seconds
 from .models import (
     ArtifactEvidence,
@@ -44,6 +44,7 @@ from .models import (
     TaskStatus,
 )
 from .storage import ProjectStorage
+from .verification import AcceptancePlan
 from .runtime_jobs import RuntimeJobRecord
 from .exceptions import (
     ProjectError, ValidationError, ProjectNotFoundError, 
@@ -77,6 +78,7 @@ class ProjectManager:
         # Initialize storage
         db_path = self.workspace_path / "projects.db"
         self.storage = ProjectStorage(db_path)
+        self.artifact_root = self.storage.artifact_root
         self.runs = Runs(self.storage)
         self.automations = Automations(self.storage)
         
@@ -269,6 +271,8 @@ class ProjectManager:
         budget_minutes: Optional[int] = None,
         allowed_tools: Optional[List[str]] = None,
         acceptance_criteria: Optional[List[str]] = None,
+        recipe: Optional[str] = None,
+        blueprint_source: Optional[str] = None,
         **metadata
     ) -> Task:
         """Create a new task.
@@ -286,6 +290,8 @@ class ProjectManager:
             budget_minutes: Optional time budget in minutes
             allowed_tools: Optional list of allowed tools for execution
             acceptance_criteria: Optional list of acceptance criteria
+            recipe: Optional recipe name from the task's Blueprint
+            blueprint_source: Workspace-relative Blueprint path for usage checks
             **metadata: Additional task metadata
             
         Returns:
@@ -354,11 +360,15 @@ class ProjectManager:
             budget_tokens=budget_tokens,
             budget_minutes=budget_minutes,
             allowed_tools=allowed_tools,
-            acceptance_criteria=acceptance_criteria or []
+            acceptance_criteria=acceptance_criteria or [],
+            recipe=recipe,
+            blueprint_source=blueprint_source,
         )
         
         # Validate the waiting policy before creating an executable task.
         wait_seconds(task)
+        if "acceptance_checks" in metadata:
+            AcceptancePlan.for_task(task)
         self.storage.create_task(task)
         
         # Publish event
@@ -666,7 +676,7 @@ class ProjectManager:
         version = task.updated_at
         if expected_updated_at is not None and expected_updated_at != version:
             raise ValidationError("Task changed before recording artifact")
-        item = prepare_artifact(task, artifact)
+        item = prepare_artifact(task, artifact, workspace=self.artifact_root)
         task.artifact_evidence = [
             prior for prior in task.artifact_evidence if prior.key != item.key
         ] + [item]
@@ -1159,25 +1169,9 @@ class ProjectManager:
             if not dependency.artifact_key:
                 return False
 
-            if dependency_task.status in {
-                TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.ARCHIVED,
-            }:
-                return False
-            for artifact in reversed(dependency_task.artifact_evidence):
-                if isinstance(artifact, dict):
-                    try:
-                        artifact = ArtifactEvidence.from_dict(artifact)
-                    except (KeyError, TypeError, ValueError):
-                        return False
-                if not isinstance(artifact, ArtifactEvidence):
-                    return False
-                if artifact.key == dependency.artifact_key:
-                    return (
-                        artifact.valid is True
-                        and artifact.producer_task_id == dependency.task_id
-                        and dependency_task.id == dependency.task_id
-                    )
-            return False
+            return dependency_task.id == dependency.task_id and artifact_ready(
+                self.artifact_root, dependency_task, dependency.artifact_key
+            )
 
         return False
 
@@ -1550,6 +1544,13 @@ class ProjectManager:
         Returns:
             Dictionary with sync results (created, updated, skipped counts).
         """
+        # Validate every binding before creating a project or updating any task.
+        for item in blueprint.items:
+            if item.acceptance_checks:
+                AcceptancePlan.parse(
+                    item.acceptance_criteria, item.acceptance_checks, item.recipe
+                )
+
         # Create or get project
         if project_id is None:
             project = self.create_project(
@@ -1566,6 +1567,20 @@ class ProjectManager:
         # Get existing tasks by blueprint_id
         existing_tasks = self.list_tasks(project_id)
         existing_by_blueprint = {t.blueprint_id: t for t in existing_tasks if t.blueprint_id}
+        if update_existing:
+            for item in blueprint.items:
+                prior = existing_by_blueprint.get(item.id)
+                if (
+                    prior and prior.status in {
+                        TaskStatus.RUNNING, TaskStatus.PENDING_REVIEW,
+                        TaskStatus.COMPLETED, TaskStatus.ARCHIVED,
+                    }
+                    and (item.acceptance_checks or prior.metadata.get("acceptance_checks"))
+                    and AcceptancePlan.for_task(prior) != AcceptancePlan.parse(
+                        item.acceptance_criteria, item.acceptance_checks, item.recipe
+                    )
+                ):
+                    raise ValidationError("Reopen the task before changing verified criteria")
         
         # Track results
         created = []
@@ -1584,9 +1599,12 @@ class ProjectManager:
             
             if existing:
                 if update_existing:
-                    # Update existing task
+                    version = existing.updated_at
                     self._update_task_from_blueprint_item(existing, item, blueprint)
-                    self.storage.update_task(existing)
+                    if not self.storage.update_task(
+                        existing, expected_status=existing.status, expected_updated_at=version
+                    ):
+                        raise ValidationError("Task changed while syncing its Blueprint")
                     updated.append(item.id)
                     id_mapping[item.id] = existing.id
                 else:
@@ -1654,10 +1672,14 @@ class ProjectManager:
                 resolved_deps != task.dependencies
                 or resolved_specs != task.dependency_specs
             ):
+                version = task.updated_at
                 task.dependencies = resolved_deps
                 task.dependency_specs = resolved_specs
                 task.updated_at = datetime.utcnow().isoformat()
-                self.storage.update_task(task)
+                if not self.storage.update_task(
+                    task, expected_status=task.status, expected_updated_at=version
+                ):
+                    raise ValidationError("Task changed while syncing dependencies")
 
         result = {
             "project_id": project_id,
@@ -1703,7 +1725,10 @@ class ProjectManager:
             acceptance_criteria=item.acceptance_criteria,
             blueprint_id=item.id,
             blueprint_source=item.source_file,
-            metadata=blueprint_wait_policy(item, blueprint),
+            metadata={
+                **blueprint_wait_policy(item, blueprint),
+                **({"acceptance_checks": item.acceptance_checks} if item.acceptance_checks else {}),
+            },
             phase=TaskPhase.PENDING,
             effort=item.effort,
             value=item.value,
@@ -1743,6 +1768,9 @@ class ProjectManager:
         task.assignees = item.assignees
         task.metadata.pop("blueprint_clarification_timeout_seconds", None)
         task.metadata.update(blueprint_wait_policy(item, blueprint))
+        task.metadata.pop("acceptance_checks", None)
+        if item.acceptance_checks:
+            task.metadata["acceptance_checks"] = item.acceptance_checks
         task.updated_at = datetime.utcnow().isoformat()
         
         # Convert priority string to int

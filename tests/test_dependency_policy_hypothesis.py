@@ -1,7 +1,9 @@
+import sys
 from datetime import datetime
+from string import ascii_uppercase, digits
 from tempfile import TemporaryDirectory
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 from penguin.project.manager import ProjectManager
 from penguin.project.models import (
@@ -14,7 +16,13 @@ from penguin.project.models import (
 )
 
 dependency_ids = st.lists(
-    st.from_regex(r"[A-Z][A-Z0-9_-]{0,7}", fullmatch=True),
+    st.builds(
+        str.__add__,
+        st.sampled_from(ascii_uppercase),
+        st.lists(
+            st.sampled_from(ascii_uppercase + digits + "_-"), max_size=7
+        ).map("".join),
+    ),
     min_size=0,
     max_size=5,
     unique=True,
@@ -22,6 +30,13 @@ dependency_ids = st.lists(
 
 task_statuses = st.sampled_from(list(TaskStatus))
 task_phases = st.sampled_from(list(TaskPhase))
+
+# On Windows the first integer draw can pay for a scan of all imported
+# modules for local constants. This exceeds Hypothesis's generation budget
+# even with one short ID. Keep deadlines and all other health checks active.
+dependency_settings = settings(
+    suppress_health_check=[HealthCheck.too_slow] if sys.platform == "win32" else ()
+)
 
 
 def make_task(task_id: str, status: TaskStatus, phase: TaskPhase) -> Task:
@@ -38,6 +53,7 @@ def make_task(task_id: str, status: TaskStatus, phase: TaskPhase) -> Task:
 
 
 @given(dependency_ids)
+@dependency_settings
 def test_task_plain_dependencies_normalize_to_completion_required(dep_ids):
     task = Task(
         id="task-1",
@@ -59,6 +75,7 @@ def test_task_plain_dependencies_normalize_to_completion_required(dep_ids):
 
 
 @given(dependency_ids)
+@dependency_settings
 def test_blueprint_item_plain_dependencies_normalize_to_completion_required(dep_ids):
     item = BlueprintItem(
         id="ITEM-1",

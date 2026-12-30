@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from .attempts import claim_attempt
 from .lifecycle.review import Evidence, ReviewPolicy, evaluate_review_readiness
 from .persistence import append_event, write_job
+from .verification import evaluate_observations
 
 if TYPE_CHECKING:
     import sqlite3
@@ -148,16 +149,18 @@ def _save(db: sqlite3.Connection, run: RuntimeJobRecord, evidence: Evidence) -> 
 
 
 def _record_checks(
-    storage: ProjectStorage, task_id: str, owner: str, items: list[Evidence]
+    storage: ProjectStorage, task: Task, owner: str, items: list[Evidence]
 ) -> None:
     from penguin.project.exceptions import ValidationError
 
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        run = claim_attempt(db, storage, task_id)
+        run = claim_attempt(db, storage, task.id)
         if (
             run is None
             or run.claim_id != owner
+            or not task.transition_history
+            or run.claim_started_at != task.transition_history[-1].timestamp
             or run.status != "running"
             or run.cancel_requested
         ):
@@ -212,7 +215,7 @@ def record_changes(
     if paths := observed.get("changed_files"):
         _record_checks(
             storage,
-            task.id,
+            task,
             owner,
             [
                 Evidence(
@@ -232,15 +235,18 @@ def record_validation(
 ) -> None:
     """Record a real validation result before releasing the worker's claim."""
     from penguin.project.exceptions import ValidationError
+    from penguin.project.verification import AcceptancePlan, verify
 
     evidence = result.get("evidence") or {}
     count = evidence.get("executed")
     if (
         result.get("validated") is not True
-        or result.get("acceptance_criteria_gate_passed") is not True
         or type(evidence.get("pytest_exit_code")) is not int
         or evidence["pytest_exit_code"] != 0
         or evidence.get("tests_passed") is not True
+        or evidence.get("tests_run") is not True
+        or type(evidence.get("failed")) is not int
+        or evidence["failed"] != 0
         or type(count) is not int
         or count < 1
     ):
@@ -252,6 +258,16 @@ def record_validation(
         or not all(isinstance(item, str) for item in command)
     ):
         raise ValidationError("Missing test command")
+    plan = AcceptancePlan.for_task(task)
+    cases = evidence.get("passed_cases")
+    checks = verify(plan, passed_cases=cases)
+    if (
+        evidence.get("acceptance_plan") != plan.signature
+        or len(cases) > count
+        or not checks.test_ready
+        or result.get("acceptance_criteria_results") != checks.checks
+    ):
+        raise ValidationError("Missing per-criterion test evidence")
     tests = Evidence(
         "test",
         "validated",
@@ -259,23 +275,14 @@ def record_validation(
             "command": shlex.join(command),
             "executed": count,
             "exit_code": 0,
+            "passed_cases": cases,
+            "acceptance_plan": plan.signature,
             "summary": f"pytest executed {count} cases with no failures",
             "output_excerpt": str(result.get("details") or "")[:512],
             "timestamp": datetime.now(timezone.utc).isoformat(),
         },
     )
-    items = [tests]
-    if task.acceptance_criteria:
-        checks = result.get("acceptance_criteria_results") or []
-        if len(checks) != len(task.acceptance_criteria) or any(
-            not isinstance(check, dict)
-            or check.get("criterion") != criterion
-            or check.get("status") != "covered_by_test_evidence"
-            for criterion, check in zip(task.acceptance_criteria, checks)
-        ):
-            raise ValidationError("Missing per-criterion validation")
-        items.append(Evidence("acceptance", "validated", {"checks": checks}))
-    _record_checks(storage, task.id, owner, items)
+    _record_checks(storage, task, owner, [tests])
 
 
 def record_usage(
@@ -296,9 +303,11 @@ def record_usage(
         or result.get("recipe") != task.recipe
         or any(
             not isinstance(step, dict)
+            or type(step.get("index")) is not int
+            or step["index"] != index
             or type(step.get("returncode")) is not int
             or step["returncode"] != 0
-            for step in steps
+            for index, step in enumerate(steps, 1)
         )
     ):
         raise ValidationError("Missing successful usage evidence")
@@ -311,7 +320,7 @@ def record_usage(
             "summary": f"All {len(steps)} usage steps passed",
         },
     )
-    _record_checks(storage, task.id, owner, [proof])
+    _record_checks(storage, task, owner, [proof])
 
 
 def _manual_attempt(
@@ -451,8 +460,9 @@ def admit_review(
     context: dict[str, Any] | None,
 ) -> None:
     """Require evidence from this generation before the pending-review write."""
-    from penguin.project.exceptions import StateTransitionError
+    from penguin.project.exceptions import StateTransitionError, ValidationError
     from penguin.project.models import ExecutionResult, TaskPhase
+    from penguin.project.verification import AcceptancePlan
 
     def rejected(reason: str) -> StateTransitionError:
         return StateTransitionError(reason, previous, "pending_review", task.id)
@@ -521,6 +531,28 @@ def admit_review(
         ),
     )
     items = _review_items(policy, execution, run, context, prior)
+    automated = any(item.evidence_type == "test" for item in prior)
+    if automated or "acceptance_checks" in task.metadata:
+        try:
+            assessment = evaluate_observations(
+                storage.artifact_root,
+                task,
+                prior,
+                automated=automated,
+            )
+        except ValidationError as exc:
+            raise rejected(str(exc)) from exc
+        if policy.criteria:
+            items.append(
+                Evidence(
+                    "acceptance",
+                    "review_required" if assessment.manual_count else "validated",
+                    {
+                        "checks": assessment.checks,
+                        "acceptance_plan": AcceptancePlan.for_task(task).signature,
+                    },
+                )
+            )
     decision = evaluate_review_readiness(policy, [*prior, *items])
     if not decision.ready:
         raise rejected("Review requires " + ", ".join(decision.issues))

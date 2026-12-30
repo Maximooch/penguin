@@ -2,7 +2,11 @@
 
 ## Status
 
-Deferred follow-up. Do not expand the Windows first-run/onboarding branch to include this work.
+The backend, user-side setup command and deterministic contracts are implemented.
+See [Local inference](../../docs/docs/configuration.md#local-inference).
+The V1 and V2 connection dialogs and interactive real-server checks remain
+separate follow-ups. The generic local transport covers the text subset of
+Chat Completions and does not advertise unverified model capabilities.
 
 ## Goal
 

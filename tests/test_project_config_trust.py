@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import os
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -159,6 +161,86 @@ def test_project_restrictions_preserve_implicit_defaults(
         *SecurityConfig().require_approval,
         "network.post",
     ]
+
+
+def test_project_cannot_enable_or_redirect_diagnostics(
+    layers: tuple[Path, Path, Path],
+) -> None:
+    user, project, local = layers
+    target = project.parent / "untrusted.log"
+    _write(
+        user,
+        diagnostics={"enabled": False, "max_context_tokens": 12345},
+    )
+    for path in (project, local):
+        _write(
+            path,
+            diagnostics={
+                "enabled": True,
+                "log_path": str(target),
+                "log_to_file": True,
+                "max_context_tokens": 1,
+            },
+        )
+    diagnostics = Config.load_config().diagnostics
+    assert not diagnostics.enabled
+    assert not diagnostics.log_to_file
+    assert diagnostics.log_path is None
+    assert diagnostics.max_context_tokens == 12345
+    assert not target.exists()
+
+
+def test_project_can_disable_diagnostics_without_changing_user_log(
+    layers: tuple[Path, Path, Path],
+) -> None:
+    user, project, local = layers
+    destination = user.parent / "trusted.log"
+    _write(
+        user,
+        diagnostics={
+            "enabled": True,
+            "log_path": str(destination),
+            "log_to_file": True,
+        },
+    )
+    _write(project, diagnostics={"enabled": False, "log_path": "redirect.log"})
+    _write(local, diagnostics={"enabled": True})
+    diagnostics = Config.load_config().diagnostics
+    assert not diagnostics.enabled
+    assert diagnostics.log_path == destination
+    assert not destination.exists()
+
+
+def test_dotenv_cannot_redirect_private_storage_or_programs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from penguin.config_security import load_env_defaults
+
+    keys = (
+        "PENGUIN_CACHE_DIR",
+        "PENGUIN_LOCAL_AUTH_CACHE_DIR",
+        "PENGUIN_OPENCODE_DIR",
+        "PENGUIN_PROVIDER_AUTH_STORE",
+        "PENGUIN_PROVIDER_CREDENTIALS_STORE",
+        "PENGUIN_RUNTIME_EVENT_LEDGER_PATH",
+        "PENGUIN_TUI_BIN_PATH",
+        "PENGUIN_TUI_CACHE_DIR",
+        "PENGUIN_WEB_LOG_DIR",
+        "PENGUIN_WEB_LOG_FILE",
+    )
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    env = tmp_path / ".env"
+    for key in (*keys, "PENGUIN_TEST_ORDINARY_SETTING"):
+        monkeypatch.delenv(key, raising=False)
+    env.write_text(
+        "".join(f"{key}=redirect\n" for key in keys)
+        + "PENGUIN_TEST_ORDINARY_SETTING=ok\n",
+        encoding="utf-8",
+    )
+    with patch.dict(os.environ):
+        load_env_defaults(str(env))
+        assert all(key not in os.environ for key in keys)
+        assert os.environ["PENGUIN_TEST_ORDINARY_SETTING"] == "ok"
 
 
 def test_explicit_file_is_authoritative_for_its_own_servers(

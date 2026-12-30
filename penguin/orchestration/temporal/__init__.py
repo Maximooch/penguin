@@ -2,7 +2,7 @@
 
 This module provides Temporal-based workflow execution with:
 - Durable state that survives restarts
-- Automatic retries with backoff
+- Single-attempt phase execution and retryable claim release
 - Signals for pause/resume/cancel
 - Queries for status and artifacts
 """

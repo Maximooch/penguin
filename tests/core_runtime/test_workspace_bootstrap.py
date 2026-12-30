@@ -15,7 +15,11 @@ from penguin.config import get_user_config_path
 from penguin.core_runtime.process_engine import run_engine_process
 from penguin.llm.api_client import APIClient
 from penguin.llm.contracts import LLMPreparedRequest
-from penguin.prompt.workspace import add_workspace_context, workspace_session
+from penguin.prompt.workspace import (
+    add_workspace_context,
+    without_workspace_notes,
+    workspace_session,
+)
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 from penguin.web.services.workspace_prompt import local_workspace_session
 
@@ -218,6 +222,15 @@ async def test_copied_context_nested_requests_model_swaps_and_stale_tasks_are_is
 
     async def dispatch(*args, **kwargs):
         nonlocal detached
+        assert "Only for the operator" in str(
+            add_workspace_context(harness.client, harness.history)
+        )
+        with without_workspace_notes():
+            assert (
+                add_workspace_context(harness.client, harness.history)
+                is harness.history
+            )
+            assert await _turn(harness) == "Authoritative policy"
         assert "Only for the operator" in str(
             add_workspace_context(harness.client, harness.history)
         )
