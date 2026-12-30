@@ -55,6 +55,29 @@ async def test_one_creation_and_one_cleanup_across_concurrent_calls(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("supports_close", [True, False])
+async def test_owned_memory_provider_closes_once_after_agents(
+    client_core: SimpleNamespace, supports_close: bool
+) -> None:
+    calls: list[str] = []
+    manager = client_core.tool_manager
+    manager.shutdown_background_agents = AsyncMock(
+        side_effect=lambda: calls.append("agents")
+    )
+    manager.stop_memory_indexing = AsyncMock(side_effect=lambda: calls.append("stop"))
+    if supports_close:
+        manager.close_memory_provider = AsyncMock(
+            side_effect=lambda: calls.append("close")
+        )
+
+    async with PenguinClient() as client:
+        assert client.core is client_core
+    await client.close()
+
+    assert calls == ["agents", "close" if supports_close else "stop"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("image", "iterations"),
     [(None, None), ("picture.png", None), (None, 3), ("picture.png", 2)],
