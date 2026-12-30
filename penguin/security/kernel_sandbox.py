@@ -21,10 +21,12 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = [
     "SANDBOX_ACTIVE_ENV_VAR",
@@ -51,7 +53,10 @@ def active_kernel_sandbox_mode() -> KernelSandboxMode:
         return "strict"
     if raw in {"workspace", "on", "true", "1", "yes"}:
         return "workspace"
-    return "off"
+    if raw in {"off", "false", "0", "no", ""}:
+        return "off"
+    # A malformed isolation request may never lower the protection level.
+    return "strict"
 
 
 def detect_kernel_sandbox_backend(
@@ -78,6 +83,7 @@ class KernelSandboxConfig:
     workspace_root: Path = field(default_factory=Path.cwd)
     extra_writable_paths: tuple[Path, ...] = ()
     allow_network: bool = True
+    private_temp: bool = False
 
     @classmethod
     def from_env(
@@ -104,12 +110,16 @@ def _escape_seatbelt_path(path: Path) -> str:
 
 
 def _writable_roots(config: KernelSandboxConfig) -> list[Path]:
-    candidates: list[Path] = [
-        config.workspace_root.expanduser().resolve(),
-        Path(tempfile.gettempdir()).expanduser().resolve(),
-        Path("/tmp"),
-        Path("/private/tmp"),
-    ]
+    candidates: list[Path] = [config.workspace_root]
+    if not config.private_temp:
+        candidates[0] = candidates[0].expanduser().resolve()
+        candidates.extend(
+            (
+                Path(tempfile.gettempdir()).expanduser().resolve(),
+                Path("/tmp"),
+                Path("/private/tmp"),
+            )
+        )
     candidates.extend(p.expanduser().resolve() for p in config.extra_writable_paths)
     seen: set[str] = set()
     unique: list[Path] = []
@@ -127,7 +137,8 @@ def build_seatbelt_profile(config: KernelSandboxConfig) -> str:
         "(version 1)",
         "(allow default)",
         '(deny file-write* (subpath "/"))',
-        '(allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
+        '(allow file-write* (literal "/dev/null") (literal "/dev/tty") '
+        '(literal "/dev/dtracehelper"))',
     ]
     for root in _writable_roots(config):
         escaped = _escape_seatbelt_path(root)
@@ -139,7 +150,10 @@ def build_seatbelt_profile(config: KernelSandboxConfig) -> str:
 
 
 def build_bwrap_argv(
-    shell_argv: Sequence[str], config: KernelSandboxConfig
+    shell_argv: Sequence[str],
+    config: KernelSandboxConfig,
+    *,
+    workspace_fd: int | None = None,
 ) -> list[str]:
     """Build a Linux ``bwrap`` invocation wrapping ``shell_argv``."""
     argv: list[str] = [
@@ -153,8 +167,14 @@ def build_bwrap_argv(
         "--proc",
         "/proc",
     ]
-    for root in _writable_roots(config):
-        if root.exists():
+    if config.private_temp:
+        argv.extend(["--unshare-pid", "--new-session", "--tmpfs", "/tmp"])
+    if workspace_fd is not None:
+        argv.extend(["--bind-fd", str(workspace_fd), str(config.workspace_root)])
+    else:
+        for root in _writable_roots(config):
+            if not root.exists():
+                continue
             text = str(root)
             argv.extend(["--bind", text, text])
     if not config.allow_network:

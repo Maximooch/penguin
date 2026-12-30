@@ -615,7 +615,7 @@ class ToolManager:
             if self._process_runtime is None:
                 from penguin.tools.process_runtime import ProcessRuntime
 
-                self._process_runtime = ProcessRuntime()
+                self._process_runtime = ProcessRuntime(manager=self)
             return self._process_runtime
 
     @property

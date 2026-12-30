@@ -10,7 +10,13 @@ from penguin.security.kernel_sandbox import active_kernel_sandbox_mode
 from penguin.security.session_access import ToolScopeMismatch, bind_tool_scope
 from penguin.system.execution_context import get_current_execution_context_dict
 
-__all__ = ["protected_command_scope"]
+__all__ = ["archive_protection_enabled", "protected_command_scope", "restricted_actor"]
+
+
+def archive_protection_enabled() -> bool:
+    """Read only process configuration, never environment overrides from a tool."""
+    setting = os.getenv("PENGUIN_ARCHIVE_PROTECT_COMMANDS", "").strip().casefold()
+    return setting not in {"", "off", "false", "no", "0"}
 
 
 def protected_command_scope(
@@ -21,11 +27,17 @@ def protected_command_scope(
     An isolated child cannot relax the parent's mode. An executor without the
     agent registry cannot prove that a named agent shares the caller's session.
     """
-    setting = os.getenv("PENGUIN_ARCHIVE_PROTECT_COMMANDS", "").strip().casefold()
-    if setting not in {"", "off", "false", "no", "0"}:
-        return True
-    if active_kernel_sandbox_mode() != "off":
-        return True
+    return (
+        archive_protection_enabled()
+        or active_kernel_sandbox_mode() != "off"
+        or restricted_actor(manager, context)
+    )
+
+
+def restricted_actor(
+    manager: Any | None = None, context: dict[str, Any] | None = None
+) -> bool:
+    """Reject conflicting and detached identities before evaluating kernel support."""
     try:
         scope = bind_tool_scope(get_current_execution_context_dict(), context)
     except ToolScopeMismatch:
