@@ -85,10 +85,19 @@ class IsolatedACPAgent:
                     )
                 }
             )
-        runtime = await self.factory()
+        # A core factory may still own threads and listeners while it boots.
+        # Always capture the resulting runtime so cancellation can dispose it.
+        creating = asyncio.ensure_future(self.factory())
         try:
-            runtime.agent.on_root_resolved = (
-                lambda root, runtime=runtime: self._schedule_release(root, runtime)
+            runtime = await asyncio.shield(creating)
+        except asyncio.CancelledError:
+            result = await asyncio.gather(creating, return_exceptions=True)
+            if not isinstance(result[0], BaseException):
+                await self._dispose(result[0])
+            raise
+        try:
+            runtime.agent.on_root_resolved = lambda root, runtime=runtime: (
+                self._schedule_release(root, runtime)
             )
             runtime.agent._transport = self._transport
             runtime.agent.on_connect(self._connection)

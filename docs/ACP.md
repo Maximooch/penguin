@@ -189,8 +189,9 @@ not a claim to implement a client-specific task panel or terminal RPC.
 
 The producer regression runs a real subprocess on Windows and Linux. It includes
 the separate Windows ProcessRuntime capture fix (#146) as an explicit dependency.
-Windows tree termination uses taskkill, not Job Object ownership; detached-child
-cleanup guarantees are outside this adapter's claims.
+On Windows, managed processes start suspended and enter a Job Object before
+running. See [process ownership and limits](docs/tools/processes.md) for the
+scope of cleanup. The editor's own terminal processes have a separate lifecycle.
 
 `session/delete` is advertised only by the transport with its installed handler.
 It rejects busy sessions and unresolved background processes, checks indexed ACP
@@ -213,10 +214,22 @@ from an explicitly scoped token event. The adapter sends current context tokens
 and window size, not an invented spend figure. Global, missing, malformed and
 unknown-window data are omitted; no runtime-wide usage is attributed to a session.
 
-`$/cancel_request` targets an active or queued prompt by its JSON-RPC request ID.
-Stale IDs cannot cancel a later turn in the same session. `session/cancel` remains
-the whole-turn cancellation interface. Cancellation of short control operations
-or session setup is not implemented; partial session deletion is never attempted.
+## Cancellation during setup
+
+Use [ACP request cancellation](https://agentclientprotocol.com/protocol/v1/cancellation)
+with the original JSON-RPC request ID for `session/new`, `session/load`,
+`session/resume` or an active or queued prompt. String and numeric IDs are
+distinct. Stale requests cannot stop a different turn. `session/cancel`
+continues to target a whole prompt turn.
+
+While setup is pending, cancellation returns error `-32800` after cleaning
+up the candidate provider and isolated runtime. Initialization may need to
+finish before the new runtime can close. A cancelled reload preserves the
+previous roots, permissions and provider. The client may have observed some
+historical notifications already. Discard that partial replay and load again.
+After commit the adapter sends the successful response even if a cancellation
+arrives while it is being written. Deletion and short control operations do
+not support request cancellation.
 
 
 ## Integrated live baseline verification

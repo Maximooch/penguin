@@ -66,6 +66,7 @@ from penguin.integrations.acp.grants import ExactGrants
 from penguin.integrations.acp.mcp import session_provider
 from penguin.integrations.acp.processes import ProcessTracker
 from penguin.integrations.acp.questions import QuestionBridge
+from penguin.integrations.acp.replay import SessionReplay, retire_provider
 from penguin.integrations.acp.sessions import SessionRegistry
 from penguin.integrations.mcp.manager import HAS_MCP_SDK
 from penguin.security.approval import (
@@ -102,11 +103,12 @@ class Session:
     terminal: bool = False
     shell: str = DEFAULT_SHELL
     closing: bool = False
+    restoring: bool = False
 
     @property
     def busy(self) -> bool:
         """A turn is running or queued, or the session is being closed."""
-        return self.task is not None or self.closing
+        return self.task is not None or self.closing or self.restoring
 
 
 class PenguinACPAgent:
@@ -307,25 +309,45 @@ class PenguinACPAgent:
         # interface's separate async convenience wrapper.
         async with self._process_gate:
             provider = await self._new_mcp_provider(mcp_servers, directory)
+            store = self._registry.store
+            previous = store.current_session if store is not None else None
+            known = set(store.session_index) if store is not None else set()
+            sid = None
             try:
+                if self._closed:
+                    raise RequestError.invalid_request({"reason": "Adapter is closed"})
                 sid = self.core.create_conversation()
+                if sid in known or sid in self.sessions:
+                    raise RequestError.internal_error(
+                        {"reason": "Duplicate new session"}
+                    )
+                response = NewSessionResponse(
+                    session_id=sid,
+                    modes=self._controls.modes("build"),
+                    config_options=self._options("default"),
+                )
                 self._registry.create(sid, directory, roots)
+                # Editors discover commands after the session/new response.
+                # Direct callers can still cancel during their callback.
+                if self._transport is None:
+                    await self._send_commands(sid)
                 self.sessions[sid] = Session(
                     cwd=directory, roots=roots, mcp_provider=provider
                 )
+                return response
             except BaseException:
-                if provider is not None:
-                    await asyncio.to_thread(provider.close)
+                try:
+                    if (
+                        store is not None
+                        and sid
+                        and sid not in known
+                        and sid not in self.sessions
+                    ):
+                        self._registry.discard_new(sid, previous)
+                finally:
+                    if provider is not None:
+                        await asyncio.to_thread(provider.close)
                 raise
-        # Editors register the new session only after its response. Sending
-        # commands earlier loses discovery in clients such as Zed.
-        if self._transport is None:
-            await self._send_commands(sid)
-        return NewSessionResponse(
-            session_id=sid,
-            modes=self._controls.modes("build"),
-            config_options=self._options("default"),
-        )
 
     async def _send_commands(self, sid: str) -> None:
         if self._connection is not None and self._initialized:
@@ -538,8 +560,9 @@ class PenguinACPAgent:
         if not self._mcp_support:
             raise RequestError.invalid_params({"reason": "Client MCP is unavailable"})
         provider = session_provider(servers, cwd, self.core.tool_manager.config)
+        discovery = asyncio.create_task(asyncio.to_thread(provider.get_tool_schemas))
         try:
-            await asyncio.to_thread(provider.get_tool_schemas)
+            await asyncio.shield(discovery)
             if any(
                 item["status"] != "connected"
                 for item in provider.status()["servers"].values()
@@ -548,7 +571,10 @@ class PenguinACPAgent:
                     {"reason": "MCP server could not connect"}
                 )
         except BaseException:
-            await asyncio.to_thread(provider.close)
+            try:
+                await asyncio.to_thread(provider.close)
+            finally:
+                await asyncio.gather(discovery, return_exceptions=True)
             raise
         return provider
 
@@ -599,6 +625,8 @@ class PenguinACPAgent:
         session = self.sessions.get(session_id)
         if session is None:
             raise RequestError.invalid_params({"reason": "Session is not open"})
+        if session.restoring:
+            raise RequestError.invalid_request({"reason": "Session is loading"})
         if session.closing:
             raise RequestError.invalid_request({"reason": "Session is closing"})
         # Marked before the first await: prompt and load refuse a closing
@@ -807,59 +835,23 @@ class PenguinACPAgent:
                 terminal=terminal,
                 shell=shell,
             )
-            self.sessions[session_id] = installed
+            if active is not None:
+                active.restoring = True
             try:
-                if active and active.mcp_provider is not None:
-                    await asyncio.to_thread(active.mcp_provider.close)
-                saved.metadata["acp_additional_directories"] = [
-                    str(root) for root in roots[1:]
-                ]
-                saved.metadata["execution_allowed_roots"] = [
-                    str(root)
-                    for root in self._registry.execution_roots(session_id, roots)
-                ]
-                self._registry.save(saved)
-                self._grants.restore(session_id, saved)
-                for update in history:
-                    if isinstance(update, dict):
-                        self._processes.restore_raw(session_id, update)
-                    else:
-                        self._processes.restore(session_id, update)
-                if replay:
-                    for update in history:
-                        if isinstance(update, dict):
-                            await self._children.replay(session_id, update)
-                        else:
-                            await self._connection.session_update(
-                                session_id=session_id, update=update
-                            )
-                    await self._children.finish_replay(session_id)
-                elif self._children.native:
-                    for update in history:
-                        if (
-                            isinstance(update, dict)
-                            and update.get("update", {}).get("sessionUpdate")
-                            == "subagent_update"
-                        ):
-                            await self._children.replay(session_id, update)
-                    await self._children.finish_replay(session_id)
-                await self._processes.refresh(session_id)
-                await self._send_commands(session_id)
+                staged = SessionReplay(self, session_id, installed)
+                await staged.prepare(history, replay)
+                if self.sessions.get(session_id) is not active:
+                    raise RequestError.invalid_request({"reason": "Session changed"})
+                staged.commit(saved, closures)
             except BaseException:
-                # Leave no half-loaded session: it is not open afterwards.
-                if self.sessions.get(session_id) is installed:
-                    self.sessions.pop(session_id)
-                self._children.replay_known.pop(session_id, None)
-                self._grants.close(session_id)
                 if provider is not None:
                     await asyncio.to_thread(provider.close)
                 raise
-            # The load succeeded: keep the "never completed" outcomes it showed.
-            for update in closures:
-                if isinstance(update, dict):
-                    self._registry.append(session_id, update)
-                else:
-                    self._registry.record(session_id, update)
+            finally:
+                if active is not None:
+                    active.restoring = False
+            if active is not None and active.mcp_provider is not None:
+                await retire_provider(active.mcp_provider)
 
     async def list_sessions(
         self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
@@ -909,6 +901,8 @@ class PenguinACPAgent:
             raise RequestError.invalid_request(
                 {"reason": "Client terminal is unavailable"}
             )
+        if session.restoring:
+            raise RequestError.invalid_request({"reason": "Session is loading"})
         if session.closing:
             raise RequestError.invalid_request({"reason": "Session is closing"})
         if session.task is not None:
@@ -1330,6 +1324,7 @@ async def serve() -> None:
         transport = ProtocolTransport(reader, writer)
         agent._transport = transport
         transport.after_session_response = agent._send_commands
+        transport.register_setup(agent)
         transport.register("session/delete", agent._delete_request)
         transport.register(
             "session/prompt", agent._prompt_request, agent._cancel_prompt_request
