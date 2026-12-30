@@ -15,6 +15,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from penguin.core_runtime.conversation_gate import (
+    child_turn_admission,
+    lend_to_children,
+)
 from penguin.llm import provider_limiter
 from penguin.multi.aggregation import active_root_turn, forget_child, record_child
 from penguin.multi.diagnostics import ChildAttempts, ChildMetrics
@@ -523,7 +527,8 @@ class AgentExecutor:
         try:
             await agent_task.ready.wait()
             agent_task.slot = ChildSlot(self.scheduler)
-            async with agent_task.slot:
+            spec = self.owner.runtimes.get(agent_task.agent_id) if self.owner else None
+            async with child_turn_admission(self._core, spec), agent_task.slot:
                 agent_task.state = AgentState.RUNNING
                 agent_task.started_at = time.time()
                 self._persist(agent_task)
@@ -620,6 +625,22 @@ class AgentExecutor:
             if current.task_id in record.ancestors
         ]
 
+    def _handoff_targets(self, records: list[AgentTask]) -> set[asyncio.Task]:
+        """Include required FIFO predecessors when awaiting a specific follow-up."""
+        candidates = {item.task for item in records if item.task}
+        for item in records:
+            if item.task_id not in self.followups.records:
+                continue
+            active = self.latest(item.agent_id)
+            if active and active.task:
+                candidates.add(active.task)
+            for prior in self.followups.records.values():
+                if prior is item:
+                    break
+                if prior.agent_id == item.agent_id and prior.task:
+                    candidates.add(prior.task)
+        return candidates
+
     async def _observe(
         self, records: list[AgentTask], *, timeout: float | None, first: bool = False
     ) -> bool:
@@ -639,7 +660,9 @@ class AgentExecutor:
         store = self.owner.store if self.owner and slot else None
         if store and current:
             record_observation(store, self.owner.root_id, current.task_id, "waiting")
-        async with slot.observe(bounded=timeout is not None) if slot else nullcontext():
+        observing = slot.observe(bounded=timeout is not None) if slot else nullcontext()
+        handoff = self._handoff_targets(records) if timeout is None else tasks
+        async with observing, lend_to_children(handoff, bounded=timeout is not None):
             done, pending = await asyncio.wait(
                 tasks,
                 timeout=timeout,

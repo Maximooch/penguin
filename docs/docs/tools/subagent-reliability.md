@@ -19,6 +19,27 @@ can run a nested child. A wait deadline returns immediately, and the parent
 rejoins the queue before its next model call. The `scheduler` section of
 `get_agent_status` shows running, queued and waiting turns.
 
+## Shared conversation turns
+
+Penguin serializes writes to each selected conversation on a core, including
+direct Python requests and SDK chat. Independent Engine conversations can
+run at the same time. The legacy manager without an Engine also serializes
+agent switching because it has one active conversation pointer.
+
+An isolated child has its own conversation by default. A child admitted with
+`share_session: true` waits for the current writer before consuming a child
+slot or starting its execution timeout. A foreground spawn or a wait without
+a deadline can hand the transcript to the selected child and any earlier
+turns ahead of it in its queue. Other requests remain excluded. Cancelling
+the parent during this handoff stops the shared writer before releasing the
+conversation.
+
+A timed wait keeps the parent's right to resume writing at its deadline.
+While the parent holds the shared conversation, the child stays queued and
+the wait may return `wait_timed_out`. The child can run after the parent
+returns or starts an unbounded wait. Use an isolated session for background
+work that needs to advance while its parent is processing the same request.
+
 ## Provider concurrency
 
 All Engine clients and direct `APIClient` calls in one process share a separate
