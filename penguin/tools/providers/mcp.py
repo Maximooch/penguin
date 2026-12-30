@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from penguin.integrations.mcp.catalogs import MCPChangeFeed
 from penguin.integrations.mcp.config import load_mcp_server_configs
 from penguin.integrations.mcp.names import is_mcp_tool_name
+from penguin.integrations.mcp.operator import operator_access
 from penguin.security.mcp_isolation import isolated_mcp_config
 
 if TYPE_CHECKING:
@@ -19,7 +20,9 @@ if TYPE_CHECKING:
 
     from penguin.config_schema import Config
     from penguin.integrations.mcp.approval import MCPApproval
+    from penguin.integrations.mcp.config import MCPServerConfig
     from penguin.integrations.mcp.manager import MCPClientManager
+    from penguin.integrations.mcp.operator import _Access
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +54,9 @@ class MCPToolProvider:
         config: dict[str, Any] | Config | MCPToolProvider | None = None,
         *,
         disabled: bool = False,
+        operator: _Access | None = None,
     ) -> None:
+        self._operator = operator
         if disabled:
             self.config = {}
         elif isinstance(config, MCPToolProvider):
@@ -77,16 +82,28 @@ class MCPToolProvider:
         """Return whether this provider has been permanently retired."""
         return self._closed
 
+    def _authorized(self) -> bool:
+        return self._operator is None or operator_access() is self._operator
+
+    def servers(self) -> list[MCPServerConfig]:
+        """Desktop grants are visible only to the original operator scope."""
+        if not self._authorized():
+            return []
+        return [
+            server for server in load_mcp_server_configs(self.config)
+            if server.oauth is None or self._operator is not None
+        ]
+
     @property
     def enabled(self) -> bool:
         """Return whether MCP has enabled server config."""
-        return bool(load_mcp_server_configs(self.config))
+        return bool(self.servers())
 
     @property
     def manager(self) -> MCPClientManager:
         """Create the client manager lazily."""
         with self._manager_lock:
-            if self._closed:
+            if self._closed or not self._authorized():
                 raise RuntimeError("MCP provider is closed")
             if self._manager is None:
                 self._manager = self._create_manager()
@@ -95,9 +112,7 @@ class MCPToolProvider:
     def _create_manager(self) -> MCPClientManager:
         from penguin.integrations.mcp.manager import MCPClientManager
 
-        return MCPClientManager(
-            load_mcp_server_configs(self.config), changes=self.changes
-        )
+        return MCPClientManager(self.servers(), changes=self.changes)
 
     def is_mcp_tool(self, tool_name: str) -> bool:
         """Return whether a public tool name belongs to this provider."""
@@ -106,7 +121,7 @@ class MCPToolProvider:
     def approval_for(self, tool_name: str) -> MCPApproval | None:
         """Return a published definition without connecting to a server."""
         manager = self._manager
-        if self._closed or manager is None:
+        if self._closed or manager is None or not self._authorized():
             return None
         return manager.approval_for(tool_name)
 
@@ -204,13 +219,13 @@ class MCPToolProvider:
 
     def status(self) -> dict[str, Any]:
         """Return serializable provider diagnostics."""
-        if self._manager is None:
+        if self._manager is None or not self._authorized():
             return {
                 "enabled": self.enabled,
                 "initialized": False,
                 "available": bool(self._has_mcp_sdk()),
                 "discovered": False,
-                "server_count": len(load_mcp_server_configs(self.config)),
+                "server_count": len(self.servers()),
                 "tool_count": 0,
                 "servers": {},
             }

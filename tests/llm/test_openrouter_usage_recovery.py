@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from penguin.llm.contracts import (
@@ -164,34 +165,24 @@ async def test_direct_stream_interrupt_recovers_usage_from_generation(
             del exc_type, exc, tb
             return False
 
-    class _GetResponse:
-        def __init__(self) -> None:
-            self.status_code = 200
-            self.content = json.dumps(generation_payload).encode("utf-8")
-
-        def json(self) -> dict[str, Any]:
-            return generation_payload
-
     class _Client:
         def __init__(self) -> None:
             self.get_calls = 0
 
         def stream(
-            self, method: str, url: str, headers: dict[str, str], json: dict[str, Any]
-        ):
-            del method, url, headers, json
-            return _StreamContext(_StreamResponse())
-
-        async def get(
-            self,
-            url: str,
-            headers: dict[str, str],
-            params: dict[str, str],
-            timeout: Any,
-        ) -> _GetResponse:
-            del url, headers, params, timeout
+            self, method: str, url: str, headers: dict[str, str], **options: Any
+        ) -> Any:
+            if method == "POST":
+                return _StreamContext(_StreamResponse())
+            assert method == "GET"
+            assert url == "https://openrouter.ai/api/v1/generation"
+            assert headers == {"Authorization": "Bearer test-key"}
+            assert options["params"] == {"id": "gen-test-123"}
+            assert options["follow_redirects"] is False
             self.get_calls += 1
-            return _GetResponse()
+            return _StreamContext(
+                cast("Any", httpx.Response(200, json=generation_payload))
+            )
 
     chunks: list[tuple[str, str]] = []
 
@@ -200,11 +191,11 @@ async def test_direct_stream_interrupt_recovers_usage_from_generation(
 
     client = _Client()
     result = await gateway._handle_streaming_response(
-        client=cast(Any, client),
+        client=cast("Any", client),
         url="https://openrouter.ai/api/v1/chat/completions",
         headers={"Authorization": "Bearer test-key"},
         params={"model": gateway.model_config.model, "messages": []},
-        stream_callback=cast(Any, _callback),
+        stream_callback=cast("Any", _callback),
     )
 
     assert "<execute>pwd</execute>" in result
@@ -257,13 +248,15 @@ async def test_direct_stream_midstream_error_preserves_partial_content(
     async def _callback(chunk: str, message_type: str = "assistant") -> None:
         chunks.append((chunk, message_type))
 
-    with pytest.raises(LLMProviderError, match="synthetic direct stream error") as raised:
+    with pytest.raises(
+        LLMProviderError, match="synthetic direct stream error"
+    ) as raised:
         await gateway._handle_streaming_response(
-            client=cast(Any, _DirectStreamClient(lines)),
+            client=cast("Any", _DirectStreamClient(lines)),
             url="https://openrouter.ai/api/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             params={"model": gateway.model_config.model, "messages": []},
-            stream_callback=cast(Any, _callback),
+            stream_callback=cast("Any", _callback),
         )
     assert raised.value.error is gateway.get_last_error()
     assert chunks == [("partial answer", "assistant")]
@@ -320,9 +313,10 @@ async def test_direct_stream_incomplete_tool_call_releases_pending_state(
         ],
     }
 
+    lines = [f"data: {json.dumps(tool_chunk)}"]
     with pytest.raises(LLMProviderError, match="output_state=tool_call") as raised:
         await gateway._handle_streaming_response(
-            client=cast(Any, _DirectStreamClient([f"data: {json.dumps(tool_chunk)}"])),
+            client=cast("Any", _DirectStreamClient(lines)),
             url="https://openrouter.ai/api/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             params={"model": gateway.model_config.model, "messages": []},
@@ -448,7 +442,7 @@ async def test_direct_stream_stall_raises_typed_timeout_error(
 
     with pytest.raises(LLMProviderError) as raised:
         await gateway._handle_streaming_response(
-            client=cast(Any, _Client()),
+            client=cast("Any", _Client()),
             url="https://openrouter.ai/api/v1/chat/completions",
             headers={"Authorization": "Bearer test-key"},
             params={"model": gateway.model_config.model, "messages": []},

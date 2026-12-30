@@ -8,6 +8,7 @@ import json
 import logging
 import threading
 import time
+from builtins import BaseExceptionGroup
 from concurrent.futures import Future
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from penguin.integrations.mcp.catalogs import (
     install_listeners,
 )
 from penguin.integrations.mcp.names import make_tool_name
+from penguin.integrations.mcp.oauth_config import OAuthRequired
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,6 +52,14 @@ except ImportError:  # pragma: no cover - exercised when extra is absent
     HAS_MCP_SDK = False
 
 
+def _requires_login(error: BaseException) -> bool:
+    """Recognize an auth failure wrapped in an SDK task group."""
+    return isinstance(error, OAuthRequired) or (
+        isinstance(error, BaseExceptionGroup)
+        and any(_requires_login(child) for child in error.exceptions)
+    )
+
+
 class MCPServerStatus(str, Enum):
     """Lifecycle status for a configured MCP server."""
 
@@ -57,6 +67,7 @@ class MCPServerStatus(str, Enum):
     CONNECTING = "connecting"
     CONNECTED = "connected"
     FAILED = "failed"
+    NEEDS_AUTH = "needs_auth"
 
 
 @dataclass
@@ -396,6 +407,7 @@ class MCPClientManager:
                     EndOfStream,
                 ),
             )
+            or _requires_login(exc)
             or getattr(getattr(exc, "error", None), "code", None) == -32000
         )
 
@@ -445,8 +457,13 @@ class MCPClientManager:
         self, state: MCPServerState, failures: int, exc: Exception
     ) -> None:
         """Schedule a future attempt without starting a timer or reconnecting."""
-        state.status = MCPServerStatus.FAILED
         state.failure_count = failures
+        if _requires_login(exc):
+            state.status = MCPServerStatus.NEEDS_AUTH
+            state.error = "MCP OAuth sign-in required. Run penguin mcp login NAME."
+            state.retry_at = None
+            return
+        state.status = MCPServerStatus.FAILED
         # Transport exceptions often include credential-bearing URLs or headers.
         state.error = type(exc).__name__
         delay = _RETRY_DELAYS[min(failures, len(_RETRY_DELAYS)) - 1]
@@ -534,7 +551,7 @@ class MCPClientManager:
             await self._disconnect(state)
             raise
         except Exception as exc:
-            if state.status != MCPServerStatus.FAILED:
+            if state.status not in {MCPServerStatus.FAILED, MCPServerStatus.NEEDS_AUTH}:
                 await self._fail(state, exc)
 
     def _mark_changed(
@@ -602,6 +619,12 @@ class MCPClientManager:
             read_stream, write_stream = await stack.enter_async_context(
                 stdio_client(params)
             )
+        elif state.config.oauth is not None:
+            try:
+                from penguin.integrations.mcp.oauth_client import open_oauth_streams
+            except ImportError:
+                raise OAuthRequired("MCP OAuth requires mcp>=1.30,<2") from None
+            read_stream, write_stream = await open_oauth_streams(state.config, stack)
         elif state.config.transport == "streamable_http":
             if streamablehttp_client is None:
                 raise RuntimeError("MCP streamable HTTP client is unavailable")

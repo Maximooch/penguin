@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from typing import TYPE_CHECKING, Any, NoReturn
 
-import httpx
 from openai import AsyncOpenAI, Timeout as SDKTimeout
 
 from penguin.llm.api_client import ConnectionPoolConfig
@@ -18,11 +16,18 @@ from penguin.llm.contracts import (
 )
 from penguin.llm.link_boundary import reject_link_credentials
 from penguin.llm.openrouter_errors import openrouter_error
+from penguin.llm.openrouter_generation import (
+    generation_id_from_chunk,
+    generation_id_from_headers,
+    recover_usage,
+)
 from penguin.llm.openrouter_reasoning import ReasoningDetails
 
 from .openai_chat_completions import OpenAIChatCompletionsAdapter
 
 if TYPE_CHECKING:
+    import httpx
+
     from ..model_config import ModelConfig
 
 __all__ = ["OpenRouterGateway"]
@@ -259,86 +264,16 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
             )
         )
 
-    def _extract_generation_id_from_headers(self, headers: Any) -> str | None:
-        """Extract OpenRouter generation id from response headers."""
-        if headers is None:
-            return None
-        key_candidates = {
-            "x-openrouter-generation-id",
-            "openrouter-generation-id",
-            "x-generation-id",
-            "generation-id",
-        }
-        getter = getattr(headers, "get", None)
-        if callable(getter):
-            for key in key_candidates:
-                for probe in (key, key.upper(), key.title()):
-                    raw_value = getter(probe)
-                    if isinstance(raw_value, str) and raw_value.strip():
-                        return raw_value.strip()
-        return None
+    @staticmethod
+    def _extract_generation_id_from_headers(headers: Any) -> str | None:
+        return generation_id_from_headers(headers)
 
     def _extract_generation_id_from_chunk(self, data: Any) -> str | None:
-        """Extract OpenRouter generation id from streamed chunk payload."""
         payload = self._to_dict(data)
-        if not payload:
-            return None
-        for key in ("generation_id", "generationID", "id"):
-            raw_value = payload.get(key)
-            if not isinstance(raw_value, str):
-                continue
-            value = raw_value.strip()
-            if value.startswith("gen-"):
-                return value
-        metadata = self._to_dict(payload.get("metadata"))
-        raw_meta_generation = metadata.get("generation_id")
-        if isinstance(raw_meta_generation, str):
-            value = raw_meta_generation.strip()
-            if value.startswith("gen-"):
-                return value
-        return None
-
-    def _usage_from_generation_payload(self, payload: Any) -> dict[str, Any]:
-        """Normalize usage payload from OpenRouter GET /generation response."""
-        root = self._to_dict(payload)
-        data = self._to_dict(root.get("data"))
-        if not data:
-            return {}
-
-        input_tokens = self._to_int(
-            data.get("tokens_prompt") or data.get("native_tokens_prompt")
-        )
-        output_tokens = self._to_int(
-            data.get("tokens_completion") or data.get("native_tokens_completion")
-        )
-        reasoning_tokens = self._to_int(data.get("native_tokens_reasoning"))
-        cache_read_tokens = self._to_int(data.get("native_tokens_cached"))
-        total_tokens = self._to_int(data.get("total_tokens"))
-        if total_tokens <= 0:
-            total_tokens = input_tokens + output_tokens
-
-        raw_cost = data.get("usage")
-        if raw_cost is None:
-            raw_cost = data.get("total_cost")
-
-        usage_payload = {
-            "prompt_tokens": input_tokens,
-            "completion_tokens": output_tokens,
-            "reasoning_tokens": reasoning_tokens,
-            "input_cache_read_tokens": cache_read_tokens,
-            "input_cache_write_tokens": 0,
-            "total_tokens": total_tokens,
-            "cost": raw_cost,
-        }
-        has_signal = (
-            input_tokens > 0
-            or output_tokens > 0
-            or reasoning_tokens > 0
-            or cache_read_tokens > 0
-            or total_tokens > 0
-            or raw_cost is not None
-        )
-        return usage_payload if has_signal else {}
+        metadata = payload.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            payload = {**payload, "metadata": self._to_dict(metadata)}
+        return generation_id_from_chunk(payload)
 
     async def _recover_usage_from_generation(
         self,
@@ -347,95 +282,15 @@ class OpenRouterGateway(OpenAIChatCompletionsAdapter):
         generation_id: str | None,
         phase: str,
     ) -> bool:
-        """Recover usage metadata after intentional early stream interruption."""
-        generation = (
-            generation_id.strip()
-            if isinstance(generation_id, str) and generation_id.strip()
-            else ""
+        """Apply a matching generation receipt to this request only."""
+        usage = await recover_usage(
+            client, base_url=self.base_url, headers=headers, generation_id=generation_id
         )
-        if not generation:
-            self.logger.info(
-                "Usage recovery skipped (%s): missing generation id",
-                phase,
-            )
+        if not usage:
+            self.logger.info("OpenRouter usage recovery unavailable (%s)", phase)
             return False
-
-        authorization = headers.get("Authorization", "")
-        if not isinstance(authorization, str) or not authorization.strip():
-            self.logger.info(
-                "Usage recovery skipped (%s): missing authorization",
-                phase,
-            )
-            return False
-
-        request_headers = {"Authorization": authorization.strip()}
-        for header_name in ("HTTP-Referer", "X-Title"):
-            header_value = headers.get(header_name)
-            if isinstance(header_value, str) and header_value.strip():
-                request_headers[header_name] = header_value.strip()
-
-        endpoint = f"{self.base_url}/generation"
-        for attempt in (1, 2):
-            try:
-                timeout = httpx.Timeout(0.25, connect=0.1, read=0.2, write=0.1)
-                response = await client.get(
-                    endpoint,
-                    headers=request_headers,
-                    params={"id": generation},
-                    timeout=timeout,
-                )
-            except Exception as exc:
-                self.logger.debug(
-                    "Usage lookup failed (%s attempt=%s generation=%s): %s",
-                    phase,
-                    attempt,
-                    generation,
-                    exc,
-                    exc_info=True,
-                )
-                if attempt == 1:
-                    await asyncio.sleep(0.05)
-                continue
-
-            if response.status_code != 200:
-                self.logger.debug(
-                    "Usage not ready (%s attempt=%s generation=%s status=%s)",
-                    phase,
-                    attempt,
-                    generation,
-                    response.status_code,
-                )
-                if attempt == 1:
-                    await asyncio.sleep(0.05)
-                continue
-
-            try:
-                payload = response.json() if response.content else {}
-            except Exception as exc:
-                self.logger.debug(
-                    "Invalid usage JSON (%s attempt=%s generation=%s): %s",
-                    phase,
-                    attempt,
-                    generation,
-                    exc,
-                    exc_info=True,
-                )
-                if attempt == 1:
-                    await asyncio.sleep(0.05)
-                continue
-            usage_payload = self._usage_from_generation_payload(payload)
-            if usage_payload:
-                self._set_last_usage(usage_payload)
-                if self._response.usage:
-                    self._log_last_usage(f"{phase}-recovered")
-                    return True
-
-            if attempt == 1:
-                await asyncio.sleep(0.05)
-
-        self.logger.info(
-            "[OpenRouterGateway] Usage recovery unavailable (%s generation=%s)",
-            phase,
-            generation,
-        )
+        self._set_last_usage(usage)
+        if self._response.usage:
+            self._log_last_usage(f"{phase}-recovered")
+            return True
         return False
