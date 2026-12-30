@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import CONVERSATION_CONFIG
+from penguin.system.session_paths import validate_session_id
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_messages import format_messages
@@ -104,6 +105,13 @@ class ConversationSystem:
         self.system_prompt = prompt
         self.system_prompt_sent = False
 
+    def _require_writable_session(self) -> None:
+        """Stop a stale view before changing messages or native tool records."""
+        if callable(
+            getattr(type(self.session_manager), "require_writable_session", None)
+        ):
+            self.session_manager.require_writable_session(self.session)
+
     def add_message(
         self,
         role: str,
@@ -127,6 +135,8 @@ class ConversationSystem:
         Returns:
             The created Message object
         """
+        self._require_writable_session()
+
         # Set default category based on role if not specified
         if category is None:
             if role == "system":
@@ -175,8 +185,11 @@ class ConversationSystem:
         # Sync modified state to SessionManager's cache for auto-save reliability
         if self.session_manager and self.session:
             try:
-                self.session_manager.mark_session_modified(self.session.id)
-            except Exception:
+                if hasattr(self.session_manager, "track_modified_session"):
+                    self.session_manager.track_modified_session(self.session)
+                else:
+                    self.session_manager.mark_session_modified(self.session.id)
+            except (KeyError, ValueError, OSError):
                 logger.warning(
                     "Failed to mark session modified during message append: session=%s",
                     getattr(self.session, "id", "unknown"),
@@ -336,6 +349,7 @@ class ConversationSystem:
         Returns:
             The created Message object for the tool result.
         """
+        self._require_writable_session()
         # Only the immediately preceding call group can own a result. A new
         # user message or context note ends that group, even after a silent turn.
         last_assistant_message = None
@@ -520,12 +534,13 @@ class ConversationSystem:
             return success
         return False
 
-    def load(self, session_id: str) -> bool:
+    def load(self, session_id: str, *, require_existing_session: bool = False) -> bool:
         """
         Load a session by ID via session manager, or create a new one if it doesn't exist.
 
         Args:
             session_id: ID of the session to load
+            require_existing_session: Refuse to create a missing conversation.
 
         Returns:
             True if successful (loaded or created), False on error
@@ -534,8 +549,17 @@ class ConversationSystem:
             logger.error("Cannot load: No session manager available")
             return False
 
-        loaded_session = self.session_manager.load_session(session_id)
+        validate_session_id(session_id)
+        if require_existing_session:
+            loaded_session = self.session_manager.load_session(
+                session_id, require_existing_session=True
+            )
+        else:
+            loaded_session = self.session_manager.load_session(session_id)
         if loaded_session:
+            if loaded_session.id != session_id:
+                logger.warning("Session %s could not be recovered in place", session_id)
+                return False
             self.session = loaded_session
             self._modified = False
             # Update sent status
@@ -544,10 +568,14 @@ class ConversationSystem:
             )
             logger.debug(f"Loaded existing session: {session_id}")
             return True
+        elif require_existing_session:
+            return False
         else:
             # Session doesn't exist - create a new one with this ID
             logger.info(f"Session {session_id} not found, creating new session")
             self.session = Session(id=session_id)
+            if hasattr(self.session_manager, "track_modified_session"):
+                self.session_manager.track_modified_session(self.session)
             self._modified = True  # Mark as modified so it gets saved
             self.system_prompt_sent = False
             return True

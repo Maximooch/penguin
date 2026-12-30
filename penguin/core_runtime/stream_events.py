@@ -536,6 +536,7 @@ def persist_finalized_message(
     session_id: str | None,
     message: Any,
     category: MessageCategory,
+    target_conversation: Any = None,
     trace_log: Any = None,
 ) -> bool:
     """Persist a finalized streaming message without reloading shared sessions."""
@@ -544,7 +545,16 @@ def persist_finalized_message(
     if not target_session_id:
         return False
 
-    session, manager = owner._find_session_store(target_session_id)
+    if target_conversation is not None:
+        # The request already selected an object and its store. Looking up by
+        # ID again can select a replacement or a different agent's store.
+        session = target_conversation.session
+        manager = target_conversation.session_manager
+        if session.id != target_session_id:
+            raise ValueError("Conversation changed during an assistant response")
+        manager.require_writable_session(session)
+    else:
+        session, manager = owner._find_session_store(target_session_id)
     if session is None or manager is None:
         if callable(trace_log):
             trace_log(
@@ -599,6 +609,7 @@ def finalize_streaming_message(
     conversation_id: str | None = None,
     stream_scope_id: str | None = None,
     has_pending_tool_calls: bool = False,
+    target_conversation: Any = None,
     logger: Any,
     trace_log: Any = None,
 ) -> dict[str, Any] | None:
@@ -668,6 +679,11 @@ def finalize_streaming_message(
             session_id=target_session_id,
             message=message,
             category=category,
+            **(
+                {"target_conversation": target_conversation}
+                if target_conversation is not None
+                else {}
+            ),
         )
         trace_session_id = target_session_id if persisted else None
         if not persisted:
