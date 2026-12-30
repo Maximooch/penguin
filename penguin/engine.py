@@ -632,6 +632,8 @@ class EngineRunState:
     api_client: Optional[Any] = None
     model_config: Optional[Any] = None
     provider_attempt_usage: Dict[str, Any] = field(default_factory=dict)
+    summary_usage: Dict[str, Any] = field(default_factory=dict)
+    summary_budget_limited: bool = False
     stream_scope: StreamScope | None = None
     provider_state: ProviderRunState = field(default_factory=ProviderRunState)
     context_epochs: Dict[tuple[int, str], ContextEpoch] = field(default_factory=dict)
@@ -1506,10 +1508,14 @@ class Engine:
             usage,
         )
 
-    def _consume_provider_attempt_usage(self) -> Dict[str, Any]:
-        """Return and clear usage accumulated across provider retries."""
+    def _consume_provider_attempt_usage(self, api_client: Any = None) -> Dict[str, Any]:
+        """Count a separate summary once, even if one of the requests failed."""
         run_state = _CURRENT_ENGINE_RUN_STATE.get() or self._default_run_state
         usage = dict(getattr(run_state, "provider_attempt_usage", {}))
+        if not usage and api_client is not None:
+            usage = self._extract_usage_from_api_client(api_client)
+        usage = _accumulate_usage(usage, getattr(run_state, "summary_usage", {}))
+        run_state.summary_usage = {}
         run_state.provider_attempt_usage = {}
         return usage
 
@@ -1860,6 +1866,10 @@ class Engine:
         self._get_loop_state().reset()
         run_state = _CURRENT_ENGINE_RUN_STATE.get()
         recovery = run_state.provider_state.recovery if run_state else None
+        if run_state is not None:
+            run_state.summary_budget_limited = (
+                config.token_budget is not None or recovery is not None
+            )
         if recovery is not None:
             cumulative_usage, all_action_results = recovery.restore_loop(
                 self._get_loop_state()
@@ -3886,12 +3896,18 @@ class Engine:
             tool_kwargs=extra_kwargs,
             apply_notice=self._apply_agent_mode_notice,
             epoch=epoch,
+            budget_limited=bool(run_state and run_state.summary_budget_limited),
             replay=turn.replay,
             artifact_dir=self._tool_output_artifact_dir(cm),
             core=getattr(cm, "core", None),
             agent_id=agent_id or self.current_agent_id or self.default_agent_id,
         )
         messages = packet.messages
+        if packet.summary_usage:
+            usage_state = run_state or self._default_run_state
+            usage_state.summary_usage = _accumulate_usage(
+                usage_state.summary_usage, packet.summary_usage
+            )
         if isinstance(cm, _ScopedConversationManager):
             cm._request_window = packet.window
         request_id, session_id = self._trace_request_fields()
@@ -4175,9 +4191,7 @@ class Engine:
                 ],
             )
 
-        usage = self._consume_provider_attempt_usage()
-        if not usage:
-            usage = self._extract_usage_from_api_client(api_client)
+        usage = self._consume_provider_attempt_usage(api_client)
         _trace_log_info(
             "engine.llm_step.done request=%s session=%s agent=%s conv_session=%s "
             "duration_ms=%.2f response_len=%s actions=%s usage=%s",

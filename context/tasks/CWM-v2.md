@@ -2,7 +2,7 @@
 
 ## Status
 
-- State: core policy, deterministic tool previews and selective project references implemented.
+- State: core policy, tool previews, project references and opt-in summaries implemented.
 - Created: 2026-05-23
 - Research revision: 2026-07-29
 - Owner: Maximus / Penguin
@@ -10,11 +10,11 @@
 
 ## Implemented scope and evidence
 
-Phases 1, 3 and 4 now run during request assembly. See the
+Phases 1, 3 and 4 run during request assembly. Phase 5 is opt-in. See the
 [configuration reference](../../docs/docs/configuration.md#context-budgets)
 for the supported settings. The larger YAML sketch below includes future
 features. Penguin uses category and recency trimming plus deterministic
-tool previews. It does not call a model to summarize dialogue.
+tool previews by default.
 
 * `penguin/config_context.py` resolves the four presets, explicit overrides
   and provider limits. `penguin/system/context_packet.py` reserves fixed
@@ -39,10 +39,15 @@ tool previews. It does not call a model to summarize dialogue.
   `tests/system/test_conversation_manager_autoload.py` and
   `tests/system/test_context_hygiene.py` for explicit attachment priority,
   historical opt-in, budget pressure and a stable inner loop.
-* Live cache hit rates and provider billing deltas still need measurement.
-  The remaining Phase 2 provider-specific cache controls,
-  optional summarization, optical representations and graph
-  work are outside this change.
+* `ConversationSummarizer` runs only at a user-turn boundary with a trusted
+  opt-in. Its in-memory reference has a source digest and caller, route,
+  prompt, project and tool scope. `tests/system/test_conversation_summarizer.py`
+  covers revisions, cancellation, tool IDs, policy gates, costs and fallback.
+  `tests/llm/test_summary_transport.py` exercises the real OpenRouter SDK
+  against scripted HTTP, including a 503 with no resubmission.
+* Live cache hit rates, provider billing deltas and task-level summary quality
+  still need measurement. The remaining Phase 2 provider-specific cache
+  controls, optical representations and graph work are outside this change.
 
 ## Original problem
 

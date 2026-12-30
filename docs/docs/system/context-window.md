@@ -50,126 +50,87 @@ known file. For example, `context/archive/plans/old-plan.md` is eligible for a
 deliberate read if permissions allow it. [Configuration](../configuration.md#project-references)
 explains how to change the retrieval mode or budget.
 
-## Trimming Strategy
+## History summaries
+
+The [optional summary service](../configuration.md#optional-history-summaries)
+runs before normal category and recency trimming. It is off by default. When
+enabled, the Engine checks once at the start of a user turn. Later tool calls
+in that turn use the same reference. Existing messages on disk never change.
+
+The request leaves out the initial exchange and latest two user turns. It
+contains eligible complete middle turns, the previous structured summary
+when available, and bounded text previews of tool results. It excludes
+native tool arguments, system instructions and manual context rows.
+A private row, image, incomplete tool exchange or reused call identifier
+can prevent selection. The `artifact_only` and `placeholder` output policies
+exclude preview text.
+
+The summary model receives no tools or current workspace prompt. The Engine
+accepts a JSON record of user intent, work, decisions, files, failures and
+evidence only if it meets the size and savings limits. It places the result
+in a labeled, untrusted reference at the position of the first covered turn.
+If the reference and protected exchanges cannot fit, the Engine returns to
+normal selection using the original conversation.
+
+A bounded, process-local cache lets the next turn update the reference.
+Reuse requires the same caller, session, agent, model, provider endpoint,
+prompt, project excerpts and tools. An edit to covered history invalidates
+the entry. Closing the process clears the cache.
+
+Each attempt uses a provider slot. The Engine includes reported usage in
+the turn total even if the summary or main request fails. A scoped
+`context.summary` event reports status, estimated before/after sizes and
+usage. The event excludes dialogue and generated text. A separate visible
+notice explains a billable attempt or fallback. A timeout, invalid response
+or ineffective summary leaves the original messages available for normal
+selection. Another attempt requires a new user turn and enough new messages.
+
+## Trimming strategy
 
 ```mermaid
 flowchart TD
-    Start([Start]) --> AnalyzeSession[Analyze Session & Count Tokens]
-    AnalyzeSession --> ImageCheck{Contains Multiple Images?}
-
-    ImageCheck -- Yes --> HandleImages[Replace Old Images with Placeholders]
-    HandleImages --> AnalyzeSession
-
-    ImageCheck -- No --> CheckBudget{Total Over Budget?}
-
-    CheckBudget -- Yes --> PriorityTrim[Trim by Priority Order]
-    PriorityTrim --> TrimLowest[Trim ERROR/SYSTEM_OUTPUT First]
-    TrimLowest --> CheckBudget1{Still Over Budget?}
-
-    CheckBudget1 -- Yes --> TrimDialog[Trim DIALOG Messages]
-    TrimDialog --> CheckBudget2{Still Over Budget?}
-
-    CheckBudget2 -- Yes --> TrimContext[Trim CONTEXT Messages]
-    TrimContext --> PreserveSystem[Preserve SYSTEM Messages]
-    PreserveSystem --> Reassemble[Reassemble Session]
-
-    CheckBudget2 -- No --> PreserveSystem
-    CheckBudget1 -- No --> PreserveSystem
-
-    CheckBudget -- No --> CategoryCheck{Any Category Over Individual Budget?}
-
-    CategoryCheck -- Yes --> TrimSpecific[Trim Specific Category]
-    TrimSpecific --> Reassemble
-
-    CategoryCheck -- No --> Return[Return Original Session]
-
-    Reassemble --> Return
-
-    style HandleImages fill:#bbf,stroke:#333,stroke-width:2px
-    style TrimLowest fill:#f99,stroke:#333
-    style TrimDialog fill:#f96,stroke:#333
-    style TrimContext fill:#ff6,stroke:#333
-    style PreserveSystem fill:#6f6,stroke:#333,stroke-width:2px
+    Input[Request with fixed overhead reserved] --> Check{Image limit exceeded?}
+    Check -- Yes --> Images[Replace oldest excess images]
+    Images --> Analyze[Measure total and category usage]
+    Check -- No --> Analyze
+    Analyze --> Budget{Over budget?}
+    Budget -- Yes --> Trim[Remove older eligible messages by priority]
+    Trim --> Groups[Keep native tool exchanges together]
+    Budget -- No --> Groups
+    Groups --> Fit{Protected inputs fit?}
+    Fit -- Yes --> Packet[Send detached request]
+    Fit -- No --> Error[Report context limit]
 ```
 
-## Special Content Handling
+### Image handling
 
-```mermaid
-flowchart LR
-    subgraph Before["Session with Multiple Images"]
-        FirstImage[First Image]
-        SecondImage[Second Image]
-        ThirdImage[Third Image]
-        Text1[Text Content]
-        Text2[Text Content]
-        Text3[Text Content]
-    end
-    
-    subgraph After["After Image Handling"]
-        FirstImage2[First Image]
-        Placeholder2[Image Placeholder]
-        Placeholder3[Image Placeholder]
-        Text1_2[Text Content]
-        Text2_2[Text Content]
-        Text3_2[Text Content]
-    end
-    
-    Before --> ImageProcessor[Image Processor]
-    ImageProcessor --> After
-    
-    style ImageProcessor fill:#bbf,stroke:#333,stroke-width:2px
-    style SecondImage fill:#faa,stroke:#333
-    style ThirdImage fill:#faa,stroke:#333
-    style Placeholder2 fill:#eee,stroke:#333
-    style Placeholder3 fill:#eee,stroke:#333
-```
+The newest configured number of image parts stay in the request. When the
+limit is exceeded, older parts become text placeholders. This works across
+several images within a single message. The original images remain in the
+conversation. Category and total limits can still remove older messages.
 
 ## Initialization
 
-```python
-def __init__(
-    self,
-    model_config=None,
-    token_counter: Optional[Callable[[Any], int]] = None,
-    api_client=None,
-    config_obj: Optional[Any] = None,
-)
-```
+A `ContextWindowManager` resolves `ContextPolicy` from its explicit `policy`
+argument or the supplied configuration. The provider's model window, history
+limit, policy ceiling and absolute target all constrain the request.
+`for_request` creates a detached manager for the selected model and client.
+The request reserves the fixed prompt and tool cost before allocating
+message budgets.
 
-### Smart Configuration Resolution
+An explicit token counter takes precedence over the client counter.
+Diagnostics provide the fallback when no client counter is available.
+Anthropic estimates input locally so that planning sends no token-count
+requests. A zero or invalid count for nonempty content uses a local estimate.
 
-The ContextWindowManager automatically resolves configuration from multiple sources in priority order:
+### Clamp notices for subagents
 
-1. **Model Configuration**: `model_config.max_context_window_tokens` (if provided)
-2. **Live Config Object**: `config_obj.model_config.max_history_tokens` (preferred)
-3. **Global Config**: `config.yml` model settings
-4. **Fallback**: Default 150,000 tokens
+A child with an isolated window and a `shared_context_window_max_tokens`
+setting uses the smaller of its parent limit and the configured clamp.
+A `cw_clamp_notice` in both conversations records `sub_agent`, `child_max`,
+`parent_max` and `clamped`.
 
-### Intelligent Token Counter Selection
-
-The system automatically selects the best available token counter:
-
-1. **API Client Counter**: `api_client.count_tokens()` (provider-specific)
-2. **Diagnostics Counter**: `diagnostics.count_tokens()` (tiktoken-based)
-3. **Fallback Counter**: Rough estimation (4 chars per token)
-
-### Features
-
-- **Dynamic Max Tokens**: Adapts to model capabilities automatically
-- **Multi-source Configuration**: Supports live config updates
-- **Provider-aware Tokenization**: Uses provider-specific token counting when available
-- **Robust Fallbacks**: Graceful degradation when components are unavailable
-
-### Clamp Notices (Sub-Agents)
-
-When a sub-agent is created with an isolated context window and a `shared_context_window_max_tokens` value, the child's `ContextWindowManager.max_context_window_tokens` is set to the lower of the parent’s max and the provided clamp. A system note with metadata `type=cw_clamp_notice` is recorded on both the parent and child conversations to make this visible in transcripts and dashboards. The metadata includes:
-
-- `sub_agent`: child agent id
-- `child_max`: effective child max tokens
-- `parent_max`: parent’s max tokens at time of spawn
-- `clamped`: true if the child was reduced relative to parent
-
-## Key Methods
+## Key methods
 
 ### Token Management
 
@@ -237,20 +198,10 @@ Processes a session through token budgeting and trimming - main entry point for 
 def get_token_usage(self) -> Dict[str, int]
 ```
 
-Returns comprehensive token usage statistics with structure:
-
-```python
-{
-    "total": 45000,
-    "available": 105000,
-    "max": 150000,
-    "usage_percentage": 30.0,
-    "MessageCategory.SYSTEM": 5000,
-    "MessageCategory.CONTEXT": 15000,
-    "MessageCategory.DIALOG": 20000,
-    "MessageCategory.SYSTEM_OUTPUT": 5000
-}
-```
+The result includes the total, available and maximum input tokens,
+`request_overhead`, `usage_percentage` and per-category counts. Total usage
+includes reserved overhead. These are estimates for the current packet.
+The provider reports actual billed usage separately.
 
 ```python
 def format_token_usage(self) -> str
@@ -275,66 +226,6 @@ def get_usage(self, category: MessageCategory) -> int
 ```
 
 Returns current token usage for a specific category.
-
-## Advanced Trimming Strategy
-
-The trimming strategy v0.4.0 follows a sophisticated multi-pass approach:
-
-### Phase 1: Image Optimization
-1. **Multi-image Detection**: Identify sessions with multiple images
-2. **Recency Preservation**: Keep the most recent image intact
-3. **Token-Efficient Replacement**: Replace older images with placeholders
-4. **Metadata Preservation**: Store original image references for context
-
-### Phase 2: Budget Analysis
-1. **Total Budget Check**: Compare session tokens against model limits
-2. **Category Budget Analysis**: Check individual category limits
-3. **Priority Queue Creation**: Order categories by trim priority
-
-### Phase 3: Intelligent Trimming
-1. **Chronological Trimming**: Remove oldest messages first within each category
-2. **Minimum Budget Enforcement**: Respect minimum token allocations
-3. **SYSTEM Protection**: Never trim SYSTEM messages
-4. **Iterative Reduction**: Continue trimming until budget is met
-
-### Phase 4: Session Reconstruction
-1. **Order Preservation**: Maintain original message ordering
-2. **Category Integrity**: Keep messages in their logical categories
-3. **Metadata Updates**: Update session statistics and metadata
-
-## Image Handling
-
-The system includes specialized handling for multimodal content:
-
-### Image Token Estimation
-- **Claude Models**: ~4,000 tokens per image (higher for safety)
-- **Vision Models**: Provider-specific token calculations
-- **Fallback Estimation**: Character-based approximation
-
-### Smart Image Trimming
-```python
-def _handle_image_trimming(self, session: Session) -> Session:
-    """
-    Replace all but the most recent image with placeholders.
-    Preserves conversation context while saving significant tokens.
-    """
-```
-
-### Placeholder Generation
-- **Context Preservation**: Maintains conversation flow
-- **Reference Tracking**: Stores original image metadata
-- **User-Friendly Messages**: Clear indication of image removal
-
-## Token Counter Fallback Chain
-
-The system implements a robust fallback strategy for token counting:
-
-1. **Provider-Specific Counter**: Uses native model tokenizer (optimal accuracy)
-2. **LiteLLM Generic Counter**: Fallback to model-specific tiktoken
-3. **Diagnostics Counter**: Uses tiktoken with model mapping
-4. **Character Estimation**: Rough fallback (4 chars = 1 token)
-
-This ensures accurate token counting across all scenarios while maintaining performance.
 
 ## Advanced Usage Examples
 
@@ -424,27 +315,8 @@ context_window.reset_usage()  # Reset all
 context_window.reset_usage(MessageCategory.DIALOG)  # Reset specific category
 ```
 
-## Token Budgeting System
+## Token budgets
 
-The dynamic token budget allocation system v0.4.0 includes:
-
-### Intelligent Budget Distribution
-- **SYSTEM**: 10% (guaranteed preservation, strict minimum enforcement)
-- **CONTEXT**: 30% (documentation and reference materials)
-- **DIALOG**: 40% (main conversation, flexible allocation)
-- **SYSTEM_OUTPUT**: 20% (tool results and action outputs)
-- **ERROR**: 5% (fallback for error messages and debugging)
-
-### Dynamic Budget Management
-- **Automatic Redistribution**: Unused budget from one category can benefit others
-- **Minimum Guarantees**: Each category has a minimum token allocation
-- **Maximum Limits**: Prevents any category from consuming excessive tokens
-- **Runtime Adjustments**: Budgets can be modified during session processing
-
-### Token Efficiency Features
-- **Image Optimization**: Intelligent replacement of redundant images
-- **Smart Trimming**: Chronological removal preserving conversation coherence
-- **Category-Aware Processing**: Different strategies for different content types
-- **Metadata Preservation**: Maintains conversation context during optimization
-
-This system ensures optimal token utilization while preserving conversation quality and system functionality. 
+The [configuration reference](../configuration.md#context-budgets) lists
+the supported strategies and category shares. The estimates apply to each
+request, so one caller's model override leaves the defaults unchanged.

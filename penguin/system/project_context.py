@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+from penguin.llm.contracts import stable_payload_hash
 from penguin.security.approval_owner import approval_owner
 from penguin.system.context_messages import message_tokens
 from penguin.system.execution_context import get_current_execution_context
@@ -123,6 +124,7 @@ class ProjectReferences:
     scope: tuple[object, ...] = field(repr=False)
     candidates: list[_Excerpt] = field(default_factory=list, repr=False)
     selected: tuple[Message, ...] | None = field(default=None, repr=False)
+    provenance: str | None = field(default=None, repr=False)
 
     @staticmethod
     def identity(
@@ -173,6 +175,10 @@ class ProjectReferences:
             )
         result.candidates.sort(key=lambda item: item.score, reverse=True)
         del result.candidates[_MAX_CANDIDATES:]
+        if policy.summarize.enabled:
+            result.provenance = stable_payload_hash(
+                [(item.document, item.line, item.text) for item in result.candidates]
+            )
         return result
 
     def project(self, session: Session, window: ContextWindowManager) -> Session:
@@ -207,7 +213,11 @@ class ProjectReferences:
             size(row)
             for row in session.messages
             if (
-                row.category is MessageCategory.SYSTEM or row.id in window.protected_ids
+                row.category is MessageCategory.SYSTEM
+                or (
+                    row.id in window.protected_ids
+                    and row.category is not MessageCategory.CONTEXT
+                )
             )
         )
         policy = window.policy.project_context

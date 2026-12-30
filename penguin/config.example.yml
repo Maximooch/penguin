@@ -45,6 +45,17 @@ context:
     retrieval: selective  # selective | eager | off
     autoload_budget: 0.10
     max_tokens: 4096
+  # Enabling this in user settings permits an extra billed provider call.
+  summarize:
+    enabled: false
+    trigger: 0.55
+    target: 0.35
+    model: null            # use the current model on the same provider
+    max_input_tokens: 12000
+    max_output_tokens: 1200
+    min_savings: 0.20
+    retry_after_messages: 8
+    timeout_seconds: 30
 
 # The first memory operation opens a local database under workspace/memory_db.
 memory:

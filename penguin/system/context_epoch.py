@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from penguin.system.context_window import ContextWindowManager
     from penguin.system.project_context import ProjectReferences
     from penguin.system.state import Message
+    from penguin.system.summary_history import HistoryReference
 
 __all__ = ["ContextEpoch"]
 logger = logging.getLogger(__name__)
@@ -42,6 +43,9 @@ class ContextEpoch:
     limits: str | None = None
     prompt: RequestPrompt | None = field(default=None, repr=False)
     references: ProjectReferences | None = field(default=None, repr=False)
+    summary_checked: bool = False
+    summary: HistoryReference | None = field(default=None, repr=False)
+    summary_scope: str | None = field(default=None, repr=False)
 
     @staticmethod
     def _limits(manager: ContextWindowManager | None) -> str | None:
@@ -171,6 +175,7 @@ class ContextEpoch:
                     message.id
                     for message in packet.messages
                     if message.category is MessageCategory.CONTEXT
+                    and (message.metadata or {}).get("type") != "history_summary"
                 )
             self.generation += 1
             logger.info(

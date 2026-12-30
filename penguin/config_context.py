@@ -13,6 +13,7 @@ __all__ = [
     "ContextBudgets",
     "ContextPolicy",
     "ContextProviderCapabilities",
+    "ConversationSummaryPolicy",
     "ProjectContextPolicy",
     "ToolOutputPolicy",
 ]
@@ -35,6 +36,33 @@ class ContextBudgets(_Settings):
         """Allow unallocated space, while keeping the four shares within the cap."""
         if sum(self.model_dump().values()) > 1 + 1e-9:
             raise ValueError("context.budgets fractions must sum to at most 1")
+        return self
+
+
+class ConversationSummaryPolicy(_Settings):
+    """Explicit, operator-controlled limits for optional dialogue summaries."""
+
+    enabled: bool = False
+    trigger: float = Field(0.55, gt=0, le=1)
+    target: float = Field(0.35, gt=0, lt=1)
+    model: str | None = Field(
+        None, max_length=160, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$"
+    )
+    max_input_tokens: int = Field(12_000, ge=256, le=128_000)
+    max_output_tokens: int = Field(1_200, ge=64, le=8192)
+    min_savings: float = Field(0.20, gt=0, lt=1)
+    retry_after_messages: int = Field(8, ge=1, le=1024)
+    timeout_seconds: float = Field(30, gt=0, le=300)
+
+    @model_validator(mode="after")
+    def check_thresholds(self) -> ConversationSummaryPolicy:
+        """Do not allow callers to disable hysteresis or route via a URL."""
+        if self.target >= self.trigger:
+            raise ValueError("summarize.target must be below summarize.trigger")
+        if self.max_output_tokens >= self.max_input_tokens:
+            raise ValueError("Summary output must be smaller than its input")
+        if self.model and ("//" in self.model or ".." in self.model):
+            raise ValueError("Expected a model identifier on the active provider")
         return self
 
 
@@ -105,6 +133,9 @@ class ContextPolicy(_Settings):
     autoload_project_docs: bool = True
     load_from_project: bool = True
     project_context: ProjectContextPolicy = Field(default_factory=ProjectContextPolicy)
+    summarize: ConversationSummaryPolicy = Field(
+        default_factory=ConversationSummaryPolicy
+    )
 
     @model_validator(mode="before")
     @classmethod

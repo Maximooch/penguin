@@ -15,6 +15,7 @@ from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_messages import format_messages
 from penguin.system.context_window import ContextWindowManager
+from penguin.system.summary_history import SummaryCache
 from penguin.utils.diagnostics import diagnostics
 
 if TYPE_CHECKING:
@@ -80,6 +81,7 @@ class ConversationSystem:
         """
         self.context_window = context_window_manager
         self.context_files: ContextFiles | None = None
+        self.summary_cache = SummaryCache()
         self.session_manager = session_manager
         self.checkpoint_manager = checkpoint_manager
         self.system_prompt = system_prompt
