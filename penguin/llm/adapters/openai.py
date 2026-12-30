@@ -66,6 +66,7 @@ from ..stream_end import (
     stream_output_state,
 )
 from ..request_state import RequestStateOwner, scoped_request
+from ..tool_replay import repair_tool_replay
 from .base import BaseAdapter
 from .responses_reasoning import ResponsesReasoningStream
 
@@ -773,6 +774,10 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         )
         if (
             media
+            or any(
+                msg.get("role") == "tool" or "tool_calls" in msg
+                for msg in processed_messages
+            )
             or CURRENT_CODEX_ROUTING.get()
             or os.getenv("PENGUIN_OPENAI_COMPACT_THRESHOLD")
         ):
@@ -1511,71 +1516,18 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         messages: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
-        seen_function_call_ids: set[str] = set()
-        for message in messages:
+        for message in repair_tool_replay(messages, defer_running=True):
             raw_role = str(message.get("role", "user") or "user")
             role = self._normalize_codex_role(raw_role)
-
-            if raw_role.strip().lower() == "tool":
-                from penguin.tools.async_tool_bridge import (
-                    is_running_async_tool_message,
+            if raw_role == "tool":
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": message["tool_call_id"],
+                        "output": self._extract_codex_text_content(message["content"]),
+                    }
                 )
-
-                if is_running_async_tool_message(message):
-                    # OpenAI Responses async tools stay open without an
-                    # intermediate function_call_output until final completion.
-                    continue
-                tool_call_id = str(message.get("tool_call_id") or "").strip()
-                output_text = self._extract_codex_text_content(message.get("content"))
-                tool_name = str(message.get("name") or "").strip()
-                tool_arguments = (
-                    str(message.get("tool_arguments") or "{}").strip() or "{}"
-                )
-                if (
-                    tool_call_id
-                    and tool_call_id not in seen_function_call_ids
-                    and tool_name
-                ):
-                    items.append(
-                        {
-                            "type": "function_call",
-                            "call_id": tool_call_id,
-                            "name": tool_name,
-                            "arguments": tool_arguments,
-                        }
-                    )
-                    seen_function_call_ids.add(tool_call_id)
-                if tool_call_id and output_text:
-                    items.append(
-                        {
-                            "type": "function_call_output",
-                            "call_id": tool_call_id,
-                            "output": output_text,
-                        }
-                    )
                 continue
-
-            tool_calls = message.get("tool_calls")
-            if role == "assistant" and isinstance(tool_calls, list):
-                for tool_call in tool_calls:
-                    if not isinstance(tool_call, dict):
-                        continue
-                    function_payload = tool_call.get("function")
-                    if not isinstance(function_payload, dict):
-                        continue
-                    call_id = str(tool_call.get("id") or "").strip()
-                    name = str(function_payload.get("name") or "").strip()
-                    arguments = function_payload.get("arguments") or "{}"
-                    if call_id and name:
-                        items.append(
-                            {
-                                "type": "function_call",
-                                "call_id": call_id,
-                                "name": name,
-                                "arguments": str(arguments),
-                            }
-                        )
-                        seen_function_call_ids.add(call_id)
 
             text_part_type = self._codex_text_part_type_for_role(role)
             content = message.get("content", "")
@@ -1635,63 +1587,19 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             if parts:
                 items.append({"type": "message", "role": role, "content": parts})
 
-        return self._sanitize_codex_input_items(items)
+            # Keep assistant preamble text before its function-call group.
+            if role == "assistant":
+                for call in message.get("tool_calls", []):
+                    items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call["id"],
+                            "name": call["function"]["name"],
+                            "arguments": call["function"]["arguments"],
+                        }
+                    )
 
-    def _sanitize_codex_input_items(
-        self, items: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """Drop malformed replay items that Codex rejects.
-
-        Older transcripts can contain duplicate function-call records or function
-        calls whose tool outputs were truncated away. Keep only function calls
-        that have a matching output later in the replay stream, and drop orphaned
-        outputs that no longer have a call.
-        """
-
-        output_call_ids = {
-            str(item.get("call_id") or "").strip()
-            for item in items
-            if item.get("type") == "function_call_output"
-            and str(item.get("call_id") or "").strip()
-        }
-
-        kept_function_calls: set[str] = set()
-        sanitized: List[Dict[str, Any]] = []
-        dropped_function_calls = 0
-        dropped_outputs = 0
-
-        for item in items:
-            item_type = str(item.get("type") or "").strip()
-            call_id = str(item.get("call_id") or "").strip()
-
-            if item_type == "function_call":
-                if not call_id or call_id not in output_call_ids:
-                    dropped_function_calls += 1
-                    continue
-                if call_id in kept_function_calls:
-                    dropped_function_calls += 1
-                    continue
-                kept_function_calls.add(call_id)
-                sanitized.append(item)
-                continue
-
-            if item_type == "function_call_output":
-                if not call_id or call_id not in kept_function_calls:
-                    dropped_outputs += 1
-                    continue
-                sanitized.append(item)
-                continue
-
-            sanitized.append(item)
-
-        if dropped_function_calls or dropped_outputs:
-            logger.warning(
-                "Sanitized Codex replay items: dropped_function_calls=%s dropped_outputs=%s",
-                dropped_function_calls,
-                dropped_outputs,
-            )
-
-        return sanitized
+        return items
 
     def _build_codex_oauth_payload(
         self,
