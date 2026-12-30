@@ -19,6 +19,7 @@ from penguin.config import (
 )
 from penguin.project.claims import scheduled_task
 from penguin.project.exceptions import StateTransitionError
+from penguin.project.turns import ProjectTurnError, project_turn
 from penguin.runtime.clarifications import record_question
 from penguin.runtime.evidence import observed_changes
 from penguin.runtime.execution import RunStopped, execute_attempt, execute_claim, ready_for_review
@@ -1570,41 +1571,42 @@ class RunMode:
                 run_task_kwargs["api_client_override"] = self.api_client_override
             if self.model_config_override is not None:
                 run_task_kwargs["model_config_override"] = self.model_config_override
-            result = await self.core.engine.run_task(**run_task_kwargs)
-            provider_error_emitted = await self._emit_provider_error_message(result)
+            async with project_turn(self.core, run_task_kwargs):
+                result = await self.core.engine.run_task(**run_task_kwargs)
+                provider_error_emitted = await self._emit_provider_error_message(result)
 
-            # Non-streaming providers return the final assistant text without
-            # invoking message_callback. Forward that result once so transcript
-            # consumers see the same final message as streaming providers.
-            final_assistant_response = result.get("assistant_response", "")
-            if (
-                isinstance(final_assistant_response, str)
-                and final_assistant_response
-                and not assistant_chunk_forwarded
-                and not provider_error_emitted
-            ):
+                # Non-streaming providers return the final assistant text without
+                # invoking message_callback. Forward that result once so transcript
+                # consumers see the same final message as streaming providers.
+                final_assistant_response = result.get("assistant_response", "")
+                if (
+                    isinstance(final_assistant_response, str)
+                    and final_assistant_response
+                    and not assistant_chunk_forwarded
+                    and not provider_error_emitted
+                ):
+                    try:
+                        await self.core._handle_stream_chunk(
+                            final_assistant_response,
+                            message_type="assistant",
+                            role="assistant",
+                        )
+                    except Exception:
+                        pass  # Never break RunMode on UI errors
+                    else:
+                        assistant_chunk_forwarded = True
+
+                # Ensure any active streaming message is finalised so UI gets a single completed panel
                 try:
-                    await self.core._handle_stream_chunk(
-                        final_assistant_response,
-                        message_type="assistant",
-                        role="assistant",
-                    )
-                except Exception:
-                    pass  # Never break RunMode on UI errors
-                else:
-                    assistant_chunk_forwarded = True
-
-            # Ensure any active streaming message is finalised so UI gets a single completed panel
-            try:
-                finalized_msg = self.core.finalize_streaming_message()
-                if finalized_msg:
-                    logger.debug(
-                        f"Finalized streaming message: {finalized_msg.get('content', '')[:50]}..."
-                    )
-            except Exception as e:
-                logger.warning(
-                    f"Error finalizing streaming message: {e}"
-                )  # Log the error instead of silently passing
+                    finalized_msg = self.core.finalize_streaming_message()
+                    if finalized_msg:
+                        logger.debug(
+                            f"Finalized streaming message: {finalized_msg.get('content', '')[:50]}..."
+                        )
+                except Exception as e:
+                    logger.warning(
+                        f"Error finalizing streaming message: {e}"
+                    )  # Log the error instead of silently passing
 
             # Log completion
             logger.info(
@@ -1666,6 +1668,9 @@ class RunMode:
                 "recoverable": result.get("recoverable"),
             }
 
+        except ProjectTurnError as exc:
+            logger.warning("Project task admission failed: %s", type(exc.__cause__).__name__)
+            return {"status": "failed", "message": str(exc), "completion_type": "error"}
         except Exception as e:
             # Handle LLMEmptyResponseError with specific user guidance
             from penguin.utils.errors import LLMEmptyResponseError

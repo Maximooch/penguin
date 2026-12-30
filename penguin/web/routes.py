@@ -13,7 +13,7 @@ from fastapi import (
     Header,
     Query,
 )  # type: ignore
-from pydantic import BaseModel, ValidationError  # type: ignore
+from pydantic import BaseModel, Field, ValidationError
 from fastapi.responses import PlainTextResponse
 from datetime import datetime  # type: ignore
 import asyncio
@@ -47,7 +47,6 @@ from penguin.llm.runtime import (
     resolve_reasoning_payload,
 )
 from penguin.run_mode import RunMode
-from penguin.runtime.task_scope import TaskScopeError, task_scope
 from penguin.core_runtime.session_goals import (
     GoalConflictError,
     GoalNotFoundError,
@@ -172,6 +171,7 @@ from penguin.web.services.system_status import (
     get_vcs_info,
 )
 from penguin.web.services.project_payloads import serialize_task_payload
+from penguin.web.services.project_execution import bound_task
 from penguin.web.services.projects import (
     delete_project_with_tasks,
     initialize_project_from_blueprint,
@@ -4992,8 +4992,8 @@ class ProjectInitRequest(BaseModel):
 
 class ProjectStartRequest(BaseModel):
     project_identifier: str
-    continuous: bool = True
-    time_limit: Optional[int] = None
+    continuous: bool = Field(True, strict=True)
+    time_limit: Optional[int] = Field(None, strict=True, ge=1)
     session_id: Optional[str] = None
     directory: Optional[str] = None
 
@@ -5001,8 +5001,8 @@ class ProjectStartRequest(BaseModel):
 class ProjectRunRequest(BaseModel):
     spec_path: Optional[str] = None
     markdown_content: Optional[str] = None
-    continuous: bool = True
-    time_limit: Optional[int] = None
+    continuous: bool = Field(True, strict=True)
+    time_limit: Optional[int] = Field(None, strict=True, ge=1)
     session_id: Optional[str] = None
     directory: Optional[str] = None
 
@@ -5113,9 +5113,6 @@ async def start_project(
     )
 
 
-# NOTE: `project run` is kept as a provisional web/API compatibility surface.
-# The current product/TUI path should prefer explicit `project init` + `project start`
-# until the legacy CLI/kernel `run` contract is repaired and made consistent across surfaces.
 @router.post("/api/v1/projects/run")
 async def run_project(
     request: ProjectRunRequest, core: PenguinCore = Depends(get_core)
@@ -5287,15 +5284,10 @@ async def resume_task_clarification(
         project = None
         if task.project_id and hasattr(core.project_manager, "get_project_async"):
             project = await core.project_manager.get_project_async(task.project_id)
-        execution_context = task_scope(
-            project,
-            session_id=request.session_id,
-            directory=request.directory,
-            request_id=f"task-resume:{task_id}",
-        )
-
         run_mode = RunMode(core=core)
-        with execution_context_scope(execution_context):
+        async with bound_task(
+            core, project, session_id=request.session_id, directory=request.directory
+        ):
             result = await run_mode.resume_with_clarification(
                 task_id=task_id,
                 answer=request.answer,
@@ -5303,6 +5295,8 @@ async def resume_task_clarification(
                 **({"question_id": request.question_id} if request.question_id else {}),
             )
 
+        if result.get("message") == "clarification_scope_mismatch":
+            raise HTTPException(409, detail="clarification_scope_mismatch")
         updated_task = await core.project_manager.get_task_async(task_id)
         response_task = updated_task or task
 
@@ -5313,8 +5307,6 @@ async def resume_task_clarification(
         }
     except HTTPException:
         raise
-    except TaskScopeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error resuming task clarification: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -5414,17 +5406,10 @@ async def execute_task_from_project(
                 if asyncio.iscoroutine(project_candidate)
                 else project_candidate
             )
-        execution_context = task_scope(
-            project,
-            session_id=payload.session_id,
-            directory=payload.directory,
-            request_id=f"task-execute:{task_id}",
-        )
-
-        # Route project execution through RunMode so clarification-needed and other
-        # non-terminal outcomes survive instead of being collapsed into fake failure/completion states.
         run_mode = RunMode(core=core)
-        with execution_context_scope(execution_context):
+        async with bound_task(
+            core, project, session_id=payload.session_id, directory=payload.directory
+        ) as execution_context:
             result = await run_mode.start(
                 name=task.title,
                 description=task.description,
@@ -5449,8 +5434,6 @@ async def execute_task_from_project(
 
     except HTTPException:
         raise
-    except TaskScopeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error executing task: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))

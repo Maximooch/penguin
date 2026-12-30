@@ -566,7 +566,7 @@ def test_project_start_resolves_unique_project_name_and_runs_with_project_contex
             list_tasks_async=AsyncMock(return_value=[ready_task]),
             get_ready_tasks_async=AsyncMock(return_value=[ready_task]),
         ),
-        start_run_mode=AsyncMock(return_value=None),
+        start_run_mode=AsyncMock(return_value={"status": "idle"}),
     )
 
     with patch.object(cli_module, "_initialize_core_components_globally", AsyncMock()),          patch.object(cli_module, "_core", core),          patch.object(cli_module, "console"):
@@ -574,7 +574,12 @@ def test_project_start_resolves_unique_project_name_and_runs_with_project_contex
 
     core.start_run_mode.assert_awaited_once()
     _, kwargs = core.start_run_mode.await_args
-    assert kwargs["context"] == {"project_id": project.id}
+    assert kwargs["context"] == {
+        "project_id": project.id,
+        "session_id": None,
+        "conversation_id": None,
+        "directory": None,
+    }
     assert kwargs["continuous"] is True
     assert kwargs["time_limit"] == 15
     assert kwargs["mode_type"] == "project"

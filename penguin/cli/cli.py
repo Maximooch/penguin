@@ -225,11 +225,11 @@ else:
 
 from penguin._version import __version__
 from penguin.cli.interface import PenguinInterface
+from penguin.cli.project_execution import execute_project
 from penguin.cli.project_list import project_list
 from penguin.config import (
     DEFAULT_MODEL,
     DEFAULT_PROVIDER,
-    GITHUB_REPOSITORY,
     WORKSPACE_PATH,
     Config,  # Import Config type for type hinting
     config as penguin_config_global,
@@ -239,11 +239,6 @@ from penguin.core import PenguinCore
 from penguin.prompt.workspace import workspace_session
 from penguin.llm.api_client import APIClient
 from penguin.llm.model_config import ModelConfig
-from penguin.project.spec_parser import parse_project_specification_from_markdown
-from penguin.project.task_executor import ProjectTaskExecutor
-from penguin.project.validation_manager import ValidationManager
-from penguin.project.workflow_orchestrator import WorkflowOrchestrator
-from penguin.run_mode import RunMode  # We will mock this but need the type for spec
 from penguin.system.state import MessageCategory, parse_iso_datetime
 from penguin.system.conversation_menu import ConversationMenu, ConversationSummary
 from penguin.system_prompt import SYSTEM_PROMPT
@@ -275,7 +270,6 @@ try:
     from ..multi.coordinator import MultiAgentCoordinator  # type: ignore
 except Exception:
     MultiAgentCoordinator = None  # type: ignore
-from penguin.project.git_manager import GitManager
 
 # Add better import error handling for setup functions
 setup_available = True
@@ -2580,34 +2574,6 @@ def project_create(
 project_app.command("list")(project_list)
 
 
-
-
-def _resolve_project_identifier_or_exit(project_identifier: str):
-    """Resolve a project by exact ID or unique exact name, failing honestly otherwise."""
-    assert _core is not None and _core.project_manager is not None
-
-    project = _core.project_manager.get_project(project_identifier)
-    if project:
-        return project
-
-    exact_name_match = _core.project_manager.get_project_by_name(project_identifier)
-    if exact_name_match:
-        return exact_name_match
-
-    projects = _core.project_manager.list_projects()
-    matching_by_name = [p for p in projects if p.name == project_identifier]
-    if len(matching_by_name) > 1:
-        console.print(
-            f"[red]Ambiguous project name '{project_identifier}'. Use the project ID instead.[/red]"
-        )
-        raise typer.Exit(code=1)
-
-    console.print(
-        f"[red]Project '{project_identifier}' was not found by exact ID or exact name.[/red]"
-    )
-    raise typer.Exit(code=1)
-
-
 async def _delete_project_and_tasks_async(project_id: str) -> None:
     """Delete a project and all of its tasks for honest rollback/cleanup paths."""
     assert _core is not None and _core.project_manager is not None
@@ -2668,163 +2634,59 @@ def project_delete(
     asyncio.run(_async_project_delete())
 
 
+async def _launch_project(
+    continuous: bool,
+    time_limit: Optional[int],
+    *,
+    project_identifier: Optional[str] = None,
+    spec_file: Optional[Path] = None,
+) -> None:
+    await _initialize_core_components_globally()
+    await execute_project(
+        core=_core,
+        console=console,
+        continuous=continuous,
+        time_limit=time_limit,
+        project_identifier=project_identifier,
+        spec_file=spec_file,
+    )
+
+
 @project_app.command("start")
 def project_start(
     project_identifier: str = typer.Argument(..., help="Project ID or exact project name"),
     continuous: bool = typer.Option(
         True,
         "--continuous/--no-continuous",
-        help="Run against the ready frontier continuously or execute one task selection.",
+        help="Run ready tasks continuously or select one ready task.",
     ),
     time_limit: Optional[int] = typer.Option(
-        None,
-        "--time-limit",
-        help="Explicit run limit in minutes for this project start invocation.",
+        None, "--time-limit", min=1, help="Wall-clock limit in minutes for this invocation."
     ),
-):
-    """Start project execution using the existing RunMode truth path."""
-
-    async def _async_project_start():
-        await _initialize_core_components_globally()
-
-        if not _core or not _core.project_manager:
-            console.print("[red]Error: Project manager not available[/red]")
-            raise typer.Exit(code=1)
-
-        project = _resolve_project_identifier_or_exit(project_identifier)
-        tasks = await _core.project_manager.list_tasks_async(project_id=project.id)
-        if not tasks:
-            console.print(
-                f"[red]Project '{project.name}' has no tasks. Initialize or import a Blueprint first.[/red]"
-            )
-            raise typer.Exit(code=1)
-
-        ready_tasks = await _core.project_manager.get_ready_tasks_async(project.id)
-        if not ready_tasks:
-            console.print(
-                f"[red]Project '{project.name}' has no ready tasks to execute.[/red]"
-            )
-            raise typer.Exit(code=1)
-
-        console.print(f"[bold blue]Starting project:[/bold blue] {project.name} ({project.id})")
-        console.print(f"  Mode: {'continuous' if continuous else 'single-selection'}")
-        console.print(f"  Ready tasks: {len(ready_tasks)}")
-        console.print(f"  First ready task: {ready_tasks[0].title}")
-
-        await _core.start_run_mode(
-            name=project.name,
-            description=project.description,
-            context={"project_id": project.id},
-            continuous=continuous,
-            time_limit=time_limit,
-            mode_type="project",
-        )
-
-    asyncio.run(_async_project_start())
+) -> None:
+    """Execute ready work in an existing project, including a Blueprint import."""
+    asyncio.run(
+        _launch_project(continuous, time_limit, project_identifier=project_identifier)
+    )
 
 
 @project_app.command("run")
 def project_run(
     spec_file: Path = typer.Argument(
-        ..., help="Path to the project specification Markdown file.", exists=True
+        ..., help="Markdown file containing a # Project title and ## Tasks list.",
+        exists=True, dir_okay=False,
     ),
-):
-    """
-    Run a complete project workflow from a specification file.
-
-    This command will:
-    1. Parse the spec file to create a project and tasks.
-    2. Sequentially execute each task using the real agent system.
-    3. Validate each task by running tests.
-    4. Create a pull request for each validated task.
-    """
-
-    async def _async_run_workflow():
-        console.print(
-            f"[bold blue]🐧 Starting project workflow from:[/bold blue] {spec_file}"
-        )
-
-        # --- Setup ---
-        # Initialize core components to get the ProjectManager
-        await _initialize_core_components_globally()
-        project_manager = _core.project_manager
-
-        # Use the real RunMode from the core instead of mocking
-        run_mode = RunMode(_core)  # Pass the core instance
-
-        # Initialize the rest of the managers
-        if not GITHUB_REPOSITORY:
-            console.print(
-                "[red]Error: GITHUB_REPOSITORY is not configured in your .env or config.yml.[/red]"
-            )
-            raise typer.Exit(code=1)
-
-        git_manager = GitManager(
-            workspace_path=WORKSPACE_PATH,
-            project_manager=project_manager,
-            repo_owner_and_name=GITHUB_REPOSITORY,
-        )
-        validation_manager = ValidationManager(workspace_path=WORKSPACE_PATH)
-        task_executor = ProjectTaskExecutor(
-            run_mode=run_mode, project_manager=project_manager
-        )
-        orchestrator = WorkflowOrchestrator(
-            project_manager=project_manager,
-            task_executor=task_executor,
-            validation_manager=validation_manager,
-            git_manager=git_manager,
-        )
-
-        # --- Act ---
-        console.print("\n[bold]1. Parsing project specification...[/bold]")
-        try:
-            spec_content = spec_file.read_text()
-            parse_result = await parse_project_specification_from_markdown(
-                markdown_content=spec_content, project_manager=project_manager
-            )
-            if parse_result["status"] != "success":
-                console.print(
-                    f"[red]Error parsing spec file: {parse_result['message']}[/red]"
-                )
-                raise typer.Exit(code=1)
-
-            project_id = parse_result["creation_result"]["project"]["id"]
-            num_tasks = parse_result["creation_result"]["tasks_created"]
-            console.print(
-                f"[green]✓ Project '{parse_result['creation_result']['project']['name']}' created with {num_tasks} task(s).[/green]"
-            )
-        except Exception as e:
-            console.print(f"[red]Failed to read or parse spec file: {e}[/red]")
-            raise typer.Exit(code=1)
-
-        console.print("\n[bold]2. Executing project tasks...[/bold]")
-        task_number = 0
-        while True:
-            task_number += 1
-            console.print(f"\n--- Running Task {task_number}/{num_tasks} ---")
-            workflow_result = await orchestrator.run_next_task(project_id=project_id)
-
-            if workflow_result is None:
-                console.print("[bold green]✓ No more tasks to run.[/bold green]")
-                break
-
-            console.print(f"   Task: '{workflow_result['task_title']}'")
-            if workflow_result.get("status") == "COMPLETED":
-                pr_url = workflow_result.get("pull_request", {}).get("pr_url", "N/A")
-                console.print(
-                    f"   [green]✓ Status: {workflow_result['status']}[/green]"
-                )
-                console.print(f"   [green]✓ Pull Request: {pr_url}[/green]")
-            else:
-                error_msg = workflow_result.get("error", "An unknown error occurred.")
-                console.print(f"   [red]✗ Status: {workflow_result['status']}[/red]")
-                console.print(f"   [red]✗ Reason: {error_msg}[/red]")
-                console.print("[bold red]Workflow stopped due to failure.[/bold red]")
-                break
-
-        console.print("\n[bold blue]🐧 Project workflow finished.[/bold blue]")
-
-    asyncio.run(_async_run_workflow())
+    continuous: bool = typer.Option(
+        True,
+        "--continuous/--no-continuous",
+        help="Run ready tasks continuously or select one ready task.",
+    ),
+    time_limit: Optional[int] = typer.Option(
+        None, "--time-limit", min=1, help="Wall-clock limit in minutes for this invocation."
+    ),
+) -> None:
+    """Import a new Markdown project and run its ready tasks. No automatic PRs."""
+    asyncio.run(_launch_project(continuous, time_limit, spec_file=spec_file))
 
 
 # Task Management Commands
