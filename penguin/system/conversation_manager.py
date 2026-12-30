@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Union, AsyncGenerator, Callable
 from penguin.config import WORKSPACE_PATH
 from penguin.config import config as global_config
 from penguin.system.context_loader import SimpleContextLoader
+from penguin.system.bootstrap import WorkspaceBootstrap
 from penguin.system.context_window import ContextWindowManager
 from penguin.system.conversation import ConversationSystem, is_human_visible_message
 from penguin.system.session_manager import SessionManager
@@ -125,11 +126,13 @@ class ConversationManager:
                 self.checkpoint_manager = None
 
         # Initialize conversation system (default agent)
+        self.bootstrap = WorkspaceBootstrap(Path(project_root or self.workspace_path))
         self.conversation = ConversationSystem(
             context_window_manager=self.context_window,
             session_manager=self.session_manager,
             system_prompt=system_prompt,
             checkpoint_manager=self.checkpoint_manager,
+            bootstrap=self.bootstrap,
         )
         # Ensure the default agent is tagged on the initial session so
         # envelope fields (agent_id) are present for all messages.
@@ -315,6 +318,8 @@ class ConversationManager:
             session_manager=agent_sm,
             system_prompt=self.conversation.system_prompt,
             checkpoint_manager=agent_cp,
+            bootstrap=self.bootstrap,
+            agent_id=agent_id,
         )
         # Ensure the new agent's session is tagged with its owner for envelope routing
         try:

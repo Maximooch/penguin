@@ -18,6 +18,8 @@ from penguin.utils.events import EventBus
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["MessageBus", "ProtocolMessage"]
+
 
 @dataclass
 class ProtocolMessage:
@@ -66,6 +68,10 @@ class MessageBus:
         if key in self._handlers:
             del self._handlers[key]
 
+    async def publish(self, msg: ProtocolMessage) -> None:
+        """Notify observers without sending the message into an agent mailbox."""
+        await self._event_bus.publish("bus.message", msg.__dict__)
+
     async def send(self, msg: ProtocolMessage) -> bool:
         """Dispatch a message and return whether a recipient handled it."""
         logger.debug(
@@ -76,7 +82,7 @@ class MessageBus:
 
         # Publish to EventBus so UI/Web can observe
         try:
-            await self._event_bus.publish("bus.message", msg.__dict__)
+            await self.publish(msg)
         except Exception:
             # EventBus is best-effort
             pass

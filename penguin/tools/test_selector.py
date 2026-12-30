@@ -23,6 +23,7 @@ import subprocess
 import sys
 from typing import Any, Optional
 
+from penguin.system.tool_environment import build_tool_environment
 from penguin.tools.arbiter import ToolConcurrencyClass
 from penguin.tools.spec_registry import ToolSpec
 
@@ -97,6 +98,7 @@ def changed_files_from_git(
         diff_proc = subprocess.run(
             ["git", "diff", "--name-only", base_ref],
             cwd=root,
+            env=build_tool_environment(),
             capture_output=True,
             text=True,
             timeout=5,
@@ -109,6 +111,7 @@ def changed_files_from_git(
         untracked = subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard"],
             cwd=root,
+            env=build_tool_environment(),
             capture_output=True,
             text=True,
             timeout=5,
@@ -311,7 +314,7 @@ def _main(argv: Sequence[str]) -> int:
         if result.xdist_available and len(result.selected_tests) >= 3:
             cmd.extend(["-n", "auto"])
         cmd.extend(result.selected_tests)
-        return subprocess.call(cmd)
+        return subprocess.call(cmd, env=build_tool_environment())
     return 0
 
 

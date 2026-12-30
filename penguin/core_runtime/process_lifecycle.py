@@ -7,6 +7,7 @@ import logging
 import traceback
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 __all__ = [
     "SessionRun",
@@ -113,8 +114,10 @@ def get_session_request_gate(owner: Any, session_id: Any) -> asyncio.Lock:
 
     sid = _session_id(session_id) or _FALLBACK_REQUEST_GATE_KEY
     gates = getattr(owner, "_opencode_request_gates", None)
-    if not isinstance(gates, dict):
-        gates = {}
+    if not isinstance(gates, (dict, WeakValueDictionary)):
+        # Active callers and waiters hold strong references to their lock.
+        # An idle heartbeat session must not pin a lock for the daemon lifetime.
+        gates = WeakValueDictionary()
         owner._opencode_request_gates = gates
     gate = gates.get(sid)
     if not isinstance(gate, asyncio.Lock):

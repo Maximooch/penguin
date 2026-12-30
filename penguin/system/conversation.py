@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import CONVERSATION_CONFIG
 from penguin.system.state import Message, MessageCategory, Session
+from penguin.system.bootstrap import WorkspaceBootstrap
 from penguin.system.context_epoch import ContextEpoch
 from penguin.utils.diagnostics import diagnostics
 
@@ -66,6 +67,8 @@ class ConversationSystem:
         session_manager=None,
         system_prompt: str = "",
         checkpoint_manager=None,
+        bootstrap: WorkspaceBootstrap | None = None,
+        agent_id: str = "default",
     ):
         """
         Initialize the conversation system.
@@ -79,6 +82,8 @@ class ConversationSystem:
         self.context_window = context_window_manager
         self.session_manager = session_manager
         self.checkpoint_manager = checkpoint_manager
+        self.bootstrap = bootstrap
+        self.bootstrap_agent_id = agent_id
         self.system_prompt = system_prompt
         self.system_prompt_sent = False
 
@@ -479,9 +484,10 @@ class ConversationSystem:
         self, *, epoch: Optional[ContextEpoch] = None
     ) -> List[Dict[str, Any]]:
         """Derive a budgeted model request without changing persisted history."""
-        request_session = (epoch or ContextEpoch()).select(
-            self.session, self.context_window
-        )
+        source = self.session
+        if self.bootstrap is not None:
+            source = self.bootstrap.prepare(source, self.bootstrap_agent_id)
+        request_session = (epoch or ContextEpoch()).select(source, self.context_window)
         return self._format_session_messages(request_session)
 
     def _format_session_messages(self, session: Session) -> List[Dict[str, Any]]:
@@ -656,7 +662,15 @@ class ConversationSystem:
             logger.error("Cannot load: No session manager available")
             return False
 
-        loaded_session = self.session_manager.load_session(session_id)
+        from penguin.system.execution_context import get_current_execution_context
+
+        context = get_current_execution_context()
+        if context and (context.request_id or "").startswith("gateway:"):
+            from penguin.core_runtime.session_lookup import load_without_switching
+
+            loaded_session = load_without_switching(self.session_manager, session_id)
+        else:
+            loaded_session = self.session_manager.load_session(session_id)
         if loaded_session:
             self.session = loaded_session
             self._modified = False

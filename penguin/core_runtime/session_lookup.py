@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -12,7 +13,25 @@ __all__ = [
     "file_session_ids",
     "find_session_store",
     "iter_session_managers",
+    "load_without_switching",
 ]
+
+
+def load_without_switching(manager: Any, session_id: str) -> Any | None:
+    """Read a session for inspection or delivery without activating it."""
+    # Use SessionManager's reentrant lock for the whole read/restore pair.
+    # A concurrent activation must not be undone by a dashboard inspection.
+    with getattr(manager, "_store_lock", nullcontext()):
+        previous = getattr(manager, "current_session", None)
+        try:
+            loader = getattr(manager, "load_session", None)
+            session = loader(session_id) if callable(loader) else None
+            if session is None or str(getattr(session, "id", "")) != session_id:
+                return None
+            return session
+        finally:
+            if hasattr(manager, "current_session"):
+                manager.current_session = previous
 
 
 def iter_session_managers(conversation_manager: Any) -> list[Any]:

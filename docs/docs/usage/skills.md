@@ -4,7 +4,8 @@ sidebar_position: 6
 
 # Agent Skills
 
-Penguin includes an initial Agent Skills runtime for discovering reusable instruction bundles from local folders and loading selected skills into a conversation.
+Penguin discovers reusable instructions from local folders. The
+[daemon](./gateway.md) can also load Python tools from packages you explicitly install.
 
 Skills are based on the portable Agent Skills convention: each skill is a directory with a required `SKILL.md` file containing YAML frontmatter plus Markdown instructions.
 
@@ -27,12 +28,13 @@ Implemented so far:
 - Activated skill content loaded as `MessageCategory.CONTEXT`
 - Per-session activation dedupe
 - CLI commands for listing, inspecting, activating, and diagnosing skills
+- Scaffolding, local and public HTTPS Git installation, and removal of Python skill packages
+- Manifest validation and tool registration at daemon startup
 
 Not implemented yet:
 
 - Web API skill endpoints
 - TUI skill panel/actions
-- Package-manager based skill installation
 - Skill eval runner
 - Automatic skill-trigger heuristics
 
@@ -64,9 +66,97 @@ Required frontmatter fields:
 
 Optional frontmatter fields may be preserved as metadata. `allowed-tools`, when present, is treated as advisory metadata only; it does not bypass Penguin's normal tool permissions.
 
-## Manual Installation
+## Python skill packages
 
-For now, install skills by copying folders into a local skill directory:
+Create a package, review its source, then install it. The scaffold includes a working
+echo tool. Choose a lowercase name of up to 64 letters, digits and hyphens, with a
+letter or digit at each end.
+
+```bash
+penguin skill create garden-notes
+penguin skill install ./penguin-skill-garden-notes
+penguin skill list --json
+```
+
+```text
+penguin-skill-garden-notes/
+├── SKILL.md
+├── skill.yml
+├── __init__.py
+├── requirements.txt
+└── tools/
+    ├── __init__.py
+    └── echo.py
+```
+
+The manifest name must match the `SKILL.md` frontmatter. List every tool once.
+
+```yaml
+name: garden-notes
+version: "0.1.0"
+author: Local developer
+tools:
+  - skill_garden_notes_echo
+```
+
+The root `__init__.py` defines `register(tool_manager)`. Import your handlers
+with package-relative imports. Each handler receives the tool arguments and the
+execution context. The supplied registration object stages `ToolSpec` declarations
+until the tool names match the manifest. Built-in names, existing aliases,
+`mcp__` names, and new aliases are unavailable to packages.
+
+```python
+from penguin.tools.spec_registry import ToolSpec
+from .tools.echo import echo
+
+
+def register(tool_manager) -> None:
+    """Register the tool declared in skill.yml."""
+    tool_manager.register_tool_spec(
+        ToolSpec(
+            name="skill_garden_notes_echo",
+            description="Repeat the supplied text.",
+            input_schema={
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+            handler=echo,
+            mutates_state=False,
+            requires_approval=False,
+        )
+    )
+```
+
+For a public repository with the package at its root, pass its HTTPS Git URL to
+`penguin skill install`. This fetches its current default branch. To review and pin
+a particular revision, check it out first and install the reviewed local directory.
+The installer copies the three required root files, optional `requirements.txt`
+and Python files under `tools/`. It rejects linked files and limits each package
+to 256 files and 8 MiB. It never runs installation hooks or installs dependencies.
+Review any requirements and add them to the environment that runs Penguin. For
+example, a `uv tool` installation can use `uv tool install --with DEPENDENCY penguin-ai`.
+
+By default the installer uses `~/.penguin/skills/`. With `--project` it uses
+`.penguin/skills/` under the project root. Project discovery also requires
+`skills.trust_project_skills: true` in configuration. Restart the daemon after
+installing or removing Python packages. Check `penguin daemon logs` for packages
+skipped at startup. Activation of the Markdown instructions remains a separate step.
+
+```bash
+penguin skill remove garden-notes
+```
+
+Use the same `--project` flag for removal if you used it for installation.
+Existing folders are never overwritten. A local receipt in
+`~/.penguin/installed-skills/` records the approved installation path and content
+digest. If files have changed, Penguin skips registration and refuses automatic
+removal. Preserve your edits and move the changed installation out of the skill
+directory before installing a reviewed copy.
+
+## Manual installation of instructions
+
+Copy instruction-only skills into a local skill directory.
 
 ```bash
 # User-level skills
@@ -147,12 +237,14 @@ to inspect malformed frontmatter, invalid names, missing required fields, collis
 
 ## Security Notes
 
-Skills are instruction bundles, not permission grants.
+**Only install Python code you trust.** An explicitly installed Python package
+executes with the daemon user's privileges when imported. The digest check
+detects later edits. It cannot assess the safety of the code you approved.
 
 - Do not auto-trust project skills from arbitrary repositories.
 - Treat `allowed-tools` as a hint, not an authorization bypass.
 - Scripts inside skill folders still need to go through Penguin's normal command/file/network permission model.
-- Package-manager installation is deferred; install by copying folders until local runtime semantics are stable.
+- Copying a folder containing `SKILL.md` permits instruction discovery only. Executable Python tools require explicit installation.
 
 ## Planned Interfaces
 

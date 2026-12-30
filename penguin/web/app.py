@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 import asyncio
 import time
-from contextlib import suppress
+import typing
+from contextlib import nullcontext, suppress
 from typing import Optional, Dict, Any, List, AsyncGenerator, Callable, Awaitable
 
 from penguin import __version__
@@ -30,6 +31,9 @@ from penguin.web.services.provider_credentials import (
     apply_credentials_to_runtime,
     get_provider_credentials,
 )
+
+if typing.TYPE_CHECKING:
+    from fastapi import FastAPI
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +168,7 @@ def _rehydrate_provider_credentials(core: PenguinCore) -> None:
             )
 
 
-def create_app() -> "FastAPI":
+def create_app(*, gateway: bool = False) -> "FastAPI":
     """Create and configure the FastAPI application."""
     # AuthenticationMiddleware reads its key material during construction.
     # Load the persistent user environment before importing and instantiating
@@ -240,7 +244,8 @@ def create_app() -> "FastAPI":
 
         _setup_approval_websocket_callbacks()
         _setup_question_event_callbacks()
-        yield
+        async with app.state.gateway.lifespan() if gateway else nullcontext():
+            yield
         from penguin.web.services.chat_requests import stop_chat_requests
 
         await stop_chat_requests()
@@ -330,7 +335,7 @@ def create_app() -> "FastAPI":
     )
 
     # Add authentication middleware (applies after CORS)
-    auth_config = AuthConfig()
+    auth_config = AuthConfig(daemon=True) if gateway else AuthConfig()
     app.state.auth_config = auth_config
     app.add_middleware(AuthenticationMiddleware, config=auth_config)
 
@@ -354,6 +359,11 @@ def create_app() -> "FastAPI":
     app.include_router(router)
     app.include_router(sse_router)
     app.include_router(github_webhook_router)
+
+    if gateway:
+        from penguin.web.services.gateway import install_gateway
+
+        install_gateway(app, core)
 
     # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
     if os.getenv("PENGUIN_A2A_API_KEY", "").strip() and os.getenv("PENGUIN_A2A_BASE_URL", "").strip():
@@ -422,7 +432,8 @@ def create_app() -> "FastAPI":
         @app.get("/dashboard")
         async def read_dashboard():
             """Serve the dashboard UI."""
-            dashboard_path = static_dir / "dashboard.html"
+            filename = "control.html" if gateway else "dashboard.html"
+            dashboard_path = static_dir / filename
             if dashboard_path.exists():
                 return FileResponse(str(dashboard_path), headers=NO_CACHE_HEADERS)
             return {"message": "Dashboard not found."}

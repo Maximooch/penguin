@@ -4,6 +4,10 @@ Penguin ships with a **FastAPI-based HTTP server** that exposes chat, projects, 
 
 This page focuses on **how to run and expose the web server safely**.
 
+For a persistent local server with scheduled jobs, channel adapters, and the control
+dashboard, see [Run the Penguin daemon](./gateway.md). The daemon adds its own
+authenticated routes and keeps the listener on loopback. Start one server per port.
+
 ---
 
 ## Starting the server

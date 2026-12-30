@@ -17,13 +17,16 @@ _CLI_COMMANDS = {
     "chat",
     "config",
     "coord",
+    "daemon",
     "help",
+    "mcp",
     "msg",
     "permissions",
     "perf-test",
     "perf_test",
     "profile",
     "project",
+    "schedule",
     "skill",
 }
 
@@ -35,6 +38,7 @@ _CLI_FLAGS = {
     "--247",
     "--continuous",
     "--continue",
+    "--daemon",
     "--description",
     "--fast-startup",
     "--help",
@@ -115,6 +119,17 @@ def _to_exit_code(value: object) -> int:
 def main_cli(argv: Sequence[str] | None = None) -> int:
     """Run the headless Penguin CLI directly."""
     args = _normalize_argv(argv)
+    first = _first_arg(args)
+    if first in {"daemon", "schedule"}:
+        from .daemon import daemon_app, schedule_app
+
+        command = daemon_app if first == "daemon" else schedule_app
+        try:
+            command(args=args[1:], prog_name=f"penguin {first}")
+        except SystemExit as exc:
+            return _to_exit_code(exc.code)
+        return 0
+
     from .cli import app as cli_app
 
     try:

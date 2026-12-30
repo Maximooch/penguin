@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
+
+if TYPE_CHECKING:
+    import pytest
 
 config_module = importlib.import_module("penguin.config")
 
@@ -102,3 +106,21 @@ def test_provider_override_does_not_synthesize_default_model(
 
     assert cfg.model_config.model == ""
     assert cfg.model_config.provider == "anthropic"
+
+
+def test_environment_only_model_survives_first_project_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first dashboard save must keep the daemon's explicit service settings."""
+    path = tmp_path / "config.yml"
+    monkeypatch.setenv("PENGUIN_DEFAULT_MODEL", "local-test")
+    monkeypatch.setenv("PENGUIN_DEFAULT_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("PENGUIN_CLIENT_PREFERENCE", "native")
+    monkeypatch.setenv("PENGUIN_WORKSPACE", str(tmp_path / "workspace"))
+    before = config_module.Config.load_config(path)
+    path.write_text("gateway:\n  concurrency: 2\n", encoding="utf-8")
+    after = config_module.Config.load_config(path)
+    for config in (before, after):
+        assert config.model_config.model == "local-test"
+        assert config.model_config.provider == "openai_compatible"
+        assert config.workspace_path == tmp_path / "workspace"

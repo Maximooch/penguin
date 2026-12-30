@@ -58,6 +58,30 @@ Other entrypoints:
 - `penguin-cli` - headless CLI for automation and scripts
 - `penguin-web` - FastAPI server for web/API usage
 
+### Run Penguin in the background
+
+From a trusted project, start one local daemon and connect as many clients as you need.
+It serves the existing FastAPI application and the control dashboard on loopback.
+
+```bash
+penguin daemon start
+penguin daemon dashboard
+penguin --daemon -p "What should I review first?" --output-format json
+penguin schedule add morning "Review open tasks" --cron "0 9 * * 1-5"
+penguin schedule runs morning
+penguin schedule remove morning
+penguin daemon stop
+```
+
+The default port is `9000`. If another Penguin server already owns it, use
+`penguin daemon start --port 8080`. Chat and scheduled turns require a configured
+model. Schedules persist across restarts and use UTC.
+
+See the [daemon guide](docs/docs/usage/gateway.md) for workspace instructions,
+webhooks, MCP, the dashboard and user services. You can also
+[create a Python skill](docs/docs/usage/skills.md#python-skill-packages) or
+[move a workspace from OpenClaw](docs/docs/usage/openclaw_migration.md).
+
 ### Web Server Logs
 
 `penguin-web` writes one server log file per web server run by default:

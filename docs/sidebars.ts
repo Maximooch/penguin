@@ -52,6 +52,8 @@ const sidebars: SidebarsConfig = {
         'usage/task_management',
         'usage/checkpointing',
         'usage/cli_commands',
+          'usage/gateway',
+          'usage/openclaw_migration',
         'usage/skills',
         'usage/project_management',
         'usage/api_usage',

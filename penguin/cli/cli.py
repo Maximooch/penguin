@@ -281,6 +281,7 @@ try:
     from penguin.setup import (
         check_config_completeness,
         check_first_run,
+        run_setup_wizard,
         run_setup_wizard_sync,
     )
 except ImportError as e:
@@ -342,6 +343,16 @@ def _print_ascii_banner(console_obj: RichConsole, *, force: bool = False) -> Non
     _banner_printed = True
 logger = setup_logger("penguin_cli.log")  # Setup a logger for the CLI module
 
+def _register_gateway_commands(root: typer.Typer, skills: typer.Typer) -> None:
+    """Include the standalone gateway clients in the full CLI's help and routing."""
+    from penguin.cli.daemon import daemon_app, schedule_app
+    from penguin.cli.skill_packages import attach_package_commands
+
+    root.add_typer(daemon_app, name="daemon")
+    root.add_typer(schedule_app, name="schedule")
+    attach_package_commands(skills)
+
+
 # Project management sub-application
 project_app = typer.Typer(help="Project and task management commands")
 app.add_typer(project_app, name="project")
@@ -365,6 +376,7 @@ app.add_typer(config_app, name="config")
 
 # Skills sub-application
 skill_app = typer.Typer(help="Agent Skills discovery and activation commands")
+_register_gateway_commands(app, skill_app)
 app.add_typer(skill_app, name="skill")
 
 # MCP host diagnostics and lifecycle controls
@@ -752,11 +764,10 @@ async def _run_penguin_direct_prompt(prompt_text: str, output_format: str):
         # print(json.dumps({"type": "user", "message": {"content": actual_prompt}, "session_id": "placeholder_session_id"}))
         pass
 
-    response = await _core.process(
-        {"text": actual_prompt},
-        streaming=False,  # For non-interactive, we process fully then format output.
-        # If output_format is stream-json, core.process would need to handle that.
-    )
+    from penguin.system.bootstrap import main_session
+
+    with main_session(_core.conversation_manager.get_conversation_id()):
+        response = await _core.process({"text": actual_prompt}, streaming=False)
 
     if output_format == "text":
         assistant_response_text = response.get("assistant_response", "")
@@ -790,8 +801,17 @@ async def _run_penguin_direct_prompt(prompt_text: str, output_format: str):
         raise typer.Exit(code=1)
 
 
-async def _get_skill_manager_for_cli(workspace: Optional[Path] = None):
-    """Initialize Penguin and return the runtime SkillManager for CLI commands."""
+async def _get_skill_manager_for_cli(
+    workspace: Path | None = None, *, activate: bool = False
+) -> Any:
+    """Discover skills offline. Only activation needs a conversation runtime."""
+    if not activate:
+        from penguin.config import get_project_config_paths, load_config
+        from penguin.skills.manager import SkillManager
+
+        project = workspace or get_project_config_paths()["project_root"]
+        return SkillManager(load_config(), project_root=project)
+
     await _initialize_core_components_globally(workspace_override=workspace)
     manager = None
     if _core is not None:
@@ -835,7 +855,8 @@ def _print_skill_diagnostics(diagnostics: List[Any]) -> None:
 
 def _manual_skill_install_message() -> str:
     return (
-        "Manual install: copy a skill folder containing SKILL.md into "
+        "Use penguin skill install PATH for reviewed Python packages. "
+        "For instructions alone, copy a skill folder containing SKILL.md into "
         "~/.penguin/skills/<skill-name>/ for user skills or "
         ".penguin/skills/<skill-name>/ for trusted project skills."
     )
@@ -937,8 +958,11 @@ def skill_list(
     """List discovered Agent Skills."""
 
     async def _run() -> None:
+        from penguin.cli.skill_packages import include_package_metadata
+
         manager = await _get_skill_manager_for_cli(workspace)
         payload = manager.list_payload()
+        include_package_metadata(payload)
         if json_output:
             print(json.dumps(payload, indent=2))
             return
@@ -952,12 +976,15 @@ def skill_list(
         else:
             table = Table(title="Agent Skills")
             table.add_column("Name", style="cyan")
+            table.add_column("Version")
             table.add_column("Source")
             table.add_column("Description")
             table.add_column("Path", style="dim")
             for skill in skills:
+                version = skill.get("package", {}).get("version", "")
                 table.add_row(
                     str(skill.get("name", "")),
+                    "!" if skill.get("package_error") else str(version),
                     str(skill.get("source", "")),
                     str(skill.get("description", "")),
                     str(skill.get("path", "")),
@@ -1029,7 +1056,7 @@ def skill_activate(
     """Activate a skill and load it into the current session as CONTEXT."""
 
     async def _run() -> None:
-        await _get_skill_manager_for_cli(workspace)
+        await _get_skill_manager_for_cli(workspace, activate=True)
         skill_tools = getattr(_tool_manager, "skill_tools", None) if _tool_manager is not None else None
         if skill_tools is None:
             console.print("[red]Error: Skill tools not available[/red]")
@@ -1177,6 +1204,9 @@ def _preconfigure_cli_environment(
 @app.callback(invoke_without_command=True)
 def main_entry(
     ctx: typer.Context,
+    daemon: bool = typer.Option(
+        False, "--daemon", help="Send -p to the running local daemon via WebSocket."
+    ),
     prompt: Optional[str] = typer.Option(
         None,
         "-p",
@@ -1257,6 +1287,16 @@ def main_entry(
         console.print(f"Penguin {__version__}")
         raise typer.Exit()
 
+    if daemon:
+        from penguin.cli.daemon import prompt as gateway_prompt
+
+        if prompt is None or ctx.invoked_subcommand or run_task or continue_last:
+            raise typer.BadParameter("Use --daemon with -p and optional --resume")
+        if workspace or root or project or model:
+            raise typer.BadParameter("The daemon owns its workspace, project and model")
+        gateway_prompt(prompt, "default", resume_session, output_format)
+        raise typer.Exit()
+
     # Preconfigure environment for root/project overrides so that even
     # early-return paths (e.g. launching the TUI) honour the requested roots.
     resolved_project_path, _resolved_workspace = _preconfigure_cli_environment(
@@ -1273,7 +1313,7 @@ def main_entry(
             )
 
     # Skip heavy initialization for config commands and certain lightweight commands
-    if ctx.invoked_subcommand in ["config"]:
+    if ctx.invoked_subcommand in ["config", "daemon", "schedule", "skill", "mcp"]:
         return  # Let the subcommand handle its own logic without core initialization
 
     # Create a sync wrapper around our async code
@@ -1288,14 +1328,14 @@ def main_entry(
             )
             console.print("[yellow]  pip install questionary PyYAML rich[/yellow]")
             console.print("[yellow]Or manually create a config file.[/yellow]\n")
-        elif check_first_run():
+        elif os.getenv("PENGUIN_NO_SETUP") != "1" and check_first_run():
             console.print(
                 "[bold yellow]🐧 Welcome to Penguin! First-time setup is required.[/bold yellow]"
             )
             console.print("Running setup wizard...\n")
 
             try:
-                config_result = run_setup_wizard_sync()
+                config_result = await run_setup_wizard()
                 if config_result:
                     if "error" in config_result:
                         console.print(
@@ -1324,6 +1364,8 @@ def main_entry(
                         "[yellow]Setup was cancelled. Run 'penguin config setup' when ready.[/yellow]"
                     )
                     raise typer.Exit(code=0)
+            except typer.Exit:
+                raise
             except KeyboardInterrupt:
                 console.print(
                     "\n[yellow]Setup interrupted. Run 'penguin config setup' when ready.[/yellow]"

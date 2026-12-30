@@ -54,24 +54,11 @@ def get_session_goal_lock(core: Any, session_id: str) -> asyncio.Lock:
     return lock
 
 
-def _load_without_switching(manager: Any, session_id: str) -> Any | None:
-    previous = getattr(manager, "current_session", None)
-    try:
-        loader = getattr(manager, "load_session", None)
-        session = loader(session_id) if callable(loader) else None
-        if session is None or str(getattr(session, "id", "")) != session_id:
-            return None
-        return session
-    finally:
-        if hasattr(manager, "current_session"):
-            manager.current_session = previous
-
-
 def _session_store(core: Any, session_id: str) -> tuple[Any, Any]:
     session, manager = session_lookup.find_session_store(
         core,
         session_id,
-        load_session=_load_without_switching,
+        load_session=session_lookup.load_without_switching,
     )
     if session is None or manager is None:
         raise GoalNotFoundError(f"Session {session_id} not found")
