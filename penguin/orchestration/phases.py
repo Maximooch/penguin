@@ -11,6 +11,7 @@ from penguin.project.exceptions import ValidationError
 from penguin.project.gate_commands import CheckTools, run_recipe
 from penguin.project.models import Task, TaskPhase, TaskStatus
 from penguin.project.validation_manager import ValidationManager
+from penguin.runtime.evidence import record_changes, record_usage, record_validation
 from penguin.runtime.execution import execute_claim
 
 from .backend import WorkflowPhase
@@ -109,6 +110,9 @@ class ITUVRunner:
             usage = await run_recipe(recipe, self.tools, self.manager.workspace_path)
             if usage["success"] is not True:
                 raise ValidationError("A usage check failed")
+            await asyncio.to_thread(
+                record_usage, self.manager.storage, task, self.owner, usage
+            )
             return {"applicable": True, "passed": True, "steps": len(usage["steps"])}
         return self._verify(task, evidence)
 
@@ -129,6 +133,9 @@ class ITUVRunner:
             or result.get("error")
         ):
             raise ValidationError("Engine did not signal completed implementation")
+        await asyncio.to_thread(
+            record_changes, self.manager.storage, task, self.owner, result
+        )
         return {"finished": True, "criteria_count": len(task.acceptance_criteria)}
 
     async def _test(self, task: Task) -> dict[str, Any]:
@@ -147,6 +154,9 @@ class ITUVRunner:
             or evidence["executed"] <= 0
         ):
             raise ValidationError("Tests did not produce passing execution evidence")
+        await asyncio.to_thread(
+            record_validation, self.manager.storage, task, self.owner, result
+        )
         return {
             "executed": evidence["executed"],
             "passed": True,

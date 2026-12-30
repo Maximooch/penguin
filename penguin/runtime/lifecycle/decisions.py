@@ -7,10 +7,13 @@ from datetime import datetime, timezone
 from math import isfinite
 from typing import Protocol
 
+from .review import evaluate_review_readiness
+
 __all__ = [
     "Decision",
     "LifecyclePolicy",
     "evaluate_cancel_request",
+    "evaluate_review_readiness",
     "evaluate_run_staleness",
     "evaluate_run_timeout",
     "next_heartbeat",

@@ -87,3 +87,10 @@ def cancel_run(run_id: str, runs: Runs = Depends(_workspace)) -> dict[str, Any]:
     if run is None:
         raise HTTPException(404, "Run not found")
     return run.to_dict()
+
+
+@run_router.get("/{run_id}/evidence")
+def run_evidence(run_id: str, runs: Runs = Depends(_workspace)) -> dict[str, Any]:
+    """Return per-category outcomes without publishing commands or file paths."""
+    _find(runs, run_id)
+    return {"evidence": [item.public_view() for item in runs.evidence(run_id)]}

@@ -37,13 +37,14 @@ A Run is one execution attempt. A task may need several attempts before a
 reviewer approves it. A successful Run has status `succeeded`. A Run waiting for
 input or review retains `waiting_input` or `pending_review`.
 
-The local workspace API provides three ways to inspect attempts.
+The local workspace API provides four ways to inspect attempts.
 
 | Request | Response |
 | --- | --- |
 | `GET /api/v1/runs?project_id=...&task_id=...&status=...&limit=50` | Newest attempts matching every supplied filter |
 | `GET /api/v1/runs/{run_id}` | Current status, timestamps, attempt and parent IDs, environment ID, cancellation intent and links |
 | `GET /api/v1/runs/{run_id}/events?after=0&limit=100` | Committed lifecycle events in ascending sequence order, plus a `next_after` cursor |
+| `GET /api/v1/runs/{run_id}/evidence` | Evidence categories, outcomes and counts without file paths or command text |
 
 Use the returned `next_after` value for the next page. Sequence numbers can have
 gaps because other Runs share the journal. Both lists accept limits from 1 to
@@ -83,6 +84,62 @@ completion. Inspect the final status to see which outcome was recorded. Repeated
 requests return the existing state. The API returns 409 for an unsupported owner
 or a paused clarification. An execution budget in minutes limits the Run's
 elapsed wall time. No elapsed limit applies by default.
+
+## Review evidence
+
+Each new review submission commits five outcomes for one Run. The project
+manager rejects missing or contradictory evidence before recording
+`pending_review`. Human approval remains a separate step. Opening an older
+workspace leaves stored task states and approvals intact.
+
+| Evidence | Requirement |
+| --- | --- |
+| Run | The current task claim, an explicitly referenced successful one-shot Run, or the execution record submitted for manual review |
+| Change | Relative file paths and a summary, or an explanation of why file changes do not apply |
+| Test | A command, zero exit code, summary and timestamp, or an explicit `not_tested` reason |
+| Usage | A manual demonstration for user-facing changes, successful execution of a declared recipe, or a reason the check does not apply |
+| Acceptance | A check for each criterion, in order, or an explanation that the task has no criteria |
+
+Declare implementation work using `task_type="code"`, `"implementation"`,
+`"bugfix"`, `"refactor"`, `"feature"`, `"api"` or `"ui"`. The last three
+require usage evidence. Blueprint tasks and observed file edits also require
+change and test evidence. Tasks with criteria or usage checks require test
+evidence even when they have no file deliverable. The native workflow records
+its pytest result and the usage recipe's exit evidence against the exact claim.
+The validator labels criteria covered by tests. The reviewer still decides
+whether the tests establish the intended behavior.
+
+Manual reports retain the distinction between reported and validated results.
+For a manual task with no implementation, tests, usage requirements or criteria,
+the review record explains which checks do not apply and shows `not_tested`.
+For an externally verified change, supply the outcomes explicitly.
+
+```python
+task = manager.create_task(
+    "Filter Runs", "Add a project filter", task_type="api",
+    acceptance_criteria=["Other projects are excluded"],
+)
+manager.mark_task_execution_ready_for_review(
+    task.id,
+    executor_id="local-reviewer",
+    response="Checked the project filter with two projects.",
+    context={"task_evidence": {
+        "change": {"paths": ["app/runs.py"], "summary": "Filter by project ID"},
+        "not_tested": {"reason": "The local test fixture is unavailable."},
+        "usage": {"summary": "Requested /runs with each of two project IDs."},
+        "acceptance": {"checks": [{
+            "criterion": "Other projects are excluded",
+            "status": "pass",
+            "summary": "Each response included only its project's IDs.",
+        }]},
+    }},
+)
+```
+
+Use `context["run_id"]` to reference a one-shot Run. For a claimed task, the
+owner must pass its `claim_id`. Read full local details with
+`manager.runs.evidence(run_id)`. Keep secrets out of evidence. Excerpts and
+paths are stored in the workspace database.
 
 ## Creating Effective Tasks
 

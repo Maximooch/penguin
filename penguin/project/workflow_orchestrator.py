@@ -9,6 +9,7 @@ import logging
 import uuid
 from typing import Any, Dict, Optional
 
+from penguin.runtime.evidence import record_usage, record_validation
 from penguin.runtime.execution import execute_claim
 
 from .claims import acquire_task
@@ -202,6 +203,12 @@ class WorkflowOrchestrator:
                         "validation_result": validation_result
                     }
 
+                if owner:
+                    await asyncio.to_thread(
+                        record_validation, self.project_manager.storage,
+                        updated_task, owner, validation_result,
+                    )
+
                 if getattr(updated_task, "recipe", None):
                     await enter_phase(
                         task.id,
@@ -246,6 +253,12 @@ class WorkflowOrchestrator:
                             "final_status": TaskStatus.FAILED.value,
                             "use_result": use_result,
                         }
+
+                    if owner:
+                        await asyncio.to_thread(
+                            record_usage, self.project_manager.storage,
+                            updated_task, owner, use_result,
+                        )
 
                 await enter_phase(
                     task.id,

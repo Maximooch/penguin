@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
+    from .evidence import TaskEvidence
+
 __all__ = ["Run", "RunEvent", "Runs", "public_status"]
 
 _ALIASES = {
@@ -83,7 +85,7 @@ class Run:
     def to_dict(self) -> dict[str, Any]:
         """Include stable public links without exposing database identifiers."""
         prefix = f"/api/v1/runs/{quote(self.run_id, safe='')}"
-        links = {"events": f"{prefix}/events"}
+        links = {"events": f"{prefix}/events", "evidence": f"{prefix}/evidence"}
         if self.task_id:
             links["task"] = f"/api/v1/tasks/{quote(self.task_id, safe='')}"
         return {**asdict(self), "id": self.run_id, "links": links}
@@ -125,6 +127,13 @@ class Runs:
         """Find one attempt, including attempts started by an older server."""
         record = self.storage.get_runtime_job(run_id)
         return Run.from_record(record) if record else None
+
+    def evidence(self, run_id: str) -> list[TaskEvidence]:
+        """Read workspace-local evidence including bounded private review details."""
+        from .evidence import list_evidence
+
+        with self.storage._get_connection() as db:
+            return list_evidence(db, run_id)
 
     def cancel(self, run_id: str) -> Run | None:
         """Persist one cooperative stop request, whoever owns the live attempt."""
