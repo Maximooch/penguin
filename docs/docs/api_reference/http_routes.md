@@ -1,6 +1,6 @@
 # HTTP operations
 
-Penguin declares 227 HTTP operations on 198 paths.
+Penguin declares 230 HTTP operations on 201 paths.
 This index covers the default app before startup. Optional services can
 add routes at startup. Check the running server's `/openapi.json` for
 field constraints and `components.schemas` for the named models.
@@ -57,9 +57,10 @@ Authenticate before the handshake using the client guidance in
 
 | Operation | Access | Other parameters | Request body | Responses |
 | --- | --- | --- | --- | --- |
-| `POST /api/v1/auth/logout` | Public | — | — | 200 JSON |
+| `POST /api/v1/auth/logout` | Public | — | — | 200 JSON `LoggedOut` |
 | `GET /api/v1/auth/session` | Public | — | — | 200 `text/plain` `string` |
-| `POST /api/v1/auth/session` | Public | — | JSON `LocalAuthSessionRequest` | 200 JSON, 422 |
+| `POST /api/v1/auth/session` | Public | — | JSON `LocalAuthSessionRequest` | 200 JSON `BrowserSession`, 400, 401, 403, 413, 415, 422 |
+| `POST /api/v1/auth/ws-ticket` | Protected | — | JSON `TicketRequest` | 200 JSON `WebSocketTicket`, 400, 401, 403, 413, 415, 422, 503 |
 | `PUT /api/v1/auth/{providerID}` | Protected | — | JSON `object / null`? | 200 JSON, 422 |
 | `DELETE /api/v1/auth/{providerID}` | Protected | — | — | 200 JSON, 422 |
 
@@ -197,9 +198,10 @@ Authenticate before the handshake using the client guidance in
 
 | Operation | Access | Other parameters | Request body | Responses |
 | --- | --- | --- | --- | --- |
-| `GET /api/v1/mcp` | Protected | query `refresh`? | — | 200 JSON `object`, 422 |
-| `POST /api/v1/mcp/close` | Protected | — | — | 200 JSON `object` |
-| `POST /api/v1/mcp/reconnect` | Protected | query `server_name`? | — | 200 JSON `object`, 422 |
+| `GET /api/v1/mcp` | Protected | query `refresh`? | — | 200 JSON `MCPHostStatus`, 422 |
+| `POST /api/v1/mcp/close` | Protected | — | — | 200 JSON `MCPHostStatus` |
+| `POST /api/v1/mcp/reconnect` | Protected | query `server_name`? | — | 200 JSON `MCPHostStatus`, 422 |
+| `POST /api/v1/mcp/refresh` | Protected | — | — | 200 JSON `MCPHostStatus` |
 
 ## /api/v1/memory
 
@@ -355,6 +357,12 @@ Authenticate before the handshake using the client guidance in
 | `GET /api/v1/skills/{name}` | Protected | query `max_resources`?, query `session_id`? | — | 200 JSON `object`, 422 |
 | `POST /api/v1/skills/{name}/activate` | Protected | — | JSON `SkillActivateRequest` | 200 JSON `object`, 422 |
 | `POST /api/v1/skills/{name}/deactivate` | Protected | — | JSON `SkillDeactivateRequest` | 200 JSON `object`, 422 |
+
+## /api/v1/specs
+
+| Operation | Access | Other parameters | Request body | Responses |
+| --- | --- | --- | --- | --- |
+| `POST /api/v1/specs/parse` | Protected | — | JSON `SpecificationInput` | 200 JSON `SpecificationPreview`, 400, 401, 413, 415, 422 |
 
 ## /api/v1/system
 
