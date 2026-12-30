@@ -131,6 +131,22 @@ catalogs and open connection.
 Penguin never automatically repeats a failed tool invocation. Closing a session
 discards all its tools and prevents background callers from reconnecting it.
 
+### Web host controls
+
+Use the local API key or startup token for command-line requests. Signed
+browser sessions can operate their own servers through same-origin requests.
+With authentication explicitly disabled, only aggregate status is available.
+
+| Request | Effect |
+| --- | --- |
+| `GET /api/v1/mcp` | Inspect the current caller's catalog without starting servers. |
+| `POST /api/v1/mcp/refresh` | Rediscover tools on active servers. This can start local programs. |
+| `POST /api/v1/mcp/reconnect?server_name=github` | Reconnect the named server. Omit the parameter to reconnect all. |
+| `POST /api/v1/mcp/close` | Close this credential's transports. Use reconnect to reopen them. |
+
+The older `GET /api/v1/mcp?refresh=true` request still performs a refresh and
+requires the same authorization as the POST route.
+
 Python hosts can request resource or prompt descriptors using
 `MCPClientManager.list_resources_sync(server_name)` and
 `list_prompts_sync(server_name)`. Async hosts can await `list_resources` or
