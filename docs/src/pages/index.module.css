@@ -280,7 +280,10 @@
   min-width: 64px;
   min-height: 40px;
   padding: 0 0.62rem;
-  font: 750 0.7rem/1 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+  font-weight: 750;
+  font-size: 0.7rem;
+  line-height: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
     monospace;
   color: var(--code-text);
   cursor: pointer;
