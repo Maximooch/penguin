@@ -2166,104 +2166,47 @@ class ActionExecutor:
             add_message_fn = conversation.conversation.add_message
             save_fn = getattr(conversation, "save", None)
 
-        if add_message_fn is None and core is None:
-            raise RuntimeError("Penguin core unavailable for send_message action")
+        if any(target not in ("", "human", "user") for target in targets):
+            result = await self.tool_manager.execute_tool_async(
+                "send_message", {**payload, "content": content, "targets": targets}
+            )
+            return result if isinstance(result, str) else json.dumps(result)
 
-        results = []
-        for target in targets:
-            normalized = (target or "").strip()
-            if normalized in ("", "human", "user"):
-                delivered = False
-                if core is not None:
-                    try:
-                        delivered = await core.send_to_human(
-                            content,
-                            message_type=message_type,
-                            metadata=metadata,
-                            channel=channel,
-                        )
-                    except Exception as exc:  # pragma: no cover - defensive logging
-                        logger.warning(
-                            "send_message core send_to_human failed cause=%s",
-                            type(exc).__name__,
-                        )
-                        delivered = False
-                if not delivered and add_message_fn is not None:
-                    add_message_fn(
-                        role="assistant",
-                        content=content,
-                        category=MessageCategory.DIALOG,
-                        metadata={
-                            **metadata,
-                            "via": "send_message_fallback",
-                            "target": "human",
-                            "channel": channel,
-                            "message_type": message_type,
-                            "sender": sender,
-                        },
-                        message_type=message_type,
-                        agent_id=sender,
-                        recipient_id="human",
-                    )
-                    if callable(save_fn):
-                        try:
-                            save_fn()
-                        except Exception:  # pragma: no cover - best effort
-                            logger.debug(
-                                "send_message fallback save failed", exc_info=True
-                            )
-                    results.append("human (logged)")
-                else:
-                    results.append("human")
-            else:
-                delivered = False
-                if core is not None:
-                    try:
-                        delivered = await core.route_message(
-                            normalized,
-                            content,
-                            message_type=message_type,
-                            metadata=metadata,
-                            agent_id=sender,
-                            channel=channel,
-                        )
-                    except Exception as exc:  # pragma: no cover - defensive logging
-                        logger.warning(
-                            "send_message core route_message failed cause=%s",
-                            type(exc).__name__,
-                        )
-                        delivered = False
-                if not delivered and add_message_fn is not None:
-                    add_message_fn(
-                        role="assistant",
-                        content=content,
-                        category=MessageCategory.DIALOG,
-                        metadata={
-                            **metadata,
-                            "via": "send_message_fallback",
-                            "target": normalized,
-                            "channel": channel,
-                            "message_type": message_type,
-                            "sender": sender,
-                        },
-                        message_type=message_type,
-                        agent_id=sender,
-                        recipient_id=normalized,
-                    )
-                    if callable(save_fn):
-                        try:
-                            save_fn()
-                        except Exception:  # pragma: no cover - best effort
-                            logger.debug(
-                                "send_message fallback save failed", exc_info=True
-                            )
-                    results.append(f"{normalized} (logged)")
-                elif delivered:
-                    results.append(normalized)
-                else:
-                    results.append(f"{normalized} (failed)")
-
-        return f"Sent message to {', '.join(results)}"
+        if core is not None:
+            try:
+                if await core.send_to_human(
+                    content,
+                    message_type=message_type,
+                    metadata=metadata,
+                    channel=channel,
+                ):
+                    return "Sent message to human"
+            except Exception as exc:
+                logger.warning(
+                    "send_message core send_to_human failed cause=%s",
+                    type(exc).__name__,
+                )
+        if add_message_fn is None:
+            return "Message delivery to human failed"
+        add_message_fn(
+            role="assistant",
+            content=content,
+            category=MessageCategory.DIALOG,
+            metadata={
+                **metadata,
+                "via": "send_message_fallback",
+                "target": "human",
+                "channel": channel,
+                "message_type": message_type,
+                "sender": sender,
+            },
+            message_type=message_type,
+            agent_id=sender,
+            recipient_id="human",
+        )
+        if callable(save_fn) and save_fn() is False:
+            return "Message logging failed"
+        return "Sent message to human (logged)"
 
     # --------------------------------------------------
     # Sub-agent tools (agents-as-tools)

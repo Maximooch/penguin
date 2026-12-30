@@ -101,17 +101,29 @@ an unconfirmed process identity blocks a second runtime from taking ownership.
 
 ## Messaging and observation
 
-`send_message` queues messages for registered agents in the current runtime.
-Its `message_ids` receipt means the message was accepted, not that the model has
-read it. At the next model step, the child saves the message in its own session
-before building the provider request. Messages arriving during a tool call wait
-until the tool result has been recorded. A running multi-step child processes
-pending steering before accepting completion, within its existing budgets.
+For a managed child, `send_message` returns a receipt for each recipient and
+a `message_ids` map. Use `mode: "message"` to wait for the child's next model
+step, or `mode: "steer"` to address only a currently running attempt. Supply
+`target_task_id` to bind a steer to an exact attempt. Steering waits for a
+safe step boundary after any tool result. It expires when that attempt ends.
 
-`get_agent_status` includes start/finish timestamps and `messaging` diagnostics:
-queue depth, last progress time and phase, and last delivered message ID. Pending
-messages in a stopped or budget-limited child wait for its next model step.
-Queues are in memory and do not survive a backend restart.
+A stable `delivery_id` makes retries idempotent within one sender and child
+runtime. Conflicting reuse fails. Optional `expires_in` is a positive duration
+in seconds. The inbox persists across restarts. Deleting and recreating an
+agent does not transfer its pending mail. Primary agents and human recipients
+use their existing transport.
+
+`get_agent_status` exposes the queue depth and the 20 most recent receipts
+under `messaging`, including before the first task. An `accepted` message is
+waiting for the recipient. It becomes `delivered` after the recipient session
+is saved, then `processed` after the corresponding model step completes.
+`rejected` and `expired` receipts include the reason. These receipts contain
+no message body.
+
+Each terminal child task records one completion notice for the owning parent
+turn and session. The parent can see the outcome and evidence reference on
+its next step. Notifications do not start new model turns and cannot be
+delivered to a later parent attempt.
 
 `delegate` rejects a second background task for a busy child with `agent_busy`.
 Use `send_message` to steer it, `get_agent_status` to inspect it, or

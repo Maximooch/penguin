@@ -57,7 +57,7 @@ class MessageDeliveryRecord:
 
     def to_dict(self) -> dict[str, Any]:
         """Return an independent snapshot for tools and status pages."""
-        return asdict(self)
+        return {**asdict(self), "durable": True}
 
 
 def create_inbox_table(db: sqlite3.Connection) -> None:
@@ -144,6 +144,7 @@ def settle_task_messages(db: sqlite3.Connection, task: AgentTaskRecord) -> None:
         ).fetchone()
         # An unbound completion must never land in a newer managed parent task.
         stale = owner is not None
+        target = task.parent_turn_id
     runtime = owner["runtime"] if owner else f"root:{parent}"
     session = owner["session"] if owner else task.root_session_id
     if not session:
@@ -189,11 +190,18 @@ class AgentInbox:
         self.runtime = runtime
 
     def _expire(self, db: sqlite3.Connection) -> None:
+        now = time.time()
+        if not db.execute(
+            """SELECT 1 FROM agent_inbox WHERE root = ? AND runtime = ?
+               AND state = 'accepted' AND expires_at <= ? LIMIT 1""",
+            (self.root, self.runtime, now),
+        ).fetchone():
+            return
         db.execute(
             """UPDATE agent_inbox SET state = 'expired', reason = 'expired'
                WHERE root = ? AND runtime = ? AND state = 'accepted'
                AND expires_at IS NOT NULL AND expires_at <= ?""",
-            (self.root, self.runtime, time.time()),
+            (self.root, self.runtime, now),
         )
 
     def accept(
@@ -239,6 +247,8 @@ class AgentInbox:
             json.dumps([mode, content, channel, expires_in, target_task_id]).encode()
         ).hexdigest()
         with self.store.transaction() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
             self._expire(db)
             previous = db.execute(
                 """SELECT * FROM agent_inbox WHERE root = ? AND runtime = ?
@@ -328,10 +338,31 @@ class AgentInbox:
                 """SELECT * FROM agent_inbox WHERE root = ? AND runtime = ?
                    AND session_id = ? AND state = 'accepted'
                    AND (target_task_id IS NULL OR target_task_id = ?)
+                   AND (kind = 'message' OR target_task_id IS ?)
                    AND (mode = 'follow_up') = ? ORDER BY seq""",
-                (self.root, self.runtime, session_id, task_id, follow_up),
+                (self.root, self.runtime, session_id, task_id, task_id, follow_up),
             )
             return [(MessageDeliveryRecord.read(row), row["body"]) for row in rows]
+
+    def status(self) -> dict[str, Any]:
+        """Report the backlog and latest receipts without message bodies."""
+        with self.store.transaction() as db:
+            latest = self.history()
+            queued = db.execute(
+                """SELECT count(*) FROM agent_inbox WHERE root = ?
+                   AND runtime = ? AND state = 'accepted'""",
+                (self.root, self.runtime),
+            ).fetchone()[0]
+            last = db.execute(
+                """SELECT message_id FROM agent_inbox WHERE root = ? AND runtime = ?
+                   AND delivered_at IS NOT NULL ORDER BY delivered_at DESC LIMIT 1""",
+                (self.root, self.runtime),
+            ).fetchone()
+        return {
+            "queued_messages": queued,
+            "last_delivered_message_id": last[0] if last else None,
+            "deliveries": [item.to_dict() for item in latest],
+        }
 
     def delivered(self, message_id: str, task_id: str | None) -> bool:
         """Acknowledge only after durable placement in the recipient session."""
