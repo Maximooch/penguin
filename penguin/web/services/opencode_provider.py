@@ -13,6 +13,7 @@ from threading import RLock, Thread
 from typing import Any
 
 from penguin.config import load_config
+from penguin.llm.responses_capabilities import responses_capabilities
 from penguin.web.services import provider_auth as provider_auth_service
 from penguin.web.services.provider_auth import (
     _OPENAI_OAUTH_DEVICE_URL,
@@ -631,6 +632,23 @@ def _sorted_model_items(
     return sorted(models.items(), key=lambda item: (_model_priority(item[1]), item[0]))
 
 
+def _model_options(provider_id: str, conf: dict[str, Any]) -> dict[str, Any]:
+    """Expose only model-level Responses capabilities and advertised speed tiers."""
+    if provider_id != "openai":
+        return {}
+    options = responses_capabilities(conf)
+    tiers = conf.get("service_tiers")
+    if conf.get("source") == "codex" and isinstance(tiers, list):
+        advertised = [
+            tier
+            for tier in ("fast", "priority", "ultrafast")
+            if tier in tiers
+        ]
+        if advertised:
+            options["service_tiers"] = advertised
+    return options
+
+
 def _config_model_payload(
     model_id: str,
     provider_id: str,
@@ -687,7 +705,7 @@ def _config_model_payload(
             "output": output_limit,
         },
         "status": "active",
-        "options": {},
+        "options": _model_options(provider_id, conf),
         "headers": {},
         "release_date": release_date,
     }
@@ -727,7 +745,7 @@ def _provider_list_model_payload(
             "output": output_limit,
         },
         "status": "active",
-        "options": {},
+        "options": _model_options(provider_id, conf),
     }
     if variants:
         payload["variants"] = variants

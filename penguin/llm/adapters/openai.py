@@ -66,6 +66,8 @@ from ..stream_end import (
     stream_output_state,
 )
 from ..request_state import RequestStateOwner, scoped_request
+from ..responses_capabilities import responses_capabilities
+from ..responses_options import apply_responses_options, supports_prompt_cache_key
 from ..tool_replay import repair_tool_replay
 from .base import BaseAdapter
 from .responses_reasoning import ResponsesReasoningStream
@@ -669,6 +671,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             ),
             vision=self.supports_vision(),
             resumable=True,
+            prompt_cache=supports_prompt_cache_key(self.model_config),
             background=True,
             max_context_tokens=getattr(
                 self.model_config,
@@ -678,6 +681,8 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             max_output_tokens=getattr(self.model_config, "max_output_tokens", None),
             provider_data={
                 "api": "responses",
+                **responses_capabilities(vars(self.model_config)),
+                "supports_prompt_cache_key": supports_prompt_cache_key(self.model_config),
                 "native_api": {
                     "websocket": True,
                     "compaction": True,
@@ -706,6 +711,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         tools: Optional[List[Dict[str, Any]]],
         tool_choice: Optional[Union[str, Dict[str, Any]]],
         service_tier: Optional[str],
+        options: dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Build the native Responses API request body."""
 
@@ -740,8 +746,6 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             request_params["previous_response_id"] = previous_response_id
         if conversation_id:
             request_params["conversation"] = conversation_id
-        if response_format:
-            request_params["response_format"] = response_format
         if tools:
             request_params["tools"] = tools
         if tool_choice:
@@ -807,6 +811,12 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
                             if video not in request_params.setdefault("tools", []):
                                 request_params["tools"].append(video)
         _apply_persistent_reasoning(request_params)
+        apply_responses_options(
+            request_params,
+            self.model_config,
+            options=options,
+            response_format=response_format,
+        )
         return request_params
 
     async def prepare_request(
@@ -853,6 +863,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
                 tools=tools,
                 tool_choice=tool_choice,
                 service_tier=service_tier,
+                options=kwargs,
             )
             return LLMPreparedRequest(
                 provider=self.provider,
@@ -886,6 +897,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             tools=tools,
             tool_choice=tool_choice,
             service_tier=service_tier,
+            options=kwargs,
         )
         transport = configure_native(request_params)
         return LLMPreparedRequest(
@@ -988,6 +1000,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
                 tools=tools,
                 tool_choice=tool_choice,
                 service_tier=service_tier,
+                options=kwargs,
             )
 
         _log_info(
@@ -1012,6 +1025,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             tools=tools,
             tool_choice=tool_choice,
             service_tier=service_tier,
+            options=kwargs,
         )
 
         transport = configure_native(request_params)
@@ -1614,6 +1628,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         tools: List[Dict[str, Any]] | None,
         tool_choice: Union[str, Dict[str, Any]] | None,
         service_tier: str | None,
+        options: dict[str, Any] | None = None,
     ) -> tuple[Dict[str, Any], str, bool]:
         """Build the Codex OAuth Responses payload without sending it."""
 
@@ -1647,8 +1662,6 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             payload["previous_response_id"] = previous_response_id
         if conversation_id:
             payload["conversation"] = conversation_id
-        if response_format:
-            payload["response_format"] = response_format
         normalized_tools = normalize_openai_responses_tools(tools)
         normalized_tool_choice = normalize_openai_responses_tool_choice(tool_choice)
         if normalized_tools:
@@ -1666,6 +1679,13 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             payload["temperature"] = temperature
 
         _apply_persistent_reasoning(payload)
+        apply_responses_options(
+            payload,
+            self.model_config,
+            options=options,
+            response_format=response_format,
+            subscription=True,
+        )
         return payload, model_id, model_fallback
 
     async def _create_oauth_codex_completion(
@@ -1685,6 +1705,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         tools: List[Dict[str, Any]] | None,
         tool_choice: Union[str, Dict[str, Any]] | None,
         service_tier: str | None,
+        options: dict[str, Any] | None = None,
     ) -> str:
         diag_id = self._new_codex_diag_id()
         payload, model_id, model_fallback = self._build_codex_oauth_payload(
@@ -1698,6 +1719,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             tools=tools,
             tool_choice=tool_choice,
             service_tier=service_tier,
+            options=options,
         )
 
         access = str(oauth_record.get("access") or "").strip()
@@ -2993,12 +3015,19 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
             return reasoning_config
 
         prepared = dict(reasoning_config)
+        exclude = prepared.pop("exclude", False)
         effort = prepared.get("effort")
         if isinstance(effort, str) and effort.strip().lower() == "ultra":
             prepared["effort"] = "max"
 
-        if bool(getattr(self.model_config, "reasoning_exclude", False)):
-            return prepared
+        if (
+            exclude
+            or bool(getattr(self.model_config, "reasoning_exclude", False))
+            or getattr(self.model_config, "supports_reasoning_summaries", None) is False
+        ):
+            prepared.pop("summary", None)
+            prepared.pop("generate_summary", None)
+            return prepared or None
 
         if "summary" not in prepared and "generate_summary" not in prepared:
             prepared["summary"] = "auto"
