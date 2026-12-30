@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 from penguin.runtime import Runs
 from penguin.runtime.attempts import claim_attempt
 from penguin.runtime.automations import Automations
+from penguin.runtime.time_limits import validate_minutes
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -31,6 +32,8 @@ def _nx():
 
 from .artifacts import artifact_ready, prepare_artifact
 from .clarification_policy import blueprint_wait_policy, wait_seconds
+from .markdown import initial_tasks, save_import
+from .phase_limits import PHASE_LIMITS_KEY, validate_phase_limits
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -140,6 +143,7 @@ class ProjectManager:
         budget_tokens: Optional[int] = None,
         budget_minutes: Optional[int] = None,
         workspace_path: Optional[Union[str, Path]] = None,
+        initial_task_titles: list[str] | None = None,
         **metadata
     ) -> Project:
         """Create a new project.
@@ -150,6 +154,7 @@ class ProjectManager:
             tags: Optional list of tags for categorization
             budget_tokens: Optional token budget limit
             budget_minutes: Optional time budget in minutes
+            initial_task_titles: Independent Markdown tasks to insert atomically
             **metadata: Additional project metadata
             
         Returns:
@@ -158,6 +163,7 @@ class ProjectManager:
         Raises:
             ValidationError: If name is invalid or already exists
         """
+        validate_minutes(budget_minutes)
         if not name or not name.strip():
             raise ValidationError("Project name cannot be empty", field="name")
         
@@ -171,7 +177,11 @@ class ProjectManager:
         project_id = self._generate_id(name)
         
         # Set up workspace paths
-        if workspace_path is not None:
+        if initial_task_titles is not None:
+            if workspace_path is not None:
+                raise ValidationError("Markdown imports allocate their own project directory")
+            workspace_path = self.artifact_root / "projects" / project_id
+        elif workspace_path is not None:
             explicit_workspace_path = Path(workspace_path).expanduser().resolve()
             workspace_path = explicit_workspace_path
         else:
@@ -192,18 +202,26 @@ class ProjectManager:
             budget_minutes=budget_minutes
         )
         
-        # Create directories
-        workspace_path.mkdir(parents=True, exist_ok=True)
-        context_path.mkdir(parents=True, exist_ok=True)
-        
-        # Save to storage
-        self.storage.create_project(project)
+        tasks = (
+            initial_tasks(project, initial_task_titles, self._generate_id)
+            if initial_task_titles is not None else []
+        )
+        if tasks:
+            save_import(self.storage, project, tasks)
+        else:
+            workspace_path.mkdir(parents=True, exist_ok=True)
+            context_path.mkdir(parents=True, exist_ok=True)
+            self.storage.create_project(project)
         
         # Publish event
         self._publish_event("project_created", {
             "project_id": project.id,
             "project_name": project.name
         })
+        for task in tasks:
+            self._publish_event("task_created", {
+                "project_id": project.id, "task_id": task.id, "task_title": task.title,
+            })
         
         logger.info(f"Created project: {name} ({project.id})")
         return project
@@ -303,6 +321,7 @@ class ProjectManager:
             TaskNotFoundError: If parent_task_id doesn't exist
             DependencyError: If dependencies create cycles
         """
+        validate_minutes(budget_minutes)
         if not title or not title.strip():
             raise ValidationError("Task title cannot be empty", field="title")
         
@@ -1545,6 +1564,7 @@ class ProjectManager:
             Dictionary with sync results (created, updated, skipped counts).
         """
         # Validate every binding before creating a project or updating any task.
+        policy = validate_phase_limits(blueprint.phase_timebox_sec)
         for item in blueprint.items:
             if item.acceptance_checks:
                 AcceptancePlan.parse(
@@ -1570,6 +1590,11 @@ class ProjectManager:
         if update_existing:
             for item in blueprint.items:
                 prior = existing_by_blueprint.get(item.id)
+                if (
+                    prior and prior.status == TaskStatus.RUNNING
+                    and prior.metadata.get(PHASE_LIMITS_KEY, {}) != policy
+                ):
+                    raise ValidationError("Cannot change timeboxes while a task is running")
                 if (
                     prior and prior.status in {
                         TaskStatus.RUNNING, TaskStatus.PENDING_REVIEW,
@@ -1727,6 +1752,7 @@ class ProjectManager:
             blueprint_source=item.source_file,
             metadata={
                 **blueprint_wait_policy(item, blueprint),
+                PHASE_LIMITS_KEY: dict(blueprint.phase_timebox_sec),
                 **({"acceptance_checks": item.acceptance_checks} if item.acceptance_checks else {}),
             },
             phase=TaskPhase.PENDING,
@@ -1768,6 +1794,7 @@ class ProjectManager:
         task.assignees = item.assignees
         task.metadata.pop("blueprint_clarification_timeout_seconds", None)
         task.metadata.update(blueprint_wait_policy(item, blueprint))
+        task.metadata[PHASE_LIMITS_KEY] = dict(blueprint.phase_timebox_sec)
         task.metadata.pop("acceptance_checks", None)
         if item.acceptance_checks:
             task.metadata["acceptance_checks"] = item.acceptance_checks

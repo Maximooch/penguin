@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from penguin.project.turns import project_scope
 from penguin.run_mode import RunMode
 from penguin.runtime.task_scope import task_scope
-from penguin.system.execution_context import execution_context_scope
 
 if TYPE_CHECKING:
     from penguin.core import PenguinCore
@@ -37,7 +37,7 @@ async def answer_task(
         directory=directory,
         request_id=f"cli-task-answer:{task_id}",
     )
-    with execution_context_scope(scope):
+    with project_scope(scope):
         return await RunMode(core=core).resume_with_clarification(
             task.id,
             answer,

@@ -6,10 +6,16 @@ descriptions into structured, actionable project plans with tasks and dependenci
 
 import json
 import logging
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
-import re
+from typing import Any, Dict, List, Optional
+
+from .exceptions import StorageError, ValidationError
+from .markdown import parse_markdown
+
+__all__ = [
+    "ProjectSpecificationParser",
+    "parse_project_specification",
+    "parse_project_specification_from_markdown",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -355,94 +361,37 @@ Ensure:
         self,
         markdown_content: str,
     ) -> Dict[str, Any]:
-        """
-        Parses a project specification from a simple Markdown format.
-
-        This is the simplified MVP parser that bypasses the LLM Engine.
-        It expects a format with a main project title and a list of tasks.
-
-        Args:
-            markdown_content: The string content of the markdown file.
-
-        Returns:
-            A dictionary with the parsing result.
-        """
-        logger.info("Parsing project specification from Markdown (MVP version)")
+        """Validate a simple specification and publish the entire project once."""
         try:
-            plan = self._parse_markdown_to_structured_plan(markdown_content)
-
-            if not plan:
-                return {
-                    "status": "error",
-                    "message": "Failed to parse valid project and tasks from Markdown.",
-                }
-
-            # Use the existing method to create the project and tasks in the DB
-            creation_result = await self._create_project_from_plan(plan)
-
-            return {
+            plan = parse_markdown(markdown_content)
+            project = await self.project_manager.create_project_async(
+                **plan["project"],
+                initial_task_titles=[task["title"] for task in plan["tasks"]],
+            )
+            created = await self.project_manager.list_tasks_async(project_id=project.id)
+        except (ValidationError, UnicodeError) as exc:
+            return {"status": "error", "message": str(exc)}
+        except (StorageError, OSError) as exc:
+            logger.warning("Could not import Markdown project (%s)", type(exc).__name__)
+            return {"status": "error", "message": "Could not store the Markdown project."}
+        return {
+            "status": "success",
+            "message": "Project parsed and created successfully from Markdown.",
+            "structured_plan": plan,
+            "creation_result": {
                 "status": "success",
-                "message": "Project parsed and created successfully from Markdown.",
-                "structured_plan": plan,
-                "creation_result": creation_result,
-            }
-
-        except Exception as e:
-            logger.error(f"Error parsing project specification from Markdown: {e}")
-            return {
-                "status": "error",
-                "message": f"Markdown parsing failed: {str(e)}",
-            }
-
-    def _parse_markdown_to_structured_plan(self, content: str) -> Optional[Dict[str, Any]]:
-        """
-        Extracts a project title and tasks from markdown content.
-
-        Expected format:
-        # Project Title
-        ...
-        ## Tasks
-        - Task 1 description
-        - Task 2 description
-        """
-        project_title_match = re.search(r"^\s*#\s*(.+)", content, re.MULTILINE)
-        if not project_title_match:
-            logger.error("No H1 title found for project name in Markdown.")
-            return None
-        project_name = project_title_match.group(1).strip()
-
-        # Find tasks under a "Tasks" heading
-        tasks_section_match = re.search(r"##\s*Tasks\s*\n((?:-|\*)\s*.+\n?)+", content, re.IGNORECASE)
-        if not tasks_section_match:
-            logger.error("No '## Tasks' section with a list of tasks found.")
-            return None
-        
-        tasks_content = tasks_section_match.group(0)
-        task_items = re.findall(r"^\s*(?:-|\*)\s*(.+)", tasks_content, re.MULTILINE)
-
-        if not task_items:
-            logger.error("Task list found but no task items could be parsed.")
-            return None
-
-        tasks_structured = []
-        for i, task_desc in enumerate(task_items):
-            tasks_structured.append({
-                "title": task_desc.strip(),
-                "description": task_desc.strip(),
-                "priority": i, # Simple priority based on order
-                "dependencies": [],
-                "acceptance_criteria": ["Completed as described."],
-            })
-            
-        plan = {
-            "project": {
-                "name": project_name,
-                "description": f"A project named '{project_name}' parsed from Markdown.",
+                "project": {
+                    "id": project.id, "name": project.name,
+                    "description": project.description,
+                },
+                "tasks_created": len(created),
+                "task_details": [
+                    {"id": task.id, "title": task.title, "priority": task.priority,
+                     "dependencies": len(task.dependencies)}
+                    for task in sorted(created, key=lambda item: item.priority)
+                ],
             },
-            "tasks": tasks_structured
         }
-
-        return plan
 
 
 # Convenience function for direct usage

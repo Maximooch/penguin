@@ -4,6 +4,15 @@ A workflow runs one active project task through implementation, tests, usage
 checks and verification. A successful run submits the task for review.
 Only a separate project review can mark the task `COMPLETED`.
 
+## Phase timeouts
+
+Native and Temporal workers enforce the shortest applicable limit when
+running a phase. The operator's `phase_timeouts` and the Blueprint's
+[`ituv.phase_timebox_sec`](blueprints.md#ituv-lifecycle-integration) are
+positive whole seconds. Task and project budgets apply to the entire
+attempt. A timeout cancels the active operation and prevents submission
+for review. Check for partial side effects before explicitly retrying.
+
 ## Start a native workflow
 
 Use a workspace you trust to execute project code. In the CLI, use

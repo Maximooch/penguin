@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from penguin.project.claims import acquire_task
 from penguin.project.exceptions import ValidationError
 from penguin.project.gate_commands import CheckTools, run_recipe
 from penguin.project.models import Task, TaskPhase, TaskStatus
+from penguin.project.phase_limits import default_phase_limits, phase_limit
 from penguin.project.validation_manager import ValidationManager
 from penguin.runtime.evidence import record_changes, record_usage, record_validation
-from penguin.runtime.execution import execute_claim
+from penguin.runtime.execution import RunStopped, execute_claim
+from penguin.runtime.time_limits import InvocationExpired, invocation
 
 from .backend import WorkflowPhase
 
@@ -75,7 +78,11 @@ class ITUVRunner:
         return task
 
     async def execute(
-        self, phase: WorkflowPhase, evidence: dict[str, dict[str, Any]]
+        self,
+        phase: WorkflowPhase,
+        evidence: dict[str, dict[str, Any]],
+        *,
+        operator_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Advance only the current owner's task and collect compact evidence."""
         if phase not in PHASES or set(evidence) != {
@@ -83,12 +90,27 @@ class ITUVRunner:
         }:
             raise ValidationError("Missing or out-of-order phase evidence")
         task = await self._owned_task()
-        return await execute_claim(
-            self.manager,
-            task.id,
-            self.owner,
-            lambda: self._execute_owned(task, phase, evidence),
+        seconds = phase_limit(
+            task.metadata,
+            phase.value,
+            default_phase_limits()[phase.value]
+            if operator_seconds is None
+            else operator_seconds,
         )
+        try:
+            async with invocation(None, None, timedelta(seconds=seconds)):
+                return await execute_claim(
+                    self.manager,
+                    task.id,
+                    self.owner,
+                    lambda: self._execute_owned(task, phase, evidence),
+                )
+        except InvocationExpired as exc:
+            raise ValidationError(f"{phase.value} timed out after {seconds}s") from exc
+        except RunStopped as exc:
+            if exc.decision.status == "timed_out":
+                raise ValidationError("Task execution budget was reached") from exc
+            raise
 
     async def _execute_owned(
         self, task: Task, phase: WorkflowPhase, evidence: dict[str, dict[str, Any]]

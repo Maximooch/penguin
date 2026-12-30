@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from time import monotonic
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from penguin.project.exceptions import TaskError, ValidationError
@@ -17,8 +18,9 @@ from .attempts import (
     settle_attempt,
 )
 from .clarifications import ClarificationConflict, resume_question
-from .lifecycle import Decision, LifecyclePolicy, evaluate_run_timeout
-from .lifecycle.decisions import next_heartbeat
+from .lifecycle import Decision, LifecyclePolicy
+from .lifecycle.decisions import remaining_budget
+from .time_limits import invocation_expired
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -99,6 +101,10 @@ class _Observation:
     """A late question callback must never finish a newly resumed attempt."""
 
     generation: int | None = None
+    deadline: float | None = None
+
+    def expired(self) -> bool:
+        return self.deadline is not None and monotonic() >= self.deadline
 
 
 def _checkpoint(
@@ -127,15 +133,18 @@ def _checkpoint(
         if run.cancel_requested:
             return Decision("cancelled", "cancel_requested")
         now = datetime.now(timezone.utc)
-        timeout = evaluate_run_timeout(run, policy, now)
-        if timeout:
-            return timeout
+        if first and (left := remaining_budget(run, policy, now)) is not None:
+            observed.deadline = monotonic() + left
+        if observed.expired():
+            return Decision("timed_out", "execution_deadline")
         db.execute(
             "UPDATE runtime_jobs SET heartbeat_at=?, updated_at=? WHERE job_id=?",
             (now.isoformat(), now.isoformat(), run_id),
         )
         db.commit()
-    return next_heartbeat(run, policy, now)
+    if observed.deadline is None:
+        return policy.heartbeat_seconds
+    return min(policy.heartbeat_seconds, max(0.0, observed.deadline - monotonic()))
 
 
 def _finish(
@@ -221,6 +230,8 @@ async def observe_attempt(
                 done, _ = await asyncio.wait({worker}, timeout=checkpoint)
                 if done:
                     result = worker.result()
+                    if observed.expired() and _result(result).status != "waiting_input":
+                        raise RunStopped(Decision("timed_out", "execution_deadline"))
                     break
     except BaseException as exc:
         if worker is not None:
@@ -228,11 +239,13 @@ async def observe_attempt(
             await asyncio.gather(worker, return_exceptions=True)
         if isinstance(exc, RunStopped):
             outcome = exc.decision
+        elif isinstance(exc, asyncio.CancelledError) and invocation_expired():
+            outcome = Decision("timed_out", "execution_deadline")
         elif isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
             outcome = Decision("cancelled", "executor_stopped")
         else:
             outcome = Decision("failed", "execution_failed")
-        if complete or isinstance(exc, RunStopped):
+        if complete or isinstance(exc, RunStopped) or outcome.status == "timed_out":
             await asyncio.to_thread(_finish, storage, run_id, outcome, observed)
         raise
     outcome = _result(result)
@@ -284,7 +297,9 @@ async def execute_attempt(
             _finish,
             manager.storage,
             opened.job_id,
-            Decision("cancelled", "executor_stopped"),
+            Decision("timed_out", "execution_deadline")
+            if invocation_expired()
+            else Decision("cancelled", "executor_stopped"),
             _Observation(opened.resume_generation),
         )
         if opened.claim_id:

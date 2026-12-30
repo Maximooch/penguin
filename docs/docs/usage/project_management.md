@@ -47,8 +47,15 @@ Tasks can depend on other tasks with:
 # Create a project
 penguin-cli project create "My Project" [--description/-d TEXT]
 
-# List projects
+# List projects and task counts without provider setup
 penguin-cli project list
+penguin-cli project list --workspace /path/to/data --json
+
+# Import a Blueprint without executing tasks
+penguin-cli project init "Client" --blueprint ./blueprint.md
+
+# Execute an existing project by ID or unique exact name
+penguin-cli project start "Client" --no-continuous --time-limit 15
 
 # Delete a project
 penguin-cli project delete <PROJECT_ID> [--force/-f]
@@ -64,27 +71,79 @@ penguin-cli project task list [<PROJECT_ID>] [--status/-s STATUS]
 
 # Start / approve / delete
 penguin-cli project task start <TASK_ID>      # moves task into the active state
+penguin-cli project task answer <TASK_ID>     # prompts for the answer and resumes
 penguin-cli project task complete <TASK_ID>   # approves a task that is pending review
 penguin-cli project task delete <TASK_ID> [--force/-f]
 ```
 
 Task status filters are case-insensitive and follow the current lifecycle values (`active`, `running`, `pending_review`, `completed`, `cancelled`, `failed`, `archived`).
 
-> ⚠️ The above are the **only** task-related CLI commands that exist today. Everything else in earlier docs (update, show, pause, graphs, bulk ops, etc.) is **planned** or internal and should not be treated as a stable public CLI command.
+### Run a Markdown project
 
----
+Save a UTF-8 file named `plan.md` with one title and a flat task list.
 
+```markdown
+# Client release
 
-### Blueprint / orchestration notes
+## Tasks
+- Document the configuration options
+- Check the example configuration against the schema
+```
 
-Blueprint parsing, dependency DAG construction, diagnostics, recipes, and ITUV orchestration exist in the backend/runtime, but they are **not all exposed as stable first-class CLI commands yet**.
+Run `penguin project run plan.md --no-continuous --time-limit 15` to create
+a new project and select one ready task. Use `penguin project start "Client release"`
+to continue the existing project. The default is continuous execution until
+there is no more ready work, a question, a stop, or a failure. The time
+limit takes positive whole minutes. Neither command automatically approves
+work or creates pull requests.
 
-Current truth:
-- Blueprint import/sync and dependency-policy support are runtime/backend capabilities.
-- Structured diagnostics exist for duplicate task IDs, missing dependencies, cycles, missing acceptance criteria, and related authoring issues.
-- Public CLI exposure is intentionally narrower than the backend capability set.
+An `idle` outcome can mean dependencies or review are still outstanding.
+`pending_review` means a task is awaiting review. For `waiting_input`, use
+`penguin project task answer <TASK_ID>` and answer the prompt. Only the
+original execution scope can resume the task. A new run does not answer
+or restart a suspended task.
 
-Treat older examples of `/blueprint`, `/task graph`, or `/workflow ...` commands as design/history material unless they are explicitly listed in the implemented CLI section above.
+This format accepts up to 500 unique task names in a 512 KiB document.
+Use `project init --blueprint` for dependency policies, acceptance criteria,
+and recipes. A failed Markdown import leaves no partial task list. After
+a successful import, use `project start` to retry execution.
+
+### Time limits
+
+The shortest configured limit applies. Use positive whole minutes for all
+three settings. Leaving a setting unset adds no limit at that level.
+
+| Setting | What it limits |
+| --- | --- |
+| CLI `--time-limit` or HTTP `time_limit` | One invocation, including selection, provider calls and retry delays |
+| Project `budget_minutes` | Each invocation in the project, across the ready tasks it selects |
+| Task `budget_minutes` | One task attempt, including all turns after a clarification |
+
+Use the Python project manager to set project and task budgets at creation.
+A new invocation gets a new project budget. Answering a clarification
+resumes the same attempt with its remaining allowance, excluding time spent
+waiting for input. The local timer uses a monotonic clock. A timeout requests
+cancellation and waits for cleanup. Any external effects already produced
+may still be present. A timed-out scheduler claim requires review before
+another attempt. A one-shot execution records the outcome without changing
+the task's ownership.
+
+### Project HTTP requests
+
+`POST /api/v1/projects/run` accepts exactly one of `markdown_content` or
+`spec_path`. Supply a regular UTF-8 `.md` or `.markdown` file inside a
+configured root. Relative paths use the selected directory or first
+configured root. The result contains the source, import details, and the
+same project execution summary as `POST /api/v1/projects/start` with
+`{"project_identifier": "Client release"}`.
+
+Both operations accept `continuous`, `time_limit`, `session_id`, and
+`directory`. A named session must already exist and its working directory
+must match. To answer a question, send `answer` and optionally the expected
+`question_id` to `POST /api/v1/tasks/{task_id}/clarification/resume` with
+the original credential, session and directory. Changing credentials or
+losing the identity key requires operator review. The display label
+`answered_by` does not authorize a reply.
 
 ## Python API
 

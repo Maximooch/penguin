@@ -33,9 +33,9 @@ class RunModeCoreFacade:
         ui_update_callback_for_cli: Callable[[], Awaitable[None]] | None = None,
         websocket_event_callback: Callable[[dict[str, Any]], Awaitable[None]]
         | None = None,
-    ) -> None:
-        """Start autonomous run mode for executing a task."""
-        await core_runmode_lifecycle.start_run_mode(
+    ) -> dict[str, Any]:
+        """Start autonomous execution and return the actual terminal outcome."""
+        return await core_runmode_lifecycle.start_run_mode(
             self,
             name=name,
             description=description,
