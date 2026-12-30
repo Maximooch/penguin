@@ -19,6 +19,7 @@ import httpx
 from PIL import Image  # type: ignore
 
 from penguin.constants import get_default_max_history_tokens
+from penguin.prompt.inspection import begin_observation
 from penguin.prompt.workspace import add_workspace_context
 from penguin.utils.callbacks import adapt_stream_callback
 
@@ -847,6 +848,9 @@ class APIClient(RequestStateOwner):
             else nullcontext()
         )
         with scope:
+            observation = begin_observation(
+                self, prepared_messages, kwargs.get("tools"), streaming=stream
+            )
             try:
                 text = await handler.get_response(
                     messages=prepared_messages,
@@ -876,6 +880,8 @@ class APIClient(RequestStateOwner):
                 result.streamed_assistant_chunks = visible
                 self._response.error = error
                 self._response.result = result
+                if observation:
+                    observation.finish(result)
                 raise
             except Exception as exc:
                 error = self._get_handler_error() or self._coerce_handler_error(exc)
@@ -914,6 +920,8 @@ class APIClient(RequestStateOwner):
                 )
             self._response.error = result.error
             self._response.result = result
+            if observation:
+                observation.finish(result)
             return result
 
     def count_tokens(self, content: Union[str, List, Dict]) -> int:
