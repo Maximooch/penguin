@@ -161,7 +161,7 @@ penguin schedule remove heartbeat
   Use `penguin daemon listen --json` for one JSON object per result. The listener
   receives only jobs addressed to the CLI channel. It reconnects after a
   configuration reload and exits when the daemon stops. If no listener accepts
-  the result, the run records `delivery_failed` and keeps the transcript.
+  the result, `delivery_status` is `failed`. The transcript remains available.
 - `--session SESSION_ID` appends the result as an assistant message in an existing
   conversation without starting another model turn. Use the full stored ID.
 - `--webhook OPS` posts the result to `PENGUIN_WEBHOOK_URL_OPS`, configured
@@ -169,13 +169,12 @@ penguin schedule remove heartbeat
   keep the URL local to the operator. Use HTTPS, or HTTP on loopback for testing.
   Redirects are refused.
 
-The scheduler shares ProjectManager's `projects.db` and scopes jobs to the
-project path. It reserves each occurrence in a transaction before execution,
-never overlaps runs of the same job, and coalesces missed ticks. The reservation
-includes the session ID so you can inspect any saved messages after a crash.
-On recovery, Penguin marks interrupted turns without replaying them. Removing
-a schedule stops future ticks while a claimed run can finish. A failed delivery
-does not repeat a completed turn.
+The scheduler scopes jobs to the project path. Before executing a prompt it
+reserves the occurrence, advances the next due time and writes a Run and its
+first event in one transaction in `projects.db`. A failed transaction leaves
+the job due. Runs of the same job never overlap. Missed ticks coalesce into
+one due occurrence. Removing a schedule stops future ticks and lets an
+already claimed Run finish.
 
 If an agent ends a job with `finish_task`, Penguin keeps its review summary in
 the run's conversation. A `done` result can be delivered even when the agent
@@ -183,12 +182,53 @@ sent no separate reply. A blocked or partial task records `TASK_BLOCKED` or
 `TASK_PARTIAL` and leaves the summary available for inspection. Unfinished
 turns, including budget and iteration limits, skip delivery.
 
-`penguin schedule runs NAME` returns the newest 100 runs. Run states include
-`running`, `completed`, `failed`, `delivery_failed`, `timed_out`, `cancelled` and
-`interrupted`. A bounded JSONL mirror lives under
-`server-logs/jobs/PROJECT_HASH/job-NAME.jsonl` beside the database. This history
-contains timestamps, IDs, outcomes and error codes. The prompts live in the job
-definitions, and normal conversation storage retains model exchanges.
+### Inspect a scheduled Run
+
+Open **Schedules → Run history → Events** on the dashboard, or run
+`penguin schedule runs standup`. Each row includes a `run_id` and the separate
+`session_id` for its transcript. Use the Run ID with the authenticated
+[Run API](./task_management.md#run-history) or `ProjectManager.runs`. CLI
+listeners and webhook recipients receive the same `run_id` on scheduled results.
+Ordinary chat replies keep their existing format.
+
+| Field | What it tells you |
+| --- | --- |
+| `status` | The Run journal reports `running`, `cancelling`, `succeeded`, `pending_review`, `failed`, `timed_out`, `cancelled` or `interrupted`. |
+| `status_reason` and `error` | The Run's reason code and, for failed executions, its error code. |
+| `delivery_status` | `not_attempted`, `pending`, `delivered`, `failed` or `unknown`. A receipt confirms acceptance by the destination adapter. |
+| `delivery_error` | A separate reason code when the send failed or its outcome is uncertain. |
+| `due`, `started` and `finished` | Unix seconds for the scheduled tick, reservation and release. `finished` stays null while delivery is pending. The Run's `finished_at` records the end of execution. |
+
+**Stop just this occurrence** with `penguin schedule cancel RUN_ID` or
+**Stop run**. The request is cooperative. Check the final status because the
+worker may have finished first. After execution settles, cancellation cannot
+recall a message. The next tick stays scheduled.
+
+**After a restart**, the scheduler holding the project lock closes abandoned
+executions as `interrupted` and honors pending stops. If execution finished
+but the worker lost the delivery acknowledgement, that Run keeps its execution
+status and the receipt becomes `unknown`. Check the recipient before sending
+again. Recovery never replays the original prompt or automatically resends its
+result. An independent later tick can still run.
+
+For example, `succeeded` with `delivery_status: failed` means the worker
+finished but the destination rejected the send or was unavailable. Inspect
+the transcript and destination. Verify the requested work separately.
+`finish_task` with `done` leaves the Run `pending_review`.
+
+**Upgrading Phase 1 history** happens when the scheduler store opens. Stop older
+daemon versions first. The upgrade preserves occurrence and session IDs, and
+records a single `run.imported` observation for each retained row. Old
+`completed` becomes `succeeded` with a delivered receipt. Old `delivery_failed`
+becomes `succeeded` with a failed receipt. Legacy interruptions with ambiguous
+delivery remain `unknown`. Importing history creates no review evidence and
+starts no work.
+
+The schedule view retains up to 100 recent occurrences per job. After each
+settlement the scheduler writes a bounded JSONL mirror to
+`server-logs/jobs/PROJECT_HASH/job-NAME.jsonl` beside the database. Pruning
+this view leaves the Run journal intact. Prompts stay in job definitions and
+model exchanges stay in conversation storage.
 
 ## Connect a webhook relay
 
@@ -260,6 +300,7 @@ request per text frame with a string or integer `id`. The reply has the same
 | `jobs.add` | `id`, `prompt`, one of `cron_expression` or `interval_seconds`, optional `agent_id`, `offset_seconds`, `timeout_seconds`, `delivery`. |
 | `jobs.list` | None. `next_run` is a Unix timestamp in seconds. |
 | `jobs.remove`, `jobs.runs` | `id` of the job. |
+| `jobs.cancel` | `run_id` from `jobs.runs`. Returns the Run after requesting a stop within the current project. |
 | `config.read` | None. Returns `text` and a `revision`. |
 | `config.save` | `text` and the last read `revision`. Refresh on `STALE_CONFIG`. |
 | `events.subscribe` | None. Dedicate this socket to `event` notifications after the acknowledgement. |

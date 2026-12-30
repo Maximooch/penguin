@@ -168,7 +168,8 @@ Manage the Penguin configuration file and first-run setup wizard.
 | `penguin schedule add NAME PROMPT --every 1800` | Run a heartbeat every 30 minutes |
 | `penguin schedule add NAME PROMPT --cron "0 9 * * 1-5"` | Run at 09:00 UTC on weekdays |
 | `penguin schedule list` | List jobs and next due times for the daemon project |
-| `penguin schedule runs NAME` | Inspect up to 100 recent outcomes |
+| `penguin schedule runs NAME` | Inspect up to 100 recent Run IDs, execution outcomes and delivery receipts |
+| `penguin schedule cancel RUN_ID` | Ask the worker to stop one occurrence in this project, keeping the next tick |
 | `penguin schedule remove NAME` | Stop future occurrences |
 | `penguin daemon stop` | Drain and stop the daemon |
 | `penguin service install --dry-run` | Preview user services without installing them |

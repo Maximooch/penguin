@@ -69,6 +69,13 @@ Use opaque identifiers for idempotency keys. The public projection omits raw
 results, prompts, job metadata, errors, cancellation text and process ownership.
 Link and A2A service credentials cannot enumerate local workspace Runs.
 
+Each [gateway schedule occurrence](./gateway.md#inspect-a-scheduled-run) has
+kind `scheduled_job`. Use the `run_id` from `penguin schedule runs NAME`.
+The Run shares the occurrence's session and has no project task ID. Its
+`delivery.*` events keep the settled execution status even if a destination
+fails. A `run.imported` event records an observation from older history.
+Look up these Runs by ID or list them without a project or task filter.
+
 Claiming a task creates its Run in the same database transaction. Native
 workflows, scheduled project tasks and one-shot RunMode executions update their
 heartbeat while they execute. A one-shot invocation returns its `run_id` and
@@ -78,12 +85,14 @@ the scheduler waits. Answer it with
 resume that attempt.
 
 Send `POST /api/v1/runs/{run_id}/cancel` to request cooperative cancellation of a
-local project task or one-shot RunMode attempt. The worker observes the durable
-request at its next checkpoint and drains the operation. A request can race
+local project task, one-shot RunMode attempt or scheduled occurrence. The
+worker observes the durable request at its next checkpoint and drains the
+operation. A request can race
 completion. Inspect the final status to see which outcome was recorded. Repeated
 requests return the existing state. The API returns 409 for an unsupported owner
-or a paused clarification. An execution budget in minutes limits the Run's
-elapsed wall time. No elapsed limit applies by default.
+or a paused clarification. Project tasks can set an execution budget in minutes
+and have no elapsed limit by default. A gateway schedule uses `--timeout` in
+seconds, with a default of 600 seconds for execution and delivery combined.
 
 ## Review evidence
 
@@ -148,6 +157,11 @@ an interrupted Run stale after five minutes without a heartbeat when its local
 process has demonstrably exited. A pending cancellation has a one-minute grace
 period. Unknown, remote, inaccessible and reused process IDs do not establish
 owner death. Recovery records a skipped decision in the Run journal.
+
+Gateway schedules have a separate recovery path. Only the scheduler that
+acquires the project lock can close an abandoned reservation and its delivery
+receipt. It records `interrupted` for lost executions and preserves already
+settled outcomes. This prevents two recovery processes from racing each other.
 
 Recovery only repairs the exact interrupted `running` task claim. The `active`
 queue remains available to its scheduler. A successful orphaned claim needs

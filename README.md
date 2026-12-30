@@ -77,7 +77,10 @@ penguin daemon stop
 
 The daemon defaults to `127.0.0.1:18789`. If that port is occupied, use
 `penguin daemon start --port 8080`. Chat and scheduled turns require a configured
-model. Schedules persist across restarts and use UTC.
+model. Schedules persist across restarts and use UTC. Each occurrence has a
+[Run ID](docs/docs/usage/gateway.md#inspect-a-scheduled-run). The dashboard
+and `penguin schedule runs NAME` show execution and delivery separately. Use
+`penguin schedule cancel RUN_ID` to stop one attempt and keep future ticks.
 
 See the [daemon guide](docs/docs/usage/gateway.md) for workspace instructions,
 webhooks, MCP, the dashboard and user services. You can also

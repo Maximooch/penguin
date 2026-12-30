@@ -73,6 +73,9 @@ penguin schedule runs review-check
 Replace `SESSION_ID` with the stored Penguin conversation ID. A run starts
 with a fresh history and can append its result to that conversation. Put the
 context needed to perform the check in the job prompt or shared workspace.
+Check both `status` and `delivery_status` in the
+[Run history](./gateway.md#inspect-a-scheduled-run). If delivery is `unknown`,
+check the destination before repeating a send.
 Use `--cron "0 9 * * 1-5"` for 09:00 UTC on weekdays in place of `--every`.
 If both runtimes could send messages or change external state, disable the
 old schedule before enabling the replacement.
