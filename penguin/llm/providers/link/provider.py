@@ -232,7 +232,9 @@ class LinkProvider(RequestStateOwner):
                     await asyncio.sleep(max(delay, exc.error.retry_after_seconds or 0))
                 except asyncio.CancelledError:
                     if self._response.lifecycle is not None:
-                        self._response.lifecycle.advance(ProviderRequestStatus.CANCELLED)
+                        self._response.lifecycle.advance(
+                            ProviderRequestStatus.CANCELLED
+                        )
                     raise
                 delay = min(delay * 2, 30.0)  # Connection backoff, not a run deadline.
                 continue
