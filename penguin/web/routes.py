@@ -14,7 +14,6 @@ from fastapi import (
     Query,
 )  # type: ignore
 from pydantic import BaseModel, Field, ValidationError
-from fastapi.responses import PlainTextResponse
 from datetime import datetime  # type: ignore
 import asyncio
 import base64
@@ -155,13 +154,10 @@ from penguin.security.approval_owner import (
     approval_owner_scope,
     isolated_approval_owner,
 )
+from penguin.web.auth_routes import router as browser_auth_router
 from penguin.web.middleware.auth import (
-    AuthenticationError,
     AuthConfig,
     authenticate_link_service_request,
-    authenticate_local_session_token,
-    build_session_cookie_settings,
-    create_session_token,
     require_websocket_auth,
     websocket_approval_owner,
 )
@@ -172,7 +168,7 @@ from penguin.web.services.system_status import (
     get_path_info,
     get_vcs_info,
 )
-from penguin.web.services.project_payloads import serialize_task_payload
+from penguin.web.services.project_payloads import TaskSummary, serialize_task_payload
 from penguin.web.services.project_execution import bound_task
 from penguin.web.schemas.task_execution import TaskRequest
 from penguin.web.services.task_execution import (
@@ -235,7 +231,7 @@ def _format_error_response(error: Exception, status_code: int = 500) -> HTTPExce
 
 
 def _serialize_task_payload(
-    task: Any, *, include_metadata: bool = True
+    task: TaskSummary, *, include_metadata: bool = True
 ) -> Dict[str, Any]:
     """Serialize a task for web responses using the shared PM payload shape."""
     return serialize_task_payload(task, include_metadata=include_metadata)
@@ -1810,6 +1806,7 @@ class SkillDeactivateRequest(BaseModel):
 
 
 router = APIRouter()
+router.include_router(browser_auth_router)
 router.include_router(specification_router)
 
 
@@ -2055,10 +2052,6 @@ class AgentDelegateRequest(BaseModel):
     channel: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
     parent: Optional[str] = None
-
-
-class LocalAuthSessionRequest(BaseModel):
-    token: str
 
 
 class MessageEnvelope(BaseModel):
@@ -3174,74 +3167,6 @@ async def api_provider_list(core: PenguinCore = Depends(get_core)):
 async def api_provider_auth(core: PenguinCore = Depends(get_core)):
     """Alias for OpenCode-compatible provider auth methods endpoint."""
     return await opencode_provider_auth(core=core)
-
-
-@router.post("/api/v1/auth/session")
-async def api_auth_session(
-    body: LocalAuthSessionRequest,
-    request: Request,
-    response: Response,
-):
-    """Exchange a local bootstrap token or configured API key for a browser session."""
-    auth_config = AuthConfig()
-    if not auth_config.auth_enabled:
-        raise HTTPException(
-            status_code=400,
-            detail="Penguin local session auth is not enabled for this server.",
-        )
-
-    try:
-        auth_result = authenticate_local_session_token(body.token, auth_config, request)
-        session_token = create_session_token(
-            auth_result.get("subject", "unknown"),
-            auth_method=auth_result["method"],
-            config=auth_config,
-            metadata=auth_result.get("metadata", {}),
-        )
-        response.set_cookie(
-            key=auth_config.session_cookie_name,
-            value=session_token,
-            **build_session_cookie_settings(request, auth_config),
-        )
-        return {
-            "authenticated": True,
-            "method": auth_result["method"],
-            "subject": auth_result.get("subject", "unknown"),
-        }
-    except AuthenticationError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
-
-
-@router.get("/api/v1/auth/session", response_class=PlainTextResponse)
-async def api_auth_session_info() -> str:
-    """Explain how to exchange a local startup token for a browser session."""
-    auth_config = AuthConfig()
-    if not auth_config.auth_enabled:
-        return (
-            "Penguin local session auth is not enabled for this server.\n"
-            "Protected local startup is the default: uv run penguin-web\n"
-            "To keep auth disabled intentionally: PENGUIN_AUTH_ENABLED=false uv run penguin-web\n"
-        )
-
-    return (
-        "Penguin local session bootstrap endpoint.\n"
-        'Use POST /api/v1/auth/session with JSON body: {"token": "<startup token>"}.\n'
-        "Use the startup token printed by penguin-web, or a configured API key if one is set.\n"
-        "TUI/CLI local sessions authenticate automatically.\n"
-        "CI/headless should prefer PENGUIN_API_KEYS plus X-API-Key header auth.\n"
-        "To run local-only without auth: PENGUIN_AUTH_ENABLED=false uv run penguin-web\n"
-    )
-
-
-@router.post("/api/v1/auth/logout")
-async def api_auth_logout(response: Response):
-    """Clear the local Penguin browser session cookie."""
-    auth_config = AuthConfig()
-    response.delete_cookie(
-        key=auth_config.session_cookie_name,
-        path=auth_config.session_cookie_path,
-    )
-    return {"authenticated": False}
 
 
 @router.put("/api/v1/auth/{providerID}")

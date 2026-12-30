@@ -2,14 +2,35 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penguin.runtime.clarification_view import public_task_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["serialize_project_payload", "serialize_task_payload"]
+__all__ = [
+    "ProjectSummary",
+    "TaskSummary",
+    "serialize_project_payload",
+    "serialize_task_payload",
+]
+
+
+class TaskSummary(Protocol):
+    """The required fields shared by current tasks and legacy task adapters."""
+
+    id: str
+    title: str
+    description: str
+
+
+class ProjectSummary(Protocol):
+    """Required project fields. Optional metadata remains adapter-specific."""
+
+    id: str
+    name: str
+    description: str
 
 
 def _enum_value(value: Any) -> Any:
@@ -27,7 +48,7 @@ def _dict_list(values: Any) -> list[dict[str, Any]]:
 
 
 def serialize_task_payload(
-    task: Any, *, include_metadata: bool = True
+    task: TaskSummary, *, include_metadata: bool = True
 ) -> dict[str, Any]:
     """Serialize a task without flattening current lifecycle/runtime truth."""
     metadata = public_task_metadata(getattr(task, "metadata", None))
@@ -64,9 +85,9 @@ def serialize_task_payload(
 
 
 def serialize_project_payload(
-    project: Any,
+    project: ProjectSummary,
     *,
-    tasks: Sequence[Any] | None = None,
+    tasks: Sequence[TaskSummary] | None = None,
     include_metadata: bool = True,
 ) -> dict[str, Any]:
     """Serialize a project with richer PM fields than the legacy route subset."""
@@ -91,6 +112,3 @@ def serialize_project_payload(
     if tasks is not None:
         payload["tasks"] = [serialize_task_payload(task) for task in tasks]
     return payload
-
-
-__all__ = ["serialize_project_payload", "serialize_task_payload"]
