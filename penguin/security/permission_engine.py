@@ -36,7 +36,7 @@ class PermissionMode(Enum):
     
     READ_ONLY: Only read operations allowed. No writes, deletes, or execution.
     WORKSPACE: Full permissions within workspace boundaries, ask before outside writes.
-    FULL: All operations allowed (use with caution, or with --yolo flag).
+    FULL: Relax workspace boundaries while retaining protected path checks.
     """
     READ_ONLY = "read_only"
     WORKSPACE = "workspace"

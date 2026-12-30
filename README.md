@@ -159,6 +159,9 @@ Penguin exposes the same runtime through several surfaces:
   to `prompt` to require fresh consent on every call. Unregistered agents and
   unclassified tools are denied. A subagent's `default_tools` list limits its
   visible and executable tools, and an empty list disables all tools.
+- [Protected file paths](docs/docs/advanced/security.md#sensitive-path-protection)
+  take precedence over approval and full-access mode for structured file
+  tools. This includes reads, comparisons, directory listings and searches.
 - The [MCP server](docs/docs/system/mcp.md#restoring-a-checkpoint) can restore
   a conversation transcript with `--allow-checkpoint-restore SESSION_ID`. The
   local stdio host must ask the operator for each restore.
