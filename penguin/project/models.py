@@ -363,10 +363,13 @@ class BlueprintItem:
 
     def __post_init__(self):
         """Normalize dependency data after initialization."""
-        self.depends_on, self.dependency_specs = _normalize_dependency_fields(
-            self.depends_on,
-            self.dependency_specs,
-        )
+        from .blueprint_edges import merge_edges
+        from .exceptions import ValidationError
+
+        if not isinstance(self.dependency_specs, list):
+            raise ValidationError("Expected a list of Blueprint dependency specs")
+        _, specs = _normalize_dependency_fields([], self.dependency_specs)
+        self.depends_on, self.dependency_specs = merge_edges(self.depends_on, specs)
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""

@@ -33,7 +33,7 @@ def _nx():
 from .artifacts import artifact_ready, prepare_artifact
 from .clarification_policy import blueprint_wait_policy, wait_seconds
 from .markdown import initial_tasks, save_import
-from .phase_limits import PHASE_LIMITS_KEY, validate_phase_limits
+from .phase_limits import PHASE_LIMITS_KEY
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -1563,163 +1563,14 @@ class ProjectManager:
         Returns:
             Dictionary with sync results (created, updated, skipped counts).
         """
-        # Validate every binding before creating a project or updating any task.
-        policy = validate_phase_limits(blueprint.phase_timebox_sec)
-        for item in blueprint.items:
-            if item.acceptance_checks:
-                AcceptancePlan.parse(
-                    item.acceptance_criteria, item.acceptance_checks, item.recipe
-                )
+        from .blueprint_sync import sync_blueprint
 
-        # Create or get project
-        if project_id is None:
-            project = self.create_project(
-                name=blueprint.title,
-                description=blueprint.overview or f"Project from Blueprint: {blueprint.title}",
-                tags=blueprint.labels,
-            )
-            project_id = project.id
-        else:
-            project = self.get_project(project_id)
-            if not project:
-                raise ProjectNotFoundError(f"Project '{project_id}' not found", project_id)
-        
-        # Get existing tasks by blueprint_id
-        existing_tasks = self.list_tasks(project_id)
-        existing_by_blueprint = {t.blueprint_id: t for t in existing_tasks if t.blueprint_id}
-        if update_existing:
-            for item in blueprint.items:
-                prior = existing_by_blueprint.get(item.id)
-                if (
-                    prior and prior.status == TaskStatus.RUNNING
-                    and prior.metadata.get(PHASE_LIMITS_KEY, {}) != policy
-                ):
-                    raise ValidationError("Cannot change timeboxes while a task is running")
-                if (
-                    prior and prior.status in {
-                        TaskStatus.RUNNING, TaskStatus.PENDING_REVIEW,
-                        TaskStatus.COMPLETED, TaskStatus.ARCHIVED,
-                    }
-                    and (item.acceptance_checks or prior.metadata.get("acceptance_checks"))
-                    and AcceptancePlan.for_task(prior) != AcceptancePlan.parse(
-                        item.acceptance_criteria, item.acceptance_checks, item.recipe
-                    )
-                ):
-                    raise ValidationError("Reopen the task before changing verified criteria")
-        
-        # Track results
-        created = []
-        updated = []
-        skipped = []
-        
-        # Build ID mapping for dependencies
-        id_mapping: Dict[str, str] = {}  # blueprint_id -> task_id
-        for task in existing_tasks:
-            if task.blueprint_id:
-                id_mapping[task.blueprint_id] = task.id
-        
-        # First pass: create/update tasks (without dependencies)
-        for item in blueprint.items:
-            existing = existing_by_blueprint.get(item.id)
-            
-            if existing:
-                if update_existing:
-                    version = existing.updated_at
-                    self._update_task_from_blueprint_item(existing, item, blueprint)
-                    if not self.storage.update_task(
-                        existing, expected_status=existing.status, expected_updated_at=version
-                    ):
-                        raise ValidationError("Task changed while syncing its Blueprint")
-                    updated.append(item.id)
-                    id_mapping[item.id] = existing.id
-                else:
-                    skipped.append(item.id)
-                    id_mapping[item.id] = existing.id
-            elif create_missing:
-                # Create new task
-                task = self._create_task_from_blueprint_item(item, blueprint, project_id)
-                self.storage.create_task(task)
-                created.append(item.id)
-                id_mapping[item.id] = task.id
-            else:
-                skipped.append(item.id)
-        
-        # Second pass: resolve dependencies
-        dependency_updates: Dict[str, List[str]] = {}
-        dependency_spec_updates: Dict[str, List[TaskDependency]] = {}
-        for item in blueprint.items:
-            task_id = id_mapping.get(item.id)
-            if not task_id:
-                continue
-            
-            task = self.storage.get_task(task_id)
-            if not task:
-                continue
-            
-            # Resolve dependency IDs
-            resolved_deps = []
-            resolved_specs: List[TaskDependency] = []
-            source_specs = item.dependency_specs or [
-                TaskDependency(task_id=dep_blueprint_id)
-                for dep_blueprint_id in item.depends_on
-            ]
-            for dep_spec in source_specs:
-                dep_task_id = id_mapping.get(dep_spec.task_id)
-                if dep_task_id:
-                    resolved_deps.append(dep_task_id)
-                    resolved_specs.append(
-                        TaskDependency(
-                            task_id=dep_task_id,
-                            policy=dep_spec.policy,
-                            artifact_key=dep_spec.artifact_key,
-                        )
-                    )
-                else:
-                    logger.warning(
-                        f"Dependency {dep_spec.task_id} not found for task {item.id}"
-                    )
-
-            dependency_updates[task.id] = resolved_deps
-            dependency_spec_updates[task.id] = resolved_specs
-
-        self._validate_project_dependency_graph(
-            project_id=project_id,
-            dependency_overrides=dependency_updates,
+        return sync_blueprint(
+            self, blueprint, project_id,
+            create_missing=create_missing,
+            update_existing=update_existing,
         )
 
-        for task_id, resolved_deps in dependency_updates.items():
-            task = self.storage.get_task(task_id)
-            if not task:
-                continue
-
-            resolved_specs = dependency_spec_updates.get(task_id, [])
-            if (
-                resolved_deps != task.dependencies
-                or resolved_specs != task.dependency_specs
-            ):
-                version = task.updated_at
-                task.dependencies = resolved_deps
-                task.dependency_specs = resolved_specs
-                task.updated_at = datetime.utcnow().isoformat()
-                if not self.storage.update_task(
-                    task, expected_status=task.status, expected_updated_at=version
-                ):
-                    raise ValidationError("Task changed while syncing dependencies")
-
-        result = {
-            "project_id": project_id,
-            "blueprint_title": blueprint.title,
-            "created": created,
-            "updated": updated,
-            "skipped": skipped,
-            "total_items": len(blueprint.items),
-        }
-        
-        self._publish_event("blueprint_synced", result)
-        logger.info(f"Synced blueprint '{blueprint.title}': {len(created)} created, {len(updated)} updated")
-        
-        return result
-    
     def _create_task_from_blueprint_item(
         self,
         item: BlueprintItem,
