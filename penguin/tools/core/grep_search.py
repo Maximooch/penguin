@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.tools.core.file_reads import pin_source_directory, read_source_text
-from penguin.tools.core.source_files import SOURCE_LANGUAGES, skip_directory
+from penguin.tools.core.source_files import (
+    SOURCE_LANGUAGES,
+    WORKSPACE_STORES,
+    skip_directory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -38,9 +42,6 @@ _TEXT_SUFFIXES = frozenset(SOURCE_LANGUAGES) | {
 _MAX_MATCHES = 50
 _MAX_CONTEXT = 2_000
 _MAX_MESSAGE_CHARS = 4_096
-_WORKSPACE_STORES = frozenset(
-    {"conversations", "memory_db", "checkpoints", "logs", "server-logs"}
-)
 
 
 def search_owner(context: Mapping[str, Any] | None = None) -> _Owner:
@@ -107,7 +108,7 @@ def _file_matches(
 ) -> Iterator[dict[str, Any]]:
     """Walk in stable order and stop opening files once the caller has enough."""
     if workspace and any(
-        root.is_relative_to(workspace / store) for store in _WORKSPACE_STORES
+        root.is_relative_to(workspace / store) for store in WORKSPACE_STORES
     ):
         return
     for directory, folders, filenames in os.walk(root):
@@ -117,7 +118,7 @@ def _file_matches(
             for name in folders
             if not skip_directory(base / name)
             and base / name != workspace
-            and not (base == workspace and name.casefold() in _WORKSPACE_STORES)
+            and not (base == workspace and name.casefold() in WORKSPACE_STORES)
         )
         if not filenames:
             continue

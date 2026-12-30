@@ -51,6 +51,31 @@ maximum is 50. In `both` mode, files use the result budget first.
 Legacy calls with `search_files=true` search files only, and `false` selects
 the conversation. An explicit `scope` takes priority.
 
+## Analyze a project
+
+`analyze_project` inventories source files and readable lines by language.
+Only Python files that parse successfully contribute to the separate syntax
+tree metrics. Parser warnings and errors include a relative path and line
+number when available.
+
+```python
+summary = manager.execute_tool("analyze_project", {"directory": "."})
+report = manager.execute_tool("analyze_project", {"directory": "src", "format": "json"})
+print(report["inventory"]["by_language"], report["python"]["files_analyzed"])
+```
+
+By default Git selects tracked and unignored files. If Git is unavailable,
+the report identifies the fallback walk and its lack of Git ignore filtering.
+Use `respect_gitignore=false` to request this walk directly. Generated
+directories, private workspace stores and links stay excluded. To inspect a
+nested repository, select its directory explicitly. `include_external=true`
+also includes external imports and reference directories allowed by discovery.
+
+The tool limits each source read to 2 MiB and each analysis to 10,000 source
+files, including at most 2,000 Python files. Narrow the directory if a count
+limit is exceeded. The JSON report includes `skipped` counts and up to 30
+sample directories, plus `diagnostic_count` and up to 30 `diagnostics`.
+
 ## Lazy Loading Design
 
 `ToolManager` avoids importing heavy dependencies until they are actually needed. Properties such as `notebook_executor`, `perplexity_provider`, or the browser tools are initialized on first access. Each property checks an internal flag and constructs the component only once, keeping startup time and memory usage low.

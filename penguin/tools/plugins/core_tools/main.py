@@ -300,9 +300,22 @@ class CoreToolsPlugin(BasePlugin):
         """Analyze project tool definition"""
         from penguin.plugins import ToolDefinition, ParameterSchema
 
+        def handler(
+            directory: str = ".",
+            respect_gitignore: bool = True,
+            include_external: bool = False,
+            format: str = "text",
+        ) -> str | dict[str, Any]:
+            return analyze_project_structure(
+                directory=directory,
+                respect_gitignore=respect_gitignore,
+                include_external=include_external,
+                format=format,
+            )
+
         return ToolDefinition(
             name="analyze_project",
-            description="Analyze Python project structure and generate summary",
+            description="Inventory project languages and analyze Python syntax trees",
             parameters=[
                 ParameterSchema(
                     name="directory",
@@ -312,6 +325,21 @@ class CoreToolsPlugin(BasePlugin):
                     default=".",
                 ),
                 ParameterSchema(
+                    name="include_external",
+                    type="boolean",
+                    description="Include external imports and reference repositories",
+                    required=False,
+                    default=False,
+                ),
+                ParameterSchema(
+                    name="format",
+                    type="string",
+                    description="Return text or structured JSON",
+                    required=False,
+                    enum_values=["text", "json"],
+                    default="text",
+                ),
+                ParameterSchema(
                     name="respect_gitignore",
                     type="boolean",
                     description="Use Git to exclude ignored files when available",
@@ -319,12 +347,7 @@ class CoreToolsPlugin(BasePlugin):
                     default=True,
                 ),
             ],
-            handler=lambda directory=".", respect_gitignore=True: (
-                analyze_project_structure(
-                    directory=directory,
-                    respect_gitignore=respect_gitignore,
-                )
-            ),
+            handler=handler,
             category="development",
             tags=["analysis", "project", "structure"],
         )
