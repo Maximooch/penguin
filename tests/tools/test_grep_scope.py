@@ -121,9 +121,9 @@ def test_scanning_is_bounded_and_does_not_open_later_files(
     (tmp_path / "b.txt").write_text("needle", encoding="utf-8")
     opened = []
 
-    def read(path: Path) -> str:
+    def read(path: Path, **options: Any) -> str:
         opened.append(path.name)
-        return file_reads.read_source_text(path)
+        return file_reads.read_source_text(path, **options)
 
     monkeypatch.setattr("penguin.tools.core.grep_search.read_source_text", read)
     hits = GrepSearch(tmp_path).search("needle", k=500)
@@ -142,18 +142,61 @@ def test_check_to_open_link_replacement_cannot_redirect_grep(
     target.write_text("safe", encoding="utf-8")
     external = tmp_path / "outside.py"
     external.write_text("outside", encoding="utf-8")
-    original = file_reads.open_no_follow
     attempted = []
 
-    def replace_before_open(path: Path) -> Any:
+    def replace_before_open(path: Path, **options: Any) -> str:
         attempted.append(path)
         path.unlink()
         path.hardlink_to(external)
-        return original(path)
+        return file_reads.read_source_text(path, **options)
 
-    monkeypatch.setattr(file_reads, "open_no_follow", replace_before_open)
+    monkeypatch.setattr(
+        "penguin.tools.core.grep_search.read_source_text", replace_before_open
+    )
     assert not GrepSearch(root).search("outside")
     assert attempted == [target]
+
+
+def test_pinned_directory_rejects_siblings_and_releases_handles(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    first = root / "first.txt"
+    second = root / "second.txt"
+    sibling = tmp_path / "other.txt"
+    for path in (first, second, sibling):
+        path.write_text(path.name, encoding="utf-8")
+    with file_reads.pin_source_directory(root) as opener:
+        assert file_reads.read_source_text(first, opener=opener) == first.name
+        assert file_reads.read_source_text(second, opener=opener) == second.name
+        with pytest.raises(OSError, match="direct file"):
+            file_reads.read_source_text(sibling, opener=opener)
+        deferred = opener(first)
+    with pytest.raises(OSError, match="direct file"), deferred:
+        pytest.fail("Deferred open used a released directory")
+    with pytest.raises(OSError, match="direct file"):
+        file_reads.read_source_text(first, opener=opener)
+    first.unlink()
+    second.unlink()
+    root.rmdir()
+
+
+def test_scan_pins_each_parent_once_and_releases_after_early_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "one"
+    root.mkdir()
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (root / name).write_text(name, encoding="utf-8")
+    opened = []
+
+    def record(path: Path) -> Any:
+        opened.append(path)
+        return file_reads.pin_source_directory(path)
+
+    monkeypatch.setattr("penguin.tools.core.grep_search.pin_source_directory", record)
+    assert GrepSearch(root).search("b.txt", k=1)
+    assert opened == [root]
+    root.rename(tmp_path / "released")
 
 
 def test_permission_resource_is_the_scanned_root_and_agent_denials_apply(
@@ -199,9 +242,9 @@ def test_discovered_file_checks_honor_custom_read_policy(
     enforcer.add_policy(RestrictedFiles())
     opened = []
 
-    def read(path: Path) -> str:
+    def read(path: Path, **options: Any) -> str:
         opened.append(path.name)
-        return file_reads.read_source_text(path)
+        return file_reads.read_source_text(path, **options)
 
     monkeypatch.setattr("penguin.tools.core.grep_search.read_source_text", read)
     hits = manager.execute_tool("grep_search", {"pattern": "needle"})

@@ -11,7 +11,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
 from penguin.system.execution_context import get_current_execution_context_dict
-from penguin.tools.core.file_reads import read_source_text
+from penguin.tools.core.file_reads import pin_source_directory, read_source_text
 from penguin.tools.core.source_files import SOURCE_LANGUAGES, skip_directory
 
 if TYPE_CHECKING:
@@ -69,6 +69,35 @@ def _excerpt(text: str, start: int, limit: int) -> str:
     return text[beginning : beginning + limit]
 
 
+def _matching_lines(
+    path: Path,
+    lines: list[str],
+    patterns: list[re.Pattern[str]],
+    context_lines: int,
+) -> Iterator[dict[str, Any]]:
+    for index, line in enumerate(lines):
+        for pattern in patterns:
+            match = pattern.search(line)
+            if match is None:
+                continue
+            before = lines[max(0, index - context_lines) : index]
+            after = lines[index + 1 : index + 1 + context_lines]
+            snippet = _excerpt(
+                "\n".join([*before, line, *after]),
+                sum(len(previous) + 1 for previous in before) + match.start(),
+                _MAX_CONTEXT,
+            )
+            yield {
+                "type": "file",
+                "path": str(path),
+                "line": index + 1,
+                "content": snippet,
+                "context": snippet,
+                "match": _excerpt(line, match.start(), _MAX_CONTEXT).strip(),
+            }
+            break
+
+
 def _file_matches(
     root: Path,
     patterns: list[re.Pattern[str]],
@@ -90,38 +119,28 @@ def _file_matches(
             and base / name != workspace
             and not (base == workspace and name.casefold() in _WORKSPACE_STORES)
         )
-        for filename in sorted(filenames):
-            path = base / filename
-            if path.suffix.lower() not in _TEXT_SUFFIXES or filename.startswith("."):
-                continue
-            try:
-                if allowed is not None and not allowed(path):
-                    continue
-                lines = read_source_text(path).splitlines()
-            except (OSError, UnicodeError, ValueError) as exc:
-                logger.debug("Skipping unreadable grep source (%s)", type(exc).__name__)
-                continue
-            for index, line in enumerate(lines):
-                match = next(
-                    (m for pattern in patterns if (m := pattern.search(line))), None
-                )
-                if match is None:
-                    continue
-                before = lines[max(0, index - context_lines) : index]
-                after = lines[index + 1 : index + 1 + context_lines]
-                snippet = _excerpt(
-                    "\n".join([*before, line, *after]),
-                    sum(len(previous) + 1 for previous in before) + match.start(),
-                    _MAX_CONTEXT,
-                )
-                yield {
-                    "type": "file",
-                    "path": str(path),
-                    "line": index + 1,
-                    "content": snippet,
-                    "context": snippet,
-                    "match": _excerpt(line, match.start(), _MAX_CONTEXT).strip(),
-                }
+        if not filenames:
+            continue
+        try:
+            with pin_source_directory(base) as opener:
+                for filename in sorted(filenames):
+                    path = base / filename
+                    if path.suffix.lower() not in _TEXT_SUFFIXES or filename.startswith(
+                        "."
+                    ):
+                        continue
+                    try:
+                        if allowed is not None and not allowed(path):
+                            continue
+                        lines = read_source_text(path, opener=opener).splitlines()
+                    except (OSError, UnicodeError, ValueError) as exc:
+                        logger.debug(
+                            "Skipping unreadable grep source (%s)", type(exc).__name__
+                        )
+                        continue
+                    yield from _matching_lines(path, lines, patterns, context_lines)
+        except OSError as exc:
+            logger.debug("Skipping unreadable grep directory (%s)", type(exc).__name__)
 
 
 class GrepSearch:

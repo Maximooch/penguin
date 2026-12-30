@@ -4,28 +4,31 @@ from __future__ import annotations
 
 import os
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
-__all__ = ["open_no_follow", "read_source_text"]
+    FileOpener = Callable[[Path], AbstractContextManager[int]]
+
+
+__all__ = ["open_no_follow", "pin_source_directory", "read_source_text"]
 
 _MAX_SOURCE_BYTES = 2 * 1024 * 1024
 
 
 @contextmanager
-def open_no_follow(path: Path) -> Iterator[int]:
-    """Open each path component without following symlinks or junctions."""
+def pin_source_directory(path: Path) -> Iterator[FileOpener]:
+    """Reuse checked parent handles for sibling files during one directory scan."""
     if not path.is_absolute() or ".." in path.parts:
         raise OSError("Expected an absolute path without traversal")
     if os.name == "nt":
-        from penguin.tools.core.windows_archive import open_archive_file
+        from penguin.tools.core.windows_archive import pin_directory
 
-        with open_archive_file(path) as descriptor:
-            yield descriptor
+        with pin_directory(path) as opener:
+            yield opener
         return
 
     nofollow = getattr(os, "O_NOFOLLOW", None)
@@ -36,20 +39,49 @@ def open_no_follow(path: Path) -> Iterator[int]:
         flags = os.O_RDONLY | directory_flag | nofollow
         directory = os.open(path.anchor, flags)
         stack.callback(os.close, directory)
-        for component in path.parts[1:-1]:
+        for component in path.parts[1:]:
             directory = os.open(component, flags, dir_fd=directory)
             stack.callback(os.close, directory)
-        # A replaced FIFO must not block before fstat can reject it.
-        descriptor = os.open(
-            path.name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=directory
-        )
-        stack.callback(os.close, descriptor)
+        active = True
+
+        @contextmanager
+        def open_child(child: Path) -> Iterator[int]:
+            if not active or child.parent != path or child.name in {"", ".", ".."}:
+                raise OSError("Expected a direct file of the active directory")
+            # A replaced FIFO must not block before fstat can reject it.
+            descriptor = os.open(
+                child.name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=directory
+            )
+            try:
+                yield descriptor
+            finally:
+                os.close(descriptor)
+
+        try:
+            yield open_child
+        finally:
+            active = False
+
+
+@contextmanager
+def open_no_follow(path: Path) -> Iterator[int]:
+    """Open each path component without following symlinks or junctions."""
+    if os.name == "nt":
+        from penguin.tools.core.windows_archive import open_archive_file
+
+        with open_archive_file(path) as descriptor:
+            yield descriptor
+        return
+    with (
+        pin_source_directory(path.parent) as open_child,
+        open_child(path) as descriptor,
+    ):
         yield descriptor
 
 
-def read_source_text(path: Path) -> str:
+def read_source_text(path: Path, *, opener: FileOpener | None = None) -> str:
     """Read a bounded regular file with a single link, rejecting replacements."""
-    with open_no_follow(path) as descriptor:
+    with (opener or open_no_follow)(path) as descriptor:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("Expected an ordinary source file")
