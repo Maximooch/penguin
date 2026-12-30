@@ -72,6 +72,7 @@ from penguin.web.services.agent_control import (
     apply_agent_control,
     remove_agent as remove_agent_service,
 )
+from penguin.web.services.child_projection import project_child_result
 from penguin.web.services.configuration import (
     runtime_config_payload,
     settings_locations_payload,
@@ -4236,7 +4237,15 @@ async def _process_chat_message(
             bool(resp.get("aborted")),
             _preview_text(resp.get("response", "")),
         )
-        return resp
+        return project_child_result(
+            resp,
+            process_result,
+            link=(
+                request.link_execution is not None
+                or request.external_subscription_execution is not None
+                or request.approval_policy is not None
+            ),
+        )
     except asyncio.CancelledError:
         _request_log_info(
             "chat.trace.cancelled request=%s session=%s",
@@ -4828,6 +4837,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     )
                 if reasoning_note:
                     complete_payload["reasoning_note"] = reasoning_note
+                project_child_result(complete_payload, process_result)
 
                 try:
                     await websocket.send_json(
