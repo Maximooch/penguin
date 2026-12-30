@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -12,7 +13,7 @@ import pytest
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 
 from .fake_openrouter import RouterWire, stream
-from .sse import answer, chunk, error, events, tool_fragment
+from .sse import USAGE, answer, chunk, error, events, tool_fragment
 from .test_replay import _engine
 
 
@@ -141,4 +142,64 @@ async def test_engine_interrupted_tool_or_text_has_no_retry_or_side_effect(
     assert session.tool_result_records == []
     assert len(wire.requests) == 1
     assert not wire.gateway.has_pending_tool_call()
+    execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_long_run_releases_each_failed_or_cancelled_turn(
+    wire: RouterWire,
+) -> None:
+    """Reuse the same client, engine, tool queue and session across 24 turns."""
+    engine, session, core, execute = _runtime(wire)
+    committed = []
+    for index in range(24):
+        phase = index % 4
+        final = f"answer {index}"
+        pending = tool_fragment(
+            0, '{"path":"a.py"}', call_id=f"incomplete_{index}", name="read_file"
+        )
+        if phase == 0:
+            # A syntactically valid fragment never becomes a runnable call
+            # without a terminal provider event.
+            response = stream(events(pending, done=False), asyncio.Event())
+            source = response.stream
+            wire.responses.append(response)
+            task = asyncio.create_task(_run(engine, wire, single=True))
+            await asyncio.wait_for(source.waiting.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert source.closed
+        elif phase == 1:
+            wire.responses.append(
+                stream(events(chunk(content="temporary"), done=False), httpx.ReadError(""))
+            )
+            result = await _run(engine, wire, single=False)
+            assert result["status"] == "provider_recoverable_error"
+            assert result["assistant_response"] == ""
+        else:
+            if phase == 2:
+                wire.responses.extend([
+                    stream(events(chunk(reasoning="temporary"), done=False), httpx.ReadError("")),
+                    answer(final),
+                ])
+            else:
+                wire.responses.append(stream(events(
+                    chunk(content=final), {**chunk(finish="stop"), "usage": USAGE}
+                )))
+            result = await _run(engine, wire, single=True)
+            assert result["assistant_response"] == final
+            committed.append(final)
+        assert not wire.gateway.has_pending_tool_call()
+        assert [m.content for m in session.messages if m.role == "assistant"] == committed
+        assert session.tool_call_records == [] and session.tool_result_records == []
+    records = session.llm_request_lifecycles
+    assert len(records) == len(wire.requests) == 30
+    assert len({r["request_id"] for r in records}) == 30
+    assert len({r["attempt_group_id"] for r in records}) == 24
+    assert sum(r["status"] == "cancelled" for r in records) == 6
+    assert core.finalize_streaming_message.call_count == 12
+    assert core.abort_streaming_message.call_count == 18
+    assert "temporary" not in repr(wire.bodies)
+    assert "incomplete_" not in repr(wire.bodies)
     execute.assert_not_called()
