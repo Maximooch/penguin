@@ -243,9 +243,11 @@ class ToolManager:
             # Dynamic external tool providers
             from penguin.tools.providers.mcp import MCPToolProvider
             from penguin.tools.providers.mcp_service import MCPService
+            from penguin.tools.registry_events import RegistryEvents
 
             self._mcp_provider = MCPToolProvider(self.config)
             self.mcp_service = MCPService(self)
+            self.registry_events = RegistryEvents[str]()
 
             # Browser-harness tools placeholders
             self._browser_harness_status_tool = None
@@ -1265,7 +1267,11 @@ class ToolManager:
             require_registered=self._permission_enabled,
         )
 
-    def get_tools(self):
+    def get_local_tools(self) -> list[dict[str, Any]]:
+        """Get Penguin schemas without opening external MCP transports."""
+        return self.get_tools(include_mcp=False)
+
+    def get_tools(self, *, include_mcp: bool = True) -> list[dict[str, Any]]:
         """Get available tool schemas."""
         tools = [
             tool for tool in self.tools if memory_tool_allowed(self, tool.get("name"))
@@ -1277,7 +1283,8 @@ class ToolManager:
         policy = self.effective_tool_policy()
         if policy.allowed_names == frozenset():
             return []
-        tools.extend(self.mcp_service.get_tool_schemas(policy))
+        if include_mcp:
+            tools.extend(self.mcp_service.get_tool_schemas(policy))
         if policy.restricted:
             tools = [
                 tool
@@ -1361,6 +1368,7 @@ class ToolManager:
             self._declarative_tools: set[str] = set()
         self._declarative_tools.add(spec.name)
         self.invalidate_runtime_metadata_cache()
+        self.registry_events.publish(spec.name)
 
     def get_tool_runtime_metadata(self, tool_name: str) -> Dict[str, Any]:
         """Return conservative runtime metadata for a registered tool (cached)."""
