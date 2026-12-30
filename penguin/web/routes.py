@@ -90,6 +90,7 @@ from penguin.web.services.external_subscription import (
     validate_external_subscription_execution,
 )
 from penguin.web.services.file_search import get_file_search_service
+from penguin.web.services.workspace_prompt import local_workspace_session
 from penguin.web.services.link_inference import (
     LinkExecutionRequest,
     resolve_link_inference_runtime,
@@ -123,6 +124,7 @@ from penguin.web.services.session_view import (
 )
 from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
+    SessionGoalTimeRequest,
     SessionGoalUpdateRequest,
 )
 from penguin.web.services import memory as memory_service
@@ -132,6 +134,7 @@ from penguin.web.services.provider_chat import chat_failure, process_chat_turn
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
+    is_session_goal_command,
     parse_session_goal_command,
 )
 from penguin.web.services.session_events import (
@@ -3561,6 +3564,11 @@ async def handle_chat_message(
                 detail="Link execution or policy requires an authenticated HTTP request.",
             )
         authenticate_link_service_request(http_request)
+        if is_session_goal_command(request.text):
+            raise HTTPException(
+                status_code=403,
+                detail="A Link turn cannot authorize durable goal commands",
+            )
     if request.permission_mode is not None and not has_link_execution_authority:
         raise HTTPException(
             status_code=403,
@@ -3777,7 +3785,10 @@ async def _process_chat_message(
             resolved_agent_mode,
         )
 
-        goal_command = parse_session_goal_command(request.text)
+        try:
+            goal_command = parse_session_goal_command(request.text)
+        except GoalValidationError as exc:
+            _raise_goal_http_error(exc)
         if goal_command is not None:
             if not request_session_id:
                 raise HTTPException(
@@ -3785,7 +3796,9 @@ async def _process_chat_message(
                     detail="/goal commands require a persisted session",
                 )
 
-        if request_session_id:
+        # The goal runtime takes this same session gate and registers the task
+        # itself. A second reservation here would reject its own HTTP request.
+        if request_session_id and goal_command is None:
             request_task = asyncio.current_task()
             if process_lifecycle.track_session_task(
                 core, request_session_id, request_task
@@ -4057,23 +4070,28 @@ async def _process_chat_message(
                 request.client_message_id or "",
             )
             try:
-                goal_result = await execute_session_goal_command(
-                    core,
-                    request_session_id,
-                    goal_command,
-                    client_message_id=request.client_message_id,
-                    client_part_id=request.client_part_id,
-                    directory=bound_directory or request.directory,
-                )
+                with execution_context_scope(execution_context):
+                    goal_result = await execute_session_goal_command(
+                        core,
+                        request_session_id,
+                        goal_command,
+                        client_message_id=request.client_message_id,
+                        client_part_id=request.client_part_id,
+                        directory=bound_directory or request.directory,
+                    )
             except Exception as exc:
                 _raise_goal_http_error(exc)
 
-            assistant_response = str(goal_result.get("assistant_response") or "")
+            outcome = goal_result.get("result") or {}
+            assistant_response = str(
+                goal_result.get("assistant_response") or outcome.get("message") or ""
+            )
             return {
                 "response": assistant_response,
                 "action_results": goal_result.get("action_results", []),
                 "aborted": bool(goal_result.get("aborted")),
                 "goal": goal_result.get("goal"),
+                "result": outcome,
                 "iterations": goal_result.get("iterations"),
                 "status": goal_result.get("status", "ok"),
                 "usage": goal_result.get("usage", {}),
@@ -4097,7 +4115,9 @@ async def _process_chat_message(
             )
 
         # Process the message with all available options
-        with execution_context_scope(execution_context):
+        with execution_context_scope(execution_context), local_workspace_session(
+            http_request, message=request
+        ):
             request_gate = _get_session_request_gate(core, request_session_id)
             gate_locked_before = request_gate.locked()
             gate_wait_started = time.perf_counter()
@@ -4722,7 +4742,9 @@ async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) ->
                         reasoning_payload,
                     )
                 try:
-                    with execution_context_scope(execution_context):
+                    with execution_context_scope(execution_context), local_workspace_session(
+                        websocket
+                    ):
                         process_task = asyncio.create_task(
                             process_chat_turn(
                                 core,
@@ -6129,6 +6151,38 @@ async def session_goal_update(
     request = _goal_request(SessionGoalUpdateRequest, payload)
     try:
         goal = await session_goal_service.update_goal(core, session_id, request)
+    except Exception as exc:
+        _raise_goal_http_error(exc)
+    return {"goal": goal, "status": "ok"}
+
+
+@router.post("/api/v1/session/{session_id}/goal/pause")
+@router.post("/session/{session_id}/goal/pause")
+async def session_goal_pause(session_id: str, core: PenguinCore = Depends(get_core)):
+    """Fence late completion and disable future goal attempts."""
+    return await session_goal_update(
+        session_id, SessionGoalUpdateRequest(status="paused"), core=core
+    )
+
+
+@router.post("/api/v1/session/{session_id}/goal/resume")
+@router.post("/session/{session_id}/goal/resume")
+async def session_goal_resume(session_id: str, core: PenguinCore = Depends(get_core)):
+    """Resume an eligible goal without replenishing an expired budget."""
+    return await session_goal_update(
+        session_id, SessionGoalUpdateRequest(status="active"), core=core
+    )
+
+
+@router.post("/api/v1/session/{session_id}/goal/time")
+@router.post("/session/{session_id}/goal/time")
+async def session_goal_time(
+    session_id: str, payload: SessionGoalTimeRequest, core: PenguinCore = Depends(get_core)
+):
+    """Apply a wall-clock allowance to a saved goal."""
+    request = _goal_request(SessionGoalTimeRequest, payload)
+    try:
+        goal = await session_goal_service.set_goal_time(core, session_id, request.duration)
     except Exception as exc:
         _raise_goal_http_error(exc)
     return {"goal": goal, "status": "ok"}

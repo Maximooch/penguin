@@ -18,14 +18,17 @@ from penguin.core_runtime import opencode_transcript
 from penguin.core_runtime.session_goal_store import (
     clear_session_goal,
     get_session_goal_lock,
+    goal_write_guard,
     load_session_goal_record,
     set_session_goal,
+    sync_goal_authorization,
 )
 from penguin.core_runtime.session_goals import (
     GOAL_METADATA_KEY,
     GoalConflictError,
     GoalPersistenceError,
     GoalValidationError,
+    parse_goal_duration,
 )
 from penguin.system.execution_context import ExecutionContext, execution_context_scope
 from penguin.web.services.session_events import emit_session_goal_updated_events
@@ -40,6 +43,7 @@ __all__ = [
     "clear_goal",
     "get_goal",
     "run_goal",
+    "set_goal_time",
     "update_goal",
 ]
 
@@ -94,6 +98,12 @@ def _display_command(payload: SessionGoalUpdateRequest) -> str | None:
     if len(tokens) < 2 or tokens[0] not in {"/goal", "/247"}:
         raise GoalValidationError("display_command must be a /goal or /247 command")
     args = tokens[1:]
+    if len(args) >= 2 and args[-2] == "/time":
+        if parse_goal_duration(args[-1]) != payload.time_budget_seconds:
+            raise GoalValidationError("display_command time budget does not match")
+        args = args[:-2]
+    if not args:
+        raise GoalValidationError("display_command must include an objective")
     if args[0] in _GOAL_CONTROL_WORDS:
         raise GoalValidationError("display_command must create a goal")
     display_replace = "--replace" in args
@@ -120,6 +130,8 @@ def _create_request_metadata(
         "metadata": metadata,
         "display_command": command,
     }
+    if payload.time_budget_seconds is not None:
+        canonical["time_budget_seconds"] = payload.time_budget_seconds
     try:
         encoded = json.dumps(
             canonical,
@@ -487,17 +499,24 @@ async def update_goal(
 
     if payload.objective is not None and payload.status is not None:
         raise GoalValidationError("objective and status cannot be updated together")
-    if payload.objective is None and payload.status is None:
-        raise GoalValidationError("objective or status is required")
-    if payload.status is not None and (
+    if (
+        payload.objective is None
+        and payload.status is None
+        and payload.time_budget_seconds is None
+    ):
+        raise GoalValidationError(
+            "objective, status or time_budget_seconds is required"
+        )
+    if payload.objective is None and (
         payload.replace
         or payload.token_budget is not None
+        or (payload.status is not None and payload.time_budget_seconds is not None)
         or payload.metadata is not None
         or payload.display_command is not None
         or payload.client_message_id is not None
         or payload.client_part_id is not None
     ):
-        raise GoalValidationError("status controls cannot include create fields")
+        raise GoalValidationError("goal controls cannot include create fields")
     command = _display_command(payload)
     create_metadata, create_fingerprint, create_request = _create_request_metadata(
         payload,
@@ -552,124 +571,135 @@ async def update_goal(
             and stored_client_part_id == payload.client_part_id
             and stored_goal_id == before["id"]
         )
-        goal = (
-            before
-            if idempotent_unrun_create
-            else set_session_goal(
+        if payload.objective is None:
+            goal = set_session_goal(
                 core,
                 session_id,
-                objective=payload.objective,
                 status=payload.status,
-                replace=bool(payload.replace),
-                token_budget=payload.token_budget,
-                metadata=create_metadata,
-                persist=payload.objective is None,
+                time_budget_seconds=payload.time_budget_seconds,
             )
-        )
-        assert goal is not None
-        if payload.objective is None:
             await _emit_goal_events_bounded(core, session_id, goal)
             return goal
 
-        if not idempotent_unrun_create and payload.objective is not None:
-            if create_request is not None:
-                session_metadata[_CREATE_REQUEST_KEY] = {
-                    **create_request,
-                    "goal_id": goal["id"],
-                }
-            else:
-                session_metadata.pop(_CREATE_REQUEST_KEY, None)
-
-        goal_after_present = GOAL_METADATA_KEY in session_metadata
-        goal_after = deepcopy(session_metadata.get(GOAL_METADATA_KEY))
-        create_request_after_present = _CREATE_REQUEST_KEY in session_metadata
-        create_request_after = deepcopy(session_metadata.get(_CREATE_REQUEST_KEY))
-        title_after_present = title_present
-        title_after = title_before
-        title_source_after_present = title_source_present
-        title_source_after = title_source_before
-        transcript_mutation: _TranscriptMutation | None = None
-        resolved_part_id: str | None = None
-        title_changed = False
-        try:
-            title_changed = _apply_goal_title_if_fallback(
-                core,
-                record,
-                payload.objective,
+        with goal_write_guard(
+            record, adding_budget=payload.time_budget_seconds is not None
+        ):
+            goal = (
+                before
+                if idempotent_unrun_create
+                else set_session_goal(
+                    core,
+                    session_id,
+                    objective=payload.objective,
+                    replace=bool(payload.replace),
+                    token_budget=payload.token_budget,
+                    time_budget_seconds=payload.time_budget_seconds,
+                    metadata=create_metadata,
+                    persist=False,
+                )
             )
-            title_after_present = "title" in session_metadata
-            title_after = deepcopy(session_metadata.get("title"))
-            title_source_after_present = _TITLE_SOURCE_KEY in session_metadata
-            title_source_after = deepcopy(session_metadata.get(_TITLE_SOURCE_KEY))
-            if command is not None and payload.client_message_id is not None:
-                resolved_part_id, transcript_mutation = _stage_display_command(
+            assert goal is not None
+            if not idempotent_unrun_create:
+                if create_request is not None:
+                    session_metadata[_CREATE_REQUEST_KEY] = {
+                        **create_request,
+                        "goal_id": goal["id"],
+                    }
+                else:
+                    session_metadata.pop(_CREATE_REQUEST_KEY, None)
+
+            goal_after_present = GOAL_METADATA_KEY in session_metadata
+            goal_after = deepcopy(session_metadata.get(GOAL_METADATA_KEY))
+            create_request_after_present = _CREATE_REQUEST_KEY in session_metadata
+            create_request_after = deepcopy(session_metadata.get(_CREATE_REQUEST_KEY))
+            title_after_present = title_present
+            title_after = title_before
+            title_source_after_present = title_source_present
+            title_source_after = title_source_before
+            transcript_mutation: _TranscriptMutation | None = None
+            resolved_part_id: str | None = None
+            title_changed = False
+            try:
+                title_changed = _apply_goal_title_if_fallback(
                     core,
                     record,
-                    command=command,
-                    message_id=payload.client_message_id,
-                    part_id=payload.client_part_id,
+                    payload.objective,
                 )
-            _save_record_checked(record, session_id, reason="session goal creation")
-        except BaseException as exc:
-            changed = _rollback_transcript_mutation(
-                session_metadata,
-                transcript_mutation,
-            )
-            changed = (
-                _restore_owned_metadata_value(
-                    session_metadata,
-                    GOAL_METADATA_KEY,
-                    before_present=goal_present,
-                    before=goal_before,
-                    after_present=goal_after_present,
-                    after=goal_after,
-                )
-                or changed
-            )
-            if title_changed:
-                changed = (
-                    _restore_owned_metadata_value(
-                        session_metadata,
-                        "title",
-                        before_present=title_present,
-                        before=title_before,
-                        after_present=title_after_present,
-                        after=title_after,
-                    )
-                    or changed
-                )
-                changed = (
-                    _restore_owned_metadata_value(
-                        session_metadata,
-                        _TITLE_SOURCE_KEY,
-                        before_present=title_source_present,
-                        before=title_source_before,
-                        after_present=title_source_after_present,
-                        after=title_source_after,
-                    )
-                    or changed
-                )
-            changed = (
-                _restore_owned_metadata_value(
-                    session_metadata,
-                    _CREATE_REQUEST_KEY,
-                    before_present=create_request_present,
-                    before=create_request_before,
-                    after_present=create_request_after_present,
-                    after=create_request_after,
-                )
-                or changed
-            )
-            if changed:
-                try:
-                    _save_record_checked(
+                title_after_present = "title" in session_metadata
+                title_after = deepcopy(session_metadata.get("title"))
+                title_source_after_present = _TITLE_SOURCE_KEY in session_metadata
+                title_source_after = deepcopy(session_metadata.get(_TITLE_SOURCE_KEY))
+                if command is not None and payload.client_message_id is not None:
+                    resolved_part_id, transcript_mutation = _stage_display_command(
+                        core,
                         record,
-                        session_id,
-                        reason="session goal creation rollback",
+                        command=command,
+                        message_id=payload.client_message_id,
+                        part_id=payload.client_part_id,
                     )
-                except GoalPersistenceError as rollback_exc:
-                    raise rollback_exc from exc
-            raise
+                _save_record_checked(record, session_id, reason="session goal creation")
+                if not idempotent_unrun_create:
+                    sync_goal_authorization(core, record, goal)
+            except BaseException as exc:
+                changed = _rollback_transcript_mutation(
+                    session_metadata,
+                    transcript_mutation,
+                )
+                changed = (
+                    _restore_owned_metadata_value(
+                        session_metadata,
+                        GOAL_METADATA_KEY,
+                        before_present=goal_present,
+                        before=goal_before,
+                        after_present=goal_after_present,
+                        after=goal_after,
+                    )
+                    or changed
+                )
+                if title_changed:
+                    changed = (
+                        _restore_owned_metadata_value(
+                            session_metadata,
+                            "title",
+                            before_present=title_present,
+                            before=title_before,
+                            after_present=title_after_present,
+                            after=title_after,
+                        )
+                        or changed
+                    )
+                    changed = (
+                        _restore_owned_metadata_value(
+                            session_metadata,
+                            _TITLE_SOURCE_KEY,
+                            before_present=title_source_present,
+                            before=title_source_before,
+                            after_present=title_source_after_present,
+                            after=title_source_after,
+                        )
+                        or changed
+                    )
+                changed = (
+                    _restore_owned_metadata_value(
+                        session_metadata,
+                        _CREATE_REQUEST_KEY,
+                        before_present=create_request_present,
+                        before=create_request_before,
+                        after_present=create_request_after_present,
+                        after=create_request_after,
+                    )
+                    or changed
+                )
+                if changed:
+                    try:
+                        _save_record_checked(
+                            record,
+                            session_id,
+                            reason="session goal creation rollback",
+                        )
+                    except GoalPersistenceError as rollback_exc:
+                        raise rollback_exc from exc
+                raise
 
         if (
             command is not None
@@ -703,41 +733,54 @@ async def clear_goal(core: Any, session_id: str) -> None:
         create_request_present = _CREATE_REQUEST_KEY in metadata
         create_request_before = deepcopy(metadata.get(_CREATE_REQUEST_KEY))
 
-        clear_session_goal(core, session_id, persist=False)
-        metadata.pop(_CREATE_REQUEST_KEY, None)
-        try:
-            _save_record_checked(record, session_id, reason="goal clear")
-        except BaseException as exc:
-            changed = _restore_owned_metadata_value(
-                metadata,
-                GOAL_METADATA_KEY,
-                before_present=goal_present,
-                before=goal_before,
-                after_present=False,
-                after=None,
-            )
-            changed = (
-                _restore_owned_metadata_value(
+        with goal_write_guard(record):
+            clear_session_goal(core, session_id, persist=False)
+            metadata.pop(_CREATE_REQUEST_KEY, None)
+            try:
+                _save_record_checked(record, session_id, reason="goal clear")
+                sync_goal_authorization(core, record, None)
+            except BaseException as exc:
+                changed = _restore_owned_metadata_value(
                     metadata,
-                    _CREATE_REQUEST_KEY,
-                    before_present=create_request_present,
-                    before=create_request_before,
+                    GOAL_METADATA_KEY,
+                    before_present=goal_present,
+                    before=goal_before,
                     after_present=False,
                     after=None,
                 )
-                or changed
-            )
-            if changed:
-                try:
-                    _save_record_checked(
-                        record,
-                        session_id,
-                        reason="goal clear rollback",
+                changed = (
+                    _restore_owned_metadata_value(
+                        metadata,
+                        _CREATE_REQUEST_KEY,
+                        before_present=create_request_present,
+                        before=create_request_before,
+                        after_present=False,
+                        after=None,
                     )
-                except GoalPersistenceError as rollback_exc:
-                    raise rollback_exc from exc
-            raise
+                    or changed
+                )
+                if changed:
+                    try:
+                        _save_record_checked(
+                            record,
+                            session_id,
+                            reason="goal clear rollback",
+                        )
+                    except GoalPersistenceError as rollback_exc:
+                        raise rollback_exc from exc
+                raise
         await _emit_goal_events_bounded(core, session_id, None)
+
+
+async def set_goal_time(core: Any, session_id: str, duration: str) -> dict[str, Any]:
+    """Attach a wall-clock allowance through the normal session mutation path."""
+    from penguin.web.schemas.session_goal import SessionGoalUpdateRequest
+
+    return await update_goal(
+        core,
+        session_id,
+        SessionGoalUpdateRequest(time_budget_seconds=parse_goal_duration(duration)),
+    )
 
 
 async def run_goal(
