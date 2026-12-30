@@ -472,10 +472,12 @@ def create_app() -> "FastAPI":
     from penguin.web.browser_routes import browser_router
     from penguin.web.dynamic_routes import dynamic_router
     from penguin.web.environment_routes import environment_router
+    from penguin.web.prompt_routes import prompt_router
 
     app.include_router(dynamic_router)
     app.include_router(browser_router)
     app.include_router(environment_router)
+    app.include_router(prompt_router)
     app.include_router(router)
     app.include_router(sse_router)
     app.include_router(run_router)
