@@ -1,305 +1,97 @@
-# Provider Adapters
+# Provider adapters
 
-The Provider Adapters system provides a flexible architecture for supporting multiple LLM providers through a unified interface.
+Use `penguin.llm.APIClient` for model requests. It owns a private copy of
+`ModelConfig` and delegates transport selection to `ProviderRegistry`.
+Configure the [model and credentials](../configuration.md#model-provider-configuration)
+before creating a client. For a full agent turn with tools, permissions,
+conversation storage and retries, use the [Python API](../usage/python_api_reference.md).
 
-## Overview
+## Adapter selection
 
-```mermaid
-classDiagram
-    class ProviderAdapter {
-        <<Abstract>>
-        +model_config: ModelConfig
-        +format_messages()
-        +process_response()
-        +count_tokens()
-        +supports_system_messages()
-        +supports_conversation_id()
-        +provider
-    }
-    
-    class OpenAIAdapter {
-        +provider = "openai"
-        +format_messages()
-        +process_response()
-        +handle_image_content()
-    }
-    
-    class AnthropicAdapter {
-        +provider = "anthropic"
-        +format_messages()
-        +process_response()
-        +handle_image_content()
-    }
-    
-    class LiteLLMAdapter {
-        +provider = "litellm"
-        +format_messages()
-        +process_response()
-    }
-    
-    class OllamaAdapter {
-        +provider = "ollama"
-        +format_messages()
-        +process_response()
-    }
-    
-    class DeepseekAdapter {
-        +provider = "deepseek"
-        +format_messages()
-        +process_response()
-        +supports_system_messages()
-    }
-    
-    ProviderAdapter <|-- OpenAIAdapter
-    ProviderAdapter <|-- AnthropicAdapter
-    ProviderAdapter <|-- LiteLLMAdapter
-    ProviderAdapter <|-- OllamaAdapter
-    ProviderAdapter <|-- DeepseekAdapter
-```
+| `client_preference` | Selection | Transport |
+| --- | --- | --- |
+| `native` | `openai` or `openai_compatible` | OpenAI adapter with model-specific Chat Completions or Responses options |
+| `native` | `anthropic` | Anthropic Messages |
+| `native` | `modal` | A [dedicated Endpoint or shared Model API](../configuration.md#modal-endpoints-and-model-apis) |
+| `native` | `runinfra` | Chat Completions at the RunInfra gateway |
+| `native` | `ollama`, `ollama_cloud` or `local` | The [selected local or trusted remote server](../configuration.md#local-inference) |
+| `openrouter` | `OpenRouterGateway` | Chat Completions with OpenRouter reasoning fields and usage recovery |
+| `litellm` | `LiteLLMGateway` | Optional LiteLLM integration |
+| `link` | `LinkProvider` | Link-managed inference with a request-scoped `LinkInferenceContext` |
 
-## Base Adapter Interface
+Invalid selections fail during initialization. The registry resolves only
+the requested adapter. Install the optional `llm_litellm` extra if you
+choose LiteLLM.
+
+## Request and response handling
+
+`await client.prepare_request(messages)` prepares the provider request
+without sending a completion. Treat the result as private. The body can
+contain prompts and tool output, and the headers may include credentials.
+When inspecting it locally, prefer the route, protocol and diagnostics.
+The serialized header view masks known credentials.
 
 ```python
-class ProviderAdapter(ABC):
-    def __init__(self, model_config: ModelConfig):
-        self.model_config = model_config
+from penguin.llm import APIClient, ModelConfig
 
-    @abstractmethod
-    def format_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        pass
 
-    @abstractmethod
-    def process_response(self, response: Any) -> tuple[str, List[Any]]:
-        pass
-
-    def supports_conversation_id(self) -> bool:
-        return False
-
-    def count_tokens(self, text: str) -> int:
-        return diagnostics.count_tokens(text)
-
-    def supports_system_messages(self) -> bool:
-        """Return True if provider natively supports system role messages"""
-        return True
-
-    @property
-    @abstractmethod
-    def provider(self) -> str:
-        """Return lowercase provider name string"""
-        pass
+async def inspect_route(config: ModelConfig) -> dict[str, str]:
+    client = APIClient(config)
+    request = await client.prepare_request(
+        [{"role": "user", "content": "Reply briefly."}]
+    )
+    return {"provider": request.provider, "protocol": request.protocol}
 ```
 
-The base adapter defines the interface all provider adapters must implement.
+For one provider attempt, `await client.get_response_result(messages)`
+returns an `LLMCallResult`. This call can incur provider charges. Check
+`result.succeeded` before consuming `text` or `tool_calls`. The result also
+carries the finish reason, usage, per-attempt lifecycle and any typed error.
+Use that object across task boundaries. Compatibility methods such as
+`get_last_usage()` read only the calling task's latest attempt.
 
-## Adapter Selection
+The Engine schedules retries and executes tools. A complete group of
+Anthropic or Chat Completions tool calls must pass validation before the
+first eager read can begin. Calls keep their provider order and IDs. In
+history, a tool result belongs to its exact call ID. A clipped call or a
+provider error cannot become a runnable group.
 
-Provider adapters are selected and instantiated through the `get_provider_adapter` function:
+## Chat Completions transports
 
-```python
-def get_provider_adapter(provider: str, model_config: ModelConfig) -> ProviderAdapter:
-    adapters = {
-        "openai": OpenAIAdapter(model_config),
-        "litellm": LiteLLMAdapter(model_config),
-        "anthropic": AnthropicAdapter(model_config),
-        "ollama": OllamaAdapter(model_config),
-        "deepseek": DeepseekAdapter(model_config),
-    }
-    return adapters.get(
-        provider.lower(), LiteLLMAdapter(model_config)
-    )  # Default to LiteLLMAdapter if provider not found
-```
+`penguin.llm.adapters.openai_chat_completions.OpenAIChatCompletionsAdapter`
+handles conversation formatting, vision data, SDK and direct HTTP streams,
+usage, tool assembly, cancellation and terminal-state checks. Each concrete
+adapter chooses its own endpoint, credentials and reasoning fields.
 
-## Supported Adapters
+* OpenRouter owns attribution headers, reasoning-detail replay and optional
+  usage recovery after an interrupted direct stream.
+* Modal binds its Proxy Token to the selected service. Shared Model APIs
+  also bind the selected hostname and region.
+* RunInfra accepts `RUNINFRA_GATEWAY_KEY` at its default endpoint. To send
+  requests to a custom HTTPS endpoint, construct `RunInfraAdapter` with
+  an explicit `api_key` for that endpoint. Ambient credentials cannot
+  authorize a custom destination.
 
-### OpenAI Adapter
+Both Modal and RunInfra use their own SDK request headers and reject
+redirects. Set `PENGUIN_<PROVIDER>_STREAM_CHUNK_TIMEOUT_SECONDS` or
+`PENGUIN_<PROVIDER>_STREAM_TOTAL_TIMEOUT_SECONDS` for an explicit streaming
+watchdog. Replace `<PROVIDER>` with `OPENROUTER`, `MODAL` or `RUNINFRA`.
 
-```python
-class OpenAIAdapter(ProviderAdapter):
-    @property
-    def provider(self) -> str:
-        return "openai"
-```
+## Compatibility imports
 
-The OpenAI adapter provides support for:
-- OpenAI GPT models (3.5-turbo, 4, etc.)
-- Image handling for multi-modal interactions
-- System message support
-- Optional Assistants API integration through ModelConfig
+| Older path | Current import |
+| --- | --- |
+| `penguin.llm.openrouter_gateway.OpenRouterGateway` | `penguin.llm.adapters.openrouter.OpenRouterGateway` |
+| `penguin.llm.litellm_gateway.LiteLLMGateway` | `penguin.llm.adapters.litellm.LiteLLMGateway` |
+| `penguin.llm.debug_utils.get_debugger` | `penguin.llm.diagnostics.get_debugger` |
 
-#### Message Formatting
+The older paths still export the same objects. The diagnostic observer
+reports counts and lifecycle events using configured logging handlers. It
+creates no files and makes no requests. A local configuration check cannot
+prove that a provider accepts an API key or serves a model.
 
-The OpenAI adapter formats messages with special handling for:
-- Multi-modal content (images + text)
-- Proper OpenAI message structure
-- Automatic image conversion from paths to base64
-
-### Anthropic Adapter
-
-```python
-class AnthropicAdapter(ProviderAdapter):
-    @property
-    def provider(self) -> str:
-        return "anthropic"
-```
-
-The Anthropic adapter provides support for:
-- Claude models (Claude 3, etc.)
-- Native image handling for multi-modal interactions
-- System message support
-
-#### Message Formatting
-
-Anthropic adapter formats messages with special handling for:
-- Formatting image content in the Anthropic-specific format
-- Converting simple string content to Anthropic's structured format
-- Converting image paths to properly formatted base64 content
-
-### LiteLLM Adapter
-
-```python
-class LiteLLMAdapter(ProviderAdapter):
-    @property
-    def provider(self) -> str:
-        return "litellm"
-```
-
-The LiteLLM adapter is a generic adapter that acts as a fallback for other providers. It:
-- Provides basic message formatting
-- Handles diverse response formats from LiteLLM
-- Offers a consistent interface for any provider
-
-#### Response Processing
-
-LiteLLM adapter handles various response formats:
-- Dictionary responses with choices
-- LiteLLM response objects
-- String responses
-- Fallback string conversion
-
-### Ollama Adapter
-
-```python
-class OllamaAdapter(ProviderAdapter):
-    @property
-    def provider(self) -> str:
-        return "ollama"
-```
-
-The Ollama adapter provides support for:
-- Local model deployment via Ollama
-- Models like Llama, Mistral, etc.
-- Simple message formatting compatible with OpenAI format
-
-### DeepSeek Adapter
-
-```python
-class DeepseekAdapter(ProviderAdapter):
-    @property
-    def provider(self) -> str:
-        return "deepseek"
-```
-
-The DeepSeek adapter provides support for:
-- DeepSeek's large language models
-- Special handling for system messages (max 1 allowed)
-- Role alternation enforcement
-
-#### System Message Handling
-
-DeepSeek only allows one system message at the start. The adapter:
-- Extracts the first system message
-- Converts subsequent system messages to user messages with prefix
-- Ensures strict role alternation in messages
-
-## Native vs. Provider Adapters
-
-Penguin supports two types of adapters:
-
-1. **Provider Adapters** - Generic adapters implemented in `provider_adapters.py`
-   - Used as fallbacks or for providers without native adapters
-   - Compatible with LiteLLM for wide provider support
-   - Simpler implementation with fewer features
-
-2. **Native Adapters** - SDK-specific adapters in the `adapters/` directory
-   - Currently only Anthropic has a full native adapter
-   - Provide deeper integration with provider features
-   - Support streaming, token counting, and other advanced features
-
-The selection between native and provider adapters is controlled by the `use_native_adapter` flag in ModelConfig.
-
-## Message Flow
-
-```mermaid
-sequenceDiagram
-    participant Core as PenguinCore
-    participant Client as APIClient
-    participant Selection as AdapterSelection
-    participant Adapter as Provider/Native Adapter
-    participant LLM as LLM Service
-    
-    Core->>Client: process_message()
-    Client->>Client: prepare input
-    
-    Client->>Selection: Choose adapter
-    
-    alt Native Adapter Available & Enabled
-        Selection->>Adapter: Create native adapter
-    else Provider Adapter
-        Selection->>Adapter: Create provider adapter
-    end
-    
-    Client->>Adapter: format_messages()
-    
-    alt Native with direct implementation
-        Adapter->>LLM: Direct API call
-    else Provider adapter
-        Adapter->>LLM: LiteLLM forwarding
-    end
-    
-    LLM-->>Adapter: Raw response
-    Adapter-->>Client: process_response()
-    Client-->>Core: Formatted result
-```
-
-## Extending with New Providers
-
-To add support for a new provider:
-
-1. Create a new adapter class that extends `ProviderAdapter`
-2. Implement the required methods:
-   - `format_messages` - Format messages for the provider API
-   - `process_response` - Extract response content from API output
-   - `provider` property - Return the provider identifier
-3. Add the adapter to the dictionary in `get_provider_adapter`
-
-Example:
-
-```python
-class NewProviderAdapter(ProviderAdapter):
-    @property
-    def provider(self) -> str:
-        return "new-provider"
-        
-    def format_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        # Format messages for this provider
-        return formatted_messages
-        
-    def process_response(self, response: Any) -> tuple[str, List[Any]]:
-        # Extract content from the response
-        return response_content, []
-        
-    def supports_system_messages(self) -> bool:
-        # Does this provider support system messages?
-        return True
-```
-
-Then register the adapter:
-
-```python
-def get_provider_adapter(provider: str, model_config: ModelConfig) -> ProviderAdapter:
-    adapters = {
-        # ... existing adapters
-        "new-provider": NewProviderAdapter(model_config),
-    }
-    return adapters.get(provider.lower(), LiteLLMAdapter(model_config))
-``` 
+`penguin.llm.client.LLMClient` remains available for existing integrations.
+It delegates chat requests to `APIClient`. Generic gateway URLs and legacy
+Link headers cannot authorize Link execution. The unused
+`penguin.llm.openai_assistant` module has been removed. Use the native
+OpenAI adapter with `use_responses_api` for Responses requests.

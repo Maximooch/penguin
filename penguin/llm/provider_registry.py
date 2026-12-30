@@ -125,7 +125,7 @@ class ProviderRegistry:
         model_config: ModelConfig,
         context: ProviderContext,
     ) -> Any:
-        from .openrouter_gateway import OpenRouterGateway
+        from .adapters.openrouter import OpenRouterGateway
 
         return OpenRouterGateway(
             model_config,

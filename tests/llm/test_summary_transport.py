@@ -120,7 +120,7 @@ async def test_isolated_call_uses_the_same_endpoint_and_one_provider_slot(
         pytest.fail("A summary escaped its scripted transport")
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid)
-    monkeypatch.setattr("penguin.llm.openrouter_gateway.OpenRouterGateway", isolated)
+    monkeypatch.setattr("penguin.llm.adapters.openrouter.OpenRouterGateway", isolated)
     monkeypatch.setattr(summary_transport, "_new_client", capture)
     usage: dict[str, int | float] = {}
     try:

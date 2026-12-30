@@ -45,11 +45,6 @@ from .provider_transform import build_llm_error, extract_retry_after_seconds
 from .providers.link.context import LinkInferenceContext
 from .request_state import RequestStateOwner, scoped_request
 
-# Lazy import gateways to avoid import overhead
-# from .litellm_gateway import LiteLLMGateway
-# from .openrouter_gateway import OpenRouterGateway
-# from penguin.llm.provider_adapters import get_provider_adapter # Seems unused
-
 logger = logging.getLogger(__name__)
 
 
@@ -380,9 +375,6 @@ class APIClient(RequestStateOwner):
         # LiteLLM expects it in the messages list.
         # We might need to handle this within get_response based on handler type.
         self.logger.debug(f"System prompt set. Length: {len(prompt)}")
-        # Commenting out assistant-specific update for now
-        # if self.model_config.use_assistants_api and hasattr(self.client_handler, 'assistant_manager'):
-        #     self.client_handler.assistant_manager.update_system_prompt(prompt)
 
     def _prepare_messages_with_system_prompt(
         self, messages: List[Dict[str, Any]]

@@ -1,63 +1,70 @@
-# Import other adapters as they're implemented
-import logging
+"""Lazy public imports and native provider lookup."""
+
+from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+from ..provider_transform import normalize_provider_name
+from .base import BaseAdapter
+
+if TYPE_CHECKING:
+    from ..model_config import ModelConfig
 
 __all__ = [
     "AnthropicAdapter",
     "BaseAdapter",
-    "OllamaAdapter",
+    "LiteLLMGateway",
+    "LocalChatAdapter",
     "ModalAdapter",
+    "OllamaAdapter",
     "OpenAIAdapter",
+    "OpenAIChatCompletionsAdapter",
     "OpenAICompatibleAdapter",
+    "OpenRouterGateway",
     "RunInfraAdapter",
     "get_adapter",
 ]
 
-from ..provider_transform import normalize_provider_name
-from .base import BaseAdapter
-# Lazy import the heavy adapters to avoid import time overhead
-# from .anthropic import AnthropicAdapter
-# from .ollama import OllamaAdapter
+_EXPORTS = {
+    "AnthropicAdapter": "anthropic",
+    "LiteLLMGateway": "litellm",
+    "LocalChatAdapter": "ollama",
+    "ModalAdapter": "modal",
+    "OllamaAdapter": "ollama",
+    "OpenAIAdapter": "openai",
+    "OpenAIChatCompletionsAdapter": "openai_chat_completions",
+    "OpenAICompatibleAdapter": "openai_compatible",
+    "OpenRouterGateway": "openrouter",
+    "RunInfraAdapter": "runinfra",
+}
+_NATIVE = {
+    "anthropic": "AnthropicAdapter",
+    "ollama": "OllamaAdapter",
+    "ollama_cloud": "OllamaAdapter",
+    "local": "LocalChatAdapter",
+    "modal": "ModalAdapter",
+    "openai": "OpenAIAdapter",
+    "openai_compatible": "OpenAICompatibleAdapter",
+    "runinfra": "RunInfraAdapter",
+}
 
 
-def get_adapter(provider: str, model_config):
-    """
-    Get the appropriate adapter for the provider.
-    Uses client_preference to determine whether to use native adapter or generic one.
-    """
+def __getattr__(name: str) -> Any:
+    """Load only the selected class, leaving unrelated SDKs uninitialized."""
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(f".{module}", __name__), name)
+
+
+def get_adapter(provider: str, model_config: ModelConfig) -> Any:
+    """Construct a native adapter. Gateway routes belong to ProviderRegistry."""
     provider = normalize_provider_name(provider)
-
-    # Try to import native adapter first if client_preference is 'native'
-    try:
-        # Map provider names to module & class names
-        provider_mapping = {
-            "anthropic": ("anthropic", "AnthropicAdapter"),
-            "ollama": ("ollama", "OllamaAdapter"),
-            "ollama_cloud": ("ollama", "OllamaAdapter"),
-            "local": ("ollama", "LocalChatAdapter"),
-            "modal": ("modal", "ModalAdapter"),
-            "openai": ("openai", "OpenAIAdapter"),
-            "openai_compatible": ("openai_compatible", "OpenAICompatibleAdapter"),
-            "runinfra": ("runinfra", "RunInfraAdapter"),
-            # Add more mappings as needed
-        }
-
-        # Check if we should use native adapter based on client_preference
-        if (
-            getattr(model_config, "client_preference", "native") == "native"
-            and provider in provider_mapping
-        ):
-            module_name, class_name = provider_mapping[provider]
-            # Dynamic import to avoid import-time overhead
-            adapter_module = __import__(
-                f"penguin.llm.adapters.{module_name}", fromlist=[class_name]
-            )
-            adapter_class = getattr(adapter_module, class_name)
-            logging.info(f"Using native {provider} adapter")
-            return adapter_class(model_config)
-    except (ImportError, AttributeError) as e:
-        logging.warning(f"Native adapter for {provider} not available: {e}")
-
-    raise ValueError(
-        f"No native adapter found for provider '{provider}'. "
-        "Use a first-class native adapter, openrouter, litellm, or openai_compatible path instead."
-    )
+    name = _NATIVE.get(provider)
+    if name is None or getattr(model_config, "client_preference", "native") != "native":
+        raise ValueError(
+            f"No native adapter found for provider '{provider}'. "
+            "Use a supported native adapter or select a configured gateway."
+        )
+    return __getattr__(name)(model_config)
