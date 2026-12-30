@@ -18,7 +18,8 @@ __all__ = [
     "isolated_approval_owner",
 ]
 
-# An owner is internal to the lifetime of this process, just like pending grants.
+# Local grants are process-scoped. Authenticated web callers supply a stable
+# secret so their persisted records remain scoped across server restarts.
 # Never put the credential itself in a context shared with a tool or child task.
 _key = secrets.token_bytes(32)
 _owner: ContextVar[str | None] = ContextVar("approval_owner", default=None)
