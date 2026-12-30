@@ -29,7 +29,7 @@ def _nx():
 
     return nx
 
-from .artifacts import prepare_artifact
+from .artifacts import artifact_ready, prepare_artifact
 from .clarification_policy import blueprint_wait_policy, wait_seconds
 from .models import (
     ArtifactEvidence,
@@ -73,6 +73,7 @@ class ProjectManager:
         """
         self.workspace_path = Path(workspace_path)
         self.workspace_path.mkdir(parents=True, exist_ok=True)
+        self.artifact_root = self.workspace_path.resolve()
         
         # Initialize storage
         db_path = self.workspace_path / "projects.db"
@@ -666,7 +667,7 @@ class ProjectManager:
         version = task.updated_at
         if expected_updated_at is not None and expected_updated_at != version:
             raise ValidationError("Task changed before recording artifact")
-        item = prepare_artifact(task, artifact)
+        item = prepare_artifact(task, artifact, workspace=self.artifact_root)
         task.artifact_evidence = [
             prior for prior in task.artifact_evidence if prior.key != item.key
         ] + [item]
@@ -1159,25 +1160,9 @@ class ProjectManager:
             if not dependency.artifact_key:
                 return False
 
-            if dependency_task.status in {
-                TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.ARCHIVED,
-            }:
-                return False
-            for artifact in reversed(dependency_task.artifact_evidence):
-                if isinstance(artifact, dict):
-                    try:
-                        artifact = ArtifactEvidence.from_dict(artifact)
-                    except (KeyError, TypeError, ValueError):
-                        return False
-                if not isinstance(artifact, ArtifactEvidence):
-                    return False
-                if artifact.key == dependency.artifact_key:
-                    return (
-                        artifact.valid is True
-                        and artifact.producer_task_id == dependency.task_id
-                        and dependency_task.id == dependency.task_id
-                    )
-            return False
+            return dependency_task.id == dependency.task_id and artifact_ready(
+                self.artifact_root, dependency_task, dependency.artifact_key
+            )
 
         return False
 

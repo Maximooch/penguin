@@ -148,20 +148,19 @@ Example conceptual shape:
 }
 ```
 
-## Initial Evaluation Semantics
+## Evaluation semantics
 
-Until artifact support is fully implemented, the scheduler should remain fail-closed.
+`ProjectManager.record_artifact` checks saved files and binds a receipt to
+the producer, key, path, timestamp, validation settings and file snapshot.
+Scheduling and claiming repeat the checks against the current file. A new
+claim or requeue retires previous receipts. A changed file needs a fresh
+receipt. The content digest detects drift and makes no claim about who
+authored a file or whether a command ran.
 
-That means:
+See [checked task artifacts](../../docs/docs/usage/project_management.md#checked-task-artifacts)
+for the supported formats and size limits.
 
-- `artifact_ready` edges are recognized
-- but they do not unlock dependents until real evidence validation exists
-
-This preserves semantic honesty during incremental rollout.
-
-## Future Implementation Requirements
-
-When artifact-ready support is implemented for real, the scheduler must:
+The scheduler must:
 
 1. locate the producing task
 2. resolve the declared artifact by `artifact_key`

@@ -486,10 +486,18 @@ class ProjectStorage:
                 return None
             if not task.transition_to(TaskStatus.RUNNING, reason, owner):
                 return None
+            # Every claim starts a new evidence generation, including when an
+            # interrupted worker is retried under the same owner identifier.
+            for artifact in task.artifact_evidence:
+                artifact.valid = False
             updated = conn.execute(
-                "UPDATE tasks SET status='running', phase=?, phase_started_at=?, updated_at=? "
+                "UPDATE tasks SET status='running', phase=?, phase_started_at=?, "
+                "updated_at=?, artifact_evidence=? "
                 "WHERE id = ? AND status = 'active'",
-                (task.phase.value, task.phase_started_at, task.updated_at, task_id),
+                (
+                    task.phase.value, task.phase_started_at, task.updated_at,
+                    json.dumps([a.to_dict() for a in task.artifact_evidence]), task_id,
+                ),
             )
             if updated.rowcount != 1:
                 return None
@@ -523,6 +531,9 @@ class ProjectStorage:
             old_status, old_phase = TaskStatus(previous["status"]), TaskPhase(
                 previous["phase"] or "pending"
             )
+            if old_status != TaskStatus.ACTIVE and task.status == TaskStatus.ACTIVE:
+                for artifact in task.artifact_evidence:
+                    artifact.valid = False
             if (old_status, old_phase) != (task.status, task.phase):
                 if self.one_shot_active(conn, task.id):
                     raise StateTransitionError(

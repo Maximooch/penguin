@@ -146,6 +146,59 @@ The web/API surface is still being audited, but it now reflects current runtime 
 
 ## Advanced Features
 
+### Checked task artifacts
+
+An `artifact_ready` dependency names a producer task and a specific output key.
+First save the file under the **ProjectManager workspace**. Record it while the
+worker owns the claim, or as an operator on an unclaimed task.
+
+```python
+from penguin.project.models import ArtifactEvidence
+
+artifact = ArtifactEvidence(
+    key="client_bundle",
+    kind="json",
+    path="artifacts/client.json",
+    valid=True,
+    metadata={
+        "required_keys": ["version"],
+        "schema": {"type": "object", "properties": {"version": {"type": "integer"}}},
+        "max_age_seconds": 3600,
+    },
+)
+pm.record_artifact(task.id, artifact, dry_run=True)
+pm.record_artifact(task.id, artifact)
+```
+
+For a running task pass the current owner's `claim_id`. The MCP tool
+`penguin_ituv_record_artifact` defaults to a preview. Use `dry_run=false` to
+save a receipt. Set `valid=false` to retract a receipt, even if the file was
+deleted. Keep file contents, tokens and other secrets out of metadata.
+
+| Kind | Required saved evidence |
+| --- | --- |
+| `file` | Regular file up to 8 MiB |
+| `screenshot` | PNG, JPEG, GIF or WebP signature, up to 8 MiB |
+| `json` | UTF-8 JSON up to 2 MiB, without duplicate keys or nonfinite numbers |
+| `api_response` | Same JSON checks and an integer `status_code` in the 200–299 range |
+| `command_output` or `command` | UTF-8 text up to 2 MiB, integer `exit_code` of zero and every literal in `success_markers` |
+
+JSON checks support optional top-level `required_keys` and a local `schema`.
+Each schema node needs one `type`. Object nodes allow `properties`, `required`
+and boolean `additionalProperties`. Array nodes allow `items`. Unknown keywords
+and external references fail validation. Command checks inspect the saved
+output and reported exit code. They never execute a command or replace a
+permission-checked test or usage run.
+
+Penguin rechecks the file, timestamp and content digest during scheduling and
+claiming. The optional positive integer `max_age_seconds` limits the age of
+both the receipt and file. Links, private stores, sensitive filenames and
+paths outside the current execution scope are ineligible. Requeueing or
+claiming the producer retires prior receipts. Record changed files again.
+Historical declarations without a verified receipt remain readable, but
+they cannot unlock dependencies. MCP `penguin_artifacts_list` with
+`valid_only=true` returns only currently eligible receipts.
+
 ### Clarification-aware task execution
 ```python
 from penguin.web.app import PenguinAPI

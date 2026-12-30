@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from penguin.integrations.mcp.server_tools.base import MCPServerTool
+from penguin.project.artifacts import artifact_ready
 from penguin.web.services.session_view import (
     get_session_info,
     get_session_messages,
@@ -82,14 +83,17 @@ def build_session_tools(core: Any) -> List[MCPServerTool]:
 
         artifacts: List[Dict[str, Any]] = []
         for task in tasks:
-            if task is None:
+            if task is None or (project_id and task.project_id != project_id):
                 continue
             for artifact in getattr(task, "artifact_evidence", []) or []:
                 payload = _artifact_to_dict(artifact)
                 payload_key = payload.get("artifact_key") or payload.get("key")
                 if artifact_key and payload_key != artifact_key:
                     continue
-                if valid_only and not bool(payload.get("valid")):
+                payload["valid"] = bool(
+                    payload_key and artifact_ready(project_manager.artifact_root, task, payload_key)
+                )
+                if valid_only and not payload["valid"]:
                     continue
                 if "artifact_key" not in payload and payload_key is not None:
                     payload["artifact_key"] = payload_key

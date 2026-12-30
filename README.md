@@ -100,6 +100,7 @@ export PENGUIN_WEB_LOG_ENABLED=false
 - Session durability: checkpoints, rollback, branching, transcript replay, and long-running
   task continuity.
 - Project and task orchestration backed by SQLite, including todo tracking, Run Mode,
+  [checked task artifacts](docs/docs/usage/project_management.md#checked-task-artifacts)
   and [workflow checks before review](docs/docs/system/orchestration.md).
 - Native and gateway model support across OpenAI, Anthropic, and OpenRouter by default, with LiteLLM available as an optional extra.
 
