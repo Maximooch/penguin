@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ import yaml
 from typer.testing import CliRunner
 
 from penguin.cli.skill_packages import attach_package_commands, include_package_metadata
+from penguin.security.permission_engine import Operation
+from penguin.security.tool_permissions import TOOL_OPERATION_MAP
 from penguin.skills import packages
 from penguin.skills.manager import SkillManager
 from penguin.skills.registration import register_installed
@@ -47,7 +50,9 @@ def test_names_are_portable(project: Path, name: str) -> None:
         packages.remove(name)
 
 
-def test_scaffold_catalog_and_tool_dispatch(project: Path) -> None:
+def test_scaffold_catalog_and_tool_dispatch(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = packages.create("demo-skill", project)
     (source / "extra.md").write_text("unrelated")
     (source / "requirements.txt").write_text("package-not-installed==123")
@@ -71,6 +76,14 @@ def test_scaffold_catalog_and_tool_dispatch(project: Path) -> None:
     with ExitStack() as resources:
         assert register_installed(manager, skills, resources) == ["demo-skill"]
         assert tool in {spec["name"] for spec in manager.get_tools()}
+        # Registration cannot grant a new handler permission to run. Simulate
+        # a host explicitly classifying the reviewed, in-process echo fixture.
+        assert tool not in TOOL_OPERATION_MAP
+        denied = manager.execute_tool(
+            tool, {"text": "blocked"}, context={"permission_mode": "read_only"}
+        )
+        assert json.loads(denied)["error"] == "permission_denied"
+        monkeypatch.setitem(TOOL_OPERATION_MAP, tool, [Operation.PROCESS_INSPECT])
         assert manager.execute_tool(tool, {"text": "exact output"}) == "exact output"
         loaded = {
             k for k in set(sys.modules) - existing if k.startswith("_penguin_skill_")

@@ -99,6 +99,12 @@ tools:
   - skill_garden_notes_echo
 ```
 
+Registration makes a tool discoverable. It grants no permission to run it.
+Hosts that deny unclassified tools need an explicit operation classification
+for each reviewed handler. A package's `mutates_state` or `requires_approval`
+flags cannot override host policy. Unclassified handlers are denied in
+read-only requests, including webhook turns.
+
 The root `__init__.py` defines `register(tool_manager)`. Import your handlers
 with package-relative imports. Each handler receives the tool arguments and the
 execution context. The supplied registration object stages `ToolSpec` declarations
