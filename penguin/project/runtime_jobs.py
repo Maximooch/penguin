@@ -55,6 +55,8 @@ class RuntimeJobRecord:
     status_reason: str | None = None
     cancel_requested_at: str | None = None
     timeout_seconds: int | None = None
+    waiting_seconds: float = 0.0
+    resume_generation: int = field(default=0, repr=False)
     # Owner and claim information are private. Never hydrate them from metadata.
     process_owner: dict[str, Any] | None = field(default=None, repr=False)
     claim_id: str | None = field(default=None, repr=False)

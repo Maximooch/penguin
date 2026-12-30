@@ -121,7 +121,10 @@ async def test_two_continuous_schedulers_execute_a_selected_task_once(
 
     async def execute(*args):
         assert managers[1].get_task(task.id).status == TaskStatus.RUNNING
-        return {"message": "done", "completion_type": "pending_review"}
+        return {
+            "status": "pending_review", "finish_status": "done",
+            "message": "done", "completion_type": "pending_review",
+        }
 
     for manager in managers:
         monkeypatch.setattr(manager, "get_next_task_dag_async", select)

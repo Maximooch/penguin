@@ -35,7 +35,7 @@ phase preserves its start time.
 An eligible `active` task starts in `pending`. A `blocked` phase or open
 question prevents execution. Reopening a reviewed task restores `pending`.
 Only a successful evidence submission sets `done` and `pending_review`.
-Approve that submission with `penguin task complete TASK_ID`,
+Approve that submission with `penguin project task complete TASK_ID`,
 `POST /api/v1/tasks/{task_id}/complete` or
 `manager.approve_task(task.id, reviewer="alice")`. Approving an already
 completed task preserves the original reviewer and notes.
@@ -106,9 +106,7 @@ Claiming a task creates its Run in the same database transaction. Native
 workflows, scheduled project tasks and one-shot RunMode executions update their
 heartbeat while they execute. A one-shot invocation returns its `run_id` and
 leaves task approval to the project workflow. If a Run asks a question,
-the scheduler waits. Answer it with
-`POST /api/v1/tasks/{task_id}/clarification/resume`. Only the first answer can
-resume that attempt.
+the scheduler waits for an explicit [answer](#answering-a-question).
 
 Send `POST /api/v1/runs/{run_id}/cancel` to request cooperative cancellation of a
 local project task or one-shot RunMode attempt. The worker observes the durable
@@ -116,7 +114,33 @@ request at its next checkpoint and drains the operation. A request can race
 completion. Inspect the final status to see which outcome was recorded. Repeated
 requests return the existing state. The API returns 409 for an unsupported owner
 or a paused clarification. An execution budget in minutes limits the Run's
-elapsed wall time. No elapsed limit applies by default.
+active time. No elapsed limit applies by default.
+
+## Answering a question
+
+When a Run is `waiting_input`, use the original workspace and session to
+answer its open question. Omit the reply to enter it at a prompt.
+
+```shell
+penguin project task answer TASK_ID --question-id QUESTION_ID
+penguin project task answer TASK_ID "Use dry run" --session-id SESSION_ID --directory PROJECT_DIR
+```
+
+The HTTP equivalent is `POST /api/v1/tasks/{task_id}/clarification/resume`
+with a JSON body such as `{"answer":"Use dry run","question_id":"..."}`.
+Supply the question ID from `metadata.clarification_requests` to reject stale
+replies. Without an ID the command targets the current open question. The
+original execution scope and permissions must match. A reply can start model
+work immediately. Only the first valid reply resumes the suspended Run, and
+approval still requires a separate review.
+
+The recovery sweep marks the task phase `blocked` after 24 hours by default.
+Set a positive integer `clarification_timeout_seconds` in task metadata, on a
+blueprint task, or under the blueprint's `ituv` section, in that order of
+precedence. The deadline is fixed when the question is asked. Startup and
+periodic sweeps only escalate overdue questions. They never answer them or
+start work. Answering restores the original phase and excludes waiting time
+from its execution budget.
 
 ## Review evidence
 

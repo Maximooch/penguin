@@ -3567,6 +3567,40 @@ def task_start(task_id: str = typer.Argument(..., help="Task ID to start")):
     asyncio.run(_async_task_start())
 
 
+@task_app.command("answer")
+def task_answer(
+    task_id: str = typer.Argument(..., help="Task awaiting clarification"),
+    answer: Optional[str] = typer.Argument(None, help="Reply, or omit to be prompted"),
+    question_id: Optional[str] = typer.Option(None, "--question-id", help="Expected question"),
+    session_id: Optional[str] = typer.Option(None, "--session-id", help="Original session"),
+    directory: Optional[str] = typer.Option(None, "--directory", help="Original task directory"),
+) -> None:
+    """Answer one open question and resume that execution without approving it."""
+    from penguin.cli.task_answer import answer_task
+
+    reply = answer if answer is not None else typer.prompt("Answer")
+
+    async def submit() -> dict[str, Any]:
+        await _initialize_core_components_globally()
+        if not _core or not _core.project_manager:
+            raise ValueError("Project manager not available")
+        return await answer_task(
+            _core, task_id, reply, question_id=question_id,
+            session_id=session_id, directory=directory,
+        )
+
+    try:
+        result = asyncio.run(submit())
+    except (ValueError, RuntimeError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
+    status = result.get("status", "error")
+    if status not in {"completed", "succeeded", "pending_review", "waiting_input"}:
+        console.print(str(result.get("message") or status), markup=False)
+        raise typer.Exit(code=1)
+    console.print(f"Task {task_id} returned {status}", markup=False)
+
+
 @task_app.command("complete")
 def task_complete(task_id: str = typer.Argument(..., help="Task ID to complete")):
     """Approve a task that is pending review and mark it completed."""

@@ -353,6 +353,7 @@ class BlueprintItem:
     # Source tracking
     source_file: Optional[str] = None
     source_line: Optional[int] = None
+    clarification_timeout_seconds: int | None = None
 
     def __post_init__(self):
         """Normalize dependency data after initialization."""
@@ -451,6 +452,7 @@ class Blueprint:
     # Risks and open questions
     risks: List[str] = field(default_factory=list)
     questions: List[str] = field(default_factory=list)
+    clarification_timeout_seconds: int | None = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""

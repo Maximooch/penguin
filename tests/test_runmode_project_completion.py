@@ -118,6 +118,7 @@ async def test_project_continuous_does_not_reselect_finished_blueprint_task():
         return_value={
             "status": "pending_review",
             "message": "done",
+            "finish_status": "done",
             "completion_type": "pending_review",
         }
     )
@@ -388,6 +389,7 @@ async def test_project_continuous_idle_reports_blocked_dependency_frontier():
         return_value={
             "status": "pending_review",
             "message": "done",
+            "finish_status": "done",
             "completion_type": "pending_review",
         }
     )
