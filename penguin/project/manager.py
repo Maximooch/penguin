@@ -16,6 +16,8 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from penguin.runtime import Runs
+
 if TYPE_CHECKING:
     import networkx as nx
 
@@ -71,6 +73,7 @@ class ProjectManager:
         # Initialize storage
         db_path = self.workspace_path / "projects.db"
         self.storage = ProjectStorage(db_path)
+        self.runs = Runs(self.storage)
         
         # Event system integration
         self._event_bus = None

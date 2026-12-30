@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
+from penguin.runtime.persistence import ensure_run_schema, write_job
+
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
 from .runtime_jobs import RuntimeJobRecord
 from .exceptions import StorageError
@@ -42,6 +44,7 @@ class ProjectStorage:
     def _init_schema(self) -> None:
         """Initialize database schema with tables for projects and tasks."""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             # Projects table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS projects (
@@ -160,6 +163,7 @@ class ProjectStorage:
                     metadata_json TEXT
                 )
             """)
+            ensure_run_schema(conn)
             
             # Indexes for better query performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks (project_id)")
@@ -544,48 +548,10 @@ class ProjectStorage:
     # Runtime job operations
 
     def upsert_runtime_job(self, record: RuntimeJobRecord) -> None:
-        """Create or update a durable runtime job record."""
+        """Commit the attempt and its lifecycle event together."""
         with self._get_connection() as conn:
-            conn.execute("""
-                INSERT INTO runtime_jobs (
-                    job_id, kind, status, project_id, task_id, session_id,
-                    started_at, updated_at, finished_at, cancel_requested,
-                    cancel_reason, result_summary, result_json, error, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(job_id) DO UPDATE SET
-                    kind = excluded.kind,
-                    status = excluded.status,
-                    project_id = excluded.project_id,
-                    task_id = excluded.task_id,
-                    session_id = excluded.session_id,
-                    started_at = excluded.started_at,
-                    updated_at = excluded.updated_at,
-                    finished_at = excluded.finished_at,
-                    cancel_requested = excluded.cancel_requested,
-                    cancel_reason = excluded.cancel_reason,
-                    result_summary = excluded.result_summary,
-                    result_json = excluded.result_json,
-                    error = excluded.error,
-                    metadata_json = excluded.metadata_json
-                WHERE runtime_jobs.status NOT IN ('completed', 'failed', 'cancelled')
-                    OR excluded.status = runtime_jobs.status
-            """, (
-                record.job_id,
-                record.kind,
-                record.status,
-                record.project_id,
-                record.task_id,
-                record.session_id,
-                record.started_at,
-                record.updated_at,
-                record.finished_at,
-                1 if record.cancel_requested else 0,
-                record.cancel_reason,
-                record.result_summary,
-                record.result_json,
-                record.error,
-                _json_dumps_safe(record.metadata) if record.metadata else None,
-            ))
+            conn.execute("BEGIN IMMEDIATE")
+            write_job(conn, record)
             conn.commit()
 
     def get_runtime_job(self, job_id: str) -> Optional[RuntimeJobRecord]:
@@ -742,6 +708,18 @@ class ProjectStorage:
             result_json=row["result_json"],
             error=row["error"],
             metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+            parent_run_id=row["parent_run_id"],
+            attempt_number=row["attempt_number"],
+            agent_id=row["agent_id"],
+            environment_id=row["environment_id"],
+            heartbeat_at=row["heartbeat_at"],
+            idempotency_key=row["idempotency_key"],
+            status_reason=row["status_reason"],
+            cancel_requested_at=row["cancel_requested_at"],
+            timeout_seconds=row["timeout_seconds"],
+            process_owner=json.loads(row["process_owner"]) if row["process_owner"] else None,
+            claim_id=row["claim_id"],
+            claim_started_at=row["claim_started_at"],
         )
 
     def _row_to_execution_record(self, row: sqlite3.Row) -> ExecutionRecord:

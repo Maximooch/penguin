@@ -5,14 +5,24 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
-
+from typing import Any
 
 RUNTIME_JOB_RESULT_JSON_LIMIT = 64 * 1024
 RUNTIME_JOB_RESULT_SUMMARY_LIMIT = 4 * 1024
 RUNTIME_JOB_ERROR_LIMIT = 16 * 1024
 
-TERMINAL_RUNTIME_JOB_STATUSES = {"completed", "failed", "cancelled"}
+TERMINAL_RUNTIME_JOB_STATUSES = frozenset(
+    {
+        "completed",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "stale",
+        "timed_out",
+        "skipped",
+        "pending_review",
+    }
+)
 
 
 @dataclass
@@ -23,17 +33,32 @@ class RuntimeJobRecord:
     kind: str
     status: str
     started_at: str
-    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    project_id: Optional[str] = None
-    task_id: Optional[str] = None
-    session_id: Optional[str] = None
-    finished_at: Optional[str] = None
+    updated_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    project_id: str | None = None
+    task_id: str | None = None
+    session_id: str | None = None
+    finished_at: str | None = None
     cancel_requested: bool = False
-    cancel_reason: Optional[str] = None
-    result_summary: Optional[str] = None
-    result_json: Optional[str] = None
-    error: Optional[str] = None
+    cancel_reason: str | None = None
+    result_summary: str | None = None
+    result_json: str | None = None
+    error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    parent_run_id: str | None = None
+    attempt_number: int = 1
+    agent_id: str | None = None
+    environment_id: str | None = None
+    heartbeat_at: str | None = None
+    idempotency_key: str | None = None
+    status_reason: str | None = None
+    cancel_requested_at: str | None = None
+    timeout_seconds: int | None = None
+    # Owner and claim information are private. Never hydrate them from metadata.
+    process_owner: dict[str, Any] | None = field(default=None, repr=False)
+    claim_id: str | None = field(default=None, repr=False)
+    claim_started_at: str | None = field(default=None, repr=False)
 
     @property
     def terminal(self) -> bool:
@@ -50,6 +75,14 @@ class RuntimeJobRecord:
             "project_id": self.project_id,
             "task_id": self.task_id,
             "session_id": self.session_id,
+            "parent_run_id": self.parent_run_id,
+            "attempt_number": self.attempt_number,
+            "agent_id": self.agent_id,
+            "environment_id": self.environment_id,
+            "heartbeat_at": self.heartbeat_at,
+            "idempotency_key": self.idempotency_key,
+            "status_reason": self.status_reason,
+            "cancel_requested_at": self.cancel_requested_at,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
             "finished_at": self.finished_at,
@@ -68,18 +101,30 @@ def build_runtime_job_record(
     job_id: str,
     kind: str,
     status: str,
-    project_id: Optional[str] = None,
-    task_id: Optional[str] = None,
-    session_id: Optional[str] = None,
-    started_at: Optional[str] = None,
-    updated_at: Optional[str] = None,
-    finished_at: Optional[str] = None,
+    project_id: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    started_at: str | None = None,
+    updated_at: str | None = None,
+    finished_at: str | None = None,
     cancel_requested: bool = False,
-    cancel_reason: Optional[str] = None,
-    result: Optional[Any] = None,
-    result_summary: Optional[str] = None,
-    error: Optional[str] = None,
-    metadata: Optional[dict[str, Any]] = None,
+    cancel_reason: str | None = None,
+    result: Any | None = None,
+    result_summary: str | None = None,
+    error: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    parent_run_id: str | None = None,
+    attempt_number: int = 1,
+    agent_id: str | None = None,
+    environment_id: str | None = None,
+    heartbeat_at: str | None = None,
+    idempotency_key: str | None = None,
+    status_reason: str | None = None,
+    cancel_requested_at: str | None = None,
+    timeout_seconds: int | None = None,
+    process_owner: dict[str, Any] | None = None,
+    claim_id: str | None = None,
+    claim_started_at: str | None = None,
 ) -> RuntimeJobRecord:
     """Build a durable runtime job record with capped result/error fields."""
     now = datetime.now(timezone.utc).isoformat()
@@ -103,10 +148,22 @@ def build_runtime_job_record(
         result_json=encoded_result,
         error=_truncate(error, RUNTIME_JOB_ERROR_LIMIT),
         metadata=dict(metadata or {}),
+        parent_run_id=parent_run_id,
+        attempt_number=attempt_number,
+        agent_id=agent_id,
+        environment_id=environment_id,
+        heartbeat_at=heartbeat_at,
+        idempotency_key=idempotency_key,
+        status_reason=status_reason,
+        cancel_requested_at=cancel_requested_at,
+        timeout_seconds=timeout_seconds,
+        process_owner=process_owner,
+        claim_id=claim_id,
+        claim_started_at=claim_started_at,
     )
 
 
-def summarize_result(result: Optional[Any]) -> Optional[str]:
+def summarize_result(result: Any | None) -> str | None:
     """Return a compact summary for a runtime result payload."""
     if result is None:
         return None
@@ -120,7 +177,7 @@ def summarize_result(result: Optional[Any]) -> Optional[str]:
     return _truncate(str(result), RUNTIME_JOB_RESULT_SUMMARY_LIMIT)
 
 
-def encode_result_json(result: Optional[Any]) -> Optional[str]:
+def encode_result_json(result: Any | None) -> str | None:
     """Encode a JSON result payload with a conservative size cap."""
     if result is None:
         return None
@@ -146,7 +203,7 @@ def encode_result_json(result: Optional[Any]) -> Optional[str]:
     return wrapped[:RUNTIME_JOB_RESULT_JSON_LIMIT]
 
 
-def _decode_json(value: Optional[str]) -> Optional[Any]:
+def _decode_json(value: str | None) -> Any | None:
     if not value:
         return None
     try:
@@ -155,7 +212,7 @@ def _decode_json(value: Optional[str]) -> Optional[Any]:
         return {"raw": value}
 
 
-def _truncate(value: Optional[str], limit: int) -> Optional[str]:
+def _truncate(value: str | None, limit: int) -> str | None:
     if value is None:
         return None
     if limit <= 0:
@@ -168,8 +225,8 @@ def _truncate(value: Optional[str], limit: int) -> Optional[str]:
 
 
 __all__ = [
-    "RuntimeJobRecord",
     "TERMINAL_RUNTIME_JOB_STATUSES",
+    "RuntimeJobRecord",
     "build_runtime_job_record",
     "encode_result_json",
     "summarize_result",

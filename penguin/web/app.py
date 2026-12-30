@@ -178,6 +178,7 @@ def create_app() -> "FastAPI":
         from fastapi.staticfiles import StaticFiles
         from fastapi.middleware.cors import CORSMiddleware
         from .routes import router, get_capabilities
+        from .run_routes import run_router
         from .integrations.github_webhook import router as github_webhook_router
         from .middleware.auth import AuthenticationMiddleware, AuthConfig
         from .middleware.upload_limit import UploadBodyLimitMiddleware
@@ -353,6 +354,7 @@ def create_app() -> "FastAPI":
     # Include API routes
     app.include_router(router)
     app.include_router(sse_router)
+    app.include_router(run_router)
     app.include_router(github_webhook_router)
 
     # Only import a2a-sdk + sqlalchemy when A2A is explicitly configured.
