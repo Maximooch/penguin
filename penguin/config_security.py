@@ -67,6 +67,7 @@ _PROCESS_ONLY = frozenset(
     }
 )
 _AUTH_PREFIXES = (
+    "MODAL_",
     "PENGUIN_AUTH_",
     "PENGUIN_JWT_",
     "PENGUIN_SESSION_",
