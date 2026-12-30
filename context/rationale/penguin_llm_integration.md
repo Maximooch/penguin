@@ -59,7 +59,7 @@ And in Penguin's `.env`:
 
 ```bash
 # Use your Link API key (create in Settings → API Keys → Link API Keys)
-OPENROUTER_API_KEY=sk-link-xxxxxxxxxxxxxxxx
+OPENROUTER_API_KEY="${LINK_API_KEY}"
 ```
 
 **Why this works:** Link's inference proxy is OpenRouter-compatible, so `provider: openrouter` format works. The `sk-link-*` API key tells Link which user to bill.
@@ -72,7 +72,7 @@ OPENAI_BASE_URL=http://localhost:3001/api/v1  # Local dev
 # OPENAI_BASE_URL=https://linkplatform.ai/api/v1  # Production
 
 # Use your Link API key
-OPENROUTER_API_KEY=sk-link-xxxxxxxxxxxxxxxx
+OPENROUTER_API_KEY="${LINK_API_KEY}"
 
 # Or for internal traffic (no API key needed):
 # LINK_USER_ID=your-user-id
@@ -229,7 +229,7 @@ Combined with `.env`:
 
 ```bash
 # Link API key (created in Settings → API Keys)
-OPENROUTER_API_KEY=sk-link-xxxxxxxxxxxxxxxx
+OPENROUTER_API_KEY="${LINK_API_KEY}"
 ```
 
 **Note:** The `provider: openrouter` setting is correct because Link's proxy accepts OpenRouter-format requests. The `sk-link-*` API key is validated by Link and used for billing attribution.
@@ -400,7 +400,7 @@ With environment variable for the Link API key:
 
 ```bash
 # Each container uses a Link API key
-OPENROUTER_API_KEY=sk-link-container-specific-key
+OPENROUTER_API_KEY="${LINK_API_KEY}"
 ```
 
 ### Multi-Tenant with User Context
