@@ -26,6 +26,7 @@ from penguin.telemetry.trace_v1 import (
 )
 from penguin.tools.process_runtime import ProcessRuntime
 from penguin.tools.process_tools import ProcessTools
+from tests.tools.process_commands import python_command
 from scripts.replay_trace_v1 import load_trace_jsonl, summarize_trace_records
 
 
@@ -293,7 +294,9 @@ def test_l0_watchdog_does_not_poison_request_id_on_delayed_first_output(
         res = tools.execute(
             "execute_command",
             {
-                "command": "python3 -c 'import time; time.sleep(0.25); print(\"done_after_delay\")'",
+                "command": python_command(
+                    "import time; time.sleep(0.25); print('done_after_delay')"
+                ),
                 "yield_time_ms": 2000,
             },
             ctx,
@@ -318,7 +321,7 @@ def test_process_poll_preserves_canonical_action_name(tmp_path: Path) -> None:
     try:
         started = tools.execute(
             "process_start",
-            {"command": "python3 -c 'print(\"hello_poll\")'"},
+            {"command": python_command("print('hello_poll')")},
             ctx,
         )
         polled = tools.execute(

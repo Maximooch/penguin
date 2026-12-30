@@ -8,7 +8,6 @@ running and impossible to stop.
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,12 +15,11 @@ import pytest
 from penguin.tools.process_runtime import ProcessRuntime
 from penguin.tools.tool_manager import ToolManager
 from penguin.utils.parser import ActionExecutor
+from tests.tools.process_commands import QUIET_COMMAND, python_command
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
-
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX shell commands")
 
 
 @pytest.fixture
@@ -39,7 +37,8 @@ def executor(
 async def test_a_session_can_be_exited_and_entered_again(
     executor: ActionExecutor,
 ) -> None:
-    await executor._process_start("echo-loop: while read line; do echo got:$line; done")
+    command = python_command("while True: print('got:' + input())")
+    await executor._process_start(f"echo-loop: {command}")
     await executor._process_enter("echo-loop")
     first = await executor._process_send("one")
     await executor._process_exit("")
@@ -55,8 +54,8 @@ async def test_a_session_can_be_exited_and_entered_again(
 async def test_reusing_a_name_does_not_orphan_the_running_process(
     executor: ActionExecutor,
 ) -> None:
-    await executor._process_start("worker: sleep 30")
-    reused = await executor._process_start("worker: sleep 30")
+    await executor._process_start(f"worker: {QUIET_COMMAND}")
+    reused = await executor._process_start(f"worker: {QUIET_COMMAND}")
     stopped = await executor._process_stop("worker")
 
     assert "already" in reused.lower() or "exists" in reused.lower()
