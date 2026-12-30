@@ -3107,7 +3107,7 @@ class ToolManager:
                 "read_file": lambda: self._execute_file_operation(
                     "read_file", tool_input, file_root=file_root
                 ),
-                "read_ref": lambda: self._execute_read_ref(tool_input),
+                "read_ref": lambda: self._execute_read_ref(tool_input, effective_context),
                 "tool_search": lambda: self._execute_tool_search(tool_input),
                 "read_image": lambda: self.execute_read_image(
                     tool_input.get("path", ""),
@@ -3553,15 +3553,22 @@ class ToolManager:
     def add_message_to_search(self, message):
         self.grep_search.add_message(message)
 
-    def _execute_read_ref(self, tool_input: Dict[str, Any]) -> Dict[str, Any]:
+    def _execute_read_ref(
+        self, tool_input: Dict[str, Any], context: Optional[dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Read a slice or grep matches from an oversized tool output handle."""
         from penguin.tools.output_handles import read_ref
+        from penguin.tools.process_tools import process_owner
 
+        active = get_current_execution_context_dict()
+        if not (active.get("session_id") or active.get("conversation_id")):
+            active = context or active
         return read_ref(
             str(tool_input.get("handle") or ""),
             offset=int(tool_input.get("offset") or 0),
             limit=int(tool_input.get("limit") or 4000),
             grep=tool_input.get("grep"),
+            owner=process_owner(active),
         )
 
     def _execute_tool_search(self, tool_input: Dict[str, Any]) -> Dict[str, Any]:
