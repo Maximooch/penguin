@@ -105,6 +105,13 @@ class ConversationSystem:
         self.system_prompt = prompt
         self.system_prompt_sent = False
 
+    def _require_writable_session(self) -> None:
+        """Stop a stale view before changing messages or native tool records."""
+        if callable(
+            getattr(type(self.session_manager), "require_writable_session", None)
+        ):
+            self.session_manager.require_writable_session(self.session)
+
     def add_message(
         self,
         role: str,
@@ -128,6 +135,8 @@ class ConversationSystem:
         Returns:
             The created Message object
         """
+        self._require_writable_session()
+
         # Set default category based on role if not specified
         if category is None:
             if role == "system":
@@ -340,6 +349,7 @@ class ConversationSystem:
         Returns:
             The created Message object for the tool result.
         """
+        self._require_writable_session()
         # Only the immediately preceding call group can own a result. A new
         # user message or context note ends that group, even after a silent turn.
         last_assistant_message = None

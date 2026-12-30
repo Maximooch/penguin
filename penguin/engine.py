@@ -647,6 +647,14 @@ class _ScopedConversationManager:
         if session is None:
             return cloned
 
+        # Clone the selected view, preserving the store's one writable object
+        # per session. Stream commits, tool results and saves must all observe
+        # the same transcript. A later load still only switches this view.
+        store = getattr(conversation, "session_manager", None)
+        if callable(getattr(type(store), "session_for_request", None)):
+            cloned.session = store.session_for_request(session)
+            return cloned
+
         try:
             cloned_session = copy.copy(session)
             if isinstance(getattr(session, "messages", None), list):
@@ -3488,17 +3496,29 @@ class Engine:
                     "session_id": scope.session_id,
                     "conversation_id": scope.conversation_id,
                 }
-                if api_client is not None and handler_has_pending_tool_call(api_client):
-                    try:
-                        sig = inspect.signature(finalizer)
-                    except (TypeError, ValueError):
-                        pass
-                    else:
-                        if "has_pending_tool_calls" in sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in sig.parameters.values()
-                        ):
-                            finalize_kwargs["has_pending_tool_calls"] = True
+                try:
+                    sig = inspect.signature(finalizer)
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    store = getattr(cm.conversation, "session_manager", None)
+                    if "target_conversation" in sig.parameters and callable(
+                        getattr(type(store), "require_writable_session", None)
+                    ):
+                        store.require_writable_session(cm.conversation.session)
+                        finalize_kwargs["target_conversation"] = cm.conversation
+                    if (
+                        api_client is not None
+                        and handler_has_pending_tool_call(api_client)
+                        and (
+                            "has_pending_tool_calls" in sig.parameters
+                            or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                        )
+                    ):
+                        finalize_kwargs["has_pending_tool_calls"] = True
                 finalized = finalizer(**finalize_kwargs)
             except BaseException:
                 # Finalization itself can be cancelled during a reasoning

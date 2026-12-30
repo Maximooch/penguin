@@ -153,7 +153,12 @@ class SessionCopies:
                 old = originals[manager].get(new.id)
                 if old is not None:
                     vars(old).update(vars(new))
-                    manager.sessions[new.id] = (old, False)
+                    with manager._dirty_lock:
+                        # A transfer refreshes existing references in place.
+                        # The temporary write object must not own future turns.
+                        manager._bind_session(new.id, old)
+                        if new.id in manager.sessions:
+                            manager.sessions[new.id] = (old, False)
                 current = manager.current_session
                 if current is not None and current.id == new.id:
                     vars(current).update(vars(new))
@@ -166,6 +171,7 @@ def _rollback_on_failure(
     """Retain the files and small cache entries touched by a multi-session write."""
     paths = [store.index_path]
     cached = {}
+    owners = {}
     for session in sessions:
         for backup in (False, True):
             paths.append(
@@ -173,6 +179,8 @@ def _rollback_on_failure(
             )
         if session.id in store.sessions:
             cached[session.id] = store.sessions[session.id]
+        if (owner := store._live_sessions.get(session.id)) is not None:
+            owners[session.id] = owner
     before = {
         path: path.read_text(encoding="utf-8") if path.exists() else None
         for path in paths
@@ -182,7 +190,7 @@ def _rollback_on_failure(
     pending = store._pending_async_saves.copy()
     completed = False
     try:
-        yield {sid: value[0] for sid, value in cached.items()}
+        yield owners
         completed = True
     finally:
         if not completed:
@@ -190,7 +198,10 @@ def _rollback_on_failure(
             store.session_index.update(index)
             store._saved_index = baseline
             store._last_index_stat = None
-            store.sessions.update(cached)
+            with store._dirty_lock:
+                for session in sessions:
+                    store._bind_session(session.id, owners.get(session.id))
+                store.sessions.update(cached)
             store._pending_async_saves.update(pending)
             errors = []
             for path, text in reversed(before.items()):

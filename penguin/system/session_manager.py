@@ -91,6 +91,15 @@ class SessionManager:
         # session changed while it was being serialised.
         self._dirty_lock = threading.Lock()
         self._revisions: dict[str, int] = {}
+        # A request may outlive its LRU entry. Weak references distinguish an
+        # eviction (still writable) from an explicit replacement or deletion
+        # without retaining the transcript or one tombstone per past session.
+        self._live_sessions: weakref.WeakValueDictionary[str, Session] = (
+            weakref.WeakValueDictionary()
+        )
+        self._retired_sessions: weakref.WeakValueDictionary[int, Session] = (
+            weakref.WeakValueDictionary()
+        )
         self._saved_index: dict[str, dict[str, Any]] | None = None
         self._last_index_stat: tuple[int, int, int] | None = None
         self._async_save_lock = threading.Lock()
@@ -501,11 +510,37 @@ class SessionManager:
         self.current_session = result.session
         return result.session
 
+    def _bind_session(self, session_id: str, session: Session | None) -> None:
+        """Change the owner of an ID while holding the dirty-state lock."""
+        previous = self._live_sessions.get(session_id)
+        if previous is session:
+            return
+        if previous is not None:
+            self._retired_sessions[id(previous)] = previous
+        if session is None:
+            self._live_sessions.pop(session_id, None)
+        else:
+            self._retired_sessions.pop(id(session), None)
+            self._live_sessions[session_id] = session
+
+    def session_for_request(self, session: Session) -> Session:
+        """Bind a new conversation view without switching the current session."""
+        with self._dirty_lock:
+            return self._live_sessions.get(session.id, session)
+
+    def require_writable_session(self, session: Session) -> None:
+        """Reject a request still holding a replaced or deleted object."""
+        with self._dirty_lock:
+            if self._retired_sessions.get(id(session)) is session:
+                raise ValueError("Session has been replaced or deleted")
+
     @synchronized_store
     def _add_to_session_cache(self, session_id: str, session: Session) -> None:
         """Add a session to the cache, managing the LRU behavior."""
         # Add to sessions cache
-        self.sessions[session_id] = (session, False)  # False = not modified
+        with self._dirty_lock:
+            self._bind_session(session_id, session)
+            self.sessions[session_id] = (session, False)  # False = not modified
 
         # If we've exceeded max_sessions_in_memory, evict the least recently
         # used session that is saved. A session whose save fails stays in
@@ -599,6 +634,7 @@ class SessionManager:
 
         validate_session_id(session.id)
         try:
+            self.require_writable_session(session)
             backup_path = session_path(
                 self.base_path, session.id, self.format, backup=True
             )
@@ -631,12 +667,13 @@ class SessionManager:
                     [stat.st_mtime_ns, stat.st_size],
                 )
                 if self._save_index(self.session_index) is False:
-                    if session.id in self.sessions:
+                    if self.sessions.get(session.id, (None,))[0] is session:
                         self.sessions[session.id] = (session, True)
                     return False
 
             # Clean only if nothing changed since the snapshot was taken.
             with self._dirty_lock:
+                self._bind_session(session.id, session)
                 still_modified = self._revisions.get(session.id, 0) != saved_revision
                 if session.id in self.sessions:
                     self.sessions[session.id] = (session, still_modified)
@@ -649,7 +686,7 @@ class SessionManager:
 
         except (OSError, ValueError, TypeError, RecursionError) as e:
             logger.error(f"Error saving session {session.id}: {e!s}")
-            if session.id in self.sessions:
+            if self.sessions.get(session.id, (None,))[0] is session:
                 self.sessions[session.id] = (session, True)
             return False
 
@@ -697,6 +734,7 @@ class SessionManager:
             raise ValueError("No source session provided for continuation")
 
         live_id = validate_session_id(source_session.id)
+        self.require_writable_session(source_session)
         source_token_count = source_session.total_tokens
         now = datetime.now().isoformat()
 
@@ -913,6 +951,7 @@ class SessionManager:
                         self._save_index(self.session_index)
                     raise
                 with self._dirty_lock:
+                    self._bind_session(session_id, None)
                     self.sessions.pop(session_id, None)
                     self._revisions.pop(session_id, None)
                 with self._async_save_lock:
@@ -960,6 +999,11 @@ class SessionManager:
         if session is not None and session.id != session_id:
             raise ValueError("Modified session ID mismatch")
         with self._dirty_lock:
+            if (
+                session is not None
+                and self._retired_sessions.get(id(session)) is session
+            ):
+                raise ValueError("Session has been replaced or deleted")
             if session_id in self.sessions:
                 cached, _ = self.sessions[session_id]
                 if session is not None and cached is not session:
@@ -971,6 +1015,7 @@ class SessionManager:
             target = session or self.current_session
             if target is None or target.id != session_id:
                 raise KeyError("No session object for modified session")
+            self.require_writable_session(target)
             if session_id not in self.sessions:
                 self._add_to_session_cache(session_id, target)
             self.mark_session_modified(session_id, session=target)
