@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import socket
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import httpx
@@ -26,6 +26,9 @@ from penguin.system.execution_context import get_current_execution_context
 from tests.llm.openrouter_wire.sse import answer
 
 from .responses_wire import block_network, reply
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _ROUTES = {
     "codex": "openai.codex_oauth.responses",
@@ -181,9 +184,13 @@ def test_smoke_needs_separate_consent_and_credentials(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", _ROUTES)
 async def test_offline_smoke_uses_one_scoped_request_without_tools(
-    core: Any, monkeypatch: pytest.MonkeyPatch, route: str
+    core: Any, monkeypatch: pytest.MonkeyPatch, route: str, tmp_path: Path
 ) -> None:
     block_network(monkeypatch)
+    # A fresh tokenizer cache can trigger an unrelated vocabulary download.
+    # This test exercises the transport and child lifetime, not token estimates.
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "empty-vocabulary"))
+    monkeypatch.setattr(APIClient, "count_tokens", lambda *_args, **_kw: 17)
     prefix = f"PENGUIN_LIVE_CHILD_{route.upper()}"
     monkeypatch.setenv(prefix, "1")
     monkeypatch.setenv(

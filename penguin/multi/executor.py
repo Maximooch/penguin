@@ -552,6 +552,13 @@ class AgentExecutor:
             if isinstance(error, TimeoutError):
                 await self._stop_work(agent_task)
             self._settle(agent_task, classify_agent_result(error))
+        except BaseException as error:
+            # Control-flow exceptions must still release runtime ownership.
+            try:
+                await self._stop_work(agent_task)
+            finally:
+                self._settle(agent_task, classify_agent_result(error))
+            raise
         finally:
             _CURRENT_AGENT_TASK.reset(token)
 
