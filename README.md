@@ -57,6 +57,8 @@ Other entrypoints:
 - `ptui` - direct TUI alias
 - `penguin-cli` - headless CLI for automation and scripts
 - `penguin-web` - FastAPI server for web/API usage
+- [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
+  optional per-user supervision on Linux and macOS
 
 ### Web Server Logs
 
