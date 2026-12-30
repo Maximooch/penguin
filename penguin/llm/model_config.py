@@ -32,6 +32,33 @@ OPENAI_SERVICE_TIERS = frozenset({"auto", "default", "flex", "priority", "ultraf
 SUSPICIOUS_MAX_OUTPUT_RATIO = 0.8
 
 
+def _token_limit(name: str, alias: str) -> int | None:
+    """Read a canonical integer limit with a deprecated compatibility fallback."""
+    raw = os.getenv(name)
+    if not raw:
+        raw = os.getenv(alias)
+        if raw:
+            warnings.warn(
+                f"{alias} is deprecated. Use {name} instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+
+
+def _output_limit() -> int | None:
+    return _token_limit("PENGUIN_MAX_OUTPUT_TOKENS", "PENGUIN_MAX_TOKENS")
+
+
+def _context_limit() -> int | None:
+    return _token_limit("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS", "PENGUIN_CONTEXT_WINDOW")
+
+
 def safe_context_window(context_length: Optional[int]) -> Optional[int]:
     """Return a buffered context window to leave headroom for prompts/responses."""
     if context_length is None or context_length <= 0:
@@ -427,12 +454,6 @@ class ModelConfig:
         if provider == "openai" and is_openai_astra_63(default_model):
             allowed_efforts.add("persistent")
 
-        max_output_env = os.getenv("PENGUIN_MAX_OUTPUT_TOKENS") or os.getenv(
-            "PENGUIN_MAX_TOKENS"
-        )  # TODO: renaming Penguin env vars
-        max_context_env = os.getenv("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS") or os.getenv(
-            "PENGUIN_CONTEXT_WINDOW"
-        )
         service_tier = (
             os.getenv("PENGUIN_OPENAI_SERVICE_TIER")
             or os.getenv("OPENAI_SERVICE_TIER")
@@ -443,8 +464,8 @@ class ModelConfig:
             provider=provider,
             client_preference=client_pref,
             api_base=None if local else os.getenv("PENGUIN_API_BASE"),
-            max_output_tokens=int(max_output_env) if max_output_env else None,
-            max_context_window_tokens=int(max_context_env) if max_context_env else None,
+            max_output_tokens=_output_limit(),
+            max_context_window_tokens=_context_limit(),
             temperature=float(os.getenv("PENGUIN_TEMPERATURE"))
             if os.getenv("PENGUIN_TEMPERATURE")
             else 0.7,
@@ -593,35 +614,14 @@ class ModelConfig:
             ),
             max_output_tokens=model_specific.get("max_output_tokens")
             or model_specific.get("max_tokens")
-            or (
-                int(
-                    os.getenv("PENGUIN_MAX_OUTPUT_TOKENS")
-                    or os.getenv("PENGUIN_MAX_TOKENS")
-                )
-                if (
-                    os.getenv("PENGUIN_MAX_OUTPUT_TOKENS")
-                    or os.getenv("PENGUIN_MAX_TOKENS")
-                )
-                else None
-            ),
+            or _output_limit(),
             max_context_window_tokens=model_specific.get("max_context_window_tokens")
             or model_specific.get("context_window")
-            or (
-                int(
-                    os.getenv("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS")
-                    or os.getenv("PENGUIN_CONTEXT_WINDOW")
-                )
-                if (
-                    os.getenv("PENGUIN_MAX_CONTEXT_WINDOW_TOKENS")
-                    or os.getenv("PENGUIN_CONTEXT_WINDOW")
-                )
-                else None
-            ),
-            temperature=model_specific.get("temperature")
-            or (
-                float(os.getenv("PENGUIN_TEMPERATURE"))
-                if os.getenv("PENGUIN_TEMPERATURE")
-                else 0.7
+            or _context_limit(),
+            temperature=(
+                model_specific["temperature"]
+                if model_specific.get("temperature") is not None
+                else float(os.getenv("PENGUIN_TEMPERATURE") or "0.7")
             ),
             streaming_enabled=model_specific.get("streaming_enabled", True),
             vision_enabled=model_specific.get("vision_enabled"),

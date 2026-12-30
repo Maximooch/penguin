@@ -170,9 +170,10 @@ PENGUIN_MODEL=openai/gpt-5                   # Legacy fallback model id
 PENGUIN_PROVIDER=openrouter                  # Legacy fallback provider
 PENGUIN_TEMPERATURE=0.7
 PENGUIN_MAX_OUTPUT_TOKENS=4000
-PENGUIN_MAX_TOKENS=4000                      # Accepted alias for max output tokens
+PENGUIN_MAX_TOKENS=4000                      # Deprecated alias for PENGUIN_MAX_OUTPUT_TOKENS
 PENGUIN_MAX_HISTORY_TOKENS=200000
 PENGUIN_MAX_CONTEXT_WINDOW_TOKENS=200000
+PENGUIN_CONTEXT_WINDOW=200000                # Deprecated alias for PENGUIN_MAX_CONTEXT_WINDOW_TOKENS
 PENGUIN_CONTEXT_SAFETY_FRACTION=0.85
 PENGUIN_STREAMING_ENABLED=true
 PENGUIN_USE_RESPONSES_API=true
@@ -351,8 +352,8 @@ output:
 
 # --- Diagnostics ---
 diagnostics:
-  enabled: true
-  verbose_logging: true
+  enabled: false
+  # A diagnostic value only. Request limits come from the selected model.
   max_context_tokens: 400000
   log_to_file: false
   log_path: null
