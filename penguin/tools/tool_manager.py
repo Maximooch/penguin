@@ -68,6 +68,7 @@ from penguin.tools.editing.registry import (
     get_edit_tool_public_names,
     get_edit_tool_schemas,
 )
+from penguin.tools.browser_observations import BrowserObservations, is_browser_action
 from penguin.tools.browser_harness_tools import (
     BrowserHarnessCleanupTool,
     BrowserHarnessClickTool,
@@ -193,6 +194,7 @@ class ToolManager:
             self.fast_startup = fast_startup
             self.tool_capability_policy = ToolCapabilityPolicy.from_environment()
             self.browser_config = BrowserConfig.from_config(config)
+            self.browser_observations = BrowserObservations(self.browser_config)
             roots = resolve_tool_roots(config)
             self.project_root = str(roots.project)
             self.workspace_root = str(roots.workspace)
@@ -3344,11 +3346,14 @@ class ToolManager:
             }
 
             private = private_tool_diagnostics(tool_name)
-            diagnostic_tool_input = (
-                {"child": "<private>"}
-                if private
-                else self._redact_tool_input_for_diagnostics(tool_name, tool_input)
-            )
+            if is_browser_action(tool_name):
+                diagnostic_tool_input = {"browser": "<private>"}
+            elif private:
+                diagnostic_tool_input = {"child": "<private>"}
+            else:
+                diagnostic_tool_input = self._redact_tool_input_for_diagnostics(
+                    tool_name, tool_input
+                )
             logging.info(
                 "Executing tool: %s (canonical=%s) with input: %s",
                 requested_tool_name,
@@ -3375,16 +3380,19 @@ class ToolManager:
                     )
                 else:
                     result = tool_map[tool_name]()
+                    if is_browser_action(tool_name):
+                        self.browser_observations.record(
+                            tool_name, effective_context, result
+                        )
                 if result is None or (isinstance(result, list) and len(result) == 0):
                     result = {"result": "No results found or empty directory."}
                 if private:
                     logger.info("Child tool %s completed (content omitted)", tool_name)
                     return result
-                if tool_name not in {
+                if not is_browser_action(tool_name) and tool_name not in {
                     "conversation_search",
                     "conversation_open",
                     "grep_search",
-                    "browser_open_tab",
                 }:
                     result_text = str(result if result is not None else "")
                     preview = (
@@ -3801,19 +3809,12 @@ class ToolManager:
                 output_dir,
             )
             artifact = result.get("artifact") if isinstance(result, dict) else None
-            identity = result.get("identity") if isinstance(result, dict) else None
             artifact_image_path = (
                 artifact.get("image_path") if isinstance(artifact, dict) else None
             )
             _browser_tool_log_info(
-                "browser.tool.used name=%s bu_name=%s session=%s agent=%s "
-                "filepath=%s artifact_image_path=%s image_artifact=%s status=%s",
+                "browser.tool.used name=%s image_artifact=%s status=%s",
                 "browser_harness_screenshot",
-                identity.get("bu_name") if isinstance(identity, dict) else None,
-                identity.get("session_id") if isinstance(identity, dict) else None,
-                identity.get("agent_id") if isinstance(identity, dict) else None,
-                result.get("filepath") if isinstance(result, dict) else None,
-                artifact_image_path,
                 bool(artifact_image_path),
                 "error" if isinstance(result, dict) and result.get("error") else "ok",
             )

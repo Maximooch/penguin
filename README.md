@@ -236,8 +236,10 @@ a trusted local checkout in the same environment.
 uv tool install --with-editable /path/to/browser-harness "penguin-ai[browser]"
 ```
 
-Use `browser_status` only with permission to attach to the Chrome profile.
-It can start the local daemon and inspect the current tab. On Python 3.10 or without
+In the [dashboard](docs/docs/usage/web_interface.md#browser-status), choose
+**Refresh status** to check installation and recent activity without opening
+Chrome. The `browser_status` tool can start a daemon and inspect the current
+tab, so use it only with permission to attach. On Python 3.10 or without
 browser-harness, use the separate `pydoll_browser_*` tools. In your user
 configuration, `browser.backend` accepts `auto`, `harness`, `pydoll`, or
 `disabled`. See [browser settings](docs/docs/api_reference/tool_manager.md#browser-settings)

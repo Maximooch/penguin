@@ -7,8 +7,10 @@ Penguin's base install and Python 3.10 users are not penalized.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import importlib
 import importlib.metadata
+import json
 import logging
 import os
 import re
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from penguin.security.approval_owner import approval_owner
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.tools import browser_backend
 from penguin.tools.browser_open import open_tab_bounded
@@ -75,6 +78,9 @@ class BrowserHarnessAdapter:
         self.execution_context = (
             execution_context or get_current_execution_context_dict()
         )
+        # Isolated navigation runs on its own thread without the request's
+        # context variables. Capture the verified principal before handing off.
+        self._owner = approval_owner()
 
     @property
     def session_id(self) -> Optional[str]:
@@ -93,6 +99,16 @@ class BrowserHarnessAdapter:
     @property
     def name(self) -> str:
         configured = self.config.get("name") or self.config.get("bu_name")
+        if self._owner:
+            # A configured name can collide across credentials, truncation or
+            # punctuation. Keep configured names and principals out of telemetry.
+            scope = json.dumps(
+                [self._owner, self.session_id, self.agent_id, configured]
+            )
+            suffix = hashlib.blake2s(
+                scope.encode(), digest_size=12, person=b"pgn-brws"
+            ).hexdigest()
+            return f"penguin-{suffix}"
         if configured:
             return _slug(str(configured))
         if self.session_id or self.agent_id:
@@ -483,6 +499,10 @@ class BrowserHarnessAdapter:
         dry_run: bool,
     ) -> dict[str, Any]:
         target_name = _slug(name or self.name)
+        if self._owner and (target_name != self.name or force or not owned_only):
+            return {
+                "error": "Cleanup requires this session's Penguin-owned daemon."
+            }
         record = self.ownership_store.get(target_name)
         owned_by_penguin = bool(record and record.get("started_by_penguin"))
 
