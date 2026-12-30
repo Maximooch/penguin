@@ -26,9 +26,11 @@ from ...contracts import (
     LLMUsage,
     ProviderRequestStatus,
     StreamCallback,
+    stable_payload_hash,
 )
 from ...provider_transform import build_llm_error, extract_retry_after_seconds
-from ...tool_call_accumulator import ToolCallAccumulator
+from ...request_state import RequestStateOwner, scoped_request
+from ...retry import AttemptGroup, ProviderRetryPolicy, wait_for_retry
 from .chat_completions_protocol import (
     build_chat_completions_body,
     normalize_chat_usage,
@@ -100,7 +102,7 @@ class LinkProviderConfig:
         )
 
 
-class LinkProvider:
+class LinkProvider(RequestStateOwner):
     """Send one Penguin model invocation through Link's authorized broker."""
 
     provider = "link"
@@ -125,13 +127,6 @@ class LinkProvider:
         self.context = context
         self.config = config
         self._http_client = http_client
-        self._last_usage = LLMUsage()
-        self._last_error: LLMError | None = None
-        self._last_lifecycle: LLMRequestLifecycle | None = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._tool_calls = ToolCallAccumulator()
-        self._last_provider_data: dict[str, Any] = {}
 
     def get_capabilities(self) -> LLMProviderCapabilities:
         return LLMProviderCapabilities(
@@ -177,6 +172,14 @@ class LinkProvider:
             provider_data={"execution_source": "link_gateway"},
         )
 
+    @property
+    def owns_reconnects(self) -> bool:
+        """Standalone runtime-token calls handle pre-dispatch reconnects."""
+        return (
+            self.config.runtime_token is not None
+            and self.config.protocol == "chat_completions"
+        )
+
     async def get_response(
         self,
         messages: list[dict[str, Any]],
@@ -186,7 +189,7 @@ class LinkProvider:
         stream_callback: StreamCallback | None = None,
         **kwargs: Any,
     ) -> str:
-        """Regenerate interrupted run-scoped inference without replaying tools.
+        """Reconnect only before dispatch. Never resubmit an uncertain charge.
 
         Args:
             messages: Current context, including already-completed tool results.
@@ -203,12 +206,16 @@ class LinkProvider:
             LLMProviderError: An authoritative provider or authorization failure.
             asyncio.CancelledError: User Stop or runtime shutdown.
         """
-        recoverable = (
-            self.config.runtime_token is not None
-            and self.config.protocol == "chat_completions"
+        recoverable = self.owns_reconnects
+        runtime_managed = kwargs.pop("_runtime_managed_retries", False)
+        reconnects = recoverable and not runtime_managed
+        policy = ProviderRetryPolicy(
+            max_retries=2 if reconnects else 0, initial_delay_seconds=1.0
         )
-        delay = 1.0
+        group = AttemptGroup() if reconnects else None
+        attempt = 0
         while True:
+            attempt += 1
             chunks: list[tuple[str, str]] = []
 
             def collect(text: str, message_type: str = "assistant") -> None:
@@ -224,30 +231,32 @@ class LinkProvider:
                     **kwargs,
                 )
             except LLMProviderError as exc:
-                if not recoverable or not (
-                    exc.error.category in {ErrorCategory.NETWORK, ErrorCategory.TIMEOUT}
-                    or exc.error.status_code
-                    in {429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
+                if group is not None:
+                    group.record(self._response.lifecycle, attempt)
+                if (
+                    group is None
+                    or attempt > policy.max_retries
+                    or not exc.retryable
+                    or exc.error.provider_data.get("dispatch_state")
+                    not in {"not_started", "provider_rejected"}
+                    or chunks
                 ):
                     raise
-                # This is a NEW model attempt, not replay of an uncertain charge.
-                # Keep the same completed tool context; never expose failed deltas.
-                kwargs = {**kwargs, "invocation_id": str(uuid.uuid4())}
-                if self._last_lifecycle is not None:
-                    self._last_lifecycle.advance(ProviderRequestStatus.RETRYING)
-                try:
-                    await asyncio.sleep(max(delay, exc.error.retry_after_seconds or 0))
-                except asyncio.CancelledError:
-                    if self._last_lifecycle is not None:
-                        self._last_lifecycle.advance(ProviderRequestStatus.CANCELLED)
-                    raise
-                delay = min(delay * 2, 30.0)  # Connection backoff, not a run deadline.
+                group.previous_error_category = exc.category.value
+                kwargs.pop("invocation_id", None)
+                await wait_for_retry(
+                    policy.delay(attempt, exc.retry_after_seconds),
+                    self._response.lifecycle,
+                )
                 continue
+            if group is not None:
+                group.record(self._response.lifecycle, attempt)
             if recoverable:
                 for text, message_type in chunks:
                     await _emit(stream_callback, text, message_type)
             return result
 
+    @scoped_request
     async def _get_response_once(
         self,
         messages: list[dict[str, Any]],
@@ -272,13 +281,12 @@ class LinkProvider:
             status=ProviderRequestStatus.RUNNING,
             stream=stream,
             transport="link_sse" if stream else "link_http",
+            request_payload_hash=stable_payload_hash(body),
             started_at=time.time(),
             last_event_at=time.time(),
             provider_data={"protocol": protocol, "route": route},
         )
-        self._last_lifecycle = lifecycle
-        self._last_error = None
-        self._tool_calls.discard()
+        self._response.lifecycle = lifecycle
 
         try:
             client = await self._client()
@@ -329,12 +337,35 @@ class LinkProvider:
                             )
                         )
                 result = self._parse_buffered(protocol, payload)
+                lifecycle.terminal_event = "completion"
                 self._capture_response_headers(response.headers)
 
             text, reasoning, tool_calls, usage, finish, provider_data = result
-            self._last_usage = usage
-            self._last_reasoning = reasoning
+            self._response.usage = usage.to_dict()
+            self._response.reasoning = reasoning
             self._tool_calls.discard()
+            if provider_data.get("status") == "incomplete":
+                finish = FinishReason.LENGTH
+            if finish is FinishReason.ERROR or (
+                tool_calls
+                and finish in {FinishReason.LENGTH, FinishReason.CONTENT_FILTER}
+            ):
+                # Never release a tool from a truncated or failed completion,
+                # even when its arguments happen to be syntactically valid.
+                raise LLMProviderError(
+                    build_llm_error(
+                        message="Link inference stopped before a usable completion.",
+                        provider="link",
+                        model=str(self.model_config.model),
+                        category=ErrorCategory.BAD_REQUEST,
+                        finish_reason=finish,
+                        retryable=False,
+                        provider_data={
+                            "dispatch_outcome": "terminal_failure",
+                            "tool_call_started": bool(tool_calls),
+                        },
+                    )
+                )
             for call in tool_calls:
                 self._tool_calls.add(
                     {
@@ -344,25 +375,37 @@ class LinkProvider:
                         "arguments": call.arguments,
                     }
                 )
-            self._last_finish_reason = finish
-            self._last_provider_data.update(provider_data)
+            self._response.finish_reason = finish
+            self._response.provider_data.update(provider_data)
             lifecycle.advance(
                 ProviderRequestStatus.COMPLETED,
                 finish_reason=finish,
                 provider_response_id=_optional_str(provider_data.get("response_id")),
-                provider_data=self._last_provider_data,
+                provider_data=self._response.provider_data,
             )
             return text
         except asyncio.CancelledError:
             lifecycle.advance(ProviderRequestStatus.CANCELLED)
             raise
         except LLMProviderError as error:
-            self._last_error = error.error
+            self._response.error = error.error
             lifecycle.finish(error=error.error, finish_reason=None)
             raise
         except (httpx.HTTPError, asyncio.TimeoutError) as error:
+            # Only errors before a connection is established prove the broker
+            # did not accept the invocation. Read/write errors are ambiguous.
+            not_started = (
+                isinstance(
+                    error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                )
+                and lifecycle.status is ProviderRequestStatus.RUNNING
+            )
             llm_error = build_llm_error(
-                message=f"Link inference transport outcome is uncertain: {error}",
+                message=(
+                    "Link inference connection failed before dispatch."
+                    if not_started
+                    else "Link inference transport outcome is uncertain."
+                ),
                 provider="link",
                 model=str(self.model_config.model),
                 category=(
@@ -370,10 +413,12 @@ class LinkProvider:
                     if isinstance(error, (httpx.TimeoutException, asyncio.TimeoutError))
                     else ErrorCategory.NETWORK
                 ),
-                retryable=False,
-                provider_data={"dispatch_outcome": "uncertain"},
+                retryable=not_started,
+                provider_data={"dispatch_state": "not_started"}
+                if not_started
+                else {"dispatch_outcome": "uncertain"},
             )
-            self._last_error = llm_error
+            self._response.error = llm_error
             lifecycle.finish(error=llm_error, finish_reason=None)
             raise LLMProviderError(llm_error) from error
         except Exception as error:
@@ -385,7 +430,7 @@ class LinkProvider:
                 retryable=False,
                 provider_data={"dispatch_outcome": "uncertain"},
             )
-            self._last_error = llm_error
+            self._response.error = llm_error
             lifecycle.finish(error=llm_error, finish_reason=None)
             raise LLMProviderError(llm_error) from error
 
@@ -396,19 +441,19 @@ class LinkProvider:
         return max((len(text) + 3) // 4, 1)
 
     def get_last_usage(self) -> dict[str, Any]:
-        return self._last_usage.to_dict()
+        return dict(self._response.usage)
 
     def get_last_error(self) -> LLMError | None:
-        return self._last_error
+        return self._response.error
 
     def get_last_request_lifecycle(self) -> LLMRequestLifecycle | None:
-        return self._last_lifecycle
+        return self._response.lifecycle
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
     def has_pending_tool_call(self) -> bool:
         return self._tool_calls.has_pending()
@@ -611,6 +656,7 @@ class LinkProvider:
                             }
                     elif event_type == "response.completed":
                         finish = FinishReason.STOP
+                        lifecycle.terminal_event = event_type
                         terminal_event_seen = True
                     elif (
                         event_type == "response.incomplete"
@@ -618,6 +664,7 @@ class LinkProvider:
                         == "max_output_tokens"
                     ):
                         finish = FinishReason.LENGTH
+                        lifecycle.terminal_event = event_type
                         terminal_event_seen = True
                     elif event_type in {
                         "response.failed",
@@ -684,6 +731,7 @@ class LinkProvider:
                     )
                     if candidate_finish != FinishReason.UNKNOWN:
                         finish = candidate_finish
+                        lifecycle.terminal_event = "finish_reason"
                         terminal_event_seen = True
 
         if not terminal_event_seen:
@@ -712,7 +760,7 @@ class LinkProvider:
             )
             for _, value in sorted(tool_calls.items())
         ]
-        if normalized_tools:
+        if normalized_tools and finish is FinishReason.STOP:
             finish = FinishReason.TOOL_CALLS
         return (
             "".join(text_parts),
@@ -752,8 +800,13 @@ class LinkProvider:
             error_payload.get("message") or fallback_detail or response.reason_phrase
         )
         dispatch_state = response.headers.get("x-link-dispatch-state", "unknown")
-        retryable = response.status_code == 429 or bool(
-            response.status_code >= 500 and dispatch_state == "not_started"
+        retryable = (
+            response.status_code == 429
+            and dispatch_state in {"not_started", "provider_rejected"}
+        ) or (
+            response.status_code
+            in {500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
+            and dispatch_state == "not_started"
         )
         error = build_llm_error(
             message=detail,
@@ -780,7 +833,7 @@ class LinkProvider:
         for header, key in names.items():
             value = headers.get(header)
             if value:
-                self._last_provider_data[key] = value
+                self._response.provider_data[key] = value
 
 
 def _responses_stream_error_message(

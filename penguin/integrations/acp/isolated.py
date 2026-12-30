@@ -278,13 +278,9 @@ class IsolatedACPAgent:
             pool = runtime.services.values.get("connection_pool")
             if pool is not None:
                 await pool.close_all()
-            store = runtime.agent._registry.store
-            stopper = getattr(store, "_stop_auto_save", None)
-            if stopper is not None:
-                stopper.set()
-                thread = getattr(store, "_auto_save_thread", None)
-                if thread is not None:
-                    await asyncio.to_thread(thread.join, 1)
+            from penguin.core_runtime.session_lookup import close_session_stores
+
+            await asyncio.to_thread(close_session_stores, runtime.agent.core)
 
     async def aclose(self):
         self._closed = True

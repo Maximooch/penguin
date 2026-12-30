@@ -8,6 +8,8 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any
 
+from penguin.llm.provider_events import public_provider_error
+
 __all__ = [
     "SessionRun",
     "active_request_count",
@@ -351,7 +353,15 @@ async def finalize_process_response(
 
     conversation_manager.save()
 
-    if _should_emit_assistant_event(response, streaming=streaming):
+    failure = public_provider_error(response) if isinstance(response, dict) else None
+    if failure is not None:
+        emit_error = getattr(owner, "_emit_opencode_assistant_error", None)
+        if callable(emit_error):
+            try:
+                await emit_error(failure["message"], error=failure, agent_id=agent_id)
+            except Exception:
+                log.warning("Failed to emit provider error to OpenCode", exc_info=True)
+    elif _should_emit_assistant_event(response, streaming=streaming):
         assistant_message = response["assistant_response"]
         log.debug("Emitting assistant message event: %s…", assistant_message[:30])
         await owner.emit_ui_event(

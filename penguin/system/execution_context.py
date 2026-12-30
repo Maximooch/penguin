@@ -31,6 +31,7 @@ class ExecutionContext:
     permission_mode: Optional[str] = None
     approval_policy: Optional[dict[str, Any]] = None
     allowed_roots: Optional[tuple[str, ...]] = None
+    require_existing_session: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Return a dictionary representation for compatibility with existing APIs."""
@@ -48,6 +49,7 @@ class ExecutionContext:
             "permission_mode": self.permission_mode,
             "approval_policy": self.approval_policy,
             "allowed_roots": self.allowed_roots,
+            "require_existing_session": self.require_existing_session,
         }
 
 

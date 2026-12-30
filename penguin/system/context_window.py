@@ -1,61 +1,32 @@
-# It could use some improvements, but it's a good start.
+"""Track token budgets and trim message categories by priority and recency."""
 
-"""
-Context window management for managing token budgets and content trimming.
-
-This module provides tools to:
-1. Track token usage across different message categories
-2. Manage trimming strategies based on content types
-3. Handle special content types like images
-4. Ensure context windows don't exceed model limits
-"""
-
-# Future ideas:
-# - Make the budgets dynamic based on the content of the messages. Maybe?
-# - Don't hardcode the categories, make them configurable. Which means here it deals with the budgets of categories based on the priority they're infered from the config.
-
-# for multi/sub-agents, each will have their own context window manager that sits in that agent's shared context window manager
-# they will also be able to inherit some settings from the parent context window manager
-# these can't be too big, but they can't be too small either.
-# this is one of the reasons i wanted to split out conversation modules (where the conversation can be processed like a queue)
-# if its in that, then its a different conversation as far as the context window manager is concerned
-# in theory, this could extend to tool calls themselves, that could then have their own context window manager
-# yeah, an agent calling a tool that calls a tool that calls a tool etc
-
-"""
-Possibly in terms of Cognitive Architectures, Context Windows could be representated as States/Objects 
-that can be accessed by more than just one Agent. 
-
-Meaning you could have sub-agents that represent functions similar to what a Human brain could do 
-in terms of short/long term memory.
-"""
-
-# Also worth having a features / roadmap / competitors analysis.md files, for Penguin and what others are doing.
-
-# TODO:
-# - Add a function to get the total token usage for a session
-# - Add a function to get the token usage for a specific category
-# - Add a function to get the token usage as a percentage of the total budget
-# - Add a function to get the token usage for a specific message
-# - Add a function to get the token usage for a specific message category
-# - Add a function to get the token usage for a specific message role
-
-# TODO:
-# - Don't hardcode the categories, make them configurable. Which means here it deals with the budgets of categories based on the priority they're infered from the config.
-# - Make the budgets dynamic based on the content of the messages. Maybe?
-
-
+import copy
 import logging
 import warnings
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Dict, List, Optional, Union, Any, Callable, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
+from penguin.config_context import ContextPolicy, ContextProviderCapabilities
+from penguin.constants import (
+    CONTEXT_UNCATEGORIZED_BUDGET_FRACTION,
+    DEFAULT_MAX_CONTEXT_IMAGES,
+    get_default_context_window_emergency_fallback_tokens,
+)
+from penguin.system.context_messages import native_exchanges
 from penguin.system.state import Message, MessageCategory, Session
+from penguin.utils.errors import ContextWindowExceededError
 
-from penguin.constants import CONTEXT_UNCATEGORIZED_BUDGET_FRACTION
-
-from penguin.constants import get_default_context_window_emergency_fallback_tokens
+__all__ = [
+    "ContextPolicy",
+    "ContextProviderCapabilities",
+    "ContextWindowManager",
+    "TokenBudget",
+    "TruncationEvent",
+    "TruncationTracker",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -72,15 +43,6 @@ def _content_chars(value: Any) -> int:
     if isinstance(value, str):
         return len(value)
     return len(str(value))
-
-
-def _message_preview(value: Any, limit: int = 120) -> str:
-    """Return a compact single-line message preview for logs."""
-
-    text = str(value or "").replace("\n", "\\n")
-    if len(text) <= limit:
-        return text
-    return text[: max(limit - 3, 0)] + "..."
 
 
 @dataclass
@@ -182,95 +144,117 @@ class ContextWindowManager:
 
     def __init__(
         self,
-        model_config=None,
-        token_counter: Optional[Callable[[Any], int]] = None,
-        api_client=None,
-        config_obj: Optional[Any] = None,
-        max_context_images: Optional[int] = None,
-    ):
-        """
-        Initialize the context window manager.
+        model_config: Any = None,
+        token_counter: Callable[[Any], int] | None = None,
+        api_client: Any = None,
+        config_obj: Any = None,
+        max_context_images: int | None = None,
+        *,
+        policy: ContextPolicy | None = None,
+    ) -> None:
+        """Resolve settings once, separate from model-specific input capacity."""
+        if config_obj is None:
+            from penguin.config import config as config_obj
 
-        Args:
-            model_config: Optional model configuration with token limits
-            token_counter: Function to count tokens for content
-            api_client: API client for token counting
-            max_context_images: Maximum images to retain before trimming oldest
-        """
-        # Initialize truncation tracker
-        self.truncation_tracker = TruncationTracker()
-
-        # Max images to keep in context (trim oldest when exceeded)
-        from penguin.constants import DEFAULT_MAX_CONTEXT_IMAGES
-
-        self.max_context_images = (
-            max_context_images
-            if max_context_images is not None
-            else DEFAULT_MAX_CONTEXT_IMAGES
+        self.policy = policy or ContextPolicy.from_config(config_obj)
+        self._fallback_model = (
+            config_obj.get("model")
+            if isinstance(config_obj, dict)
+            else getattr(config_obj, "model_config", None)
         )
+        self._explicit_counter = token_counter
+        self.include_message_framing = False
+        self.protected_ids: frozenset[str] = frozenset()
+        self.recent_output_ids: frozenset[str] = frozenset()
+        self.extra_message_tokens: Callable[[Message], int] | None = None
+        self.reserved_tokens = 0
+        self.artifact_dir: Path | None = None
+        self.max_context_images = max(
+            0,
+            DEFAULT_MAX_CONTEXT_IMAGES
+            if max_context_images is None
+            else max_context_images,
+        )
+        self.truncation_tracker = TruncationTracker()
+        self._budgets: dict[MessageCategory, TokenBudget] = {}
+        self.configure_model(model_config, api_client)
 
-        # Context window budget - get from config.yml model.context_window
-        # NOTE: context_window = INPUT capacity (history), max_output_tokens = OUTPUT limit (generation)
-        self.max_context_window_tokens = None
-
-        try:
-            from penguin.config import config
-            from penguin.llm.model_config import safe_context_window
-
-            if "model" in config and isinstance(config["model"], dict):
-                raw_context_window = config["model"].get("context_window")
-                if raw_context_window:
-                    # Apply 85% safety fraction to leave headroom for prompts/responses
-                    self.max_context_window_tokens = safe_context_window(
-                        raw_context_window
-                    )
-                    logger.info(
-                        f"Context window: {self.max_context_window_tokens} tokens (85% of {raw_context_window})"
-                    )
-        except (ImportError, AttributeError):
-            pass
-
-        if not self.max_context_window_tokens:
-            logger.error(
-                "No context_window configured! Set 'model.context_window' in config.yml. "
-                f"Using emergency fallback of {get_default_context_window_emergency_fallback_tokens()} tokens."
-            )
-            self.max_context_window_tokens = (
-                get_default_context_window_emergency_fallback_tokens()
-            )
-
-        # Try to get token counter with clearer logging
-        if token_counter:
-            logger.info("Using explicit token counter")
-            self.token_counter = token_counter
-        elif api_client and hasattr(api_client, "count_tokens"):
-            logger.info(
-                f"Using API client token counter from {getattr(api_client.client_handler, 'provider', 'unknown') if hasattr(api_client, 'client_handler') else 'unknown'}"
-            )
-            self.token_counter = api_client.count_tokens
-        elif (
-            model_config
-            and hasattr(model_config, "api_client")
-            and model_config.api_client
-        ):
-            logger.info(f"Using model_config.api_client token counter")
-            self.token_counter = model_config.api_client.count_tokens
-        else:
-            # No API client, make a best effort
-            try:
-                from penguin.utils.diagnostics import diagnostics
-
-                self.token_counter = diagnostics.count_tokens
-                logger.info("Using tiktoken via diagnostics for token counting")
-            except (ImportError, AttributeError):
-                # Last resort: Use fallback counter
-                self.token_counter = self._default_token_counter
-                logger.warning(
-                    "Using fallback token counter - counts may be inaccurate"
-                )
-
-        self._budgets = {}
+    def configure_model(self, model_config: Any, api_client: Any) -> None:
+        """Update the tokenizer and recalculate limits after a model switch."""
+        self.api_client = api_client or getattr(model_config, "api_client", None)
+        self.model_config = model_config or getattr(
+            self.api_client, "model_config", None
+        )
+        self.capabilities = ContextProviderCapabilities.from_client(self.api_client)
+        window, history = self.capabilities.model_limits(
+            self.model_config,
+            self._fallback_model,
+            get_default_context_window_emergency_fallback_tokens(),
+        )
+        self.model_context_window_tokens = window
+        self.input_ceiling = self.policy.input_limit(window, history)
+        self.reserved_tokens = 0
+        self.max_context_window_tokens = self.input_ceiling
+        self.token_counter = (
+            self._explicit_counter
+            or getattr(self.api_client, "count_tokens", None)
+            or self._diagnostics_counter()
+        )
         self._initialize_token_budgets()
+
+    def _diagnostics_counter(self) -> Callable[[Any], int]:
+        try:
+            from penguin.utils.diagnostics import diagnostics
+
+            return diagnostics.count_tokens
+        except (ImportError, AttributeError):
+            logger.warning("Using fallback token counter - counts may be inaccurate")
+            return self._default_token_counter
+
+    def for_request(
+        self,
+        *,
+        api_client: Any = None,
+        model_config: Any = None,
+        reserved_tokens: int = 0,
+    ) -> "ContextWindowManager":
+        """Isolate selection, budget borrowing and model overrides for one request."""
+        manager = copy.copy(self)
+        manager.include_message_framing = True
+        manager.truncation_tracker = TruncationTracker()
+        manager._budgets = {}
+        client = api_client if api_client is not None else self.api_client
+        model = (
+            model_config or getattr(client, "model_config", None) or self.model_config
+        )
+        manager.configure_model(model, client)
+        # A persona may set a tighter limit than the default model policy.
+        if self.max_context_window_tokens < self.input_ceiling:
+            manager.input_ceiling = min(
+                manager.input_ceiling, self.max_context_window_tokens
+            )
+        manager.reserve_input(reserved_tokens)
+        return manager
+
+    def reserve_input(self, tokens: int) -> None:
+        """Reserve fixed prompt and schema overhead before category allocation."""
+        available = self.input_ceiling - max(0, tokens)
+        if available <= 0:
+            raise ContextWindowExceededError(
+                "Fixed request overhead exceeds the configured input limit"
+            )
+        self.reserved_tokens = max(0, tokens)
+        self.max_context_window_tokens = available
+        self._initialize_token_budgets()
+
+    def estimate_tokens(self, content: Any) -> int:
+        """Keep the safety bound active even with provider counting disabled."""
+        if not content:
+            return 0
+        count = self.token_counter(content)
+        if isinstance(count, int) and count > 0:
+            return count
+        return max(1, self._default_token_counter(content))
 
     def _default_token_counter(self, content: Any) -> int:
         """Default token counter when none is provided"""
@@ -300,15 +284,14 @@ class ContextWindowManager:
         """Initialize default token budgets for different message categories"""
         total_budget = self.max_context_window_tokens
 
-        # Default allocation percentages (can be made configurable)
+        shares = self.policy.budgets
         allocations = {
-            MessageCategory.SYSTEM: 0.10,  # 10% - highest priority (only system prompt)
-            MessageCategory.CONTEXT: 0.30,  # 30% - high priority
-            MessageCategory.DIALOG: 0.40,  # 40% - medium priority
-            MessageCategory.SYSTEM_OUTPUT: 0.20,  # 20% - lowest priority (renamed from ACTIONS)
+            MessageCategory.SYSTEM: shares.system,
+            MessageCategory.CONTEXT: shares.project_context,
+            MessageCategory.DIALOG: shares.dialog_recent,
+            MessageCategory.SYSTEM_OUTPUT: shares.tool_outputs,
         }
-        # This needs room for large messages, like images, audio, and files.
-        # It also needs to be dynamic based on letting some categories have more budget than others until they are full?
+        self._budgets.clear()
 
         # Create token budgets based on percentages
         for category, percentage in allocations.items():
@@ -512,124 +495,76 @@ class ContextWindowManager:
             stats = self.analyze_session(session_with_image_placeholders)
             session = session_with_image_placeholders
 
-        # Group messages by category
-        categorized = {}
-        for category in MessageCategory:
-            categorized[category] = [
-                msg for msg in session.messages if msg.category == category
-            ]
-
-        # Get the order for trimming based on priority, from lowest to highest.
-        # SYSTEM is intentionally excluded because it must never be trimmed.
-        trim_order = [
-            category
-            for category in reversed(list(MessageCategory))
-            if category != MessageCategory.SYSTEM
-        ]
-
-        # Check if total is over budget
-        total_over_budget = stats["total_tokens"] > self.max_context_window_tokens
-        tokens_to_trim = (
-            max(0, stats["total_tokens"] - self.max_context_window_tokens)
-            if total_over_budget
-            else 0
+        # A native call and its adjacent results are one protocol unit. When an
+        # output is evicted, immediately credit its owner and sibling rows too.
+        # Otherwise a later DIALOG pass can unnecessarily evict the user's prompt.
+        groups = {
+            member.id: group
+            for group, _ in native_exchanges(session.messages)
+            if all(row.category is not MessageCategory.SYSTEM for row in group)
+            for member in group
+        }
+        per_category = stats["per_category"]
+        total = stats["total_tokens"]
+        # The historical output allocation is separate from the protected
+        # recent tail. Both still count against the hard input limit.
+        recent_output_tokens = sum(
+            message.tokens
+            for message in session.messages
+            if message.category is MessageCategory.SYSTEM_OUTPUT
+            and message.id in self.recent_output_ids
         )
-
-        # Trim categories in priority order
-        for category in trim_order:
-            budget = self._budgets.get(category)
-            if budget is None:
+        removed: set[str] = set()
+        for category in reversed(list(MessageCategory)):
+            if category is MessageCategory.SYSTEM:
                 continue
-            category_msgs = categorized[category]
-            category_tokens = stats["per_category"].get(category, 0)
-
-            # A category over its own budget is trimmed back to it. While the
-            # whole session is still over the window, lower-priority categories
-            # are trimmed further (down to their minimum) even when within
-            # their own budget: the category budgets add up to more than the
-            # window, so a session can be over it with every category within.
-            category_excess = max(0, category_tokens - budget.max_category_tokens)
-            if total_over_budget:
-                category_excess = max(
-                    category_excess,
-                    min(tokens_to_trim, category_tokens - budget.min_tokens),
+            budget = self._budgets.get(category)
+            if not budget:
+                continue
+            # The transcript is append-only. Wall-clock timestamps can regress.
+            for message in session.messages:
+                if (
+                    message.category is not category
+                    or message.id in removed
+                    or message.id in self.protected_ids
+                ):
+                    continue
+                category_used = per_category[category]
+                if category is MessageCategory.SYSTEM_OUTPUT:
+                    category_used -= recent_output_tokens
+                category_over = category_used > budget.max_category_tokens
+                total_over = (
+                    total > self.max_context_window_tokens
+                    and per_category[category] > budget.min_tokens
                 )
-            if category_excess > 0:
+                if not (category_over or total_over):
+                    break
+                for member in groups.get(message.id, [message]):
+                    removed.add(member.id)
+                    total -= member.tokens
+                    per_category[member.category] -= member.tokens
+                    if member.id in self.recent_output_ids:
+                        recent_output_tokens -= member.tokens
 
-                # Always preserve recency by sorting oldest first for trimming
-                # This is now a required behavior for coherent trimming
-                category_msgs.sort(key=lambda m: m.timestamp)
-
-                # Strictly chronological trimming - remove oldest messages first
-                remaining_msgs = []
-                tokens_removed = 0
-
-                # First pass: Remove oldest messages until we reach our token target
-                msgs_to_keep = []
-                for msg in category_msgs:
-                    msg_tokens = msg.tokens or self.token_counter(msg.content)
-
-                    if tokens_removed < category_excess:
-                        # Remove this message (oldest first)
-                        tokens_removed += msg_tokens
-                        # Update the overall token trimming target
-                        tokens_to_trim = max(0, tokens_to_trim - msg_tokens)
-                        # Log the removed message
-                        logger.debug(
-                            f"Trimmed {category.name} message: {msg.id} ({msg_tokens} tokens)"
-                        )
-                    else:
-                        # Keep this message
-                        msgs_to_keep.append(msg)
-
-                # Replace the category's messages with trimmed version
-                categorized[category] = msgs_to_keep
-
-                # Update statistics for next category
-                stats["per_category"][category] = category_tokens - tokens_removed
-                stats["total_tokens"] -= tokens_removed
-
-                # Calculate messages removed count
-                messages_removed_count = len(category_msgs) - len(msgs_to_keep)
-
-                # Log the trimming operation
-                logger.debug(
-                    f"Trimmed {category.name}: removed {tokens_removed} tokens "
-                    + f"({messages_removed_count} messages)"
-                )
-
-                # Record truncation event if messages were actually removed
-                if messages_removed_count > 0:
-                    total_messages_before = len(session.messages)
-                    total_messages_after = (
-                        total_messages_before - messages_removed_count
-                    )
-
-                    self.truncation_tracker.record_truncation(
-                        category=category,
-                        messages_removed=messages_removed_count,
-                        tokens_freed=tokens_removed,
-                        total_messages_before=total_messages_before,
-                        total_messages_after=total_messages_after,
-                    )
-
-                # Check if we've trimmed enough overall
-                if tokens_to_trim <= 0:
-                    total_over_budget = False
-
-        # Reconstruct the message list preserving original order
-        # We'll use a dictionary to track which messages to keep
-        kept_messages = {}
-
-        # Add every surviving category so ERROR/INTERNAL/UNKNOWN are not dropped.
-        for category in MessageCategory:
-            for msg in categorized[category]:
-                kept_messages[msg.id] = msg
-
-        # Build the result session maintaining original order
         result_session.messages = [
-            msg for msg in session.messages if msg.id in kept_messages
+            message for message in session.messages if message.id not in removed
         ]
+        before = len(session.messages)
+        for category in reversed(list(MessageCategory)):
+            dropped = [
+                message
+                for message in session.messages
+                if message.category is category and message.id in removed
+            ]
+            if dropped:
+                self.truncation_tracker.record_truncation(
+                    category=category,
+                    messages_removed=len(dropped),
+                    tokens_freed=sum(message.tokens for message in dropped),
+                    total_messages_before=before,
+                    total_messages_after=before - len(dropped),
+                )
+                before -= len(dropped)
 
         # Update message counts in metadata
         result_session.metadata["message_count"] = len(result_session.messages)
@@ -664,97 +599,41 @@ class ContextWindowManager:
             and (part.get("type") in ["image", "image_url"] or "image_path" in part)
         )
 
-    def _create_placeholder_message(self, msg: Message) -> Message:
-        """Create a message with image replaced by placeholder text."""
-        if not isinstance(msg.content, list):
-            return msg
-
-        new_content = []
+    def _create_placeholder_message(self, msg: Message, count: int) -> Message:
+        """Replace just the oldest excess image parts in this message."""
+        content = []
         for part in msg.content:
-            if self._contains_image([part]):
-                url_ref = part.get("image_url") or part.get("image_path")
-                new_part = {"type": "text", "text": "[Image removed to save tokens]"}
-                if url_ref:
-                    new_part["metadata"] = {"original_image_reference": url_ref}
-                new_content.append(new_part)
+            if count > 0 and self._contains_image([part]):
+                # The source transcript owns the image. A URL can itself contain
+                # the entire encoded image and must not leak into a placeholder.
+                content.append(
+                    {"type": "text", "text": "[Image removed to save tokens]"}
+                )
+                count -= 1
             else:
-                new_content.append(part)
-
-        return Message(
-            role=msg.role,
-            content=new_content,
-            category=msg.category,
-            id=msg.id,
-            timestamp=msg.timestamp,
-            metadata={**msg.metadata, "image_replaced": True},
-            tokens=self.token_counter(new_content),
+                content.append(part)
+        return replace(
+            msg,
+            content=content,
+            metadata={**(msg.metadata or {}), "image_replaced": True},
+            tokens=self.estimate_tokens(content),
         )
 
     def _handle_image_trimming(self, session: Session) -> Session:
-        """
-        Replace oldest images with placeholders, keeping up to max_context_images.
-
-        Args:
-            session: Session object with messages
-
-        Returns:
-            New Session with oldest image content trimmed
-        """
-        if not session.messages:
-            return session
-
-        # Find messages with image part counts
-        image_messages = [
-            (i, msg, self._image_part_count(msg.content))
-            for i, msg in enumerate(session.messages)
-            if self._contains_image(msg.content)
-        ]
-        image_count = sum(count for _, _, count in image_messages)
-
-        # Nothing to trim if within limit
-        if image_count <= self.max_context_images:
-            return Session(
-                id=session.id,
-                created_at=session.created_at,
-                last_active=session.last_active,
-                metadata=session.metadata.copy(),
-                messages=[msg for msg in session.messages],
-                llm_request_lifecycles=[
-                    self._copy_record(record)
-                    for record in session.llm_request_lifecycles
-                ],
-                tool_call_records=[
-                    self._copy_record(record)
-                    for record in session.tool_call_records
-                ],
-                tool_result_records=[
-                    self._copy_record(record)
-                    for record in session.tool_result_records
-                ],
-            )
-
-        # Sort by timestamp to identify oldest vs newest
-        image_messages.sort(key=lambda x: x[1].timestamp)
-
-        messages_to_trim = set()
-        remaining_images = image_count
-        for _, msg, count in image_messages:
-            if remaining_images <= self.max_context_images:
-                break
-            messages_to_trim.add(msg.id)
-            remaining_images -= count
-        trimmed_count = image_count - remaining_images
-
-        logger.info(
-            f"Trimming {trimmed_count} oldest images, keeping {remaining_images} image parts"
-        )
-
-        # Create result with replaced images
-        result = Session(
-            id=session.id,
-            created_at=session.created_at,
-            last_active=session.last_active,
+        """Retain the newest configured number of images in append order."""
+        counts = [self._image_part_count(msg.content) for msg in session.messages]
+        excess = max(0, sum(counts) - self.max_context_images)
+        messages = []
+        for msg, count in zip(session.messages, counts):
+            removed = min(excess, count)
+            if removed:
+                msg = self._create_placeholder_message(msg, removed)
+                excess -= removed
+            messages.append(msg)
+        return replace(
+            session,
             metadata=session.metadata.copy(),
+            messages=messages,
             llm_request_lifecycles=[
                 self._copy_record(record) for record in session.llm_request_lifecycles
             ],
@@ -765,17 +644,6 @@ class ContextWindowManager:
                 self._copy_record(record) for record in session.tool_result_records
             ],
         )
-
-        # Process each message
-        for msg in session.messages:
-            if msg.id in messages_to_trim:
-                # Replace old image with placeholder
-                result.messages.append(self._create_placeholder_message(msg))
-            else:
-                # Keep message as is
-                result.messages.append(msg)
-
-        return result
 
     def get_current_allocations(self) -> Dict[MessageCategory, float]:
         """Get the current token allocations as percentages"""
@@ -792,9 +660,11 @@ class ContextWindowManager:
         """Get token usage dictionary for tracking"""
         # Get base usage stats
         usage = {
-            "total": sum(budget.current_tokens for budget in self._budgets.values()),
+            "total": self.reserved_tokens
+            + sum(budget.current_tokens for budget in self._budgets.values()),
             "available": self.available_tokens,
-            "max": self.max_context_window_tokens,
+            "max": self.max_context_window_tokens + self.reserved_tokens,
+            "request_overhead": self.reserved_tokens,
             **{
                 str(category): budget.current_tokens
                 for category, budget in self._budgets.items()
@@ -803,8 +673,8 @@ class ContextWindowManager:
 
         # Add extra debug info
         usage["usage_percentage"] = (
-            (usage["total"] / self.max_context_window_tokens) * 100
-            if self.max_context_window_tokens
+            (usage["total"] / usage["max"]) * 100
+            if usage["max"]
             else 0
         )
 
@@ -867,7 +737,6 @@ class ContextWindowManager:
                     "category": _category_name(getattr(msg, "category", None)),
                     "tokens": int(getattr(msg, "tokens", 0) or 0),
                     "chars": _content_chars(getattr(msg, "content", "")),
-                    "preview": _message_preview(getattr(msg, "content", "")),
                 }
                 for msg in session.messages
             ],

@@ -81,8 +81,10 @@ export PENGUIN_WEB_LOG_ENABLED=false
 
 - Coding workflow tools: file reads/writes/diffs, shell commands, test execution, search,
   code analysis, and background process management.
-- Context Window Manager: category-based token budgets, multimodal truncation, and live usage
-  reporting to keep histories within model limits. This supports theoretically infinite sessions.
+- [Context budgets](docs/docs/configuration.md#context-budgets) preserve recent
+  dialogue and complete tool exchanges. The default caps estimated input at
+  48,000 tokens or 70% of the model window, whichever is smaller. Use
+  `read_ref` to retrieve omitted output from a registered session handle.
 - Persistent memory and file-backed context: declarative notes, summary notes, `context/`
   artifacts, docs cache, and daily journal continuity.
 - Multi-agent execution: isolated or shared-context subagents, delegation, planner/
@@ -108,6 +110,7 @@ Penguin exposes the same runtime through several surfaces:
 ### Web/API Surface Notes
 
 - Trusted Link callers can opt into [durable chat requests](docs/docs/api/durable-chat-requests.md) for deduplicated execution and persisted result lookup.
+- Link can [export and restore native sessions](docs/docs/api/session-transfer.md) when a runtime is replaced. Named Link chat requests require an existing session by default.
 - Isolated runtimes can use [run-scoped Link inference](docs/docs/api/link-runtime-inference.md) without a server-wide service secret.
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.

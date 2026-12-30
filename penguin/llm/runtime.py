@@ -34,16 +34,23 @@ from penguin.tools.runtime import (
     tool_call_from_responses_info,
     tool_call_with_schedule_metadata,
 )
+from penguin.utils.callbacks import adapt_stream_callback
 from penguin.utils.errors import LLMEmptyResponseError
 
 from .contracts import (
     ErrorCategory,
-    LLMCallResult,
+    FinishReason,
     LLMCallStatus,
     LLMError,
     LLMProviderError,
-    LLMRequestLifecycle,
-    classify_call_outcome,
+    ProviderRequestStatus,
+)
+from .provider_attempt import (
+    _get_response_result as _get_response_result,
+    handler_has_pending_tool_call,
+    invoke_attempt,
+    notify_observer,
+    should_retry_provider_failure as should_retry_provider_failure,
 )
 from .provider_transform import (
     native_tool_format,
@@ -57,6 +64,14 @@ from .reasoning_variants import (
     model_reasoning_levels,
     native_reasoning_efforts,
     reasoning_efforts_from_metadata,
+)
+
+from .retry import (
+    AttemptGroup,
+    ProviderRetryPolicy,
+    RetryNotice,
+    bounded_recovery_messages,
+    wait_for_retry,
 )
 
 _REASONING_EFFORT_VARIANTS = {
@@ -246,134 +261,6 @@ def _available_tool_schemas(tool_manager: Any) -> Optional[dict[str, dict[str, A
     return resolved
 
 
-def _get_last_provider_error(api_client: Any) -> Optional[LLMError]:
-    try:
-        getter = getattr(api_client, "get_last_error", None)
-        provider_error = getter() if callable(getter) else None
-    except Exception:
-        return None
-    return provider_error if isinstance(provider_error, LLMError) else None
-
-
-def _get_last_request_lifecycle(api_client: Any) -> Optional[LLMRequestLifecycle]:
-    """Return the last request lifecycle from the client or its handler."""
-    for source in (api_client, getattr(api_client, "client_handler", None)):
-        getter = getattr(source, "get_last_request_lifecycle", None)
-        if not callable(getter):
-            continue
-        try:
-            lifecycle = getter()
-        except Exception:
-            logger.debug("Failed to read the request lifecycle", exc_info=True)
-            continue
-        if isinstance(lifecycle, LLMRequestLifecycle):
-            return lifecycle
-    return None
-
-
-def _get_last_call_result(api_client: Any) -> Optional[LLMCallResult]:
-    try:
-        getter = getattr(api_client, "get_last_response_result", None)
-        result = getter() if callable(getter) else None
-    except Exception:
-        return None
-    return result if isinstance(result, LLMCallResult) else None
-
-
-async def _get_response_result(
-    *,
-    api_client: Any,
-    messages: List[Dict[str, Any]],
-    stream: Optional[bool],
-    stream_callback: Optional[Callable[..., Any]],
-    extra_kwargs: Dict[str, Any],
-) -> LLMCallResult:
-    result_getter = getattr(api_client, "get_response_result", None)
-    if callable(result_getter):
-        result = await result_getter(
-            messages,
-            stream=stream,
-            stream_callback=stream_callback,
-            **extra_kwargs,
-        )
-        if isinstance(result, LLMCallResult):
-            return result
-
-    text = await api_client.get_response(
-        messages,
-        stream=stream,
-        stream_callback=stream_callback,
-        **extra_kwargs,
-    )
-    result = _get_last_call_result(api_client)
-    if result is not None:
-        return result
-    lifecycle = _get_last_request_lifecycle(api_client)
-    provider_error = _get_last_provider_error(api_client) or (
-        lifecycle.error if lifecycle is not None else None
-    )
-    return LLMCallResult(
-        text=str(text or ""),
-        status=classify_call_outcome(
-            lifecycle_status=lifecycle.status if lifecycle is not None else None,
-            error=provider_error,
-        ),
-        error=provider_error,
-        lifecycle=lifecycle,
-    )
-
-
-def _call_result_failed(result: Optional[LLMCallResult]) -> bool:
-    return isinstance(result, LLMCallResult) and result.status in {
-        LLMCallStatus.RETRYABLE_ERROR,
-        LLMCallStatus.FATAL_ERROR,
-        LLMCallStatus.CANCELLED,
-    }
-
-
-def _raise_provider_failure(
-    result: Optional[LLMCallResult],
-    provider_error: Optional[LLMError],
-) -> None:
-    error = (
-        result.error
-        if isinstance(result, LLMCallResult) and isinstance(result.error, LLMError)
-        else provider_error
-    )
-    if error is None:
-        error = LLMError(
-            message="Provider request failed",
-            category=ErrorCategory.UNKNOWN,
-            retryable=False,
-        )
-    raise LLMProviderError(error)
-
-
-def _is_provider_error_response(response: Optional[str]) -> bool:
-    if not isinstance(response, str):
-        return False
-    stripped = response.strip()
-    return stripped.startswith("[Error:") or stripped.startswith("Error:")
-
-
-def should_retry_provider_failure(
-    *,
-    provider_error: Optional[LLMError],
-    response: Optional[str],
-    streamed_assistant_chunk: bool,
-    pending_tool_call: bool,
-) -> bool:
-    """Return whether a failed provider call is safe to replay once."""
-
-    if provider_error is None or not provider_error.retryable:
-        return False
-    if streamed_assistant_chunk or pending_tool_call:
-        return False
-    if response and response.strip() and not _is_provider_error_response(response):
-        return False
-    return True
-
-
 def _get_tool_payload(
     tool_manager: Any,
     *,
@@ -514,7 +401,6 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         normalized_tools = normalize_openai_responses_tools(tools_payload)
         if not normalized_tools:
             return extra_kwargs
-        setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = normalize_openai_responses_tool_choice("auto")
         return extra_kwargs
@@ -523,7 +409,6 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         normalized_tools = normalize_openai_chat_tools(tools_payload)
         if not normalized_tools:
             return extra_kwargs
-        setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = normalize_openai_chat_tool_choice("auto")
         extra_kwargs["parallel_tool_calls"] = model_supports_parallel_tool_calls(
@@ -535,7 +420,6 @@ def prepare_native_tool_kwargs(model_config: Any, tool_manager: Any) -> Dict[str
         normalized_tools = normalize_anthropic_tools(tools_payload)
         if not normalized_tools:
             return extra_kwargs
-        setattr(model_config, "interrupt_on_tool_call", True)
         extra_kwargs["tools"] = normalized_tools
         extra_kwargs["tool_choice"] = {"type": "auto"}
         return extra_kwargs
@@ -549,19 +433,6 @@ def prepare_responses_tool_kwargs(
     """Backward-compatible wrapper for native tool kwargs preparation."""
 
     return prepare_native_tool_kwargs(model_config, tool_manager)
-
-
-def handler_has_pending_tool_call(api_client: Any) -> bool:
-    """Return whether the active handler captured a tool call to execute."""
-
-    try:
-        handler = getattr(api_client, "client_handler", None)
-        checker = getattr(handler, "has_pending_tool_call", None)
-        if callable(checker):
-            return bool(checker())
-    except Exception:
-        return False
-    return False
 
 
 def build_empty_response_diagnostics(
@@ -694,162 +565,173 @@ def build_empty_response_diagnostics(
 async def call_with_retry(
     *,
     api_client: Any,
-    messages: List[Dict[str, Any]],
-    streaming: Optional[bool],
-    stream_callback: Optional[Callable[..., Any]],
-    extra_kwargs: Dict[str, Any],
+    messages: list[dict[str, Any]],
+    streaming: bool | None,
+    stream_callback: Callable[..., Any] | None,
+    extra_kwargs: dict[str, Any],
     model_config: Any = None,
-    usage_callback: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    usage_callback: Callable[[dict[str, Any]], Any] | None = None,
+    retry_policy: ProviderRetryPolicy | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+    on_retry: Callable[[RetryNotice], Any] | None = None,
 ) -> str:
-    """Call provider once, retrying one time for empty non-tool responses."""
-
-    streamed_assistant_chunk = False
-    replayed_retry_response = False
-
-    async def _attempt(
-        *,
-        stream: Optional[bool],
-        callback: Optional[Callable[..., Any]],
-        kwargs: Dict[str, Any],
-    ) -> LLMCallResult:
-        try:
-            return await _get_response_result(
-                api_client=api_client,
-                messages=messages,
-                stream=stream,
-                stream_callback=callback,
-                extra_kwargs=kwargs,
-            )
-        finally:
-            if usage_callback is not None:
-                handler = getattr(api_client, "client_handler", None)
-                getter = getattr(handler, "get_last_usage", None)
-                try:
-                    usage = getter() if callable(getter) else {}
-                except Exception:
-                    logger.warning(
-                        "Failed to collect provider usage after an LLM attempt",
-                        exc_info=True,
-                    )
-                    usage = {}
-                try:
-                    callback_result = usage_callback(
-                        dict(usage) if isinstance(usage, dict) else {}
-                    )
-                    if inspect.isawaitable(callback_result):
-                        await callback_result
-                except Exception:
-                    logger.warning(
-                        "Failed to report provider usage after an LLM attempt",
-                        exc_info=True,
-                    )
-
-    async def _tracked_stream_callback(
-        chunk: str, message_type: str = "assistant"
-    ) -> None:
-        nonlocal streamed_assistant_chunk
-        if chunk and message_type == "assistant":
-            streamed_assistant_chunk = True
-        if stream_callback is None:
-            return
-        if asyncio.iscoroutinefunction(stream_callback):
-            await stream_callback(chunk, message_type)
-            return
-        try:
-            stream_callback(chunk, message_type)
-        except TypeError:
-            stream_callback(chunk)
-
-    call_result = await _attempt(
-        stream=streaming,
-        callback=(
-            _tracked_stream_callback
-            if streaming and stream_callback
-            else stream_callback
-        ),
-        kwargs=extra_kwargs,
-    )
-    assistant_response = call_result.text
-
-    pending_tool_call = handler_has_pending_tool_call(api_client)
-    provider_error = call_result.error or _get_last_provider_error(api_client)
-    if _call_result_failed(call_result):
-        if should_retry_provider_failure(
-            provider_error=provider_error,
-            response=assistant_response,
-            streamed_assistant_chunk=streamed_assistant_chunk,
-            pending_tool_call=pending_tool_call,
-        ):
-            call_result = await _attempt(
-                stream=False,
-                callback=None,
-                kwargs=dict(extra_kwargs),
-            )
-            assistant_response = call_result.text
-        else:
-            _raise_provider_failure(call_result, provider_error)
-        if (
-            streaming
-            and stream_callback
-            and assistant_response
-            and assistant_response.strip()
-            and call_result.succeeded
-        ):
-            await _tracked_stream_callback(assistant_response, "assistant")
-            replayed_retry_response = True
-        pending_tool_call = handler_has_pending_tool_call(api_client)
-        provider_error = call_result.error or _get_last_provider_error(api_client)
-        if _call_result_failed(call_result):
-            _raise_provider_failure(call_result, provider_error)
-
-    if not assistant_response or not assistant_response.strip():
-        if streamed_assistant_chunk:
-            return assistant_response or ""
-        if pending_tool_call:
-            return assistant_response or ""
-        call_result = await _attempt(
-            stream=False,
-            callback=None,
-            kwargs=dict(extra_kwargs),
-        )
-        assistant_response = call_result.text
-        if (
-            streaming
-            and stream_callback
-            and assistant_response
-            and assistant_response.strip()
-            and call_result.succeeded
-        ):
-            await _tracked_stream_callback(assistant_response, "assistant")
-            replayed_retry_response = True
-        pending_tool_call = handler_has_pending_tool_call(api_client)
-        provider_error = call_result.error or _get_last_provider_error(api_client)
-        if _call_result_failed(call_result):
-            _raise_provider_failure(call_result, provider_error)
-
-    if not assistant_response or not assistant_response.strip():
-        if pending_tool_call:
-            return assistant_response or ""
-        diagnostics = build_empty_response_diagnostics(
-            messages=messages,
-            raw_response=assistant_response,
-            model_config=model_config,
-            provider_error=provider_error,
-            handler=getattr(api_client, "client_handler", None),
-        )
-        raise LLMEmptyResponseError(diagnostics["user_message"])
-
-    if (
+    """Run one bounded sampling step without replaying visible output or tools."""
+    config = getattr(api_client, "model_config", None) or model_config
+    policy = retry_policy or ProviderRetryPolicy.for_client(api_client, config)
+    group = AttemptGroup()
+    outgoing = messages
+    kwargs = dict(extra_kwargs)
+    handler = getattr(api_client, "client_handler", None)
+    if getattr(handler, "owns_reconnects", False) is True:
+        # The runtime owns the budget here. A standalone Link call has its
+        # own reconnect loop that must not multiply these attempts.
+        kwargs["_runtime_managed_retries"] = True
+    stream_enabled = (
         streaming
-        and stream_callback
-        and assistant_response
-        and assistant_response.strip()
-        and not streamed_assistant_chunk
-        and not replayed_retry_response
-    ):
-        await _tracked_stream_callback(assistant_response, "assistant")
+        if streaming is not None
+        else getattr(config, "streaming_enabled", True)
+    )
+    callback = (
+        adapt_stream_callback(stream_callback, suppress_errors=False)
+        if stream_enabled
+        else None
+    )
+    visible = False
+    recovered_empty = False
+    adjusted_reservation = False
 
-    return assistant_response
+    async def collect(chunk: str, message_type: str = "assistant") -> None:
+        nonlocal visible
+        if chunk and message_type == "assistant":
+            visible = True
+        if callback is not None:
+            await callback(chunk, message_type)
+
+    attempt = 0
+    while True:
+        attempt += 1
+        result = await invoke_attempt(
+            api_client=api_client,
+            messages=outgoing,
+            stream=streaming if attempt == 1 else False,
+            stream_callback=collect if attempt == 1 and callback else None,
+            extra_kwargs=kwargs,
+            group=group,
+            attempt=attempt,
+            usage_callback=usage_callback,
+        )
+        if result.status is LLMCallStatus.CANCELLED or (
+            result.lifecycle
+            and result.lifecycle.status is ProviderRequestStatus.CANCELLED
+        ):
+            raise asyncio.CancelledError
+        pending = (
+            result.pending_tool_call
+            or bool(result.tool_calls)
+            or handler_has_pending_tool_call(api_client)
+        )
+        visible |= result.streamed_assistant_chunks
+        if (
+            result.succeeded
+            and result.error is None
+            and (visible or pending or result.text.strip())
+        ):
+            if callback and not visible and result.text.strip():
+                await collect(result.text)
+            return result.text
+
+        allowance = (
+            result.provider_data.get("max_output_tokens")
+            or kwargs.get("max_output_tokens")
+            or kwargs.get("max_tokens")
+            or getattr(config, "max_output_tokens", None)
+        )
+        retry = policy.next_retry(
+            result,
+            attempt=attempt,
+            visible=visible,
+            pending=pending,
+            requested_tokens=allowance if isinstance(allowance, int) else None,
+            adjusted_reservation=adjusted_reservation,
+            recovered_empty=recovered_empty,
+        )
+        if retry is None:
+            break
+
+        if retry.max_output_tokens is not None:
+            kwargs.pop("max_tokens", None)
+            kwargs["max_output_tokens"] = retry.max_output_tokens
+            adjusted_reservation = True
+        if retry.category == "empty_response":
+            outgoing = bounded_recovery_messages(messages)
+            recovered_empty = True
+        if getattr(handler, "provider", None) == "link":
+            # Never reuse an invocation ID for a new, authorized request.
+            kwargs.pop("invocation_id", None)
+        group.previous_error_category = (
+            result.error.category.value if result.error else retry.category
+        )
+        notice = RetryNotice(
+            attempt_group_id=group.group_id,
+            attempt=attempt + 1,
+            max_attempts=policy.max_retries + 1,
+            category=retry.category,
+            retry_after_seconds=retry.delay,
+            previous_request_id=group.previous_request_id,
+            diagnostic_id=result.diagnostic_id,
+        )
+        try:
+            await notify_observer(on_retry, notice)
+        except asyncio.CancelledError:
+            if result.lifecycle is not None:
+                result.lifecycle.advance(ProviderRequestStatus.RETRYING)
+                result.lifecycle.advance(ProviderRequestStatus.CANCELLED)
+            raise
+        await wait_for_retry(retry.delay, result.lifecycle, sleep)
+
+    diagnostic_id = result.diagnostic_id or f"llm_{os.urandom(5).hex()}"
+    attempt_info = {
+        "attempts": attempt,
+        "max_attempts": policy.max_retries + 1,
+        "attempt_group_id": group.group_id,
+    }
+    if (
+        not result.succeeded
+        or result.error
+        or result.tool_call_started
+        or result.finish_reason
+        in {FinishReason.CONTENT_FILTER, FinishReason.LENGTH, FinishReason.TOOL_CALLS}
+    ):
+        error = result.error or LLMError(
+            message="Provider response ended without usable output",
+            category=ErrorCategory.BAD_REQUEST
+            if result.succeeded
+            else ErrorCategory.UNKNOWN,
+            retryable=False,
+            finish_reason=result.finish_reason,
+        )
+        raise LLMProviderError(
+            error,
+            diagnostic_id=diagnostic_id,
+            partial_output=visible,
+            diagnostics=attempt_info,
+        )
+    diagnostics = build_empty_response_diagnostics(
+        messages=messages,
+        raw_response=result.text,
+        model_config=config,
+    )
+    raise LLMEmptyResponseError(
+        "Model returned empty response after retry."
+        if recovered_empty
+        else "Model returned empty response.",
+        diagnostic_id=diagnostic_id,
+        diagnostics={
+            **attempt_info,
+            "message_count": diagnostics.get("message_count"),
+            "approx_tokens": diagnostics.get("approx_tokens"),
+        },
+    )
 
 
 async def execute_pending_tool_call(

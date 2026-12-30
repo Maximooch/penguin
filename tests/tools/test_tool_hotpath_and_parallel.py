@@ -318,7 +318,9 @@ async def test_process_runtime_truncation_exposes_read_ref_handle() -> None:
         pid = started["process_id"]
         snapshot = runtime.poll(pid, since_sequence=0, max_chars=250, wait_ms=3000, wait_for_exit=True)
         assert snapshot["truncated"] is True
-        assert snapshot.get("ref_id") == snapshot.get("log_path")
+        assert snapshot["ref_id"].startswith("process_")
+        assert snapshot["ref_id"] != snapshot["log_path"]
+        assert "error" in read_ref(snapshot["log_path"])
         assert "read_ref(" in snapshot["result"]
 
         # Retrieve omitted line directly via read_ref without rerunning the command.

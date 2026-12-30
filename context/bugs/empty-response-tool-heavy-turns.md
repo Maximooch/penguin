@@ -1,6 +1,22 @@
 # Empty Assistant Response After Tool-Heavy Turns
 
-## Summary
+## Resolution and verification
+
+An eligible empty completion can consume one recovery attempt within the
+existing provider budget. The recovery request bounds tool text to 8,192
+characters in total and 2,048 per result while retaining call IDs, result
+order and the durable transcript. A second empty completion reports a
+structured error. Link invocations with uncertain acceptance, visible
+partial answers and started tools prevent automatic resubmission.
+
+Normal requests separately apply the configurable
+[tool output limits](../../docs/docs/configuration.md#tool-output-limits).
+The SDK and direct HTTP tests in `tests/llm/openrouter_wire/test_retry.py`
+and `test_tool_output_budget.py` inspect actual outbound bodies and count
+requests. These checks cover suggestions A and B below. Search defaults
+and tool-quality heuristics are separate follow-ups.
+
+## Original report
 
 During browser-harness Phase 3 implementation, the assistant repeatedly returned an empty final/assistant response after several tool-heavy turns. The issue appeared when a turn combined multiple large file reads, greps, diffs, and test outputs. It was not tied to a specific tool like `read_file`; it correlated with high-volume/noisy tool output and multi-tool batching.
 

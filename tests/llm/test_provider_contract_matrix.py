@@ -823,6 +823,13 @@ async def test_provider_contract_tool_call_interrupt_matrix(
     assert chunks == []
     assert handler.get_last_finish_reason() == FinishReason.TOOL_CALLS
     assert handler.has_pending_tool_call() is True
+
+    async def unrelated_child() -> None:
+        assert handler.get_last_request_lifecycle() is None
+        assert handler.get_last_finish_reason() is FinishReason.UNKNOWN
+        assert handler.get_and_clear_pending_tool_calls() == []
+
+    await asyncio.create_task(unrelated_child())
     tool_call = handler.get_and_clear_last_tool_call()
     assert tool_call is not None
     assert tool_call["name"] == "read_file"

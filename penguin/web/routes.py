@@ -15,7 +15,6 @@ from fastapi import (
 )  # type: ignore
 from pydantic import BaseModel, ValidationError  # type: ignore
 from fastapi.responses import PlainTextResponse
-from fastapi.encoders import jsonable_encoder
 from datetime import datetime  # type: ignore
 import asyncio
 import base64
@@ -30,7 +29,6 @@ from contextlib import suppress
 import tempfile
 import time
 import uuid
-from urllib.parse import unquote, urlparse
 import websockets
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -88,9 +86,11 @@ from penguin.web.services.opencode_events import (
 )
 from penguin.system.runtime_events import wrap_opencode_event
 from penguin.web.services.conversations import (
+    conversation_history_payload,
     create_conversation_payload,
     get_conversation_payload,
     list_conversations_payload,
+    session_messages_payload,
 )
 from penguin.web.services.session_view import (
     TITLE_SOURCE_AUTO,
@@ -111,6 +111,9 @@ from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
     SessionGoalUpdateRequest,
 )
+from penguin.web.services import session_admission
+from penguin.web.services.file_urls import local_file_url
+from penguin.web.services.provider_chat import chat_failure, process_chat_turn
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
@@ -536,6 +539,7 @@ def _build_execution_context(
     subagents_enabled: Optional[bool] = None,
     permission_mode: Optional[str] = None,
     approval_policy: Optional[Dict[str, Any]] = None,
+    require_existing_session: bool = False,
 ) -> ExecutionContext:
     """Create request-scoped execution context for concurrent web sessions."""
     path_info = get_path_info(core, directory=directory, session_id=session_id)
@@ -552,6 +556,7 @@ def _build_execution_context(
         subagents_enabled=subagents_enabled,
         permission_mode=permission_mode,
         approval_policy=approval_policy,
+        require_existing_session=require_existing_session,
     )
 
 
@@ -1016,6 +1021,8 @@ def _queue_session_title_refresh(
 class MessageRequest(BaseModel):
     text: str
     durable_request: bool = False
+    require_existing_session: Optional[bool] = None
+    runtime_instance_id: Optional[str] = None
     conversation_id: Optional[str] = None
     session_id: Optional[str] = None
     client_message_id: Optional[str] = None
@@ -1274,17 +1281,15 @@ def _resolve_context_file_path(
     if candidate.startswith("data:"):
         return None
 
-    parsed = urlparse(candidate)
-    if parsed.scheme in {"http", "https"}:
-        return None
-    if parsed.scheme == "file":
-        if not parsed.path:
+    if candidate.lower().startswith("file:"):
+        local = local_file_url(candidate)
+        if not local:
             return None
-        candidate = unquote(parsed.path)
+        candidate = local
     elif "://" in candidate:
         return None
-
-    candidate = candidate.split("#", 1)[0].split("?", 1)[0].strip()
+    else:
+        candidate = candidate.split("#", 1)[0].split("?", 1)[0].strip()
     if not candidate:
         return None
 
@@ -1323,6 +1328,8 @@ def _normalize_context_files(
             continue
 
         resolved = _resolve_context_file_path(raw_value, directory=directory)
+        if not resolved and raw_value.lower().startswith("file:"):
+            continue
         candidate = resolved or raw_value
         if candidate in seen:
             continue
@@ -1517,9 +1524,11 @@ def _materialize_image_paths(
             continue
 
         candidate = value
-        if value.startswith("file://"):
-            parsed = urlparse(value)
-            candidate = unquote(parsed.path) if parsed.path else value
+        if value.lower().startswith("file:"):
+            local = local_file_url(value)
+            if not local:
+                continue
+            candidate = local
 
         if not value.startswith("data:"):
             if not os.path.isabs(candidate) and target_directory:
@@ -2292,23 +2301,18 @@ async def api_conversation_history(
     message_type) are supported for compatibility with earlier versions.
     """
     try:
-        history = core.get_conversation_history(
+        return await asyncio.to_thread(
+            conversation_history_payload,
+            core,
             conversation_id,
             include_system=include_system,
             limit=limit,
+            agent_id=agent_id,
+            channel=channel,
+            message_type=message_type,
         )
-
-        def _ok(m: Dict[str, Any]) -> bool:
-            if agent_id and m.get("agent_id") != agent_id:
-                return False
-            if channel and (m.get("metadata") or {}).get("channel") != channel:
-                return False
-            if message_type and m.get("message_type") != message_type:
-                return False
-            return True
-
-        filtered = [m for m in history if _ok(m)]
-        return {"conversation_id": conversation_id, "messages": filtered}
+    except session_admission.SessionAdmissionError as exc:
+        return exc.response()
     except Exception as e:
         logger.error(f"conversation history error: {e}")
         raise HTTPException(
@@ -3214,13 +3218,19 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
 
     authenticate_link_service_request(http_request)
     from penguin.system.tool_environment import tool_environment_capabilities
+    from penguin.web.services import session_transfer
+    from penguin.web.services.chat_requests import runtime_instance_id
 
     return {
+        "runtime_instance_id": runtime_instance_id(),
+        "session_transfer": session_transfer.capabilities(),
         "tool_environment": tool_environment_capabilities(),
         **(await resolve_external_subscription_capabilities()),
         "durable_chat_requests": {
             "version": 1,
             "lookup": "/api/v1/link/chat-request",
+            "supports_interrupted": True,
+            "supports_runtime_instance_guard": True,
             "cancel": "/api/v1/link/chat-request/cancel",
             "steer": "/api/v1/link/chat-request/steer",
         },
@@ -3234,6 +3244,34 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
             "supports_deadline_renewal": True,
         },
     }
+
+
+@router.get("/api/v1/link/session/{session_id}/export")
+async def export_link_session(
+    session_id: str, http_request: Request, core: PenguinCore = Depends(get_core)
+) -> Response:
+    """Export native history for an authenticated Link service."""
+    authenticate_link_service_request(http_request)
+    from penguin.web.services import session_transfer
+
+    return await session_transfer.export_session(core, session_id)
+
+
+@router.put("/api/v1/link/session/{session_id}/import")
+async def import_link_session(
+    session_id: str,
+    http_request: Request,
+    core: PenguinCore = Depends(get_core),
+    replace: bool = False,
+    directory: Optional[str] = None,
+) -> Response:
+    """Restore native history for an authenticated Link service."""
+    authenticate_link_service_request(http_request)
+    from penguin.web.services import session_transfer
+
+    return await session_transfer.import_session(
+        core, session_id, http_request, replace=replace, directory=directory
+    )
 
 
 @router.get("/api/v1/provider")
@@ -3645,31 +3683,12 @@ async def handle_chat_message(
             "Link-managed and external-subscription execution are mutually exclusive.",
         )
 
-    if request.durable_request:
-        if (
-            not has_link_execution_authority
-            or not request.session_id
-            or not request.session_id.strip()
-            or not request.client_message_id
-            or not request.client_message_id.strip()
-        ):
-            raise HTTPException(
-                422,
-                "Durable chat requires Link authority, session_id, and client_message_id.",
-            )
-        from penguin.web.services.chat_requests import (
-            execute_chat_request,
-            get_chat_request_store,
-        )
-
-        return await execute_chat_request(
-            lambda: get_chat_request_store(core),
-            request.session_id,
-            request.client_message_id,
-            jsonable_encoder(request),
-            lambda: _process_chat_message(request, core, http_request),
-        )
-    return await _process_chat_message(request, core, http_request)
+    return await session_admission.admit_chat(
+        core,
+        request,
+        link_authenticated=has_link_execution_authority or has_link_assignment_policy,
+        execute=lambda admitted: _process_chat_message(admitted, core, http_request),
+    )
 
 
 @router.get("/api/v1/link/chat-request")
@@ -3678,13 +3697,12 @@ async def lookup_link_chat_request(
     client_message_id: str,
     http_request: Request,
     core: PenguinCore = Depends(get_core),
+    runtime_instance_id: Optional[str] = None,
 ):
     """Look up a Link request without granting general session read access."""
     authenticate_link_service_request(http_request)
-    from penguin.web.services.chat_requests import get_chat_request_store
-
-    return await asyncio.to_thread(
-        lambda: get_chat_request_store(core).lookup(session_id, client_message_id)
+    return await session_admission.lookup_receipt(
+        core, session_id, client_message_id, runtime_instance_id
     )
 
 
@@ -3905,6 +3923,7 @@ async def _process_chat_message(
             subagents_enabled=request.subagents_enabled,
             permission_mode=request.permission_mode,
             approval_policy=request.approval_policy,
+            require_existing_session=bool(request.require_existing_session),
         )
         if (
             request_session_id
@@ -4183,7 +4202,10 @@ async def _process_chat_message(
                     bool(request_tracked),
                 )
                 process_started = time.perf_counter()
-                process_result = await core.process(
+                process_result = await process_chat_turn(
+                    core,
+                    execution_context,
+                    reasoning_buffer=reasoning_buf if include_reasoning else None,
                     input_data=input_data,
                     context=request.context,
                     conversation_id=effective_session_id,
@@ -4196,6 +4218,10 @@ async def _process_chat_message(
                     model_config_override=request_model_config,
                 )
                 process_ms = (time.perf_counter() - process_started) * 1000
+                if process_result.get("status") == "session_not_found":
+                    raise session_admission.SessionAdmissionError(
+                        404, "session_not_found"
+                    )
             _request_log_debug(
                 "chat.trace.after_process request=%s session=%s status=%s iterations=%s response_len=%s actions=%s usage=%s process_ms=%.2f preview=%r",
                 execution_context.request_id or "unknown",
@@ -4208,6 +4234,12 @@ async def _process_chat_message(
                 process_ms,
                 _preview_text(process_result.get("assistant_response", "")),
             )
+
+        failure = chat_failure(process_result, request_session_id)
+        if failure is not None:
+            if request.external_subscription_execution is not None:
+                failure["execution"] = request.external_subscription_execution.public_result()
+            return failure
 
         # Build response
         if (
@@ -4370,6 +4402,10 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
 
                 # Handle dict payloads {token, type, include_reasoning}
                 if isinstance(item, dict):
+                    if item.get("event") == "provider.retry":
+                        await websocket.send_json(item)
+                        queue.task_done()
+                        continue
                     tkn = item.get("token", "")
                     mtype = item.get("type", "assistant")
                     inc_reason = bool(item.get("include_reasoning", False))
@@ -4465,6 +4501,14 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 receive_task = None
 
             logger.info(f"Received request from client: {data.get('text', '')[:50]}...")
+
+            try:
+                session_admission.validate_ids(
+                    data.get("session_id"), data.get("conversation_id")
+                )
+            except session_admission.SessionAdmissionError as exc:
+                await websocket.send_json({"event": "error", "data": exc.detail})
+                continue
 
             # Each message gets its own queue, so anything a previous reply
             # emits late cannot reach (or end) this one.
@@ -4743,7 +4787,10 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 try:
                     with execution_context_scope(execution_context):
                         process_task = asyncio.create_task(
-                            core.process(
+                            process_chat_turn(
+                                core,
+                                execution_context,
+                                stream_queue=response_queue,
                                 input_data=input_data,
                                 conversation_id=effective_session_id,
                                 agent_id=agent_id,
@@ -4779,14 +4826,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     f"core.process finished. Result keys: {list(process_result.keys())}"
                 )
 
-                # Finalize streaming message (adds to conversation with reasoning)
-                if hasattr(core, "finalize_streaming_message"):
-                    core.finalize_streaming_message(
-                        agent_id=agent_id,
-                        session_id=effective_session_id,
-                        conversation_id=effective_session_id,
-                    )
-                    logger.debug("Finalized streaming message with reasoning")
+                failure = chat_failure(process_result, effective_session_id)
 
                 # Signal sender task to finish *after* core.process is done
                 logger.debug("Putting stop signal (None) on queue for sender task.")
@@ -4810,6 +4850,17 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     logger.error(f"Error waiting for sender task: {e}", exc_info=True)
                     if sender_task and not sender_task.done():
                         sender_task.cancel()
+
+                if failure is not None:
+                    await websocket.send_json({
+                        "event": "error",
+                        "data": {
+                            **failure,
+                            "code": failure["status"],
+                            "message": failure["error"]["message"],
+                        },
+                    })
+                    continue
 
                 # Send final complete message AFTER sender is done
                 logger.info("Sending 'complete' event to client.")
@@ -5601,7 +5652,9 @@ async def list_conversations(core: PenguinCore = Depends(get_core)):
 async def get_conversation(conversation_id: str, core: PenguinCore = Depends(get_core)):
     """Retrieve conversation details by ID."""
     try:
-        return get_conversation_payload(core, conversation_id)
+        return await asyncio.to_thread(get_conversation_payload, core, conversation_id)
+    except session_admission.SessionAdmissionError as exc:
+        return exc.response()
     except HTTPException:
         raise
     except Exception as e:
@@ -6079,10 +6132,12 @@ async def session_messages(
     limit: Optional[int] = Query(None),
 ):
     """OpenCode-compatible session.messages endpoint."""
-    messages = get_session_messages(core, session_id, limit=limit)
-    if messages is None:
-        raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-    return messages
+    try:
+        return await asyncio.to_thread(
+            session_messages_payload, core, session_id, limit=limit
+        )
+    except session_admission.SessionAdmissionError as exc:
+        return exc.response()
 
 
 def _goal_request(model: Any, payload: Any) -> Any:

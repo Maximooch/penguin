@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -50,7 +51,7 @@ async def _run_session_flow(
         pwd_output = await asyncio.to_thread(
             manager.execute_tool,
             "execute_command",
-            {"command": "pwd"},
+            {"command": "cd" if os.name == "nt" else "pwd"},
         )
         await asyncio.to_thread(
             manager.execute_tool,
@@ -62,7 +63,8 @@ async def _run_session_flow(
             "read_file",
             {"path": marker_file},
         )
-    return str(pwd_output), str(file_output)
+    assert pwd_output["status"] == "completed"
+    return pwd_output["output"], str(file_output)
 
 
 @pytest.mark.asyncio

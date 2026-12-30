@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from weakref import WeakValueDictionary
 
+from penguin.system.session_paths import is_indirect_path
+
 if TYPE_CHECKING:
     from _thread import RLock
     from collections.abc import Callable, Iterator
@@ -46,7 +48,10 @@ def interprocess_lock(path: Path) -> Iterator[None]:
     workspace) may run at the same time. The lock file is left in place.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+b") as handle:
+    if is_indirect_path(path):
+        raise ValueError("Unsafe session lock file")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as handle:
         if os.name == "nt":
             import msvcrt
 

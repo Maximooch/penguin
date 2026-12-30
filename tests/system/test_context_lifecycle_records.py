@@ -129,8 +129,10 @@ def test_image_trimming_counts_image_parts_not_messages(tmp_path: Path) -> None:
     trimmed = cwm._handle_image_trimming(session)
 
     stats = cwm.analyze_session(trimmed)
-    assert stats["image_count"] == 1
+    assert stats["image_count"] == 2
     assert "[Image removed to save tokens]" in str(trimmed.messages[0].content)
+    assert "one.png" not in str(trimmed.messages[0].content)
+    assert "two.png" in str(trimmed.messages[0].content)
     assert trimmed.messages[1] is new_message
 
 
