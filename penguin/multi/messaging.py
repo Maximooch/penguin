@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     from penguin.multi.inbox import MessageDeliveryRecord
 
-__all__ = ["accept_managed", "send_messages"]
+__all__ = ["accept_managed", "queue_managed_message", "send_messages"]
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,28 @@ def accept_managed(
         expires_in=request.get("expires_in"),
         target_task_id=request.get("target_task_id"),
     )
+
+
+def queue_managed_message(core: Any, message: Any) -> bool | None:
+    """Return None only for primary agents that use the transient mailbox."""
+    if core is None:
+        return None
+    try:
+        tree = managed_tree(core, message.recipient)
+        if not tree or not tree.store:
+            return None
+        record = accept_managed(
+            core,
+            message.recipient,
+            {
+                "content": message.content,
+                "channel": getattr(message, "channel", None),
+                "delivery_id": getattr(message, "message_id", None) or None,
+            },
+        )
+        return bool(record and record.state not in ("rejected", "expired"))
+    except ValueError:
+        return False
 
 
 async def _transient(
