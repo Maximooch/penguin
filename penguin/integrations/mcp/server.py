@@ -278,6 +278,8 @@ class PenguinMCPServer:
             param_to_property[param_name] = property_name
             default = inspect.Parameter.empty if property_name in required else None
             annotation = _python_annotation_for_schema(property_schema)
+            if runtime_tool is not None:
+                annotation = runtime_tool.argument_types.get(property_name, annotation)
             parameters.append(
                 inspect.Parameter(
                     param_name,

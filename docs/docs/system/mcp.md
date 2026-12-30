@@ -260,6 +260,13 @@ Project Management tools:
 - `penguin_pm_list_tasks`
 - `penguin_pm_create_task`
 - `penguin_pm_get_task`
+- `penguin_pm_update_task`
+
+Use `phase` and `readiness` to filter tasks before assigning work.
+[`penguin_pm_update_task`](../api_reference/mcp-tools.md#project-management-tools)
+previews edits by default. Applying an edit requires the reviewed
+`expected_updated_at` value. A task claimed in the meantime stays with
+its worker. Execution, review submission and approval have separate commands.
 
 Blueprint tools:
 
@@ -352,8 +359,6 @@ Privacy/safety note: Chrome DevTools MCP can inspect browser state. Use an isola
 
 - STDIO, Streamable HTTP, and legacy SSE host/client transports are implemented. Full OAuth/client-registration remains future work.
 - Runtime job records persist locally in ProjectStorage when a ProjectManager is available; orphaned non-terminal records survive restarts but are not controllable.
-- ITUV artifact writes currently use task storage directly from the MCP tool layer; a ProjectManager helper should be added.
-- Phase transition policy for ITUV mutation tools is currently MCP-local and should move into ProjectManager if it becomes a broader API contract.
 
 ## Related Internal Docs
 
