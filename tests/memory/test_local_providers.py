@@ -69,7 +69,9 @@ async def test_provider_round_trip(name: str, tmp_path: Path) -> None:
         assert await reopened.get_memory(second) is None
         assert (await reopened.get_memory_stats())["total_memories"] == 1
         assert [r["id"] for r in await reopened.search_memory("resting")] == [first]
-        assert not await reopened.search_memory("nesting")
+        assert not await reopened.search_memory(
+            "nesting", filters={"search_mode": "fts"}
+        )
     finally:
         await reopened.close()
 
@@ -89,3 +91,50 @@ async def test_backup_round_trip(tmp_path: Path) -> None:
     finally:
         await original.close()
         await restored.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_rewrite_never_changes_the_live_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _local("file", tmp_path)
+    await provider.initialize()
+    try:
+        key = await provider.add_memory("unchanged", metadata={"owner": "one"})
+
+        def reject(target: Path, text: str) -> None:
+            raise PermissionError("locked")
+
+        monkeypatch.setattr(file_provider, "atomic_write_text", reject)
+        with pytest.raises(PermissionError):
+            await provider.update_memory(key, content="not committed")
+        with pytest.raises(PermissionError):
+            await provider.delete_memory(key)
+        view = await provider.get_memory(key)
+        view["metadata"]["owner"] = "two"
+        assert (await provider.get_memory(key))["metadata"] == {"owner": "one"}
+        assert (await provider.get_memory(key))["content"] == "unchanged"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_backup_is_rejected_before_replacing_the_store(
+    tmp_path: Path,
+) -> None:
+    import zipfile
+
+    provider = _local("file", tmp_path)
+    await provider.initialize()
+    try:
+        key = await provider.add_memory("retained")
+        target = tmp_path / "file_memory" / "memories.jsonl"
+        before = target.read_bytes()
+        archive = tmp_path / "backup.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr(target.name, before + b"not json")
+        assert not await provider.restore_memories(str(archive))
+        assert target.read_bytes() == before
+        assert (await provider.get_memory(key))["content"] == "retained"
+    finally:
+        await provider.close()

@@ -8,12 +8,15 @@ A system for managing projects and tasks locally with the following features:
 - Context content is stored in markdown files with <context>content</context> format
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import logging
 import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -29,6 +32,7 @@ from penguin.local_task.execution_record import (
     ExecutionResult,
     calculate_execution_metrics,
 )
+from penguin.system.atomic_storage import atomic_write_text
 from penguin.utils.errors import error_handler
 
 __all__ = ["Project", "ProjectManager", "Task"]
@@ -333,7 +337,6 @@ class ProjectManager:
         self.workspace_root = Path(workspace_root)
         self.projects_dir = self.workspace_root / "projects"
         self.data_file = self.workspace_root / "projects_and_tasks.json"
-        self.workspace_file = self.workspace_root / "independent_tasks.json"
         self.console = Console()
 
         # Add debug logging
@@ -738,22 +741,12 @@ class ProjectManager:
         """
         task = self._find_task_by_name(name)
         if task:
-            if not task.transition_to("completed"):
-                raise ValueError(
-                    f"Task '{name}' cannot be completed from {task.status}"
-                )
-            if task.project_id:
-                self._save_data()
-            else:
-                self._save_independent_task(task)
+            self._complete_tasks([task])
             return
 
         project = self._find_project_by_name(name)
         if project:
-            # Mark all tasks in project as completed
-            for task in project.tasks.values():
-                task.transition_to("completed")
-            self._save_data()
+            self._complete_tasks(list(project.tasks.values()))
             return
 
         raise ValueError(f"No project or task found with name: {name}")
@@ -1017,63 +1010,54 @@ class ProjectManager:
         self._save_data()
         return task
 
-    def _save_data(self):
-        """Save all projects and tasks to JSON file."""
+    def _save_data(self) -> None:
+        """Publish one complete project and task snapshot or retain the prior one."""
+
+        def enum_value(value: object) -> object:
+            if isinstance(value, Enum):
+                return value.value
+            raise TypeError(f"{type(value).__name__} is not a task JSON value")
+
         data = {
             "projects": {
                 pid: {
                     **project.to_dict(),
-                    "tasks": {tid: self._task_to_dict(task) for tid, task in project.tasks.items()},
+                    "tasks": {
+                        tid: self._task_to_dict(task)
+                        for tid, task in project.tasks.items()
+                    },
                 }
                 for pid, project in self.projects.items()
             },
             "independent_tasks": {
-                tid: self._task_to_dict(task) for tid, task in self.independent_tasks.items()
+                tid: self._task_to_dict(task)
+                for tid, task in self.independent_tasks.items()
             },
         }
-        
-        # Ensure all Enum values in execution_history are serialized correctly
-        # This ensures we don't have JSON serialization errors with Enum values
+        payload = json.dumps(data, indent=2, default=enum_value, allow_nan=False)
+        atomic_write_text(self.data_file, payload)
+
+    def _complete_tasks(self, tasks: list[Task]) -> None:
+        """Commit the transition table and its history together for the group."""
+        prior = [
+            (task, task.status, task.updated_at, len(task.transition_history))
+            for task in tasks
+        ]
+        committed = False
         try:
-            import json
-            class EnumEncoder(json.JSONEncoder):
-                def default(self, obj):
-                    from enum import Enum
-                    if isinstance(obj, Enum):
-                        return obj.value
-                    return super().default(obj)
-            
-            with self.data_file.open("w") as f:
-                json.dump(data, f, indent=2, cls=EnumEncoder)
-        except Exception as e:
-            logger.error(f"Error saving data: {str(e)}")
-            # Fallback to simple dictionary serialization without execution history
-            try:
-                # Create a simplified version without execution history
-                simple_data = {
-                    "projects": {
-                        pid: {
-                            **{k: v for k, v in project.to_dict().items() 
-                               if k != 'execution_history' and k != 'transition_history'},
-                            "tasks": {
-                                tid: {k: v for k, v in self._task_to_dict(task).items() 
-                                      if k != 'execution_history' and k != 'transition_history'}
-                                for tid, task in project.tasks.items()
-                            },
-                        }
-                        for pid, project in self.projects.items()
-                    },
-                    "independent_tasks": {
-                        tid: {k: v for k, v in self._task_to_dict(task).items() 
-                              if k != 'execution_history' and k != 'transition_history'}
-                        for tid, task in self.independent_tasks.items()
-                    },
-                }
-                with self.data_file.open("w") as f:
-                    json.dump(simple_data, f, indent=2)
-            except Exception as inner_e:
-                logger.error(f"Critical error during data save: {str(inner_e)}")
-                raise
+            for task in tasks:
+                if not task.transition_to("completed"):
+                    raise ValueError(
+                        f"Task '{task.title}' cannot be completed from {task.status}"
+                    )
+            self._save_data()
+            committed = True
+        finally:
+            if not committed:
+                for task, status, updated_at, history_size in prior:
+                    task.status = status
+                    task.updated_at = updated_at
+                    del task.transition_history[history_size:]
 
     def _load_data(self):
         """Load all projects and tasks from JSON file if it exists."""
@@ -1592,19 +1576,10 @@ class ProjectManager:
                     "metadata": None,
                 }
 
-            # Update task state through the transition table
-            if not task.transition_to("completed"):
-                return {
-                    "status": "error",
-                    "result": f"Task '{name}' cannot be completed from {task.status}",
-                    "metadata": None,
-                }
-
-            # Save changes
-            if task.project_id:
-                self._save_data()
-            else:
-                self._save_independent_task(task)
+            try:
+                self._complete_tasks([task])
+            except ValueError as exc:
+                return {"status": "error", "result": str(exc), "metadata": None}
 
             # Return completion status with metadata
             return {
@@ -1634,29 +1609,6 @@ class ProjectManager:
                 "result": f"Error completing task: {str(e)}",
                 "metadata": None,
             }
-
-    def _save_independent_tasks(self) -> None:
-        """Save independent tasks to the workspace"""
-        try:
-            data = {
-                "independent_tasks": {
-                    task_id: self._task_to_dict(task)
-                    for task_id, task in self.independent_tasks.items()
-                }
-            }
-
-            with open(self.workspace_file, "w") as f:
-                json.dump(data, f, indent=2)
-
-        except Exception as e:
-            error_handler.log_error(
-                e,
-                context={
-                    "component": "project_manager",
-                    "method": "_save_independent_tasks",
-                },
-            )
-            raise
 
     def create_project(self, name: str, description: str) -> Dict[str, Any]:
         """Create a new project"""
