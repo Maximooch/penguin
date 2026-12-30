@@ -459,6 +459,7 @@ class PartEventAdapter:
             return
         message_id = self._stream_owner()
         snapshots = []
+        trailing_deltas = []
         removals = []
         keep_message = commit or self._stream_has_tools
         for channel, part_id in (
@@ -478,6 +479,11 @@ class PartEventAdapter:
                 continue
             if held:
                 part.content["text"] = f"{part.content.get('text', '')}{held}"
+                # Delta-only clients need the buffered tail too. Keep delivery
+                # outside the state transition and persist just the snapshot.
+                trailing_deltas.append(
+                    {"part": self._part_to_dict(part), "delta": held, "transient": True}
+                )
             if part.content.get("text"):
                 snapshots.append({"part": self._part_to_dict(part)})
         self._stream_active = False
@@ -501,6 +507,8 @@ class PartEventAdapter:
         try:
             for properties in removals:
                 await self._emit("message.part.removed", properties, persist=False)
+            for properties in trailing_deltas:
+                await self._emit("message.part.updated", properties, persist=False)
             for properties in snapshots:
                 await self._emit("message.part.updated", properties)
             if completed:
