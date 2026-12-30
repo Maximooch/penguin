@@ -7381,8 +7381,13 @@ async def start_workflow(
 async def get_workflow(
     workflow_id: str,
     core: PenguinCore = Depends(get_core),
+    http_request: Request = None,
 ):
     """Get workflow status and details."""
+    if re.fullmatch(r"dyn_[0-9a-f]{32}", workflow_id):
+        from penguin.web.services.dynamic_workflows import status
+
+        return await status(http_request, core, workflow_id)
     try:
         from penguin.orchestration import get_backend
 
@@ -7412,8 +7417,15 @@ async def signal_workflow(
     workflow_id: str,
     request: WorkflowSignalRequest,
     core: PenguinCore = Depends(get_core),
+    http_request: Request = None,
 ):
     """Send a signal to a workflow (pause, resume, cancel, inject_feedback)."""
+    if re.fullmatch(r"dyn_[0-9a-f]{32}", workflow_id):
+        from penguin.web.services.dynamic_workflows import signal as dynamic_signal
+
+        return await dynamic_signal(
+            http_request, core, workflow_id, request.signal, request.payload
+        )
     try:
         from penguin.orchestration import get_backend
 
@@ -7463,26 +7475,36 @@ async def signal_workflow(
 
 
 @router.post("/api/v1/workflows/{workflow_id}/pause")
-async def pause_workflow(workflow_id: str, core: PenguinCore = Depends(get_core)):
+async def pause_workflow(
+    workflow_id: str, core: PenguinCore = Depends(get_core), http_request: Request = None
+):
     """Convenience endpoint to pause a workflow."""
     return await signal_workflow(
-        workflow_id, WorkflowSignalRequest(signal="pause"), core
+        workflow_id, WorkflowSignalRequest(signal="pause"), core, http_request
     )
 
 
 @router.post("/api/v1/workflows/{workflow_id}/resume")
-async def resume_workflow(workflow_id: str, core: PenguinCore = Depends(get_core)):
+async def resume_workflow(
+    workflow_id: str, core: PenguinCore = Depends(get_core), http_request: Request = None
+):
     """Convenience endpoint to resume a workflow."""
+    digest = http_request.query_params.get("plan_digest") if http_request else None
     return await signal_workflow(
-        workflow_id, WorkflowSignalRequest(signal="resume"), core
+        workflow_id,
+        WorkflowSignalRequest(signal="resume", payload={"plan_digest": digest}),
+        core,
+        http_request,
     )
 
 
 @router.post("/api/v1/workflows/{workflow_id}/cancel")
-async def cancel_workflow(workflow_id: str, core: PenguinCore = Depends(get_core)):
+async def cancel_workflow(
+    workflow_id: str, core: PenguinCore = Depends(get_core), http_request: Request = None
+):
     """Convenience endpoint to cancel a workflow."""
     return await signal_workflow(
-        workflow_id, WorkflowSignalRequest(signal="cancel"), core
+        workflow_id, WorkflowSignalRequest(signal="cancel"), core, http_request
     )
 
 

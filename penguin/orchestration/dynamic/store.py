@@ -294,6 +294,18 @@ class WorkflowStore:
                 raise WorkflowError("Workflow ownership changed")
             return row["status"]
 
+    def has_owner(self, workflow_id: str, actor: str) -> bool:
+        """Determine whether more events can arrive without loading artifacts."""
+        with self.storage._get_connection() as db:
+            row = db.execute(
+                "SELECT lease IS NOT NULL FROM dynamic_workflows "
+                "WHERE workflow_id=? AND actor=?",
+                (workflow_id, actor),
+            ).fetchone()
+            if row is None:
+                raise WorkflowNotFound("Workflow not found")
+            return bool(row[0])
+
     def list(self, actor: str, limit: int = 50) -> list[dict[str, Any]]:
         """List recent statuses for one operator."""
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -316,7 +328,11 @@ class WorkflowStore:
             raise WorkflowError("Invalid workflow event cursor")
         with self.storage._get_connection() as db:
             db.execute("BEGIN")
-            self._row(db, workflow_id, actor)
+            if not db.execute(
+                "SELECT 1 FROM dynamic_workflows WHERE workflow_id=? AND actor=?",
+                (workflow_id, actor),
+            ).fetchone():
+                raise WorkflowNotFound("Workflow not found")
             return [
                 dict(row)
                 for row in db.execute(
