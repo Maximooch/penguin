@@ -71,6 +71,8 @@ _VALUES = {
         (
             "auth",
             "billing",
+            "reservation",
+            "empty_response",
             "rate_limit",
             "timeout",
             "network",
@@ -105,6 +107,14 @@ _VALUES = {
     ),
     "status": frozenset(
         (
+            "active",
+            "paused",
+            "blocked",
+            "complete",
+            "budget_limited",
+            "usage_limited",
+            "time_budget_reached",
+            "uncertain_tool_outcome",
             "pending",
             "running",
             "completed",
@@ -142,6 +152,9 @@ _NUMERIC = frozenset(
         "duration_ms",
         "elapsed_ms",
         "attempt",
+        "iterations",
+        "action_count",
+        "time_budget_seconds",
         "max_attempts",
         "retry_after_seconds",
         "tokens",
