@@ -156,6 +156,8 @@ from penguin.security.approval_owner import (
     isolated_approval_owner,
 )
 from penguin.web.auth_routes import router as browser_auth_router
+from penguin.web.middleware.web_limits import allow_chat_turn
+from penguin.web.services.telemetry import telemetry_interval
 from penguin.web.middleware.auth import (
     AuthConfig,
     accept_websocket,
@@ -2314,10 +2316,7 @@ async def telemetry_ws(
     await accept_websocket(websocket)
     params = websocket.query_params
     agent_filter = params.get("agent_id")
-    try:
-        interval = float(params.get("interval", "2"))
-    except ValueError:
-        interval = 2.0
+    interval = telemetry_interval(params.get("interval"))
     try:
         while True:
             data = await core.get_telemetry_summary()
@@ -4377,7 +4376,8 @@ async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) ->
             finally:
                 receive_task = None
 
-            logger.info(f"Received request from client: {data.get('text', '')[:50]}...")
+            if not await allow_chat_turn(websocket):
+                break
 
             try:
                 session_admission.validate_ids(

@@ -723,11 +723,20 @@ func main() {
 
 ## Rate Limiting
 
-The API currently does not implement rate limiting, but best practices include:
+By default Penguin returns HTTP `429` after 60 failed credential checks
+from a peer in a UTC minute. A server can also set
+[per-user and per-route budgets](web_interface.md#request-limits).
+An unavailable counter store returns `503` for metered requests. Check
+`Retry-After` for the delay in seconds and stagger retries. After a timeout,
+check whether a write was accepted before resubmitting it.
 
-- Limit request frequency to avoid overloading the server
-- Implement retries with exponential backoff for failed requests
-- Use a single conversation for related messages to maintain context
+An event stream costs one request. A WebSocket ticket request and the
+socket upgrade are separate requests. The upgrade covers the first chat
+turn. Each subsequent chat turn costs one request. If the limit is reached
+on an open chat socket, the server sends an `error` event with
+`data.retry_after` in seconds, then closes with `1013`. A rejected upgrade
+can appear as HTTP `403` before the socket opens. Back off before obtaining
+a fresh ticket. A `1008` close calls for checking credentials.
 
 ## Security Considerations
 

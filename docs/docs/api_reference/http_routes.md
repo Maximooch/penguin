@@ -59,8 +59,8 @@ Authenticate before the handshake using the client guidance in
 | --- | --- | --- | --- | --- |
 | `POST /api/v1/auth/logout` | Public | — | — | 200 JSON `LoggedOut` |
 | `GET /api/v1/auth/session` | Public | — | — | 200 `text/plain` `string` |
-| `POST /api/v1/auth/session` | Public | — | JSON `LocalAuthSessionRequest` | 200 JSON `BrowserSession`, 400, 401, 403, 413, 415, 422 |
-| `POST /api/v1/auth/ws-ticket` | Protected | — | JSON `TicketRequest` | 200 JSON `WebSocketTicket`, 400, 401, 403, 413, 415, 422, 503 |
+| `POST /api/v1/auth/session` | Public | — | JSON `LocalAuthSessionRequest` | 200 JSON `BrowserSession`, 400, 401, 403, 413, 415, 422, 429, 503 |
+| `POST /api/v1/auth/ws-ticket` | Protected | — | JSON `TicketRequest` | 200 JSON `WebSocketTicket`, 400, 401, 403, 413, 415, 422, 429, 503 |
 | `PUT /api/v1/auth/{providerID}` | Protected | — | JSON `object / null`? | 200 JSON, 422 |
 | `DELETE /api/v1/auth/{providerID}` | Protected | — | — | 200 JSON, 422 |
 

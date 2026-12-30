@@ -151,6 +151,8 @@ After signing in, a browser can request a single upgrade using
 `{"path":"/api/v1/chat/stream"}`. Other targets are `/api/v1/tasks/stream`,
 `/api/v1/events/ws`, `/api/v1/ws/messages` and `/api/v1/ws/telemetry`.
 Add query parameters such as a telemetry interval only to the socket URL.
+Telemetry accepts an `interval` in seconds, bounded to 0.5–60. Missing,
+invalid and non-finite values use two seconds.
 Send the returned ticket in the WebSocket subprotocol offer. The
 [browser example](api_usage.md#streaming-responses) shows the exchange.
 
@@ -282,6 +284,57 @@ is present. Do not use that override on a reachable network. Supply TLS,
 access control, quotas and request limits at the service boundary before
 making any route reachable from another machine.
 
+Penguin ignores forwarding headers by default. Behind a reverse proxy,
+set `FORWARDED_ALLOW_IPS` in the server process to a comma-separated
+list of **trusted proxy addresses** or CIDRs, for example `192.0.2.4,::1`.
+Wildcard and `/0` networks are rejected. Restrict access to those proxies.
+Have the proxy discard inbound forwarded headers before writing the verified
+client address and scheme. A proxy sharing loopback with untrusted local
+clients cannot establish that boundary by address alone. If you supply your
+own ASGI server, configure the same trust boundary there.
+
+## Request limits
+
+Set these integer values in the service environment before startup.
+Zero disables a window. Invalid values, including negatives and values over
+one billion, stop startup. Existing installations should review browser,
+TUI, automation and webhook traffic before enabling the optional windows.
+
+| Setting | Default | What shares a window |
+| --- | ---: | --- |
+| `PENGUIN_WEB_RATE_AUTH_PER_MINUTE` | 60 | Failed HTTP, browser sign-in and WebSocket credentials per peer |
+| `PENGUIN_WEB_RATE_USER_PER_MINUTE` | 0 | All metered requests by a caller in a minute |
+| `PENGUIN_WEB_RATE_ROUTE_PER_MINUTE` | 0 | One caller, method and route template in a minute |
+| `PENGUIN_WEB_QUOTA_USER_PER_DAY` | 0 | All metered requests by a caller in a day |
+| `PENGUIN_WEB_QUOTA_ROUTE_PER_DAY` | 0 | One caller, method and route template in a day |
+
+Windows reset at UTC minute boundaries or midnight. Reaching any limit
+rejects the request without spending another allowance. Different path IDs
+and query values share a route template. API keys share their allowance with
+their browser cookies, JWTs with the same issuer and subject share one, and
+each service credential gets one. Public or auth-disabled requests share
+the client IP. The UI shell, static assets, health check, sign-in and logout
+are exempt from content limits. Invalid sign-ins still count as failures.
+See [client handling](api_usage.md#rate-limiting) for streams and retries.
+
+The failed-credential limit changes how Penguin responds to further failures.
+Valid credentials still work behind a busy shared proxy. Penguin must verify
+each credential to distinguish those calls. Use strong random keys and
+enforce a hard traffic limit at the gateway, including for login, large
+uploads, repeated connection attempts and long-lived streams.
+
+Workers using one user profile share a private SQLite counter store. The
+store retains up to 100,000 active counters and prunes expired entries on
+the next metered request. It records hashed bucket identifiers, counts and
+reset times. If several hosts must share budgets, follow the
+[Redis setup and webhook cutover](github_contributions.md#shared-replay-protection).
+Use Redis 7 or later with scripting, `TIME`, `GET` and `SET` including `EXAT`.
+The deployment scope, authorization secrets and window settings must agree
+across hosts. Redis sets expirations using its own clock. Store failures block
+metered requests. Changing stores, deployment scope or identity secrets can
+reset budgets. Schedule such changes at a UTC window boundary or enforce
+the remaining allowance at the gateway.
+
 ## CORS Behavior
 
 If `PENGUIN_CORS_ORIGINS` is unset, Penguin now defaults to a small development allowlist instead of wildcard origins.
@@ -360,8 +413,7 @@ backend is already using the default `9000` port.
 
 - HTTP and tool authorization do not isolate multiple untrusted tenants
   sharing an operating-system account or browser profile.
-- Keep request quotas and exposure rules at the gateway. Test any additional
-  middleware with long-lived event streams and authenticated upgrades.
+- Test gateway limits with long-lived event streams and authenticated upgrades.
 - A server restart can invalidate browser logins and in-memory grants.
 
 ## Tool permissions

@@ -27,6 +27,7 @@ from penguin.web.middleware.auth import (
     validate_session_token,
 )
 from penguin.web.middleware.origin import browser_origin
+from penguin.web.middleware.web_limits import credential_bucket
 from penguin.web.services.ticket_store import issue_ticket, take_ticket
 from penguin.web.services.web_admission import AdmissionUnavailable
 
@@ -77,6 +78,7 @@ class _Grant(BaseModel):
     method: _Method
     issuer: Literal["api_key", "startup_token", "jwt"]
     owner: str = Field(pattern="^[a-f0-9]{64}$")
+    quota_principal: str = Field(pattern="^[a-f0-9]{64}$")
     issued: int
     expires: int
     audience: str = Field(pattern="^[a-f0-9]{64}$")
@@ -146,6 +148,8 @@ def _issue(request: Request, target: str, config: AuthConfig) -> WebSocketTicket
         method=method,
         issuer=issuer,
         owner=owner,
+        quota_principal=credential_bucket(method, owner, metadata, config.jwt_secret)
+        or owner,
         issued=now,
         expires=expires,
         audience=_audience(request, target, config),
@@ -253,5 +257,6 @@ async def check_ticket_handshake(
         return None
     grant = await asyncio.to_thread(_consume, token, websocket, config)
     websocket.state.ws_ticket_owner = grant.owner
+    websocket.state.ws_quota_principal = grant.quota_principal
     websocket.state.ws_ticket_verified = True
     return {"method": grant.method, "subject": "websocket_client", "metadata": {}}

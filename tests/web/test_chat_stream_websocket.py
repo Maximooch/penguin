@@ -9,6 +9,8 @@ events from every session were forwarded to every socket.
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -299,3 +301,36 @@ def test_a_message_sent_mid_reply_is_answered_next(connect) -> None:
         replies = [_reply(socket)[0], _reply(socket)[0]]
 
     assert replies == ["re:first", "re:second"]
+
+
+def test_exhausted_chat_socket_cannot_dispatch_another_turn(
+    connect: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from penguin.web.services import quota_store
+
+    for key in tuple(os.environ):
+        if key.startswith(
+            ("PENGUIN_WEB_REDIS_", "PENGUIN_WEB_RATE_", "PENGUIN_WEB_QUOTA_")
+        ):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("PENGUIN_WEB_RATE_ROUTE_PER_MINUTE", "1")
+    monkeypatch.setattr(quota_store, "time", SimpleNamespace(time=lambda: 125))
+    calls = []
+
+    async def process(stream_callback: Any, input_data: dict, **kwargs: Any) -> dict:
+        calls.append(input_data["text"])
+        await stream_callback("ok", "assistant")
+        return {"assistant_response": "ok"}
+
+    with connect(process) as socket:
+        socket.send_json({"text": "first", "session_id": "A"})
+        socket.send_json({"text": "excess", "session_id": "B"})
+        assert _reply(socket)[0] == "ok"
+        error = socket.receive_json()
+        assert error["event"] == "error"
+        assert error["data"]["code"] == "RATE_LIMITED"
+        assert error["data"]["retry_after"] == 55
+        assert socket.receive()["code"] == 1013
+    assert calls == ["first"]

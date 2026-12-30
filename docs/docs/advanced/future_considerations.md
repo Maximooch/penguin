@@ -193,8 +193,8 @@ Penguin supports [one-use browser WebSocket tickets](../usage/web_interface.md#w
 and [optional Redis webhook replay protection](../usage/github_contributions.md#shared-replay-protection).
 The following deployment tasks remain open.
 
-- **Rate limiting and quotas**
-  - request throttling, auth brute-force protection, and per-user/per-route quotas are still missing
+- **Deployment capacity**
+  - Validate gateway traffic limits alongside [Penguin's request limits](../usage/web_interface.md#request-limits) for the expected workload.
 - **Keyring-backed local credential storage**
   - environment variables are the preferred default now
   - optional local keyring support remains a future convenience feature for desktop users

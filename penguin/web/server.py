@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -393,6 +393,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _trusted_proxies(value: str | list[str] | None = None) -> str:
+    """Trust forwarding headers only behind explicitly configured proxy peers."""
+    if value is None:
+        value = os.getenv("FORWARDED_ALLOW_IPS", "")
+    elif isinstance(value, list):
+        value = ",".join(value)
+    value = value.strip()
+    if not value:
+        return ""
+    proxies = []
+    for item in value.split(","):
+        item = item.strip()
+        try:
+            network = ip_network(item)
+        except ValueError:
+            raise ValueError(
+                "FORWARDED_ALLOW_IPS must list trusted proxy IPs or CIDR networks"
+            ) from None
+        if network.prefixlen == 0:
+            raise ValueError("FORWARDED_ALLOW_IPS cannot trust all clients")
+        proxies.append(str(network) if "/" in item else str(network.network_address))
+    return ",".join(proxies)
+
+
 def start_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_WEB_PORT,
@@ -420,6 +444,7 @@ def start_server(
     log_level = "debug" if debug else "info"
     log_config = _configure_server_file_logging(log_level)
     validate_startup_security(host)
+    proxies = _trusted_proxies()
     config = uvicorn.Config(
         "penguin.web.server:create_app_factory",
         host=host,
@@ -428,6 +453,8 @@ def start_server(
         log_config=log_config,
         reload=debug,
         factory=debug,
+        proxy_headers=bool(proxies),
+        forwarded_allow_ips=proxies,
         workers=1,
         timeout_graceful_shutdown=3,
     )

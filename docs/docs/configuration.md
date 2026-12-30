@@ -1023,6 +1023,8 @@ no `web:` YAML section. Key settings:
 - `PENGUIN_GITHUB_WEBHOOK_DELIVERY_TTL_SECONDS` sets ignored delivery retention in seconds. Actionable receipts do not expire automatically.
 - `GITHUB_WEBHOOK_SECRET` and `GITHUB_REPOSITORY` configure the signed GitHub webhook in the server process.
 - `PENGUIN_WEB_REDIS_URL` and `PENGUIN_WEB_REDIS_SCOPE` enable optional [shared replay protection](usage/github_contributions.md#shared-replay-protection). Set `PENGUIN_WEB_REDIS_USERNAME` and `PENGUIN_WEB_REDIS_PASSWORD_FILE` for an authenticated connection.
+- `FORWARDED_ALLOW_IPS` lists trusted proxy IPs or CIDRs. The default ignores forwarding headers.
+- `PENGUIN_WEB_RATE_AUTH_PER_MINUTE` defaults to 60 failed credential checks per peer. Optional [user and route windows](usage/web_interface.md#request-limits) use the same Redis deployment when configured.
 
 ### Recommended deployment defaults
 

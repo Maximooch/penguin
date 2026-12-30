@@ -407,10 +407,13 @@ def create_app() -> "FastAPI":
         try:
             yield
         finally:
-            await startup.stop()
-            if app.state.core is not None:
-                await shutdown(app.state.core)
-            app.state.managed_lifespan = False
+            try:
+                await startup.stop()
+                if app.state.core is not None:
+                    await shutdown(app.state.core)
+            finally:
+                app.state.managed_lifespan = False
+                await auth_config.limits.close()
 
     hosted_mode = (
         os.environ.get("PENGUIN_TOOL_ENVIRONMENT", "").strip().lower() == "hosted"
@@ -457,7 +460,12 @@ def create_app() -> "FastAPI":
 
     app.add_middleware(UploadBodyLimitMiddleware)
 
-    # Configure CORS
+    auth_config = AuthConfig()
+    app.state.auth_config = auth_config
+    app.add_middleware(AuthenticationMiddleware, config=auth_config)
+
+    # The outer CORS middleware handles browser preflights before authentication
+    # and exposes retry hints only to origins on the allowlist.
     origins_env = os.getenv("PENGUIN_CORS_ORIGINS", "").strip()
     origins_list = [
         o.strip() for o in origins_env.split(",") if o.strip()
@@ -468,12 +476,8 @@ def create_app() -> "FastAPI":
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Retry-After"],
     )
-
-    # Add authentication middleware (applies after CORS)
-    auth_config = AuthConfig()
-    app.state.auth_config = auth_config
-    app.add_middleware(AuthenticationMiddleware, config=auth_config)
 
     # Include API routes
     from penguin.web.browser_routes import browser_router
