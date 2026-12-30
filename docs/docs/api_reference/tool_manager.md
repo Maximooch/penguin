@@ -100,6 +100,35 @@ triggering the stale-loop guard. This applies only to turns made up entirely
 of these failures. Normal run limits, cancellation and permission checks remain
 in force. Penguin never replays a failed mutation automatically.
 
+## Bound browser navigation
+
+`browser_open_tab` accepts a load timeout and a total wall-clock deadline in
+seconds. Both must be positive and finite. The load timeout defaults to 15
+seconds, and the total deadline defaults to the same value.
+
+```python
+result = manager.execute_tool(
+    "browser_open_tab",
+    {"url": "https://example.com", "timeout": 10, "operation_timeout": 20},
+)
+```
+
+The total covers queueing, the shared browser lock, startup, navigation and
+page inspection. `wait=false` skips the load wait. The total still applies.
+Install browser-harness into Penguin's Python environment so isolated workers
+can import it. A checkout supplied only through `PYTHONPATH` is ignored.
+
+A timeout returns `status="error"`, `error="timeout"`, `phase`, both timeout
+values, `elapsed_seconds`, and a `next_step`. If available, `target_id` and
+`page_info` identify the new tab. Inspect `browser_page_info` or
+`browser_harness_screenshot` before opening another tab. Changing timeouts and
+retrying can leave duplicate tabs.
+
+Cancellation and deadline expiry stop the active worker and its process tree.
+A daemon that completed startup remains available to its owner. A navigation
+already sent to Chrome may still complete. Use `browser_cleanup` to retire
+a Penguin-owned daemon when finished.
+
 ## Lazy Loading Design
 
 `ToolManager` avoids importing heavy dependencies until they are actually needed. Properties such as `notebook_executor`, `perplexity_provider`, or the browser tools are initialized on first access. Each property checks an internal flag and constructs the component only once, keeping startup time and memory usage low.

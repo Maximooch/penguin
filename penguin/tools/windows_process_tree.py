@@ -175,6 +175,25 @@ class WindowsJob:
                     f"{len(failures)} termination errors"
                 )
 
+    def release_daemon(self) -> None:
+        """Keep an explicitly started daemon alive after its launcher exits.
+
+        Normal tool and navigation jobs always retain kill-on-close. Only an
+        acknowledged browser startup may transfer lifetime to the daemon owner.
+        """
+        with self._lock:
+            if not self._release.alive:
+                raise OSError("The daemon launcher job has already been retired")
+            limits = _ExtendedLimits()
+            if not _kernel.SetInformationJobObject(
+                self._handle,
+                _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(limits),
+                ctypes.sizeof(limits),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self._release()
+
     def close(self) -> None:
         """Release the final handle on retirement, also ending any survivors."""
         with self._lock:
@@ -182,7 +201,7 @@ class WindowsJob:
 
 
 def start_in_job(
-    command: str, *, env: dict[str, str], **kwargs: Any
+    command: str | list[str], *, env: dict[str, str], **kwargs: Any
 ) -> tuple[subprocess.Popen[str], WindowsJob]:
     """Assign a suspended shell before it can start any child processes."""
     job = WindowsJob()
@@ -191,7 +210,11 @@ def start_in_job(
         process = subprocess.Popen(
             command,
             env=env,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED,
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP
+                | _CREATE_SUSPENDED
+                | kwargs.pop("creationflags", 0)
+            ),
             **kwargs,
         )
         job.assign(process)

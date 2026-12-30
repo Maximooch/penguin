@@ -15,12 +15,18 @@ import os
 import re
 import socket
 import threading
+import typing
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from penguin.system.execution_context import get_current_execution_context_dict
+from penguin.tools.browser_open import open_tab_bounded
 from penguin.tools.browser_harness_ownership import BrowserHarnessOwnershipStore
+
+if typing.TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _HELPERS_LOCK = threading.RLock()
 logger = logging.getLogger(__name__)
@@ -324,8 +330,22 @@ class BrowserHarnessAdapter:
             self.ownership_store.record_started(self.identity())
         return helpers
 
-    def _ensure_ready(self):
+    @contextmanager
+    def _helper_scope(self) -> Iterator[None]:
+        """Keep legacy helper reloads bound to one identity and restore its env."""
         with _HELPERS_LOCK:
+            before = {key: os.environ.get(key) for key in self._base_env()}
+            try:
+                yield
+            finally:
+                for key, value in before.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    def _ensure_ready(self):
+        with self._helper_scope():
             return self._ensure_ready_unlocked()
 
     def identity(self) -> Dict[str, Any]:
@@ -338,7 +358,11 @@ class BrowserHarnessAdapter:
             "domain_skills_enabled": self.domain_skills_enabled,
             "started_by_penguin": self.started_by_penguin,
             "ownership_path": self.ownership_path,
-            "env": self._base_env(),
+            "env": {
+                key: value
+                for key, value in self._base_env().items()
+                if key not in {"BU_CDP_URL", "BU_CDP_WS"}
+            },
         }
 
     def status(self, include_page: bool = True) -> Dict[str, Any]:
@@ -358,8 +382,9 @@ class BrowserHarnessAdapter:
             "backend": self.backend_diagnostics(),
         }
         try:
-            with _HELPERS_LOCK:
+            with self._helper_scope():
                 helpers = self._ensure_ready_unlocked()
+                info = helpers.page_info() if include_page else None
         except BrowserHarnessUnavailableError as exc:
             payload["connected"] = False
             payload["error"] = str(exc)
@@ -367,7 +392,6 @@ class BrowserHarnessAdapter:
 
         payload["connected"] = True
         if include_page:
-            info = helpers.page_info()
             payload["page_info"] = info
             if isinstance(info, dict):
                 payload["domain_skills"] = self.domain_skill_matches(
@@ -388,7 +412,7 @@ class BrowserHarnessAdapter:
         the harness modules for its target and rewrites ``BU_NAME``, which
         would otherwise repoint a call in progress at another daemon.
         """
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             return self._cleanup_unlocked(owned_only, force, name, dry_run)
 
     def _cleanup_unlocked(
@@ -466,27 +490,15 @@ class BrowserHarnessAdapter:
         url: str,
         wait: bool = True,
         timeout: float = 15.0,
-    ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
-            helpers = self._ensure_ready_unlocked()
-            target_id = helpers.new_tab(url)
-            loaded, state = _wait_for_document(helpers, timeout) if wait else (None, None)
-            info = helpers.page_info()
-        result = {
-            "result": "Opened browser tab",
-            "target_id": target_id,
-            "loaded": loaded,
-            "ready_state": state,
-            "page_info": info,
-            "backend": "browser-harness",
-            "identity": self.identity(),
-        }
-        domain_url = info.get("url") if isinstance(info, dict) else None
-        result["domain_skills"] = self.domain_skill_matches(domain_url or url)
-        return result
+        operation_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Open one tab under a wall-clock deadline, including helper startup."""
+        return open_tab_bounded(
+            self, url, wait, timeout, operation_timeout, _HELPERS_LOCK
+        )
 
     def page_info(self) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             info = helpers.page_info()
         return {
@@ -513,7 +525,7 @@ class BrowserHarnessAdapter:
         filepath = directory / f"browser_harness_screenshot_{timestamp}.png"
         resolved_max_dim = self.screenshot_max_dim if max_dim is None else max_dim
 
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             saved_path = helpers.capture_screenshot(
                 path=str(filepath),
@@ -554,7 +566,7 @@ class BrowserHarnessAdapter:
         clicks: int = 1,
         return_page_info: bool = True,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.click_at_xy(x, y, button=button, clicks=clicks)
             page_info = helpers.page_info() if return_page_info else None
@@ -571,7 +583,7 @@ class BrowserHarnessAdapter:
         return result
 
     def type_text(self, text: str) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.type_text(text)
         return {
@@ -581,7 +593,7 @@ class BrowserHarnessAdapter:
         }
 
     def press_key(self, key: str, modifiers: int = 0) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.press_key(key, modifiers=modifiers)
         return {
@@ -598,7 +610,7 @@ class BrowserHarnessAdapter:
         clear_first: bool = True,
         timeout: float = 0.0,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             helpers.fill_input(
                 selector,
@@ -624,7 +636,7 @@ class BrowserHarnessAdapter:
         seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         state = None
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             if mode == "load":
                 ok, state = _wait_for_document(helpers, timeout)
@@ -663,7 +675,7 @@ class BrowserHarnessAdapter:
         expression: str,
         target_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             value = helpers.js(expression, target_id=target_id)
         return {
@@ -673,7 +685,7 @@ class BrowserHarnessAdapter:
         }
 
     def list_tabs(self, include_chrome: bool = False) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             tabs = helpers.list_tabs(include_chrome=include_chrome)
             current = helpers.current_tab()
@@ -685,7 +697,7 @@ class BrowserHarnessAdapter:
         }
 
     def switch_tab(self, target_id: str) -> Dict[str, Any]:
-        with _HELPERS_LOCK:
+        with self._helper_scope():
             helpers = self._ensure_ready_unlocked()
             session_id = helpers.switch_tab(target_id)
             info = helpers.page_info()
@@ -741,11 +753,13 @@ class BrowserHarnessOpenTabTool:
         url: str,
         wait: bool = True,
         timeout: float = 15.0,
+        operation_timeout: float | None = None,
     ) -> Dict[str, Any]:
         return _runtime_adapter(self.config).open_tab(
             url=url,
             wait=wait,
             timeout=timeout,
+            operation_timeout=operation_timeout,
         )
 
 

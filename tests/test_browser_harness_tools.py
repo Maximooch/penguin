@@ -210,6 +210,18 @@ class _FakeBrowserHarnessModules:
         monkeypatch.setitem(sys.modules, "browser_harness.admin", self.admin)
         monkeypatch.setitem(sys.modules, "browser_harness.helpers", self.helpers)
 
+        # Exercise the same worker protocol with these in-memory modules. The
+        # production worker is isolated and cannot import parent test fixtures.
+        from penguin.tools.browser_open_worker import perform
+
+        def local_phase(attempt, request):
+            with monkeypatch.context() as env:
+                for key, value in request["environment"].items():
+                    env.setenv(key, value)
+                return perform(request, attempt.update)
+
+        monkeypatch.setattr("penguin.tools.browser_open._run_phase", local_phase)
+
     def _page_info(self):
         bu_name = __import__("os").environ.get("BU_NAME", "unknown")
         self.events.append(("page_info", bu_name))

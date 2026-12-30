@@ -2851,6 +2851,8 @@ class ToolManager:
             return {"archive": "<private>"}
         if tool_name == "grep_search":
             return {"grep": "<private>"}
+        if tool_name == "browser_open_tab":
+            return {"url": "<private>"}
 
         sensitive_keys = {
             "content",
@@ -3239,6 +3241,7 @@ class ToolManager:
                     tool_input.get("wait", True),
                     tool_input.get("timeout", 15.0),
                     effective_context,
+                    operation_timeout=tool_input.get("operation_timeout"),
                 ),
                 "browser_page_info": lambda: self.execute_browser_harness_page_info(
                     effective_context
@@ -3454,6 +3457,7 @@ class ToolManager:
                     "conversation_search",
                     "conversation_open",
                     "grep_search",
+                    "browser_open_tab",
                 }:
                     result_text = str(result if result is not None else "")
                     preview = (
@@ -3468,7 +3472,7 @@ class ToolManager:
                     )
                     logging.debug("Tool %s full result: %s", tool_name, result_text)
                 else:
-                    logger.info("Search tool %s completed (content omitted)", tool_name)
+                    logger.info("Tool %s completed (content omitted)", tool_name)
 
                 return result
             except Exception as e:
@@ -3810,6 +3814,8 @@ class ToolManager:
         wait: bool = True,
         timeout: float = 15.0,
         context: Optional[Dict[str, Any]] = None,
+        *,
+        operation_timeout: float | None = None,
     ) -> Dict[str, Any]:
         """Open a new tab through optional browser-harness."""
         try:
@@ -3817,6 +3823,7 @@ class ToolManager:
                 url,
                 wait,
                 timeout,
+                operation_timeout=operation_timeout,
             )
         except Exception as e:
             error_message = f"Error opening browser-harness tab: {str(e)}"

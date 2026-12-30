@@ -1009,7 +1009,9 @@ Never use forced cleanup for user/external daemons unless explicitly approved.
 Prefer `browser_status` first to verify `BU_NAME`, ownership, and active page state.
 
 ### browser_open_tab
-Open a URL in a new browser-harness tab.
+Open one URL in a new browser-harness tab. After a timeout, inspect
+`browser_page_info` or `browser_harness_screenshot` before opening another tab.
+Do not vary the timeout to retry the same navigation.
 
 **Native tool call:** call `browser_open_tab` with `{"url":"https://example.com"}`.
 

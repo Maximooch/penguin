@@ -1850,9 +1850,17 @@ def _format_browser_tool_output(action_result: dict[str, Any]) -> str:
         loaded = action_result.get("loaded")
         if loaded is not None:
             lines.append(f"loaded: {loaded}")
-        lines.append(
-            "next: inspect page_info or take a screenshot before retrying open_tab"
-        )
+        if action_result.get("timed_out"):
+            lines.append(f"timeout phase: {action_result.get('phase')}")
+            lines.append(f"requested load timeout: {action_result.get('timeout')}s")
+            lines.append(
+                f"operation timeout: {action_result.get('operation_timeout')}s"
+            )
+            lines.append(f"next: {action_result.get('next_step')}")
+        else:
+            lines.append(
+                "next: inspect page_info or take a screenshot before retrying open_tab"
+            )
 
     if action == "browser_harness_screenshot":
         filepath = action_result.get("filepath")
