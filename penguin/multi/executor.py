@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from penguin.llm import provider_limiter
 from penguin.multi.aggregation import active_root_turn, forget_child, record_child
 from penguin.multi.diagnostics import ChildAttempts, ChildMetrics
 from penguin.multi.outcomes import (
@@ -809,6 +810,7 @@ class AgentExecutor:
             "total_agents": len(self._tasks),
             "state_counts": state_counts,
             "scheduler": scheduler,
+            "provider_scheduler": provider_limiter.get_provider_scheduler().stats(),
             "metrics": self.metrics.snapshot(),
             "semaphore_value": scheduler["available"],
         }

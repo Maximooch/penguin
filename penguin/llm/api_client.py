@@ -37,6 +37,7 @@ from .contracts import (
 )
 from .litellm_support import load_litellm_gateway_class, load_litellm_module
 from .model_config import ModelConfig
+from .provider_limiter import scheduled_provider_request
 from .provider_registry import ProviderRegistry
 from .provider_transform import build_llm_error, extract_retry_after_seconds
 from .providers.link.context import LinkInferenceContext
@@ -784,6 +785,7 @@ class APIClient(RequestStateOwner):
         return min(allowance, max(1, limit - estimate - 512))
 
     @scoped_request
+    @scheduled_provider_request
     async def get_response_result(
         self,
         messages: list[dict[str, Any]],

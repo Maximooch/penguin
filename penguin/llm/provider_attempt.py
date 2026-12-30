@@ -14,6 +14,7 @@ from .contracts import (
     LLMRequestLifecycle,
     classify_call_outcome,
 )
+from .provider_limiter import ProviderQueueCancelled, limit_external_client
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -177,13 +178,14 @@ async def invoke_attempt(
     result = None
     try:
         try:
-            result = await _get_response_result(
-                api_client=api_client,
-                messages=messages,
-                stream=stream,
-                stream_callback=stream_callback,
-                extra_kwargs=extra_kwargs,
-            )
+            async with limit_external_client(api_client):
+                result = await _get_response_result(
+                    api_client=api_client,
+                    messages=messages,
+                    stream=stream,
+                    stream_callback=stream_callback,
+                    extra_kwargs=extra_kwargs,
+                )
         except LLMProviderError as exc:
             lifecycle = _get_last_request_lifecycle(api_client)
             result = LLMCallResult(
@@ -198,6 +200,11 @@ async def invoke_attempt(
             )
         group.record(result.lifecycle, attempt)
         return result
+    except ProviderQueueCancelled:
+        # Getters may still describe a previous attempt. A queued request
+        # never reached the provider and must not claim that usage or ID.
+        usage_callback = None
+        raise
     except asyncio.CancelledError:
         group.record(_get_last_request_lifecycle(api_client), attempt)
         raise
