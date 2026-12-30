@@ -10,6 +10,7 @@ import datetime
 import importlib
 import importlib.metadata
 import importlib.util
+import logging
 import os
 import re
 import socket
@@ -22,6 +23,7 @@ from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.tools.browser_harness_ownership import BrowserHarnessOwnershipStore
 
 _HELPERS_LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
 
 
 class BrowserHarnessUnavailableError(RuntimeError):
@@ -31,6 +33,24 @@ class BrowserHarnessUnavailableError(RuntimeError):
 def _slug(value: str) -> str:
     value = value.strip() or "default"
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value)[:80] or "default"
+
+
+def _wait_for_document(helpers: Any, timeout: float) -> tuple[bool, str | None]:
+    """Check the actual document if the harness missed the load event."""
+    try:
+        if helpers.wait_for_load(timeout=timeout):
+            return True, "complete"
+    except TimeoutError:
+        logger.debug("Browser load event timed out after %.2fs", timeout)
+    try:
+        state = helpers.js("document.readyState")
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        logger.debug("Document state unavailable after load timeout", exc_info=True)
+        return False, None
+    # An interactive document can still be waiting for images or app data.
+    if state in ("loading", "interactive", "complete"):
+        return state == "complete", state
+    return False, None
 
 
 class BrowserHarnessAdapter:
@@ -450,12 +470,13 @@ class BrowserHarnessAdapter:
         with _HELPERS_LOCK:
             helpers = self._ensure_ready_unlocked()
             target_id = helpers.new_tab(url)
-            loaded = helpers.wait_for_load(timeout=timeout) if wait else None
+            loaded, state = _wait_for_document(helpers, timeout) if wait else (None, None)
             info = helpers.page_info()
         result = {
             "result": "Opened browser tab",
             "target_id": target_id,
             "loaded": loaded,
+            "ready_state": state,
             "page_info": info,
             "backend": "browser-harness",
             "identity": self.identity(),
@@ -602,10 +623,11 @@ class BrowserHarnessAdapter:
         idle_ms: int = 500,
         seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
+        state = None
         with _HELPERS_LOCK:
             helpers = self._ensure_ready_unlocked()
             if mode == "load":
-                ok = helpers.wait_for_load(timeout=timeout)
+                ok, state = _wait_for_document(helpers, timeout)
             elif mode == "element":
                 if not selector:
                     return {"error": "browser_wait mode='element' requires selector"}
@@ -630,6 +652,7 @@ class BrowserHarnessAdapter:
         return {
             "result": "Wait completed" if ok else "Wait timed out",
             "ok": bool(ok),
+            "ready_state": state,
             "mode": mode,
             "timeout": timeout,
             "backend": "browser-harness",

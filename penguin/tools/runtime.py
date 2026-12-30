@@ -1778,6 +1778,20 @@ def _format_browser_tool_output(action_result: dict[str, Any]) -> str:
     if action_result.get("error"):
         lines.append(f"Error: {action_result['error']}")
 
+    if action == "browser_js" and "value" in action_result:
+        value = json.dumps(action_result["value"], ensure_ascii=False, default=str)
+        lines.append(f"value: {value}")
+
+    if action == "browser_wait" and not action_result.get("ok", True):
+        lines.append(f"mode: {action_result.get('mode')}")
+        if action_result.get("mode") == "load":
+            lines.append(
+                "next: inspect browser_page_info or wait for a specific element"
+            )
+
+    if action_result.get("ready_state"):
+        lines.append(f"document.readyState: {action_result['ready_state']}")
+
     page_info = action_result.get("page_info")
     if isinstance(page_info, dict):
         url = page_info.get("url")
