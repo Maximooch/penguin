@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Union
 from contextlib import contextmanager
 
+from penguin.runtime.attempts import begin_attempt, record_task_transition
 from penguin.runtime.persistence import ensure_run_schema, write_job
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
@@ -436,6 +437,7 @@ class ProjectStorage:
             if updated.rowcount != 1:
                 return None
             self._insert_state_transition(conn, task.id, task.transition_history[-1])
+            begin_attempt(conn, task, claimed=True)
             conn.commit()
             return task
 
@@ -448,6 +450,12 @@ class ProjectStorage:
     ) -> bool:
         """Write a task and its history only if the supplied snapshot still owns it."""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                "SELECT status FROM tasks WHERE id=?", (task.id,)
+            ).fetchone()
+            if previous is None:
+                return False
             updated = conn.execute("""
                 UPDATE tasks SET
                     title = ?, description = ?, status = ?, phase = ?,
@@ -484,6 +492,7 @@ class ProjectStorage:
             if updated.rowcount != 1:
                 return False
 
+            record_task_transition(conn, self, task, previous["status"])
             conn.execute("DELETE FROM execution_records WHERE task_id = ?", (task.id,))
             for record in task.execution_history:
                 self._insert_execution_record(conn, record)

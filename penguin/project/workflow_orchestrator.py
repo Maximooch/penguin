@@ -9,6 +9,8 @@ import logging
 import uuid
 from typing import Any, Dict, Optional
 
+from penguin.runtime.execution import execute_claim
+
 from .claims import acquire_task
 from .gate_commands import run_recipe
 from .manager import ProjectManager
@@ -118,7 +120,10 @@ class WorkflowOrchestrator:
 
             # 2. Execute the task
             self._debug("Executing task via ProjectTaskExecutor")
-            exec_result = await self.task_executor.execute_task(task)
+            exec_result = await execute_claim(
+                self.project_manager, task.id, owner,
+                lambda: self.task_executor.execute_task(task),
+            )
             self._debug(f"Execution result: {exec_result}")
             executor_status = exec_result.get("status")
             if (
@@ -173,7 +178,10 @@ class WorkflowOrchestrator:
                     TaskPhase.TEST,
                     "Implementation finished; running validation checks.",
                 )
-                validation_result = await self.validation_manager.validate_task_completion(task, changed_files)
+                validation_result = await execute_claim(
+                    self.project_manager, task.id, owner,
+                    lambda: self.validation_manager.validate_task_completion(task, changed_files),
+                )
                 workflow_result["validation"] = validation_result
 
                 if (
@@ -202,7 +210,10 @@ class WorkflowOrchestrator:
                     )
                     try:
                         resolved_recipe = await self.project_manager.resolve_task_recipe_async(task.id)
-                        use_result = await self._execute_use_recipe(resolved_recipe)
+                        use_result = await execute_claim(
+                            self.project_manager, task.id, owner,
+                            lambda: self._execute_use_recipe(resolved_recipe),
+                        )
                         workflow_result["use"] = use_result
                     except Exception as exc:
                         success = settle(

@@ -75,3 +75,15 @@ def run_events(
         "events": [asdict(event) for event in rows],
         "next_after": rows[-1].sequence if rows else after,
     }
+
+
+@run_router.post("/{run_id}/cancel")
+def cancel_run(run_id: str, runs: Runs = Depends(_workspace)) -> dict[str, Any]:
+    """Signal the owning executor and return its durable status."""
+    try:
+        run = runs.cancel(run_id)
+    except ValueError as exc:
+        raise HTTPException(409, "Run cannot accept cancellation") from exc
+    if run is None:
+        raise HTTPException(404, "Run not found")
+    return run.to_dict()

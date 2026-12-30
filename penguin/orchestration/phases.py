@@ -11,6 +11,7 @@ from penguin.project.exceptions import ValidationError
 from penguin.project.gate_commands import CheckTools, run_recipe
 from penguin.project.models import Task, TaskPhase, TaskStatus
 from penguin.project.validation_manager import ValidationManager
+from penguin.runtime.execution import execute_claim
 
 from .backend import WorkflowPhase
 
@@ -81,6 +82,16 @@ class ITUVRunner:
         }:
             raise ValidationError("Missing or out-of-order phase evidence")
         task = await self._owned_task()
+        return await execute_claim(
+            self.manager,
+            task.id,
+            self.owner,
+            lambda: self._execute_owned(task, phase, evidence),
+        )
+
+    async def _execute_owned(
+        self, task: Task, phase: WorkflowPhase, evidence: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
         if not await self.manager.update_task_phase_async(
             task.id, TaskPhase(phase.value), claim_id=self.owner
         ):

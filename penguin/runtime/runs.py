@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -124,6 +125,43 @@ class Runs:
         """Find one attempt, including attempts started by an older server."""
         record = self.storage.get_runtime_job(run_id)
         return Run.from_record(record) if record else None
+
+    def cancel(self, run_id: str) -> Run | None:
+        """Persist one cooperative stop request, whoever owns the live attempt."""
+        from .lifecycle import LifecyclePolicy, evaluate_cancel_request
+        from .persistence import write_job
+
+        with self.storage._get_connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM runtime_jobs WHERE job_id=?", (run_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            record = self.storage._row_to_runtime_job(row)
+            if record.terminal or record.cancel_requested:
+                return Run.from_record(record)
+            now = datetime.now(timezone.utc)
+            decision = evaluate_cancel_request(
+                record, owner_exited=False, policy=LifecyclePolicy(), now=now
+            )
+            if (
+                decision is None
+                or record.process_owner is None
+                or record.kind not in {"task_execution", "runmode_task"}
+            ):
+                raise ValueError("This attempt cannot accept cancellation")
+            record = replace(
+                record,
+                cancel_requested=True,
+                cancel_requested_at=now.isoformat(),
+                updated_at=now.isoformat(),
+                status=decision.status,
+                status_reason=decision.reason,
+            )
+            write_job(db, record)
+            db.commit()
+            return Run.from_record(record)
 
     def list(
         self,
