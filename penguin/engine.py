@@ -54,7 +54,13 @@ from penguin.llm.openai_continuation import Continuation
 from penguin.llm.openai_spending import Spending
 from penguin.llm.codex_routing import CodexRouting, CURRENT_CODEX_ROUTING
 from penguin.llm.openrouter_reasoning import OpenRouterReplay
+from penguin.llm.provider_events import (
+    emit_provider_event,
+    failure_result,
+    retry_properties,
+)
 from penguin.llm.provider_transform import native_tool_format
+from penguin.llm.retry import ProviderRetryPolicy, RetryNotice
 from penguin.llm.runtime import (
     EagerReadDispatcher,
     build_empty_response_diagnostics as build_llm_empty_response_diagnostics,
@@ -2091,45 +2097,26 @@ class Engine:
                 )
             raise
 
-        except LLMEmptyResponseError as e:
+        except (LLMEmptyResponseError, LLMProviderError) as exc:
             cumulative_usage = _accumulate_usage(
                 cumulative_usage,
                 self._consume_provider_attempt_usage(),
             )
-            logger.warning(f"LLM returned empty response during {config.mode}: {e}")
-            completion_status = "llm_empty_response_error"
-            if config.mode == "response":
-                last_response = f"Error occurred: {e}"
+            failure = await self._provider_failure(cm, exc)
+            completion_status = failure["status"]
+            provider_error = failure["error"]
+            last_response = ""
             if config.message_callback:
-                await config.message_callback(f"LLM Empty Response: {str(e)}", "error")
-
-        except LLMProviderError as e:
-            cumulative_usage = _accumulate_usage(
-                cumulative_usage,
-                self._consume_provider_attempt_usage(),
-            )
-            provider_error = e.error.to_dict()
-            logger.warning(
-                "Provider request failed during %s: retryable=%s detail=%s",
-                config.mode,
-                e.retryable,
-                str(e),
-            )
-            completion_status = (
-                "provider_recoverable_error" if e.retryable else "provider_error"
-            )
-            if config.mode == "response":
-                last_response = f"Provider error occurred: {e}"
-            if config.message_callback:
-                await config.message_callback(f"Provider Error: {str(e)}", "error")
+                await config.message_callback(provider_error["message"], "error")
 
             if config.enable_events and config.task_metadata:
                 await self._publish_task_event(
                     "FAILED",
                     config.task_metadata,
                     {
-                        "error": str(e),
-                        "recoverable": e.retryable,
+                        "error": provider_error["message"],
+                        "recoverable": failure["recoverable"],
+                        "diagnostic_id": provider_error["diagnostic_id"],
                         "iteration": self.current_iteration,
                         "max_iterations": max_iterations,
                     },
@@ -2338,13 +2325,19 @@ class Engine:
         try:
             cm, _api, _tm, _ae = self._resolve_components(self.current_agent_id)
             cm.conversation.prepare_conversation(prompt, image_paths=image_paths)
-            response_data = await self._llm_step(
-                tools_enabled=tools_enabled,
-                streaming=streaming,
-                stream_callback=stream_callback,
-                agent_id=self.current_agent_id,
-            )
-            return response_data
+            try:
+                return await self._llm_step(
+                    tools_enabled=tools_enabled,
+                    streaming=streaming,
+                    stream_callback=stream_callback,
+                    agent_id=self.current_agent_id,
+                )
+            except (LLMEmptyResponseError, LLMProviderError) as exc:
+                return {
+                    **await self._provider_failure(cm, exc),
+                    "action_results": [],
+                    "usage": self._consume_provider_attempt_usage(),
+                }
         finally:
             _CURRENT_ENGINE_RUN_STATE.reset(token)
 
@@ -2806,6 +2799,27 @@ class Engine:
             logger.debug("Failed to check handler for pending tool call", exc_info=True)
             return False
 
+    async def _provider_failure(
+        self, cm: ConversationManager, exc: LLMProviderError | LLMEmptyResponseError
+    ) -> dict[str, Any]:
+        """Report a failed turn separately from the assistant transcript."""
+        failure = failure_result(exc)
+        error = failure["error"]
+        logger.warning(
+            "Provider failure category=%s diagnostic_id=%s recoverable=%s",
+            error["category"],
+            error["diagnostic_id"],
+            failure["recoverable"],
+        )
+        await emit_provider_event(
+            getattr(cm, "core", None),
+            "provider.error",
+            {**error, "recoverable": failure["recoverable"]},
+            session_id=self._conversation_session_id(cm),
+            agent_id=self.current_agent_id,
+        )
+        return failure
+
     async def _call_llm_with_retry(
         self,
         api_client: APIClient,
@@ -2813,8 +2827,11 @@ class Engine:
         streaming: Optional[bool],
         stream_callback: Optional[Callable],
         extra_kwargs: Dict[str, Any],
+        *,
+        cm: ConversationManager | None = None,
+        agent_id: str | None = None,
     ) -> str:
-        """Call LLM API with fallback retry on empty response.
+        """Run one provider step with bounded, observable recovery.
 
         Args:
             api_client: The API client to use
@@ -2822,6 +2839,8 @@ class Engine:
             streaming: Whether to use streaming
             stream_callback: Optional callback for streaming chunks
             extra_kwargs: Additional kwargs (tools, tool_choice, etc.)
+            cm: Active request's scoped conversation manager.
+            agent_id: Agent whose uncommitted stream should be discarded.
 
         Returns:
             Assistant response text
@@ -2841,6 +2860,20 @@ class Engine:
             if callable(runtime_model_getter)
             else getattr(self, "model_config", None)
         )
+
+        async def before_retry(notice: RetryNotice) -> None:
+            if cm is None:
+                return
+            self._persist_llm_request_lifecycle(cm, api_client)
+            self._abort_streaming_response(cm, streaming, agent_id=agent_id)
+            await emit_provider_event(
+                getattr(cm, "core", None),
+                "provider.retry",
+                retry_properties(notice),
+                session_id=self._conversation_session_id(cm),
+                agent_id=agent_id,
+            )
+
         _trace_log_info(
             "engine.llm_attempt.start request=%s session=%s model=%s provider=%s "
             "streaming=%s messages=%s tools=%s",
@@ -2863,6 +2896,10 @@ class Engine:
                 extra_kwargs=extra_kwargs,
                 model_config=runtime_model_config,
                 usage_callback=(record_usage if callable(record_usage) else None),
+                retry_policy=ProviderRetryPolicy.for_client(
+                    api_client, runtime_model_config, getattr(self, "settings", None)
+                ),
+                on_retry=before_retry,
             )
             lifecycle = None
             lifecycle_getter = getattr(api_client, "get_last_request_lifecycle", None)
@@ -2875,7 +2912,7 @@ class Engine:
             _trace_log_info(
                 "engine.llm_attempt.done request=%s session=%s duration_ms=%.2f "
                 "response_len=%s pending_tool_call=%s status=%s finish_reason=%s "
-                "usage=%s lifecycle_data=%s",
+                "usage=%s",
                 request_id,
                 session_id or "unknown",
                 (time.perf_counter() - started) * 1000,
@@ -2884,24 +2921,16 @@ class Engine:
                 getattr(getattr(lifecycle, "status", None), "value", None),
                 getattr(getattr(lifecycle, "finish_reason", None), "value", None),
                 usage,
-                getattr(lifecycle, "provider_data", None),
             )
             return response
-        except LLMEmptyResponseError:
-            diagnostics = self._build_empty_response_diagnostics(
-                api_client,
-                messages,
-                None,
-            )
-            logger.error("[EMPTY_RESPONSE] %s", diagnostics["summary"])
-            logger.error("[EMPTY_RESPONSE] Details: %s", diagnostics)
+        except LLMEmptyResponseError as exc:
             _trace_log_info(
                 "engine.llm_attempt.empty request=%s session=%s duration_ms=%.2f "
-                "diagnostics=%s",
+                "diagnostic_id=%s",
                 request_id,
                 session_id or "unknown",
                 (time.perf_counter() - started) * 1000,
-                diagnostics,
+                exc.diagnostic_id,
             )
             raise
         except LLMProviderError as exc:
@@ -2914,15 +2943,14 @@ class Engine:
                     lifecycle = None
             _trace_log_info(
                 "engine.llm_attempt.error request=%s session=%s duration_ms=%.2f "
-                "retryable=%s category=%s status=%s error=%s lifecycle_data=%s",
+                "retryable=%s category=%s status=%s diagnostic_id=%s",
                 request_id,
                 session_id or "unknown",
                 (time.perf_counter() - started) * 1000,
                 exc.retryable,
                 getattr(getattr(exc, "error", None), "category", None),
                 getattr(getattr(lifecycle, "status", None), "value", None),
-                exc,
-                getattr(lifecycle, "provider_data", None),
+                exc.diagnostic_id,
             )
             raise
 
@@ -3922,7 +3950,13 @@ class Engine:
             routing_token = CURRENT_CODEX_ROUTING.set(routing)
             try:
                 assistant_response = await self._call_llm_with_retry(
-                    api_client, messages, streaming, stream_callback, extra_kwargs
+                    api_client,
+                    messages,
+                    streaming,
+                    stream_callback,
+                    extra_kwargs,
+                    cm=cm,
+                    agent_id=agent_id or self.current_agent_id,
                 )
                 if replay is not None:
                     get_result = getattr(api_client, "get_last_response_result", None)

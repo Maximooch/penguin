@@ -690,6 +690,11 @@ async def call_with_retry(
         await wait_for_retry(retry.delay, result.lifecycle, sleep)
 
     diagnostic_id = result.diagnostic_id or f"llm_{os.urandom(5).hex()}"
+    attempt_info = {
+        "attempts": attempt,
+        "max_attempts": policy.max_retries + 1,
+        "attempt_group_id": group.group_id,
+    }
     if (
         not result.succeeded
         or result.error
@@ -706,7 +711,10 @@ async def call_with_retry(
             finish_reason=result.finish_reason,
         )
         raise LLMProviderError(
-            error, diagnostic_id=diagnostic_id, partial_output=visible
+            error,
+            diagnostic_id=diagnostic_id,
+            partial_output=visible,
+            diagnostics=attempt_info,
         )
     diagnostics = build_empty_response_diagnostics(
         messages=messages,
@@ -719,8 +727,7 @@ async def call_with_retry(
         else "Model returned empty response.",
         diagnostic_id=diagnostic_id,
         diagnostics={
-            "attempts": attempt,
-            "attempt_group_id": group.group_id,
+            **attempt_info,
             "message_count": diagnostics.get("message_count"),
             "approx_tokens": diagnostics.get("approx_tokens"),
         },
