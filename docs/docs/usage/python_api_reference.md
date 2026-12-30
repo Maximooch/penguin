@@ -17,6 +17,13 @@ Use the [session prompt controls](./prompt_controls.md) to inspect or change
 work mode, response style, quality overlays and personality through
 `PenguinClient` or `PenguinCore`.
 
+The older `penguin.cognition.CognitionSystem` helper is deprecated. It
+accepts completed text and can return parsed legacy actions without executing
+them. New applications should use `PenguinClient` for streaming, native tool
+calls and lifecycle management. `penguin.system.PenguinState` remains available
+for callers that manage pause and resume. The old context contributor helpers
+remain disabled. Use the project context policy to select automatic references.
+
 ## Choosing a client
 
 | Interface | Use it for | Who owns the runtime |

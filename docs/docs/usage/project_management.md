@@ -78,6 +78,17 @@ penguin-cli project task delete <TASK_ID> [--force/-f]
 
 Task status filters are case-insensitive and follow the current lifecycle values (`active`, `running`, `pending_review`, `completed`, `cancelled`, `failed`, `archived`).
 
+### Preview a proposed project
+
+Run `uv run misc/dream_integration_example.py` from a source checkout for an
+offline demonstration. The example uses
+`penguin.project.specification_preview.preview_markdown` and prints a
+structured proposal. It does not create tasks, request model output or approve
+work. Use the authenticated `POST /api/v1/specs/parse` endpoint for the same
+preview over HTTP. The previous experimental Dream workflow module and its
+unwired verification helper have been retired. Review a proposed task list
+before starting an execution.
+
 ### Run a Markdown project
 
 Save a UTF-8 file named `plan.md` with one title and a flat task list.

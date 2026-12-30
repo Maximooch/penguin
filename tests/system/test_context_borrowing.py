@@ -1,83 +1,75 @@
-#!/usr/bin/env -S uv run
-"""
-Tests dynamic budget borrowing in ContextWindowManager.
-Print + exit style.
-"""
+"""Budget reallocation must preserve capacity, usage and guaranteed tokens."""
+
+from __future__ import annotations
+
+import pytest
 
 from penguin.system.context_window import ContextWindowManager
 from penguin.system.state import MessageCategory
 
-
-def assert_true(cond: bool, msg: str) -> bool:
-    if cond:
-        print(f"✅ {msg}")
-        return True
-    else:
-        print(f"❌ {msg}")
-        return False
+_CONTEXT = MessageCategory.CONTEXT
+_DIALOG = MessageCategory.DIALOG
 
 
-def main() -> int:
-    failures = 0
-
-    class _MC:
-        max_tokens = 1000
-
-    cwm = ContextWindowManager(model_config=_MC())
-
-    # Force CONTEXT over budget and DIALOG with headroom
-    ctx = cwm._budgets[MessageCategory.CONTEXT]
-    dlg = cwm._budgets[MessageCategory.DIALOG]
-
-    # Display initial budgets
-    print("Initial budgets:")
-    print(f"  CONTEXT: max={ctx.max_tokens}, current={ctx.current_tokens}")
-    print(f"  DIALOG:  max={dlg.max_tokens}, current={dlg.current_tokens}")
-
-    # Configure usage to trigger borrowing
-    ctx.current_tokens = ctx.max_tokens + 50   # over by 50
-    dlg.current_tokens = dlg.max_tokens - 120  # 120 available
-
-    # Snapshot pre-borrow maxes
-    ctx_max_before = ctx.max_tokens
-    dlg_max_before = dlg.max_tokens
-
-    # Compute expected borrow
-    context_over = ctx.current_tokens - ctx_max_before
-    dialog_available = dlg_max_before - dlg.current_tokens
-    expected_borrow = min(max(0, context_over), max(0, dialog_available), max(0, dialog_available // 2))
-    print("\nPre-borrow state:")
-    print(f"  context_over={context_over}, dialog_available={dialog_available}, expected_borrow={expected_borrow}")
-
-    movements = cwm.auto_rebalance_budgets()
-
-    # Post-borrow values
-    ctx_max_after = cwm._budgets[MessageCategory.CONTEXT].max_tokens
-    dlg_max_after = cwm._budgets[MessageCategory.DIALOG].max_tokens
-    actual_borrow = movements.get("DIALOG -> CONTEXT", 0)
-
-    print("\nPost-borrow state:")
-    print(f"  movements={movements}")
-    print(f"  CONTEXT: max_before={ctx_max_before} -> max_after={ctx_max_after}")
-    print(f"  DIALOG:  max_before={dlg_max_before} -> max_after={dlg_max_after}")
-
-    # After borrowing, CONTEXT max should have grown by borrow amount, DIALOG decreased by same amount
-    ok = True
-    ok &= assert_true("DIALOG -> CONTEXT" in movements, "movement recorded DIALOG -> CONTEXT")
-    ok &= assert_true(actual_borrow == expected_borrow, f"borrow amount matches expectation ({actual_borrow} == {expected_borrow})")
-    ok &= assert_true(ctx_max_after == ctx_max_before + actual_borrow, "CONTEXT budget increased correctly")
-    ok &= assert_true(dlg_max_after == dlg_max_before - actual_borrow, "DIALOG budget decreased correctly")
-
-    if not ok:
-        failures += 1
-
-    if failures == 0:
-        print("\n🎉 Context borrowing tests passed")
-        return 0
-    else:
-        print(f"\n❌ {failures} failure(s) in context borrowing tests")
-        return 1
+@pytest.fixture
+def window() -> ContextWindowManager:
+    return ContextWindowManager(config_obj={}, token_counter=len)
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+@pytest.mark.parametrize("amount", [-2, 0, 0.5, True, False, None, "2"])
+def test_invalid_transfer_preserves_all_budgets(
+    window: ContextWindowManager, amount: object
+) -> None:
+    before = window.get_allocation_report()
+    assert not window.borrow_tokens(_DIALOG, _CONTEXT, amount)
+    assert window.get_allocation_report() == before
+
+
+def test_self_transfer_has_no_effect(window: ContextWindowManager) -> None:
+    before = window.get_allocation_report()
+    assert not window.borrow_tokens(_DIALOG, _DIALOG, 1)
+    assert window.get_allocation_report() == before
+
+
+@pytest.mark.parametrize("usage", [0, 6, 13])
+def test_donor_keeps_minimum_and_usage(
+    window: ContextWindowManager, usage: int
+) -> None:
+    donor = window.get_budget(_DIALOG)
+    donor.min_tokens = 6
+    donor.current_tokens = usage
+    recipient = window.get_budget(_CONTEXT)
+    total = donor.max_category_tokens + recipient.max_category_tokens
+    amount = donor.max_category_tokens - max(donor.min_tokens, usage)
+    assert amount > 0
+    before = window.get_allocation_report()
+    assert not window.borrow_tokens(_DIALOG, _CONTEXT, amount + 1)
+    assert window.get_allocation_report() == before
+    assert window.borrow_tokens(_DIALOG, _CONTEXT, amount)
+    assert donor.max_category_tokens == max(6, usage)
+    assert donor.current_tokens == usage
+    assert total == donor.max_category_tokens + recipient.max_category_tokens
+    report = window.get_allocation_report()["categories"]["CONTEXT"]
+    assert report["max_context_window_tokens"] == recipient.max_category_tokens
+    assert not window.borrow_tokens(_DIALOG, _CONTEXT, 1)
+
+
+@pytest.mark.parametrize(
+    ("excess", "free", "transfer"),
+    [(0, 4, 0), (1, 1, 0), (50, 0, 0), (50, 120, 50), (90, 101, 50)],
+)
+def test_automatic_borrowing_caps_half_of_lendable_tokens(
+    window: ContextWindowManager, excess: int, free: int, transfer: int
+) -> None:
+    donor = window.get_budget(_DIALOG)
+    recipient = window.get_budget(_CONTEXT)
+    donor_before, recipient_before = (
+        donor.max_category_tokens,
+        recipient.max_category_tokens,
+    )
+    donor.min_tokens = donor_before - free
+    recipient.current_tokens = recipient_before + excess
+    movements = window.auto_rebalance_budgets()
+    assert movements == ({"DIALOG -> CONTEXT": transfer} if transfer else {})
+    assert donor.max_category_tokens == donor_before - transfer
+    assert recipient.max_category_tokens == recipient_before + transfer
