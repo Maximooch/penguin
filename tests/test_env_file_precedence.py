@@ -7,9 +7,10 @@ replaced keys the user had exported in the shell for that run.
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import TYPE_CHECKING
 
-from penguin import config as config_module
+config_module = import_module("penguin.config")
 
 if TYPE_CHECKING:
     from pathlib import Path
