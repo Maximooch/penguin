@@ -184,3 +184,4 @@ projects.db
 /.freebuff/
 /penguin-tui/.tmp-*
 /penguin-tui/packages/web/.wrangler/
+/docker/vendor/lk

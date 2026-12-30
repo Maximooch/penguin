@@ -1,251 +1,111 @@
-"""Low-level Git Integration using GitPython.
+"""Local Git operations for existing task checkouts."""
 
-This module provides a thin wrapper around the GitPython library for basic,
-reusable Git operations. It is not aware of high-level concepts like
-tasks or projects.
-"""
+from __future__ import annotations
 
-import logging
 from pathlib import Path
-from typing import List, Optional, Union
 
-from penguin.config import GITHUB_APP_ID
+from .contribution_git import (
+    CheckedOutRepository,
+    ContributionError,
+    LocalCheckout,
+    hosted_execution,
+)
 
-logger = logging.getLogger(__name__)
-
-
-def _git_repo_cls():
-    from git import Repo  # type: ignore
-
-    return Repo
-
-
-def _git_command_error_cls():
-    from git import GitCommandError  # type: ignore
-
-    return GitCommandError
+__all__ = ["GitIntegration"]
 
 
 class GitIntegration:
-    """A wrapper for core GitPython operations."""
-    
-    def __init__(self, workspace_path: Union[str, Path]):
-        """
-        Initialize the Git integration.
-        
-        Args:
-            workspace_path: The file path to the repository's working directory.
-        """
-        self.workspace_path = str(workspace_path)
-        self.repo = None
-        
-        try:
-            # Try to open existing repository
-            Repo = _git_repo_cls()
-            self.repo = Repo(self.workspace_path)
-            logger.info(f"Opened existing Git repository at {self.workspace_path}")
-        except Exception as e:
-            logger.warning(f"No existing Git repo found at {workspace_path}: {e}")
-            try:
-                # Try to initialize a new repository
-                Repo = _git_repo_cls()
-                self.repo = Repo.init(self.workspace_path)
-                logger.info(f"Initialized new Git repository at {self.workspace_path}")
-            except Exception as init_error:
-                logger.error(f"Failed to initialize Git repo at {workspace_path}: {init_error}")
-                # Don't raise - let GitManager handle the None repo
-                self.repo = None
+    """Read existing checkouts without initializing repositories or writing config."""
 
-    def initialize_repo(self) -> None:
-        """Initializes a new Git repository if it doesn't exist."""
-        if self.repo:
-            logger.info("Git repository already initialized")
-            return
-    
-    def _configure_github_app_identity(self) -> None:
-        """Configure git user identity to match GitHub App if available."""
-        if not self.repo:
-            return
-            
-        try:
-            # Use GitHub App identity if configured
-            if GITHUB_APP_ID:
-                # Use a more explicit noreply email format for GitHub Apps
-                app_email = f"penguin-agent[bot]@users.noreply.github.com"
-                
-                # Configure git user to match GitHub App
-                config = self.repo.config_writer()
-                config.set_value("user", "name", "Penguin Agent")
-                config.set_value("user", "email", app_email)
-                config.release()
-                
-                logger.info(f"Configured git identity for GitHub App: Penguin Agent <{app_email}>")
-            else:
-                logger.debug("No GitHub App ID configured, using existing git identity")
-        except Exception as e:
-            logger.warning(f"Failed to configure GitHub App identity: {e}")
-            
-        try:
-            self.repo = _git_repo_cls().init(self.workspace_path)
-            logger.info(f"Initialized new Git repository at {self.workspace_path}")
-        except Exception as e:
-            logger.error(f"Failed to initialize Git repository: {e}")
+    def __init__(
+        self, workspace_path: str | Path, repository: str | None = None
+    ) -> None:
+        self.workspace_path = Path(workspace_path).resolve()
+        self.repository = repository
 
-    def get_changed_files(self) -> List[str]:
-        """
-        Gets a list of new or modified files.
-            
-        Returns:
-            A list of file paths for changed files.
-        """
-        if not self.repo:
-            logger.warning("Git repository not available - cannot get changed files")
-            return []
-            
-        try:
-            # Untracked files (new files)
-            untracked_files = self.repo.untracked_files
-
-            # Modified files (already tracked)
-            modified_files = [item.a_path for item in self.repo.index.diff(None)]
-            
-            changed_files = list(set(untracked_files + modified_files))
-            logger.debug(f"Found changed files: {changed_files}")
-            return changed_files
-        except Exception as e:
-            logger.error(f"Error getting changed files: {e}")
-            return []
-
-    def create_branch(self, branch_name: str, start_point: str = "HEAD") -> bool:
-        """
-        Creates and checks out a new branch.
-        
-        Args:
-            branch_name: The name for the new branch.
-            start_point: The commit/branch to start from. Defaults to HEAD.
-            
-        Returns:
-            True if the branch was created successfully, False otherwise.
-        """
-        if not self.repo:
-            logger.warning("Git repository not available - cannot create branch")
-            return False
-            
-        try:
-            new_branch = self.repo.create_head(branch_name, start_point)
-            new_branch.checkout()
-            logger.info(f"Created and checked out new branch: {branch_name}")
-            return True
-        except _git_command_error_cls() as e:
-            logger.error(f"Failed to create branch '{branch_name}': {e}")
-            # If branch already exists, just check it out
-            if "already exists" in str(e):
-                try:
-                    self.repo.git.checkout(branch_name)
-                    logger.warning(f"Branch '{branch_name}' already existed. Checked it out.")
-                    return True
-                except _git_command_error_cls() as checkout_e:
-                    logger.error(f"Failed to checkout existing branch '{branch_name}': {checkout_e}")
-            return False
-        except Exception as e:
-            logger.error(f"Unexpected error creating branch '{branch_name}': {e}")
-            return False
-
-    def commit(self, message: str, add_all: bool = True) -> Optional[str]:
-        """
-        Commits changes to the current branch.
-        
-        Args:
-            message: The commit message.
-            add_all: If True, adds all changed files before committing.
-            
-        Returns:
-            The commit hash if successful, otherwise None.
-        """
-        if not self.repo:
-            logger.warning("Git repository not available - cannot commit")
-            return None
-            
-        try:
-            # Configure GitHub App identity before committing
-            self._configure_github_app_identity()
-            
-            if add_all:
-                changed_files = self.get_changed_files()
-                if not changed_files:
-                    logger.info("No changes to commit.")
-                    return None
-                self.repo.index.add(changed_files)
-            
-            commit = self.repo.index.commit(message)
-            logger.info(f"Committed changes with message: '{message}'")
-            return commit.hexsha
-        except Exception as e:
-            logger.error(f"Failed to commit: {e}")
-            return None
-
-    def push_branch(self, branch_name: str, remote_name: str = "origin") -> bool:
-        """
-        Pushes a branch to the specified remote.
-        
-        Args:
-            branch_name: The name of the branch to push.
-            remote_name: The name of the remote. Defaults to 'origin'.
-            
-        Returns:
-            True if the push was successful, False otherwise.
-        """
-        if not self.repo:
-            logger.warning("Git repository not available - cannot push")
-            return False
-            
-        try:
-            origin = self.repo.remote(name=remote_name)
-            push_info = origin.push(refspec=f"{branch_name}:{branch_name}")
-            
-            # Check for errors in push info
-            for info in push_info:
-                if info.flags & (info.ERROR | info.REJECTED):
-                    logger.error(f"Failed to push branch '{branch_name}': {info.summary}")
-                    return False
-            
-            logger.info(f"Successfully pushed branch '{branch_name}' to '{remote_name}'.")
-            return True
-        except _git_command_error_cls() as e:
-            logger.error(f"Failed to push branch '{branch_name}': {e}")
-            return False
-        except Exception as e:
-            logger.error(f"Unexpected error pushing branch '{branch_name}': {e}")
-            return False
-    
-    def checkout(self, branch_name: str) -> bool:
-        """Check out an existing branch; return whether it succeeded."""
-        if not self.repo:
-            logger.warning("Git repository not available - cannot check out branch")
-            return False
-        try:
-            self.repo.git.checkout(branch_name)
-            return True
-        except _git_command_error_cls() as e:
-            logger.error(f"Failed to check out branch '{branch_name}': {e}")
-            return False
+    def get_changed_files(self) -> list[str]:
+        """Report the complete index and working tree delta, including deletions."""
+        return list(LocalCheckout(self.workspace_path).changed_files())
 
     def get_current_branch(self) -> str:
-        """
-        Gets the name of the current active branch.
+        """Return an empty name for a detached checkout."""
+        return LocalCheckout(self.workspace_path).git("branch", "--show-current")
 
-        Returns:
-            The name of the current branch.
-        """
-        if not self.repo:
-            logger.warning("Git repository not available - cannot get current branch")
-            return "unknown"
-            
-        try:
-            return self.repo.active_branch.name
-        except TypeError:
-            # This happens in a detached HEAD state
-            return "DETACHED"
-        except Exception as e:
-            logger.error(f"Could not get current branch: {e}")
-            return "unknown" 
+    def _writable(self, branch: str) -> CheckedOutRepository:
+        if hosted_execution() or not self.repository:
+            raise ContributionError("Direct checkout writes require a local repository")
+        if not branch or branch.startswith("-"):
+            raise ContributionError("Supply a valid local feature branch")
+        repo = CheckedOutRepository(self.workspace_path, self.repository)
+        repo.git("check-ref-format", "refs/heads/" + branch)
+        default = repo.default_branch()
+        if not default or branch.lower() in {"main", "master", default.lower()}:
+            raise ContributionError(
+                "Verify the default branch and use a feature branch"
+            )
+        return repo
+
+    def create_branch(self, branch_name: str, start_point: str = "HEAD") -> bool:
+        """Create a new local branch at the current checkout without overwriting one."""
+        if start_point != "HEAD":
+            raise ContributionError("New branches must start at the active checkout")
+        self._writable(branch_name).git("switch", "--create", branch_name)
+        return True
+
+    def commit(
+        self, message: str, add_all: bool = False, *, paths: list[str] | None = None
+    ) -> str:
+        """Commit an explicitly checked local delta with an atomic ref update."""
+        branch = self.get_current_branch()
+        repo = self._writable(branch)
+        if not message.strip() or not (paths or add_all):
+            raise ContributionError("Specify a commit message and changed files")
+        ref = "refs/heads/" + branch
+        parent = repo.git("rev-parse", "--verify", ref)
+        selected = paths or list(repo.changed_files())
+        tree = repo.prepare_tree(parent, selected)
+        if repo.git("branch", "--show-current") != branch:
+            raise ContributionError("Checkout changed during preparation")
+        # Normal local commit semantics update the real index as well. Refuse
+        # unrelated changes and explicitly include only the requested paths.
+        repo.git("add", "-A", "--", *selected)
+        if repo.git("write-tree") != tree or repo.git("rev-parse", "HEAD") != parent:
+            raise ContributionError("The checkout changed during staging")
+        sha = repo.git("commit-tree", tree, "-p", parent, stdin=message + "\n")
+        repo.git("update-ref", ref, sha, parent)
+        return sha
+
+    def push_branch(
+        self,
+        branch_name: str,
+        remote_name: str = "origin",
+        *,
+        commit: str | None = None,
+    ) -> bool:
+        """Push only the current, verified non-default branch, without forcing."""
+        repo = self._writable(branch_name)
+        if remote_name != "origin" or self.get_current_branch() != branch_name:
+            raise ContributionError("Select the current feature branch and origin")
+        ref = "refs/heads/" + branch_name
+        tip = repo.git("rev-parse", "--verify", ref)
+        if commit is not None and tip != commit:
+            raise ContributionError("The selected branch advanced after the commit")
+        repo.git(
+            "-c",
+            "remote.origin.mirror=false",
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "origin",
+            f"{tip}:{ref}",
+        )
+        return True
+
+    def checkout(self, branch_name: str) -> bool:
+        """Switch to an existing local branch without force."""
+        if hosted_execution() or branch_name.startswith("-"):
+            raise ContributionError("Local branch switching is unavailable")
+        repo = LocalCheckout(self.workspace_path)
+        repo.git("check-ref-format", "refs/heads/" + branch_name)
+        repo.git("switch", "--no-guess", branch_name)
+        return True

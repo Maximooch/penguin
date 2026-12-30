@@ -1331,7 +1331,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         # Repository management tools
         {
             "name": "create_improvement_pr",
-            "description": "Create a pull request for improvements to a GitHub repository. Use this when you make enhancements, optimizations, or general improvements to a codebase.",
+            "description": "Create a draft pull request for improvements to a GitHub repository. Use this when you make enhancements, optimizations, or general improvements to a codebase.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1353,15 +1353,15 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "files_changed": {
                         "type": "string",
-                        "description": "Comma-separated list of files that were changed (optional)",
+                        "description": "Comma-separated list of files that were changed",
                     },
                 },
-                "required": ["repo_owner", "repo_name", "title", "description"],
+                "required": ["repo_owner", "repo_name", "title", "description", "files_changed"],
             },
         },
         {
             "name": "create_feature_pr",
-            "description": "Create a pull request for a new feature in a GitHub repository. Use this when adding new functionality or capabilities to a codebase.",
+            "description": "Create a draft pull request for a new feature in a GitHub repository. Use this when adding new functionality or capabilities to a codebase.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1387,7 +1387,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "files_modified": {
                         "type": "string",
-                        "description": "Comma-separated list of files that were modified (optional)",
+                        "description": "Comma-separated list of files that were modified",
                     },
                 },
                 "required": [
@@ -1395,12 +1395,13 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     "repo_name",
                     "feature_name",
                     "description",
+                    "files_modified",
                 ],
             },
         },
         {
             "name": "create_bugfix_pr",
-            "description": "Create a pull request for a bug fix in a GitHub repository. Use this when fixing bugs, errors, or issues in a codebase.",
+            "description": "Create a draft pull request for a bug fix in a GitHub repository. Use this when fixing bugs, errors, or issues in a codebase.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1422,7 +1423,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "files_fixed": {
                         "type": "string",
-                        "description": "Comma-separated list of files that were fixed (optional)",
+                        "description": "Comma-separated list of files that were fixed",
                     },
                 },
                 "required": [
@@ -1430,6 +1431,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     "repo_name",
                     "bug_description",
                     "fix_description",
+                    "files_fixed",
                 ],
             },
         },
@@ -1453,7 +1455,7 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "commit_and_push_changes",
-            "description": "Commit and push changes to the current branch in a GitHub repository. Use this to save your work before creating PRs.",
+            "description": "Commit and push all specified changes to a local feature branch. Hosted runs must use a draft PR tool.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1471,15 +1473,15 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "files_to_add": {
                         "type": "string",
-                        "description": "Comma-separated list of files to add, or leave empty to add all changes (optional)",
+                        "description": "Comma-separated list of all changed files to add",
                     },
                 },
-                "required": ["repo_owner", "repo_name", "commit_message"],
+                "required": ["repo_owner", "repo_name", "commit_message", "files_to_add"],
             },
         },
         {
             "name": "create_and_switch_branch",
-            "description": "Create a new git branch and switch to it in a GitHub repository. Use this before making changes that you want to turn into a PR.",
+            "description": "Create a local feature branch. Draft PR tools prepare separate branches automatically.",
             "input_schema": {
                 "type": "object",
                 "properties": {

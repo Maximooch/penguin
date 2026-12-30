@@ -35,9 +35,11 @@ class AgentLauncher:
         core_instance: Optional[PenguinCore] = None,
         config_dir: Path = AGENT_CONFIG_DIR,
         core: Optional[PenguinCore] = None,
+        container_executor: Optional[ContainerExecutor] = None,
     ) -> None:
         self.core = core if core is not None else core_instance
         self.config_dir = config_dir
+        self.container_executor = container_executor
         self._agent_configs: Dict[str, AgentConfig] = {}
         self._agent_classes: Dict[str, Type[BaseAgent]] = {}
         self.load_agent_configs()
@@ -138,7 +140,9 @@ class AgentLauncher:
 
         if sandbox_type in {"docker", "shared_docker", "firecracker"}:
             # Use container execution for sandboxed agents
-            container_executor = ContainerExecutor()
+            container_executor = self.container_executor or ContainerExecutor(
+                api_client=getattr(self.core, "api_client", None)
+            )
             agent_payload = (
                 agent_config.model_dump()
                 if hasattr(agent_config, "model_dump")
