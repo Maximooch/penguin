@@ -38,7 +38,7 @@ def test_browser_harness_config_uses_skills_dir_name() -> None:
     env = adapter._base_env()
 
     assert env["BU_NAME"] == "session-one"
-    assert env["BH_AGENT_WORKSPACE"].endswith("context/browser_harness")
+    assert Path(env["BH_AGENT_WORKSPACE"]).parts[-2:] == ("context", "browser_harness")
     assert env["BH_DOMAIN_SKILLS"] == "1"
 
 
