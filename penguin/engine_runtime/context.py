@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from penguin.engine_runtime.errors import ConversationScopeError
 from penguin.engine_runtime.state import (
     _CURRENT_ENGINE_RUN_STATE,
     EngineRunState,
@@ -188,24 +189,45 @@ class _ScopedConversationManager:
         self._agent_id = agent_id
         self._request_window = None
         self.core = getattr(base_manager, "core", None)
-        conversation = None
-        if hasattr(base_manager, "get_agent_conversation"):
-            conversation = base_manager.get_agent_conversation(
-                agent_id, create_if_missing=True
-            )
-        if conversation is None:
-            conversation = getattr(base_manager, "conversation", None)
-        self._replay_owner = conversation
-        self._conversation = self._clone_conversation(conversation)
+        try:
+            select = getattr(base_manager, "get_agent_conversation", None)
+            if callable(select):
+                conversation = select(agent_id, create_if_missing=True)
+                if conversation is None:
+                    raise ConversationScopeError()
+            else:
+                conversation = getattr(base_manager, "conversation", None)
+            self._replay_owner = conversation
+            self._conversation = self._clone_conversation(conversation)
+            self._require_writable()
+        except ConversationScopeError:
+            raise
+        except Exception as error:
+            # Custom managers can fail during selection, copying or binding.
+            # Never give a request the mutable base manager in their place.
+            raise ConversationScopeError() from error
+
+    def _require_writable(self) -> None:
+        """Check the bound owner again after a preload or a concurrent switch."""
+        store = getattr(self._conversation, "session_manager", None)
+        if callable(getattr(type(store), "require_writable_session", None)):
+            try:
+                store.require_writable_session(self._conversation.session)
+            except Exception as error:
+                raise ConversationScopeError() from error
+
+    @staticmethod
+    def _copy_view(value: Any) -> Any:
+        """Reject copy protocols that preserve the mutable object's identity."""
+        cloned = copy.copy(value)
+        if cloned is None or cloned is value:
+            raise ConversationScopeError()
+        return cloned
 
     def _clone_conversation(self, conversation: Any) -> Any:
         if conversation is None:
             return None
-        try:
-            cloned = copy.copy(conversation)
-        except Exception:
-            return conversation
-
+        cloned = self._copy_view(conversation)
         session = getattr(conversation, "session", None)
         if session is None:
             return cloned
@@ -215,34 +237,41 @@ class _ScopedConversationManager:
         # the same transcript. A later load still only switches this view.
         store = getattr(conversation, "session_manager", None)
         if callable(getattr(type(store), "session_for_request", None)):
-            cloned.session = store.session_for_request(session)
-            return cloned
-
-        try:
-            cloned_session = copy.copy(session)
-            if isinstance(getattr(session, "messages", None), list):
-                cloned_session.messages = list(session.messages)
-            if isinstance(getattr(session, "metadata", None), dict):
-                cloned_session.metadata = dict(session.metadata)
-            if isinstance(getattr(session, "llm_request_lifecycles", None), list):
-                cloned_session.llm_request_lifecycles = [
-                    dict(record) if isinstance(record, dict) else record
-                    for record in session.llm_request_lifecycles
-                ]
-            if isinstance(getattr(session, "tool_call_records", None), list):
-                cloned_session.tool_call_records = [
-                    dict(record) if isinstance(record, dict) else record
-                    for record in session.tool_call_records
-                ]
-            if isinstance(getattr(session, "tool_result_records", None), list):
-                cloned_session.tool_result_records = [
-                    dict(record) if isinstance(record, dict) else record
-                    for record in session.tool_result_records
-                ]
-            cloned.session = cloned_session
-        except Exception:
-            return cloned
+            bound = store.session_for_request(session)
+            if bound is None or getattr(bound, "id", None) != getattr(
+                session, "id", None
+            ):
+                raise ConversationScopeError()
+        else:
+            bound = self._copy_session(session)
+        cloned.session = bound
+        if cloned.session is not bound:
+            raise ConversationScopeError()
         return cloned
+
+    def _copy_session(self, session: Any) -> Any:
+        """Isolate mutable collections on managers without a SessionManager."""
+        cloned_session = self._copy_view(session)
+        if isinstance(getattr(session, "messages", None), list):
+            cloned_session.messages = list(session.messages)
+        if isinstance(getattr(session, "metadata", None), dict):
+            cloned_session.metadata = dict(session.metadata)
+        if isinstance(getattr(session, "llm_request_lifecycles", None), list):
+            cloned_session.llm_request_lifecycles = [
+                dict(record) if isinstance(record, dict) else record
+                for record in session.llm_request_lifecycles
+            ]
+        if isinstance(getattr(session, "tool_call_records", None), list):
+            cloned_session.tool_call_records = [
+                dict(record) if isinstance(record, dict) else record
+                for record in session.tool_call_records
+            ]
+        if isinstance(getattr(session, "tool_result_records", None), list):
+            cloned_session.tool_result_records = [
+                dict(record) if isinstance(record, dict) else record
+                for record in session.tool_result_records
+            ]
+        return cloned_session
 
     @property
     def conversation(self) -> Any:
@@ -580,6 +609,8 @@ class ContextEngineFacade:
         key = (id(base_manager), agent_id)
         cached = run_state.scoped_conversation_managers.get(key)
         if cached is not None:
+            if isinstance(cached, _ScopedConversationManager):
+                cached._require_writable()
             _trace_log_info(
                 "engine.scope.reuse request=%s session=%s agent=%s cache=%s "
                 "base_cm=%s scoped_cm=%s scoped_session=%s",
@@ -596,6 +627,15 @@ class ContextEngineFacade:
         pending_key = (request_id, agent_id)
         pending = self._pending_scoped_conversation_managers.pop(pending_key, None)
         if pending is not None:
+            if pending is base_manager:
+                raise ConversationScopeError()
+            if isinstance(pending, _ScopedConversationManager):
+                if (
+                    pending._agent_id != agent_id
+                    or pending._base_manager is not base_manager
+                ):
+                    raise ConversationScopeError()
+                pending._require_writable()
             run_state.scoped_conversation_managers[key] = pending
             _trace_log_info(
                 "engine.scope.adopt request=%s session=%s agent=%s cache=%s "

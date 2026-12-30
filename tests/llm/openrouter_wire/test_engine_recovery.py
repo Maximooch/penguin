@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -16,6 +16,31 @@ from .fake_openrouter import RouterWire, stream
 from .sse import USAGE, answer, chunk, error, events, tool_fragment
 from .test_replay import _engine
 
+if TYPE_CHECKING:
+    from penguin.system.state import Session
+
+
+class _TranscriptStore:
+    """An isolated request view writes to the one test-owned transcript."""
+
+    def __init__(self, session: Session) -> None:
+        self.current_session = session
+
+    def session_for_request(self, session: Session) -> Session:
+        assert session is self.current_session
+        return session
+
+    def mark_session_modified(self, session_id: str) -> None:
+        assert session_id == self.current_session.id
+
+    def check_session_boundary(self, session: Session) -> bool:
+        assert session is self.current_session
+        return False
+
+    def save_session(self, session: Session) -> bool:
+        assert session is self.current_session
+        return True
+
 
 def _runtime(wire: RouterWire) -> tuple[Any, Any, Any, Any]:
     execute = Mock(return_value="ok")
@@ -23,7 +48,7 @@ def _runtime(wire: RouterWire) -> tuple[Any, Any, Any, Any]:
     engine.settings.backoff_seconds = 0
     manager = engine.conversation_manager
     manager.get_current_session = lambda: session
-    manager.save = lambda: True
+    manager.conversation.session_manager = _TranscriptStore(session)
     manager.core = SimpleNamespace(
         emit_ui_event=AsyncMock(),
         abort_streaming_message=Mock(),
@@ -42,7 +67,10 @@ async def _run(engine: Any, wire: RouterWire, *, single: bool) -> dict[str, Any]
             agent_id="default",
         )
     ):
-        engine.prime_scoped_conversation_manager("default", manager)
+        view = engine.get_conversation_manager("default")
+        assert view.conversation is not manager.conversation
+        assert view.get_current_session() is manager.get_current_session()
+        engine.prime_scoped_conversation_manager("default", view)
         run = engine.run_single_turn if single else engine.run_response
         return await run("hello", streaming=True, stream_callback=wire.collect)
 
@@ -172,26 +200,40 @@ async def test_long_run_releases_each_failed_or_cancelled_turn(
             assert source.closed
         elif phase == 1:
             wire.responses.append(
-                stream(events(chunk(content="temporary"), done=False), httpx.ReadError(""))
+                stream(
+                    events(chunk(content="temporary"), done=False), httpx.ReadError("")
+                )
             )
             result = await _run(engine, wire, single=False)
             assert result["status"] == "provider_recoverable_error"
             assert result["assistant_response"] == ""
         else:
             if phase == 2:
-                wire.responses.extend([
-                    stream(events(chunk(reasoning="temporary"), done=False), httpx.ReadError("")),
-                    answer(final),
-                ])
+                wire.responses.extend(
+                    [
+                        stream(
+                            events(chunk(reasoning="temporary"), done=False),
+                            httpx.ReadError(""),
+                        ),
+                        answer(final),
+                    ]
+                )
             else:
-                wire.responses.append(stream(events(
-                    chunk(content=final), {**chunk(finish="stop"), "usage": USAGE}
-                )))
+                wire.responses.append(
+                    stream(
+                        events(
+                            chunk(content=final),
+                            {**chunk(finish="stop"), "usage": USAGE},
+                        )
+                    )
+                )
             result = await _run(engine, wire, single=True)
             assert result["assistant_response"] == final
             committed.append(final)
         assert not wire.gateway.has_pending_tool_call()
-        assert [m.content for m in session.messages if m.role == "assistant"] == committed
+        assert [
+            m.content for m in session.messages if m.role == "assistant"
+        ] == committed
         assert session.tool_call_records == [] and session.tool_result_records == []
     records = session.llm_request_lifecycles
     assert len(records) == len(wire.requests) == 30

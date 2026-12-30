@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from penguin.engine_runtime.errors import ConversationScopeError
 from penguin.system.conversation import is_human_visible_message
 
 __all__ = [
@@ -61,6 +62,9 @@ def resolve_conversation_manager(
             candidate_cm = engine.get_conversation_manager(agent_id)
             if candidate_cm is not None:
                 conversation_manager = candidate_cm
+        except ConversationScopeError:
+            # Loading into the owner's shared manager would switch another turn.
+            raise
         except Exception as engine_err:
             log.warning(
                 "Engine conversation manager lookup failed for agent '%s': %s",

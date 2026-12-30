@@ -96,16 +96,9 @@ class AgentEngineFacade:
         if not agent:
             return None
         if resolved_agent_id:
-            try:
-                return self._get_scoped_conversation_manager(
-                    agent.conversation_manager,
-                    resolved_agent_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to build scoped conversation manager for agent '%s'",
-                    resolved_agent_id,
-                )
+            return self._get_scoped_conversation_manager(
+                agent.conversation_manager, resolved_agent_id
+            )
         return agent.conversation_manager
 
     # ------------------------------------------------------------------
@@ -332,32 +325,20 @@ class AgentEngineFacade:
         for the target agent, falling back to Engine shared instances.
         """
         agent = self.get_agent(agent_id)
+        cm = (
+            agent.conversation_manager
+            if agent is not None
+            else self.conversation_manager
+        )
+        if agent_id:
+            cm = self._get_scoped_conversation_manager(cm, agent_id)
         if agent is None:
-            # Fallback to defaults for safety
-            cm = self.conversation_manager
-            if agent_id:
-                try:
-                    cm = self._get_scoped_conversation_manager(cm, agent_id)
-                except Exception:
-                    logger.exception(
-                        "Failed to build scoped conversation manager for agent '%s'",
-                        agent_id,
-                    )
             return (
                 cm,
                 self._get_runtime_api_client(),
                 self.tool_manager,
                 self.action_executor,
             )
-        cm = agent.conversation_manager
-        if agent_id:
-            try:
-                cm = self._get_scoped_conversation_manager(cm, agent_id)
-            except Exception:
-                logger.exception(
-                    "Failed to build scoped conversation manager for agent '%s'",
-                    agent_id,
-                )
         return (
             cm,
             agent.api_client or self._get_runtime_api_client(),

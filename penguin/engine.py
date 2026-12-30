@@ -176,7 +176,7 @@ class Engine(
         )
         finish_status: str | None = None
         finish_summary: str | None = None
-        provider_error: dict[str, Any] | None = None
+        turn_error: dict[str, Any] | None = None
 
         from penguin.multi.executor import current_agent_task
 
@@ -444,10 +444,9 @@ class Engine(
                     and not termination_detected
                 ):
                     logger.warning(
-                        "[LOOP DEBUG] Response contains "
-                        f"'{config.termination_action}' text but wasn't parsed as "
-                        "action. "
-                        f"Preview: {last_response[:100]}..."
+                        "Response mentioned %s without a parsed action, chars=%s",
+                        config.termination_action,
+                        len(last_response),
                     )
 
                 if (
@@ -545,9 +544,7 @@ class Engine(
             try:
                 cm.save()
             except Exception:
-                logger.warning(
-                    "Failed to save conversation after cancellation", exc_info=True
-                )
+                logger.warning("Failed to save conversation after cancellation")
             raise
 
         except (LLMEmptyResponseError, LLMProviderError) as exc:
@@ -557,42 +554,62 @@ class Engine(
             )
             failure = await self._provider_failure(cm, exc)
             completion_status = failure["status"]
-            provider_error = failure["error"]
+            turn_error = failure["error"]
             last_response = ""
             if config.message_callback:
-                await config.message_callback(provider_error["message"], "error")
+                await config.message_callback(turn_error["message"], "error")
 
             if config.enable_events and config.task_metadata:
                 await self._publish_task_event(
                     "FAILED",
                     config.task_metadata,
                     {
-                        "error": provider_error["message"],
+                        "error": turn_error["message"],
                         "recoverable": failure["recoverable"],
-                        "diagnostic_id": provider_error["diagnostic_id"],
+                        "diagnostic_id": turn_error["diagnostic_id"],
                         "iteration": self.current_iteration,
                         "max_iterations": max_iterations,
                     },
                 )
 
-        except Exception as e:
+        except Exception as error:
             cumulative_usage = _accumulate_usage(
                 cumulative_usage,
                 self._consume_provider_attempt_usage(),
             )
-            logger.error(f"Error in {config.mode} loop: {e!s}")
+            # Exception text can include the request, tool output or credentials.
+            # Correlate reports without copying that data to the UI or event bus.
+            diagnostic_id = f"engine_{uuid.uuid4().hex[:12]}"
+            logger.error(
+                "Engine %s loop failed at iteration %s, type=%s diagnostic_id=%s",
+                config.mode,
+                self.current_iteration,
+                type(error).__name__,
+                diagnostic_id,
+            )
             completion_status = "error"
+            message = (
+                f"Penguin could not finish this turn. Diagnostic ID {diagnostic_id}."
+            )
+            turn_error = {
+                "category": "internal",
+                "message": message,
+                "retryable": False,
+                "diagnostic_id": diagnostic_id,
+            }
             if config.mode == "response":
-                last_response = f"Error occurred: {e}"
+                last_response = message
             if config.message_callback:
-                await config.message_callback(f"Error: {e!s}", "error")
+                await config.message_callback(message, "error")
 
             if config.enable_events and config.task_metadata:
                 await self._publish_task_event(
                     "FAILED",
                     config.task_metadata,
                     {
-                        "error": str(e),
+                        "error": message,
+                        "recoverable": False,
+                        "diagnostic_id": diagnostic_id,
                         "iteration": self.current_iteration,
                         "max_iterations": max_iterations,
                     },
@@ -606,11 +623,9 @@ class Engine(
             "status": completion_status,
             "finish_status": finish_status,
             "finish_summary": finish_summary,
-            "error": provider_error,
+            "error": turn_error,
             "recoverable": (
-                bool(provider_error.get("retryable"))
-                if provider_error is not None
-                else None
+                bool(turn_error.get("retryable")) if turn_error is not None else None
             ),
             "execution_time": (datetime.utcnow() - self.start_time).total_seconds(),
         }
@@ -670,8 +685,8 @@ class Engine(
             try:
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, _save_and_flush)
-            except Exception as save_err:
-                logger.warning(f"Failed to save conversation state: {save_err}")
+            except Exception:
+                logger.warning("Failed to save conversation state")
         else:
             _save_and_flush()
 
@@ -924,7 +939,7 @@ class Engine(
                 try:
                     await on_completion(result)
                 except Exception:
-                    logger.exception("Error in completion callback")
+                    logger.error("Error in completion callback")
                     raise
             return result
 
@@ -1043,7 +1058,7 @@ class Engine(
                 try:
                     await on_completion(result)
                 except Exception:
-                    logger.exception("Error in completion callback")
+                    logger.error("Error in completion callback")
                     raise
 
             return result
@@ -1376,7 +1391,7 @@ class Engine(
                 try:
                     finish_reason = finish_reason_getter()
                 except Exception:
-                    logger.debug("Failed to read provider finish reason", exc_info=True)
+                    logger.debug("Failed to read provider finish reason")
             provider_duration_ms = (time.perf_counter() - provider_started) * 1000
             from penguin.telemetry.trace_v1 import (
                 TraceV1Record,
@@ -1462,7 +1477,7 @@ class Engine(
                     await apply_usage(session_id, step_usage_dict, accumulate=True)
                     setattr(cm, "_live_step_usage_applied", True)
                 except Exception:
-                    logger.debug("Live step usage update skipped", exc_info=True)
+                    logger.debug("Live step usage update skipped")
         # Keep Phase B ElasticBudgetGovernor aligned with live primary C0 spend & turns.
         try:
             from penguin.core_runtime.elastic_cores import elastic_llm_cores_enabled
@@ -1476,7 +1491,7 @@ class Engine(
                     gov.record_primary_cost(step_cost)
                 gov.tick_turn()
         except Exception:
-            logger.debug("Elastic governor step tick skipped", exc_info=True)
+            logger.debug("Elastic governor step tick skipped")
         _trace_log_info(
             "engine.llm_step.finalize_timing request=%s session=%s agent=%s "
             "duration_ms=%.2f response_len=%s",
