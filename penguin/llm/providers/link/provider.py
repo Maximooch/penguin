@@ -28,7 +28,7 @@ from ...contracts import (
     StreamCallback,
 )
 from ...provider_transform import build_llm_error, extract_retry_after_seconds
-from ...tool_call_accumulator import ToolCallAccumulator
+from ...request_state import RequestStateOwner, scoped_request
 from .chat_completions_protocol import (
     build_chat_completions_body,
     normalize_chat_usage,
@@ -100,7 +100,7 @@ class LinkProviderConfig:
         )
 
 
-class LinkProvider:
+class LinkProvider(RequestStateOwner):
     """Send one Penguin model invocation through Link's authorized broker."""
 
     provider = "link"
@@ -125,13 +125,6 @@ class LinkProvider:
         self.context = context
         self.config = config
         self._http_client = http_client
-        self._last_usage = LLMUsage()
-        self._last_error: LLMError | None = None
-        self._last_lifecycle: LLMRequestLifecycle | None = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._tool_calls = ToolCallAccumulator()
-        self._last_provider_data: dict[str, Any] = {}
 
     def get_capabilities(self) -> LLMProviderCapabilities:
         return LLMProviderCapabilities(
@@ -233,13 +226,13 @@ class LinkProvider:
                 # This is a NEW model attempt, not replay of an uncertain charge.
                 # Keep the same completed tool context; never expose failed deltas.
                 kwargs = {**kwargs, "invocation_id": str(uuid.uuid4())}
-                if self._last_lifecycle is not None:
-                    self._last_lifecycle.advance(ProviderRequestStatus.RETRYING)
+                if self._response.lifecycle is not None:
+                    self._response.lifecycle.advance(ProviderRequestStatus.RETRYING)
                 try:
                     await asyncio.sleep(max(delay, exc.error.retry_after_seconds or 0))
                 except asyncio.CancelledError:
-                    if self._last_lifecycle is not None:
-                        self._last_lifecycle.advance(ProviderRequestStatus.CANCELLED)
+                    if self._response.lifecycle is not None:
+                        self._response.lifecycle.advance(ProviderRequestStatus.CANCELLED)
                     raise
                 delay = min(delay * 2, 30.0)  # Connection backoff, not a run deadline.
                 continue
@@ -248,6 +241,7 @@ class LinkProvider:
                     await _emit(stream_callback, text, message_type)
             return result
 
+    @scoped_request
     async def _get_response_once(
         self,
         messages: list[dict[str, Any]],
@@ -276,9 +270,7 @@ class LinkProvider:
             last_event_at=time.time(),
             provider_data={"protocol": protocol, "route": route},
         )
-        self._last_lifecycle = lifecycle
-        self._last_error = None
-        self._tool_calls.discard()
+        self._response.lifecycle = lifecycle
 
         try:
             client = await self._client()
@@ -332,8 +324,8 @@ class LinkProvider:
                 self._capture_response_headers(response.headers)
 
             text, reasoning, tool_calls, usage, finish, provider_data = result
-            self._last_usage = usage
-            self._last_reasoning = reasoning
+            self._response.usage = usage.to_dict()
+            self._response.reasoning = reasoning
             self._tool_calls.discard()
             for call in tool_calls:
                 self._tool_calls.add(
@@ -344,20 +336,20 @@ class LinkProvider:
                         "arguments": call.arguments,
                     }
                 )
-            self._last_finish_reason = finish
-            self._last_provider_data.update(provider_data)
+            self._response.finish_reason = finish
+            self._response.provider_data.update(provider_data)
             lifecycle.advance(
                 ProviderRequestStatus.COMPLETED,
                 finish_reason=finish,
                 provider_response_id=_optional_str(provider_data.get("response_id")),
-                provider_data=self._last_provider_data,
+                provider_data=self._response.provider_data,
             )
             return text
         except asyncio.CancelledError:
             lifecycle.advance(ProviderRequestStatus.CANCELLED)
             raise
         except LLMProviderError as error:
-            self._last_error = error.error
+            self._response.error = error.error
             lifecycle.finish(error=error.error, finish_reason=None)
             raise
         except (httpx.HTTPError, asyncio.TimeoutError) as error:
@@ -373,7 +365,7 @@ class LinkProvider:
                 retryable=False,
                 provider_data={"dispatch_outcome": "uncertain"},
             )
-            self._last_error = llm_error
+            self._response.error = llm_error
             lifecycle.finish(error=llm_error, finish_reason=None)
             raise LLMProviderError(llm_error) from error
         except Exception as error:
@@ -385,7 +377,7 @@ class LinkProvider:
                 retryable=False,
                 provider_data={"dispatch_outcome": "uncertain"},
             )
-            self._last_error = llm_error
+            self._response.error = llm_error
             lifecycle.finish(error=llm_error, finish_reason=None)
             raise LLMProviderError(llm_error) from error
 
@@ -396,19 +388,19 @@ class LinkProvider:
         return max((len(text) + 3) // 4, 1)
 
     def get_last_usage(self) -> dict[str, Any]:
-        return self._last_usage.to_dict()
+        return dict(self._response.usage)
 
     def get_last_error(self) -> LLMError | None:
-        return self._last_error
+        return self._response.error
 
     def get_last_request_lifecycle(self) -> LLMRequestLifecycle | None:
-        return self._last_lifecycle
+        return self._response.lifecycle
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
     def has_pending_tool_call(self) -> bool:
         return self._tool_calls.has_pending()
@@ -780,7 +772,7 @@ class LinkProvider:
         for header, key in names.items():
             value = headers.get(header)
             if value:
-                self._last_provider_data[key] = value
+                self._response.provider_data[key] = value
 
 
 def _responses_stream_error_message(

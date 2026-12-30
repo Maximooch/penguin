@@ -312,10 +312,7 @@ async def _async_test_tool_call_accumulation():
     Test tool_call accumulation and retrieval in gateway.
     Verifies Phase 2 tool_call SSE interrupt mechanism.
     """
-    from penguin.llm.tool_call_accumulator import ToolCallAccumulator
-
     gw = OpenRouterGateway.__new__(OpenRouterGateway)
-    gw._tool_calls = ToolCallAccumulator()
 
     # Streamed fragments are not runnable until the stream ends cleanly
     gw._record_tool_call_delta(

@@ -36,14 +36,14 @@ from penguin.llm.provider_transform import (
 
 from ..model_config import ModelConfig
 from ..stream_end import StreamEnd, classify_stream_end, stream_output_state
-from ..tool_call_accumulator import ToolCallAccumulator
+from ..request_state import RequestStateOwner, scoped_request
 
 logger = logging.getLogger(__name__)
 
 _PLACEHOLDER_OPENROUTER_KEYS = {"sk-test", "sk-or-test", "sk-or-catalog"}
 
 
-class OpenRouterGateway:
+class OpenRouterGateway(RequestStateOwner):
     """
     A gateway to interact with the OpenRouter API using the OpenAI SDK compatibility.
     Supports configurable base_url for Link proxy integration:
@@ -89,13 +89,6 @@ class OpenRouterGateway:
             "interrupts": 0,
             "streamed_bytes": 0,
         }
-        # Tool-call accumulation for SSE
-        self._tool_calls = ToolCallAccumulator()
-        self._last_usage: Dict[str, Any] = {}
-        self._last_error: Optional[LLMError] = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._last_request_lifecycle: Optional[LLMRequestLifecycle] = None
 
         # --- Determine Base URL (before API key check) ---
         # Priority: explicit param > model_config > OpenRouter env override >
@@ -333,10 +326,10 @@ class OpenRouterGateway:
     def _set_last_usage(self, usage: Any) -> None:
         normalized = self._normalize_usage(usage)
         if normalized:
-            self._last_usage = normalized
+            self._response.usage = normalized
 
     def _log_last_usage(self, phase: str) -> None:
-        usage = self._last_usage if isinstance(self._last_usage, dict) else {}
+        usage = self._response.usage if isinstance(self._response.usage, dict) else {}
         uvicorn_logger = logging.getLogger("uvicorn.error")
         if not usage:
             message = "[OpenRouterGateway] No usage data captured (%s)"
@@ -364,13 +357,13 @@ class OpenRouterGateway:
             uvicorn_logger.info(message, *args)
 
     def _set_last_error(self, error: Optional[LLMError]) -> None:
-        self._last_error = error
+        self._response.error = error
 
     def get_last_error(self) -> Optional[LLMError]:
-        return self._last_error if isinstance(self._last_error, LLMError) else None
+        return self._response.error if isinstance(self._response.error, LLMError) else None
 
     def get_last_request_lifecycle(self) -> Optional[LLMRequestLifecycle]:
-        return self._last_request_lifecycle
+        return self._response.lifecycle
 
     def get_capabilities(self) -> LLMProviderCapabilities:
         """Return OpenRouter Chat Completions capability metadata."""
@@ -504,7 +497,7 @@ class OpenRouterGateway:
         messages: List[Dict[str, Any]],
     ) -> None:
         now = time.time()
-        self._last_request_lifecycle = LLMRequestLifecycle(
+        self._response.lifecycle = LLMRequestLifecycle(
             request_id=f"openrouter-{int(now * 1000)}",
             provider="openrouter",
             model=getattr(self.model_config, "model", ""),
@@ -525,7 +518,7 @@ class OpenRouterGateway:
         event_type: Optional[str] = None,
         provider_response_id: Optional[str] = None,
     ) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.advance(
@@ -537,7 +530,7 @@ class OpenRouterGateway:
         )
 
     def _finish_request_lifecycle_from_state(self) -> None:
-        lifecycle = getattr(self, "_last_request_lifecycle", None)
+        lifecycle = self._response.lifecycle
         if lifecycle is None:
             return
         lifecycle.finish(
@@ -546,18 +539,18 @@ class OpenRouterGateway:
         )
 
     def _set_last_finish_reason(self, finish_reason: Any) -> FinishReason:
-        self._last_finish_reason = normalize_finish_reason(finish_reason)
-        return self._last_finish_reason
+        self._response.finish_reason = normalize_finish_reason(finish_reason)
+        return self._response.finish_reason
 
     def get_last_finish_reason(self) -> FinishReason:
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def _append_reasoning(self, text: Any) -> None:
         if isinstance(text, str) and text:
-            self._last_reasoning += text
+            self._response.reasoning += text
 
     def get_last_reasoning(self) -> str:
-        return self._last_reasoning
+        return self._response.reasoning
 
     @staticmethod
     def _describe_unexpected_error(
@@ -934,7 +927,7 @@ class OpenRouterGateway:
             usage_payload = self._usage_from_generation_payload(payload)
             if usage_payload:
                 self._set_last_usage(usage_payload)
-                if self._last_usage:
+                if self._response.usage:
                     self._log_last_usage(f"{phase}-recovered")
                     return True
 
@@ -1334,6 +1327,7 @@ class OpenRouterGateway:
         )
         return reformatted_messages
 
+    @scoped_request
     async def get_response(
         self,
         messages: List[Dict[str, Any]],
@@ -1358,23 +1352,6 @@ class OpenRouterGateway:
             The complete response text content.
             Returns an error string "[Error: ...]" if an API call fails.
         """
-        # # Initialize debug session
-        # debug_config = {
-        #     'model': self.model_config.model,
-        #     'provider': 'openrouter',
-        #     'streaming': stream if stream is not None else self.model_config.streaming_enabled,
-        #     'reasoning_enabled': bool(self.model_config.get_reasoning_config()),
-        #     'temperature': temperature if temperature is not None else self.model_config.temperature,
-        #     'max_tokens': max_tokens or self.model_config.max_tokens
-        # }
-        # request_id = debug_request(messages, debug_config, "openrouter_completion")
-
-        # self.logger.info(f"[OpenRouterGateway] ENTERING get_response [{request_id}]: stream_arg={stream}, stream_callback_arg={stream_callback}, model_config_streaming={self.model_config.streaming_enabled}")
-        self._last_usage = {}
-        self._last_error = None
-        self._last_finish_reason = FinishReason.UNKNOWN
-        self._last_reasoning = ""
-        self._tool_calls.discard()
 
         # Determine if streaming should be used *based on the passed flag first*
         # If stream is explicitly False, don't stream, even if config says yes.
@@ -2433,7 +2410,7 @@ class OpenRouterGateway:
             has_text=bool(full_content),
         )
         if interrupted_reason and (
-            not isinstance(self._last_usage, dict) or not self._last_usage
+            not isinstance(self._response.usage, dict) or not self._response.usage
         ):
             await self._recover_usage_from_generation(
                 client,
@@ -2498,9 +2475,9 @@ class OpenRouterGateway:
 
     def get_last_usage(self) -> Dict[str, Any]:
         """Return normalized usage/cost from the latest request."""
-        if not isinstance(self._last_usage, dict):
+        if not isinstance(self._response.usage, dict):
             return {}
-        return dict(self._last_usage)
+        return dict(self._response.usage)
 
     def has_pending_tool_call(self) -> bool:
         """Return whether a complete tool call is waiting to execute."""

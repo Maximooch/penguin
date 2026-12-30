@@ -118,9 +118,11 @@ def make_provider(client: httpx.AsyncClient) -> LinkProvider:
 async def test_runtime_recovery_is_cancellable(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unavailable broker must not defeat user Stop."""
     waiting = asyncio.Event()
+    lifecycles = []
 
     async def backoff(seconds: float) -> None:
         """Hold the connection retry until cancellation."""
+        lifecycles.append(provider.get_last_request_lifecycle())
         waiting.set()
         await asyncio.Event().wait()
 
@@ -139,10 +141,8 @@ async def test_runtime_recovery_is_cancellable(monkeypatch: pytest.MonkeyPatch) 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert (
-            provider.get_last_request_lifecycle().status
-            == ProviderRequestStatus.CANCELLED
-        )
+        assert lifecycles[0].status is ProviderRequestStatus.CANCELLED
+        assert provider.get_last_request_lifecycle() is None
 
 
 @pytest.mark.asyncio

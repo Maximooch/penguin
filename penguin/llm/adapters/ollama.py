@@ -9,6 +9,7 @@ except ImportError:  # pragma: no cover - optional dependency
 from ..contracts import FinishReason
 from ..model_config import ModelConfig
 from ..provider_transform import normalize_finish_reason
+from ..request_state import RequestStateOwner, scoped_request
 from ...utils.callbacks import adapt_stream_callback
 from ...utils.diagnostics import diagnostics
 from .base import BaseAdapter
@@ -16,14 +17,13 @@ from .base import BaseAdapter
 logger = logging.getLogger(__name__)
 
 
-class OllamaAdapter(BaseAdapter):
+class OllamaAdapter(RequestStateOwner, BaseAdapter):
     """Native adapter using the official `ollama` Python library."""
 
     def __init__(self, model_config: ModelConfig):
         self.model_config = model_config
         self._base_url = model_config.api_base or "http://localhost:11434"
         self._client: Any = None
-        self._last_finish_reason = FinishReason.UNKNOWN
 
     @property
     def client(self) -> Any:
@@ -60,13 +60,14 @@ class OllamaAdapter(BaseAdapter):
 
     def get_last_finish_reason(self) -> FinishReason:
         """Return why the last reply ended; UNKNOWN if the stream never finished."""
-        return self._last_finish_reason
+        return self._response.finish_reason
 
     def _record_finish(self, chunk: Any) -> None:
         get = getattr(chunk, "get", None)
         if callable(get) and get("done"):
-            self._last_finish_reason = normalize_finish_reason(get("done_reason"))
+            self._response.finish_reason = normalize_finish_reason(get("done_reason"))
 
+    @scoped_request
     async def create_completion(
         self,
         messages: List[Dict[str, Any]],
@@ -93,7 +94,6 @@ class OllamaAdapter(BaseAdapter):
             "options": options or None,
         }
 
-        self._last_finish_reason = FinishReason.UNKNOWN
         if stream:
             response = await self.client.chat(**params)
             last_chunk = None
