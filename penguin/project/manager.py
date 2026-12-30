@@ -12,6 +12,7 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -815,28 +816,18 @@ class ProjectManager:
         else:
             tasks = self.list_tasks(project_id)
 
-        dag = _nx().DiGraph()
-        task_map = {task.id: task for task in tasks}
+        graph = {task.id: task.dependencies for task in tasks}
+        graph.update(dependency_overrides)
+        self._check_dependency_cycles(graph)
 
-        for override_task_id in dependency_overrides:
-            dag.add_node(override_task_id)
-
-        for task in tasks:
-            dag.add_node(task.id)
-
-        for task in tasks:
-            effective_dependencies = dependency_overrides.get(task.id, task.dependencies)
-            for dep_id in effective_dependencies:
-                dag.add_edge(dep_id, task.id)
-
-        for override_task_id, dependencies in dependency_overrides.items():
-            if override_task_id not in task_map:
-                for dep_id in dependencies:
-                    dag.add_edge(dep_id, override_task_id)
-
-        if not _nx().is_directed_acyclic_graph(dag):
-            cycles = list(_nx().simple_cycles(dag))
-            raise DependencyError(f"Dependency cycle detected: {cycles[:3]}")
+    @staticmethod
+    def _check_dependency_cycles(graph: dict[str, list[str]]) -> None:
+        """Check a scheduling snapshot without loading optional DAG export tools."""
+        try:
+            TopologicalSorter(graph).prepare()
+        except CycleError as exc:
+            cycle = " -> ".join(exc.args[1])
+            raise DependencyError(f"Dependency cycle detected: {cycle}") from exc
     
     def _is_dependency_satisfied(
         self,
@@ -999,8 +990,8 @@ class ProjectManager:
         Returns:
             List of ready tasks, sorted by tie-breakers.
         """
-        self.build_dag(project_id)
         tasks = self.list_tasks(project_id)
+        self._check_dependency_cycles({task.id: task.dependencies for task in tasks})
         task_map = {t.id: t for t in tasks}
         
         ready = []
@@ -1462,4 +1453,4 @@ class ProjectManager:
         context_file.write_text(wrapped_content)
         
         logger.info(f"Added context to project {project_id}: {filename}")
-        return context_file 
+        return context_file
