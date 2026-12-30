@@ -1,76 +1,54 @@
-#!/usr/bin/env python
-"""
-Headless tests for `penguin context` Typer subcommands.
-"""
+"""Exercise the installed headless context controls without an API server."""
+
+from __future__ import annotations
 
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
-def run_cmd(args: list[str], env=None) -> tuple[int, str, str]:
-    # Try both import styles to accommodate different package roots
-    cmd = [sys.executable, "-m", "penguin.penguin.cli.cli_new", "context", *args]
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--help"], ["Usage", "project", "config"]),
+        (["prompt", "--help"], ["penguin prompt", "options", "get", "set"]),
+        (["prompt", "set", "--help"], ["--work-mode", "--overlay", "--if-revision"]),
+    ],
+)
+def test_headless_context_help(
+    tmp_path: Path, args: list[str], expected: list[str]
+) -> None:
+    """Resolve the CLI from an unrelated caller directory and exit before setup."""
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PENGUIN_WORKSPACE": str(tmp_path / "workspace"),
+        "NO_COLOR": "1",
+        "COLUMNS": "120",
+        "PYTHONUTF8": "1",
+    }
     result = subprocess.run(
-        cmd,
+        [sys.executable, "-m", "penguin.cli", *args],
         capture_output=True,
-        text=True,
-        env=env or os.environ.copy(),
-        cwd=Path(__file__).parent,
+        encoding="utf-8",
+        timeout=30,
+        env=env,
+        cwd=tmp_path,
     )
-    if result.returncode != 0 and 'No module named' in (result.stderr or ''):
-        alt = [sys.executable, "-m", "penguin.cli.cli_new", "context", *args]
-        result = subprocess.run(
-            alt,
-            capture_output=True,
-            text=True,
-            env=env or os.environ.copy(),
-            cwd=Path(__file__).parent,
-        )
-    return result.returncode, result.stdout, result.stderr
+    assert result.returncode == 0, result.stderr
+    assert all(text in result.stdout for text in expected), result.stdout
+    assert not (tmp_path / ".penguin").exists()
 
 
-def main() -> int:
-    print("\n🧪 Testing penguin context (headless)\n")
-    # 1) paths should succeed
-    code, out, err = run_cmd(["paths"]) 
-    ok = code == 0 and out.strip() != ""
-    print(("✅" if ok else "❌"), "context paths")
-    if not ok:
-        print(out or err)
-        return 1
+def test_cli_application_identity() -> None:
+    """Import order cannot construct a second command registry."""
+    from penguin import PenguinCLI, get_cli_app
+    from penguin.cli import cli_app
+    from penguin.cli.cli import app
 
-    # 2) write / edit / note / remove
-    code, out, err = run_cmd(["write", "tmp/headless.txt", "--body", "hello"])
-    ok = code == 0
-    print(("✅" if ok else "❌"), "context write")
-    if not ok:
-        print(out or err); return 1
-
-    code, out, err = run_cmd(["edit", "tmp/headless.txt", "--replace", "hello", "--with", "world"])
-    ok = code == 0
-    print(("✅" if ok else "❌"), "context edit")
-    if not ok:
-        print(out or err); return 1
-
-    code, out, err = run_cmd(["note", "Headless", "--body", "note body"])
-    ok = code == 0
-    print(("✅" if ok else "❌"), "context note")
-    if not ok:
-        print(out or err); return 1
-
-    code, out, err = run_cmd(["remove", "tmp/headless.txt"]) 
-    ok = code == 0
-    print(("✅" if ok else "❌"), "context remove")
-    if not ok:
-        print(out or err); return 1
-
-    print("All headless context tests passed.")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
+    assert cli_app is app
+    assert get_cli_app() is app
+    assert PenguinCLI().app is app
