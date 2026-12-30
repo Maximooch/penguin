@@ -2,8 +2,7 @@ import io
 import os
 import sys
 
-from penguin.utils.process_manager import ProcessManager
-from penguin.utils import FileMap
+from penguin.utils import FileMap, ProcessManager
 from penguin.system.tool_environment import (
     build_tool_environment,
     hosted_tools_enabled,
