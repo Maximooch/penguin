@@ -125,6 +125,15 @@ class ToolOutputHandleStore:
         entry = self._entry(ref_id, owner)
         return entry.handle if entry else None
 
+    def alias(self, ref_id: str, alias: str) -> None:
+        """Keep legacy call-ID reads without shadowing issued references."""
+        if alias == ref_id or alias.startswith(("output_", "process_")):
+            return
+        owner = current_output_owner()
+        entry = self._entry(ref_id, owner)
+        if entry is not None and entry.text is not None:
+            self._put(owner, replace(entry, handle=replace(entry.handle, ref_id=alias)))
+
     def _resolve_text(
         self, handle_id: str, owner: OutputOwner | None
     ) -> tuple[OutputHandle | None, str | None]:

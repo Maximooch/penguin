@@ -379,32 +379,42 @@ class ConversationSystem:
                 tool_result_record_from_tool_result,
             )
 
-            self.session.add_tool_call_record(
-                tool_call_record_from_tool_call(
-                    ToolCall(
-                        id=resolved_tool_call_id,
-                        name=action_type,
-                        arguments=tool_arguments or "{}",
-                        source="internal",
+            # Native execution already persisted canonical records with timing,
+            # hashes and artifact metadata. A display preview cannot reconstruct
+            # those fields, so synthesize records only for legacy callers.
+            if not any(
+                record.get("call_id") == resolved_tool_call_id
+                for record in self.session.tool_call_records
+            ):
+                self.session.add_tool_call_record(
+                    tool_call_record_from_tool_call(
+                        ToolCall(
+                            id=resolved_tool_call_id,
+                            name=action_type,
+                            arguments=tool_arguments or "{}",
+                            source="internal",
+                        )
                     )
                 )
-            )
-
-            tool_result = tool_result_from_action_result(
-                {
-                    "action": action_type,
-                    "result": result,
-                    "status": status,
-                },
-                call_id=resolved_tool_call_id,
-                structured_output={"tool_arguments": tool_arguments or "{}"},
-            )
-            self.session.add_tool_result_record(
-                tool_result_record_from_tool_result(
-                    tool_result,
-                    arguments=tool_arguments or "{}",
+            if not any(
+                record.get("call_id") == resolved_tool_call_id
+                for record in self.session.tool_result_records
+            ):
+                tool_result = tool_result_from_action_result(
+                    {
+                        "action": action_type,
+                        "result": result,
+                        "status": status,
+                    },
+                    call_id=resolved_tool_call_id,
+                    structured_output={"tool_arguments": tool_arguments or "{}"},
                 )
-            )
+                self.session.add_tool_result_record(
+                    tool_result_record_from_tool_result(
+                        tool_result,
+                        arguments=tool_arguments or "{}",
+                    )
+                )
         except Exception as exc:
             logger.warning("Failed to persist tool runtime records: %s", exc)
 

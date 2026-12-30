@@ -50,6 +50,7 @@ from penguin.llm.api_client import APIClient  # type: ignore
 from penguin.llm.contracts import FinishReason, LLMProviderError
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.context_packet import build_context_packet
+from penguin.tools.output_artifacts import artifact_directory
 from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.openai_continuation import Continuation
 from penguin.llm.openai_spending import Spending
@@ -3078,14 +3079,11 @@ class Engine:
                 cm.get_current_session() if hasattr(cm, "get_current_session") else None
             )
             session_id = str(getattr(session, "id", "") or "unknown").strip()
-            session_id = re.sub(r"[^A-Za-z0-9_-]+", "_", session_id).strip("_")
-            if not session_id:
-                session_id = "unknown"
             workspace_path = getattr(cm, "workspace_path", None)
             if workspace_path is None:
                 return None
-            return Path(workspace_path) / "conversations" / "tool-results" / session_id
-        except Exception:
+            return artifact_directory(workspace_path, session_id)
+        except (OSError, TypeError, ValueError, RuntimeError):
             logger.debug(
                 "Failed to resolve tool output artifact directory", exc_info=True
             )
@@ -3854,6 +3852,7 @@ class Engine:
             apply_notice=self._apply_agent_mode_notice,
             epoch=epoch,
             replay=replay,
+            artifact_dir=self._tool_output_artifact_dir(cm),
         )
         messages = packet.messages
         if isinstance(cm, _ScopedConversationManager):
@@ -4205,6 +4204,7 @@ class Engine:
                     model_config=getattr(api_client, "model_config", None),
                     tool_kwargs={},
                     apply_notice=self._apply_agent_mode_notice,
+                    artifact_dir=self._tool_output_artifact_dir(cm),
                 )
                 full_response = await api_client.get_response(
                     packet.messages,
