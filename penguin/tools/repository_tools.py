@@ -1,96 +1,80 @@
-"""
-Generic repository management tools.
+"""Repository tools scoped to the active execution checkout."""
 
-These tools allow interaction with any GitHub repository,
-create PRs, and manage code changes.
-"""
+from __future__ import annotations
 
-import asyncio
-import logging
-import subprocess
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+import json
 
-from penguin.project.repository_manager import (
-    RepositoryManager,
-    RepositoryConfig
+from penguin.project.contribution_git import (
+    ContributionError,
+    effective_checkout,
+    hosted_execution,
 )
+from penguin.project.contribution_remote import current_contribution
+from penguin.project.repository_manager import RepositoryConfig, RepositoryManager
 
-logger = logging.getLogger(__name__)
+__all__ = [
+    "REPOSITORY_TOOLS",
+    "commit_and_push_changes",
+    "create_and_switch_branch",
+    "create_bugfix_pr",
+    "create_feature_pr",
+    "create_improvement_pr",
+    "get_repository_status",
+]
+
 
 def _get_repository_manager(repo_owner: str, repo_name: str) -> RepositoryManager:
-    """
-    Helper function to get a repository manager for any repository.
-    
-    NOTE: This function creates git operations against the CURRENT LOCAL REPOSITORY
-    directory, but PRs will be created against the specified repo_owner/repo_name
-    on GitHub. This means you should be in the correct local repository directory
-    when using these tools.
-    
-    For example, if you're in the penguin-test-repo directory locally but specify
-    repo_owner="Maximooch" and repo_name="penguin", it will:
-    - Perform git operations in the penguin-test-repo directory (current dir)
-    - Create PRs against the Maximooch/penguin repository on GitHub
-    """
-    
-    # Always use current directory for local git operations
-    local_path = Path.cwd()
-    
-    # But configure for the specified GitHub repository
-    config = RepositoryConfig(
-        owner=repo_owner,
-        name=repo_name,
-        local_path=local_path,
-        default_branch="main"
+    root = effective_checkout()
+    if hosted_execution():
+        binding = current_contribution()
+        if (
+            binding is None
+            or binding.grant.target.repository.lower()
+            != f"{repo_owner}/{repo_name}".lower()
+        ):
+            raise ContributionError("A matching hosted repository grant is required")
+        binding.require(root, "inspect")
+    return RepositoryManager(RepositoryConfig(repo_name, repo_owner, root))
+
+
+def _files(value: str | None) -> list[str]:
+    paths = [part.strip() for part in (value or "").split(",")]
+    if not all(paths) or len(set(paths)) != len(paths):
+        raise ContributionError(
+            "Provide an exact comma-separated list of changed files"
+        )
+    return paths
+
+
+def _draft(
+    owner: str, repo: str, kind: str, title: str, description: str, files: str | None
+) -> str:
+    result = _get_repository_manager(owner, repo).publish(
+        kind, title, description, _files(files)
     )
-    return RepositoryManager(config)
+    if result["status"] not in {"created", "already_exists"}:
+        raise ContributionError(
+            result["message"],
+            code=result["status"],
+            suggested_action="reconcile"
+            if result["status"] == "outcome_unknown"
+            else "inspect",
+        )
+    return json.dumps(result, sort_keys=True)
+
 
 def create_improvement_pr(
     repo_owner: str,
     repo_name: str,
     title: str,
     description: str,
-    files_changed: Optional[str] = None
+    files_changed: str | None = None,
 ) -> str:
-    """
-    Create a pull request for improvements to a GitHub repository.
-    
-    Args:
-        repo_owner: GitHub repository owner
-        repo_name: GitHub repository name
-        title: Title of the improvement PR
-        description: Detailed description of the improvements
-        files_changed: Comma-separated list of files that were changed
-        
-    Returns:
-        String with PR creation result
-    """
-    try:
-        # Get repository manager
-        repo_manager = _get_repository_manager(repo_owner, repo_name)
-        
-        # Parse files changed
-        file_list = []
-        if files_changed:
-            file_list = [f.strip() for f in files_changed.split(",")]
-        
-        # Create PR
-        result = asyncio.run(repo_manager.create_improvement_pr(
-            title=title,
-            description=description,
-            file_changes=file_list
-        ))
-        
-        if result["status"] == "created":
-            return f"✅ PR created successfully: {result['pr_url']}"
-        elif result["status"] == "already_exists":
-            return f"ℹ️  PR already exists: {result['pr_url']}"
-        else:
-            return f"❌ Failed to create PR: {result['message']}"
-            
-    except Exception as e:
-        logger.error(f"Error creating improvement PR for {repo_owner}/{repo_name}: {e}")
-        return f"❌ Error creating PR: {str(e)}"
+    """Publish the verified improvement as a draft and return its receipt."""
+    return _draft(
+        repo_owner, repo_name, "improvement", title, description, files_changed
+    )
+
 
 def create_feature_pr(
     repo_owner: str,
@@ -98,236 +82,93 @@ def create_feature_pr(
     feature_name: str,
     description: str,
     implementation_notes: str = "",
-    files_modified: Optional[str] = None
+    files_modified: str | None = None,
 ) -> str:
-    """
-    Create a pull request for a new feature in a GitHub repository.
-    
-    Args:
-        repo_owner: GitHub repository owner
-        repo_name: GitHub repository name
-        feature_name: Name of the new feature
-        description: Description of what the feature does
-        implementation_notes: Additional implementation details
-        files_modified: Comma-separated list of files that were modified
-        
-    Returns:
-        String with PR creation result
-    """
-    try:
-        repo_manager = _get_repository_manager(repo_owner, repo_name)
-        
-        file_list = []
-        if files_modified:
-            file_list = [f.strip() for f in files_modified.split(",")]
-        
-        result = asyncio.run(repo_manager.create_feature_pr(
-            feature_name=feature_name,
-            feature_description=description,
-            implementation_notes=implementation_notes,
-            files_modified=file_list
-        ))
-        
-        if result["status"] == "created":
-            return f"✅ Feature PR created: {result['pr_url']}"
-        elif result["status"] == "already_exists":
-            return f"ℹ️  Feature PR already exists: {result['pr_url']}"
-        else:
-            return f"❌ Failed to create feature PR: {result['message']}"
-            
-    except Exception as e:
-        logger.error(f"Error creating feature PR for {repo_owner}/{repo_name}: {e}")
-        return f"❌ Error creating feature PR: {str(e)}"
+    """Publish the verified feature as a draft and return its receipt."""
+    return _draft(
+        repo_owner,
+        repo_name,
+        "feature",
+        f"Add {feature_name}",
+        f"{description}\n\n{implementation_notes}",
+        files_modified,
+    )
+
 
 def create_bugfix_pr(
     repo_owner: str,
     repo_name: str,
     bug_description: str,
     fix_description: str,
-    files_fixed: Optional[str] = None
+    files_fixed: str | None = None,
 ) -> str:
-    """
-    Create a pull request for a bug fix in a GitHub repository.
-    
-    Args:
-        repo_owner: GitHub repository owner
-        repo_name: GitHub repository name
-        bug_description: Description of the bug that was fixed
-        fix_description: Description of how the bug was fixed
-        files_fixed: Comma-separated list of files that were fixed
-        
-    Returns:
-        String with PR creation result
-    """
-    try:
-        repo_manager = _get_repository_manager(repo_owner, repo_name)
-        
-        file_list = []
-        if files_fixed:
-            file_list = [f.strip() for f in files_fixed.split(",")]
-        
-        result = asyncio.run(repo_manager.create_bugfix_pr(
-            bug_description=bug_description,
-            fix_description=fix_description,
-            files_fixed=file_list
-        ))
-        
-        if result["status"] == "created":
-            return f"✅ Bug fix PR created: {result['pr_url']}"
-        elif result["status"] == "already_exists":
-            return f"ℹ️  Bug fix PR already exists: {result['pr_url']}"
-        else:
-            return f"❌ Failed to create bug fix PR: {result['message']}"
-            
-    except Exception as e:
-        logger.error(f"Error creating bug fix PR for {repo_owner}/{repo_name}: {e}")
-        return f"❌ Error creating bug fix PR: {str(e)}"
+    """Publish the verified bug fix as a draft and return its receipt."""
+    return _draft(
+        repo_owner,
+        repo_name,
+        "bugfix",
+        f"Fix {bug_description[:100]}",
+        f"{bug_description}\n\n{fix_description}",
+        files_fixed,
+    )
 
-def get_repository_status(
-    repo_owner: str,
-    repo_name: str
-) -> str:
-    """
-    Get the current status of a GitHub repository.
-    
-    Args:
-        repo_owner: GitHub repository owner
-        repo_name: GitHub repository name
-    
-    Returns:
-        String with repository status information
-    """
-    try:
-        repo_manager = _get_repository_manager(repo_owner, repo_name)
-        status = repo_manager.get_repository_status()
-        
-        if "error" in status:
-            return f"❌ Error getting repository status: {status['error']}"
-        
-        result = f"""
-📁 **Repository Status: {repo_owner}/{repo_name}**
 
-📁 **Repository:** {status['repository']}
-📂 **Local Path:** {status['local_path']}
-🌿 **Current Branch:** {status['current_branch']}
-📝 **Changed Files:** {len(status['changed_files'])}
-🔗 **GitHub Configured:** {'✅' if status['github_configured'] else '❌'}
+def get_repository_status(repo_owner: str, repo_name: str) -> str:
+    """Inspect only the selected checkout without connecting to GitHub."""
+    return json.dumps(
+        _get_repository_manager(repo_owner, repo_name).get_repository_status(),
+        sort_keys=True,
+    )
 
-"""
-        
-        if status['changed_files']:
-            result += "**Modified Files:**\n"
-            for file in status['changed_files']:
-                result += f"- {file}\n"
-        else:
-            result += "**No uncommitted changes**\n"
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"Error getting repository status: {e}")
-        return f"❌ Error getting repository status: {str(e)}"
 
 def commit_and_push_changes(
     repo_owner: str,
     repo_name: str,
     commit_message: str,
-    files_to_add: Optional[str] = None
+    files_to_add: str | None = None,
 ) -> str:
-    """
-    Commit and push changes to the current branch of a GitHub repository.
-    
-    Args:
-        repo_owner: GitHub repository owner
-        repo_name: GitHub repository name
-        commit_message: Commit message
-        files_to_add: Comma-separated list of files to add, or None for all changes
-        
-    Returns:
-        String with commit result
-    """
+    """Publish an explicit change set to an existing local feature branch."""
+    integration = _get_repository_manager(
+        repo_owner, repo_name
+    ).git_manager.git_integration
+    branch = integration.get_current_branch()
+    sha = integration.commit(commit_message, paths=_files(files_to_add))
     try:
-        repo_manager = _get_repository_manager(repo_owner, repo_name)
-        git_integration = repo_manager.git_manager.git_integration
-        
-        # Add files
-        if files_to_add:
-            file_list = [f.strip() for f in files_to_add.split(",")]
-            for file in file_list:
-                git_integration.repo.index.add([file])
-        else:
-            # Add all changed files
-            changed_files = git_integration.get_changed_files()
-            if changed_files:
-                git_integration.repo.index.add(changed_files)
-        
-        # Commit
-        commit_hash = git_integration.commit(commit_message)
-        if not commit_hash:
-            return "❌ Failed to commit changes"
-        
-        # Push
-        current_branch = git_integration.get_current_branch()
-        pushed = git_integration.push_branch(current_branch)
-        
-        if pushed:
-            return f"✅ Changes committed and pushed successfully\n📝 Commit: {commit_hash[:8]}\n🌿 Branch: {current_branch}"
-        else:
-            return f"⚠️  Changes committed but push failed\n📝 Commit: {commit_hash[:8]}"
-            
-    except Exception as e:
-        logger.error(f"Error committing and pushing changes: {e}")
-        return f"❌ Error committing changes: {str(e)}"
+        integration.push_branch(branch, commit=sha)
+    except ContributionError as exc:
+        raise ContributionError(
+            f"Local commit {sha} exists. Inspect the remote branch before retrying",
+            code="outcome_unknown",
+            suggested_action="reconcile",
+        ) from exc
+    return json.dumps({"status": "pushed", "commit_sha": sha, "branch": branch})
 
-def create_and_switch_branch(
-    repo_owner: str,
-    repo_name: str,
-    branch_name: str
-) -> str:
-    """
-    Create a new branch and switch to it in a GitHub repository.
-    
-    Args:
-        repo_owner: GitHub repository owner
-        repo_name: GitHub repository name
-        branch_name: Name of the new branch to create
-        
-    Returns:
-        String with branch creation result
-    """
-    try:
-        repo_manager = _get_repository_manager(repo_owner, repo_name)
-        git_integration = repo_manager.git_manager.git_integration
-        
-        # Create and switch to branch
-        success = git_integration.create_branch(branch_name)
-        
-        if success:
-            return f"✅ Created and switched to branch: {branch_name}"
-        else:
-            return f"❌ Failed to create branch: {branch_name}"
-            
-    except Exception as e:
-        logger.error(f"Error creating branch: {e}")
-        return f"❌ Error creating branch: {str(e)}"
 
-# Tool definitions for integration with Penguin's tool system
+def create_and_switch_branch(repo_owner: str, repo_name: str, branch_name: str) -> str:
+    """Create a local feature branch without overwriting any existing branch."""
+    integration = _get_repository_manager(
+        repo_owner, repo_name
+    ).git_manager.git_integration
+    integration.create_branch(branch_name)
+    return json.dumps({"status": "created", "branch": branch_name})
+
+
 REPOSITORY_TOOLS = [
     {
         "name": "create_improvement_pr",
-        "description": "Create a pull request for improvements to a GitHub repository",
+        "description": "Open an improvement draft for the selected repository",
         "function": create_improvement_pr,
         "parameters": {
             "repo_owner": "GitHub repository owner",
             "repo_name": "GitHub repository name",
             "title": "Title of the improvement PR",
             "description": "Detailed description of the improvements",
-            "files_changed": "Comma-separated list of files that were changed (optional)"
-        }
+            "files_changed": "Comma-separated list of files that were changed",
+        },
     },
     {
-        "name": "create_feature_pr", 
-        "description": "Create a pull request for a new feature in a GitHub repository",
+        "name": "create_feature_pr",
+        "description": "Open a feature draft for the selected repository",
         "function": create_feature_pr,
         "parameters": {
             "repo_owner": "GitHub repository owner",
@@ -335,20 +176,20 @@ REPOSITORY_TOOLS = [
             "feature_name": "Name of the new feature",
             "description": "Description of what the feature does",
             "implementation_notes": "Additional implementation details (optional)",
-            "files_modified": "Comma-separated list of files that were modified (optional)"
-        }
+            "files_modified": "Comma-separated list of files that were modified",
+        },
     },
     {
         "name": "create_bugfix_pr",
-        "description": "Create a pull request for a bug fix in a GitHub repository", 
+        "description": "Open a bug fix draft for the selected repository",
         "function": create_bugfix_pr,
         "parameters": {
             "repo_owner": "GitHub repository owner",
             "repo_name": "GitHub repository name",
             "bug_description": "Description of the bug that was fixed",
             "fix_description": "Description of how the bug was fixed",
-            "files_fixed": "Comma-separated list of files that were fixed (optional)"
-        }
+            "files_fixed": "Comma-separated list of files that were fixed",
+        },
     },
     {
         "name": "get_repository_status",
@@ -356,8 +197,8 @@ REPOSITORY_TOOLS = [
         "function": get_repository_status,
         "parameters": {
             "repo_owner": "GitHub repository owner",
-            "repo_name": "GitHub repository name"
-        }
+            "repo_name": "GitHub repository name",
+        },
     },
     {
         "name": "commit_and_push_changes",
@@ -367,8 +208,8 @@ REPOSITORY_TOOLS = [
             "repo_owner": "GitHub repository owner",
             "repo_name": "GitHub repository name",
             "commit_message": "Commit message",
-            "files_to_add": "Comma-separated list of files to add, or None for all changes (optional)"
-        }
+            "files_to_add": "Comma-separated list of all changed files to add",
+        },
     },
     {
         "name": "create_and_switch_branch",
@@ -377,7 +218,7 @@ REPOSITORY_TOOLS = [
         "parameters": {
             "repo_owner": "GitHub repository owner",
             "repo_name": "GitHub repository name",
-            "branch_name": "Name of the new branch to create"
-        }
-    }
+            "branch_name": "Name of the new branch to create",
+        },
+    },
 ]
