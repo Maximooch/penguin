@@ -17,63 +17,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from rich import box  # type: ignore
-from rich.console import Console  # type: ignore
-from rich.panel import Panel  # type: ignore
-from rich.table import Table  # type: ignore
-from rich.tree import Tree  # type: ignore
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.tree import Tree
 
-# Import ExecutionRecord and ExecutionResult
-try:
-    from penguin.local_task.execution_record import ExecutionRecord, ExecutionResult, calculate_execution_metrics
-except ImportError:
-    # For local development/testing within the module
-    try:
-        from execution_record import ExecutionRecord, ExecutionResult, calculate_execution_metrics
-    except ImportError:
-        # Create stub classes if not available
-        @dataclass
-        class ExecutionRecord:
-            id: str = ""
-            task_id: str = ""
-            
-            def to_dict(self):
-                return asdict(self)
-                
-            @classmethod
-            def from_dict(cls, data):
-                return cls(**data)
-        
-        class ExecutionResult:
-            SUCCESS = "success"
-            FAILURE = "failure"
-            
-        def calculate_execution_metrics(records):
-            return {}
+from penguin.config import WORKSPACE_PATH
+from penguin.local_task.execution_record import (
+    ExecutionRecord,
+    ExecutionResult,
+    calculate_execution_metrics,
+)
+from penguin.utils.errors import error_handler
 
+__all__ = ["Project", "ProjectManager", "Task"]
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG)
-
-
-try:
-    from config import WORKSPACE_PATH, Config
-except ImportError:
-    WORKSPACE_PATH = (
-        Path.cwd()
-    )  # Default to current directory if no config, for testing
-
-try:
-    from utils.errors import error_handler
-except ImportError:
-    # Create a simple error handler for testing
-    class SimpleErrorHandler:
-        def log_error(self, error, context=None, fatal=False):
-            print(f"Error: {str(error)}")
-            if context:
-                print(f"Context: {context}")
-
-    error_handler = SimpleErrorHandler()
 
 
 @dataclass

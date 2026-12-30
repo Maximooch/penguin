@@ -1,89 +1,54 @@
-"""Penguin CLI - Command Line Interface for Penguin AI Assistant.
+"""Lazy access to Penguin's command line application."""
 
-This module provides command-line tools for interacting with Penguin, including:
-- Interactive chat sessions
-- Task management and execution
-- Project creation and management
-- Agent configuration and control
+from __future__ import annotations
 
-Example Usage:
-    ```bash
-    # Interactive chat
-    penguin
-    
-    # Run a specific task
-    penguin task run "Create a simple web server"
-    
-    # Manage projects
-    penguin project create "My Project" "A sample project"
-    penguin project list
-    
-    # Agent controls
-    penguin agent spawn --purpose="code-review"
-    ```
+from typing import TYPE_CHECKING, Any
 
-The CLI is built with Typer and Rich for an excellent developer experience.
-"""
+if TYPE_CHECKING:
+    from typer import Typer
 
-from typing import Optional
-
-# CLI Application - will be imported when typer/rich are available
-_cli_app: Optional[object] = None
-
-def get_cli_app():
-    """Get the CLI application instance.
-    
-    Returns:
-        The Typer CLI application, or None if CLI dependencies not available
-    """
-    global _cli_app
-    if _cli_app is None:
-        try:
-            from .cli import app
-            _cli_app = app
-        except ImportError:
-            # CLI dependencies not available
-            return None
-    return _cli_app
+__all__ = ["PenguinCLI", "cli_app", "get_cli_app", "journal_command"]
 
 
-__all__ = ["cli_app", "get_cli_app", "journal_command", "PenguinCLI"]
+def get_cli_app() -> Typer | None:
+    """Return the Typer application if its display dependencies are installed."""
+    try:
+        from .cli import app
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"typer", "rich"}:
+            raise
+        return None
+    return app
+
 
 class PenguinCLI:
-    """Main CLI interface class for programmatic access."""
-    
-    def __init__(self):
-        """Initialize CLI interface.""" 
+    """Programmatic access to the Typer commands."""
+
+    def __init__(self) -> None:
+        """Load the same application used by the command dispatcher."""
         self.app = get_cli_app()
-        if not self.app:
-            raise ImportError(
-                "CLI dependencies not available. Install with: pip install penguin-ai"
-            )
-    
-    def run(self, args: Optional[list] = None):
-        """Run CLI with given arguments."""
-        if args is None:
-            args = []
-        # This would integrate with typer's testing functionality
-        # For now, it's a placeholder
-        return self.app(args)
+        if self.app is None:
+            raise ImportError("Penguin CLI dependencies are unavailable")
+
+    def run(self, args: list[str] | None = None) -> Any:
+        """Run a Typer invocation, including its standard exit handling."""
+        return self.app(args=[] if args is None else args)
 
 
 def __getattr__(name: str) -> object:
-    """Lazy-load optional CLI exports."""
+    """Load optional commands only on explicit access."""
     if name == "cli_app":
         app = get_cli_app()
         if app is None:
-            raise AttributeError(
-                "CLI dependencies not available. Install with: pip install penguin-ai"
-            )
+            raise AttributeError("Penguin CLI dependencies are unavailable")
         return app
-
     if name == "journal_command":
-        try:
-            from .journal_commands import journal_command
-        except ImportError as exc:
-            raise AttributeError("journal_command is unavailable") from exc
-        return journal_command
+        from .journal_commands import journal_command
 
-    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+        return journal_command
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """List command entry points without loading the CLI."""
+    return sorted(set(globals()) | set(__all__))
