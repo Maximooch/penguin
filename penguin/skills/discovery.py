@@ -1,69 +1,32 @@
-"""Skill discovery across configured user and project paths."""
+"""Bounded discovery across operator-selected and trusted project paths."""
 
 from __future__ import annotations
 
 import os
+import stat
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from penguin.config_skills import SkillsConfig
 from penguin.skills.models import Skill, SkillDiagnostic
+from penguin.skills.packages import package_manifests
 from penguin.skills.parser import SkillParseError, parse_skill_file
+from penguin.skills.paths import (
+    IGNORED_DIRECTORIES,
+    directory_names,
+    ordinary_directory,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterator
 
 __all__ = ["configured_scan_roots", "discover_skills", "get_skills_config"]
 
-DEFAULT_USER_SCAN_PATHS = [
-    "~/.penguin/skills",
-    "~/.agents/skills",
-    "~/.claude/skills",
-]
-DEFAULT_PROJECT_SCAN_PATHS = [
-    ".penguin/skills",
-    ".agents/skills",
-]
-DEFAULT_BUNDLED_SCAN_PATHS = [
-    str(Path(__file__).resolve().parents[1] / "bundled_skills"),
-]
-
-
-def _config_get(config: Any, *keys: str, default: Any = None) -> Any:
-    current = config
-    for key in keys:
-        if isinstance(current, dict):
-            current = current.get(key, default)
-        else:
-            current = getattr(current, key, default)
-        if current is default:
-            return default
-    return current
-
 
 def get_skills_config(config: Any) -> dict[str, Any]:
-    """Return normalized skills configuration."""
-    raw = _config_get(config, "skills", default={}) or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    scan_paths = raw.get("scan_paths", {})
-    return {
-        "enabled": raw.get("enabled", True),
-        "trust_project_skills": raw.get("trust_project_skills", False),
-        "scan_paths": scan_paths if isinstance(scan_paths, dict) else {},
-        "include_bundled": raw.get("include_bundled", True),
-        "max_scan_depth": int(raw.get("max_scan_depth", 6)),
-        "max_skill_dirs": int(raw.get("max_skill_dirs", 2000)),
-    }
-
-
-def _expand_paths(paths: Iterable[str], *, root: Path | None = None) -> list[Path]:
-    expanded: list[Path] = []
-    for raw_path in paths:
-        path = Path(os.path.expandvars(str(raw_path))).expanduser()
-        if not path.is_absolute() and root is not None:
-            path = root / path
-        expanded.append(path.resolve())
-    return expanded
+    """Keep the existing mapping API while validating every discovery source."""
+    return SkillsConfig.from_config(config).model_dump(mode="json")
 
 
 def configured_scan_roots(
@@ -71,35 +34,112 @@ def configured_scan_roots(
     *,
     project_root: str | Path | None = None,
 ) -> list[tuple[Path, str]]:
-    """Resolve configured scan roots as `(path, source)` tuples."""
-    skills_config = get_skills_config(config)
-    scan_paths = skills_config["scan_paths"]
-    project_base = Path(
-        project_root or os.environ.get("PENGUIN_PROJECT_ROOT") or os.getcwd()
-    ).resolve()
-
-    user_paths = scan_paths.get("user", DEFAULT_USER_SCAN_PATHS)
-    project_paths = scan_paths.get("project", DEFAULT_PROJECT_SCAN_PATHS)
-    bundled_paths = scan_paths.get("bundled", DEFAULT_BUNDLED_SCAN_PATHS)
-
-    roots: list[tuple[Path, str]] = [
-        (path, "user") for path in _expand_paths(user_paths)
-    ]
-    if skills_config["include_bundled"]:
-        roots.extend((path, "bundled") for path in _expand_paths(bundled_paths))
-    if skills_config["trust_project_skills"]:
+    """Anchor relative user paths at home, never at the current checkout."""
+    settings = SkillsConfig.from_config(config)
+    if not settings.enabled:
+        return []
+    paths = settings.scan_paths
+    roots = [(Path.home() / Path(item).expanduser(), "user") for item in paths.user]
+    if settings.include_bundled:
+        package = Path(__file__).resolve().parents[1]
         roots.extend(
-            (path, "project")
-            for path in _expand_paths(project_paths, root=project_base)
+            (package / Path(item).expanduser(), "bundled") for item in paths.bundled
         )
+    if settings.trust_project_skills:
+        project = (
+            Path(project_root or os.environ.get("PENGUIN_PROJECT_ROOT") or os.getcwd())
+            .expanduser()
+            .resolve()
+        )
+        for item in paths.project:
+            candidate = project / item
+            if candidate.is_relative_to(project):
+                roots.append((candidate, "project"))
     return roots
 
 
-def _depth_from_root(path: Path, root: Path) -> int:
-    try:
-        return len(path.relative_to(root).parts)
-    except ValueError:
-        return 999999
+def _scan(
+    root: Path, source: str, settings: SkillsConfig, diagnostics: list[SkillDiagnostic]
+) -> Iterator[Path]:
+    """Walk top-down and prune before descending into hostile or deep trees."""
+    remaining = min(100000, max(256, settings.max_skill_dirs * 32))
+    queue = deque([(root, 0)])
+    while queue:
+        folder, depth = queue.popleft()
+        try:
+            names = directory_names(folder, remaining)
+            remaining -= len(names)
+        except FileNotFoundError:
+            continue
+        except OverflowError:
+            diagnostics.append(
+                SkillDiagnostic(
+                    str(root),
+                    "warning",
+                    "scan_limit",
+                    "Skill scan entry limit reached",
+                    source,
+                )
+            )
+            return
+        except OSError:
+            diagnostics.append(
+                SkillDiagnostic(
+                    str(folder),
+                    "warning",
+                    "scan_root_not_directory",
+                    "Skill directory must be local, accessible and unlinked",
+                    source,
+                )
+            )
+            continue
+        if "SKILL.md" in names:
+            yield folder / "SKILL.md"
+        for name in names:
+            if name in IGNORED_DIRECTORIES or name == "SKILL.md":
+                continue
+            path = folder / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            if depth >= settings.max_scan_depth:
+                diagnostics.append(
+                    SkillDiagnostic(
+                        str(path),
+                        "warning",
+                        "max_depth_exceeded",
+                        f"Stopped at max_scan_depth={settings.max_scan_depth}",
+                        source,
+                    )
+                )
+                continue
+            queue.append((path, depth + 1))
+
+
+def _candidates(
+    settings: SkillsConfig,
+    project: str | Path | None,
+    diagnostics: list[SkillDiagnostic],
+) -> Iterator[tuple[Path, str, str | None]]:
+    roots = configured_scan_roots(settings, project_root=project)
+    for root, source in roots:
+        if source != "project":
+            for path in _scan(root, source, settings, diagnostics):
+                yield path, source, None
+    for path, name in package_manifests(settings.packages, diagnostics):
+        yield path, "package", name
+    for root, source in roots:
+        if source == "project":
+            for path in _scan(root, source, settings, diagnostics):
+                yield path, source, None
 
 
 def discover_skills(
@@ -107,113 +147,70 @@ def discover_skills(
     *,
     project_root: str | Path | None = None,
 ) -> tuple[list[Skill], list[SkillDiagnostic]]:
-    """Discover valid skills and diagnostics from configured roots."""
-    skills_config = get_skills_config(config)
+    """Load valid manifests deterministically and keep the first matching name."""
+    settings = SkillsConfig.from_config(config)
     diagnostics: list[SkillDiagnostic] = []
-    if not skills_config["enabled"]:
+    if not settings.enabled:
         return [], diagnostics
-
-    max_depth = max(0, skills_config["max_scan_depth"])
-    max_skill_dirs = max(1, skills_config["max_skill_dirs"])
-    candidates: list[tuple[Path, str]] = []
-
-    for root, source in configured_scan_roots(config, project_root=project_root):
-        if not root.exists():
-            continue
-        if not root.is_dir():
+    seen: dict[str, Skill] = {}
+    candidates = _candidates(settings, project_root, diagnostics)
+    for index, (path, source, expected) in enumerate(candidates):
+        if index >= settings.max_skill_dirs:
             diagnostics.append(
                 SkillDiagnostic(
-                    path=str(root),
-                    severity="warning",
-                    code="scan_root_not_directory",
-                    message="Configured skill scan path is not a directory",
-                    source=source,
+                    str(path),
+                    "warning",
+                    "max_skill_dirs_reached",
+                    f"Stopped after {settings.max_skill_dirs} candidate skills",
+                    source,
+                )
+            )
+            break
+        try:
+            if not ordinary_directory(path.parent) or path.resolve(strict=True) != path:
+                raise OSError("Indirect manifest")
+            if path.lstat().st_nlink != 1:
+                raise OSError("Linked manifest")
+            skill = parse_skill_file(path, source=source)
+            if expected is not None and expected != skill.name:
+                raise SkillParseError(
+                    "Manifest name differs from the package entry point"
+                )
+        except (OSError, RuntimeError):
+            diagnostics.append(
+                SkillDiagnostic(
+                    str(path),
+                    "warning",
+                    "invalid_skill_path",
+                    "Skill manifest must be unlinked and within its own directory",
+                    source,
                 )
             )
             continue
-
-        for skill_file in root.rglob("SKILL.md"):
-            # A linked manifest must not move the skill root outside the scan
-            # directory or cause activation to enumerate another skill's files.
-            try:
-                resolved = skill_file.resolve(strict=True)
-                contained = resolved.is_relative_to(root) and (
-                    resolved.parent == skill_file.parent.resolve(strict=True)
-                )
-            except (OSError, RuntimeError):
-                contained = False
-            if not contained:
-                diagnostics.append(
-                    SkillDiagnostic(
-                        path=str(skill_file),
-                        severity="warning",
-                        code="invalid_skill_path",
-                        message="Skill manifest must resolve inside its own directory",
-                        source=source,
-                    )
-                )
-                continue
-            if _depth_from_root(skill_file.parent, root) > max_depth:
-                diagnostics.append(
-                    SkillDiagnostic(
-                        path=str(skill_file),
-                        severity="warning",
-                        code="max_depth_exceeded",
-                        message=f"Skill exceeds max_scan_depth={max_depth}",
-                        source=source,
-                    )
-                )
-                continue
-            candidates.append((resolved, source))
-            if len(candidates) >= max_skill_dirs:
-                diagnostics.append(
-                    SkillDiagnostic(
-                        path=str(root),
-                        severity="warning",
-                        code="max_skill_dirs_reached",
-                        message=(
-                            f"Stopped skill discovery after {max_skill_dirs} candidates"
-                        ),
-                        source=source,
-                    )
-                )
-                break
-
-    valid: list[Skill] = []
-    seen: dict[str, Skill] = {}
-    for skill_file, source in candidates:
-        try:
-            skill = parse_skill_file(skill_file, source=source)
         except SkillParseError as exc:
             diagnostics.append(
                 SkillDiagnostic(
-                    path=str(skill_file),
-                    severity="error",
-                    code="invalid_skill",
-                    message=str(exc),
-                    source=source,
+                    str(path),
+                    "error",
+                    "invalid_skill",
+                    str(exc),
+                    source,
                 )
             )
             continue
-
         previous = seen.get(skill.name)
         if previous is not None:
             diagnostics.append(
                 SkillDiagnostic(
-                    path=str(skill.skill_file),
-                    severity="warning",
-                    code="duplicate_skill_name",
-                    message=(
-                        f"Duplicate skill name `{skill.name}` ignored; "
-                        f"first match kept at {previous.skill_file}"
-                    ),
-                    source=source,
-                    skill_name=skill.name,
+                    str(skill.skill_file),
+                    "warning",
+                    "duplicate_skill_name",
+                    f"Duplicate skill name `{skill.name}` ignored. "
+                    f"First match kept at {previous.skill_file}",
+                    source,
+                    skill.name,
                 )
             )
             continue
         seen[skill.name] = skill
-        valid.append(skill)
-
-    valid.sort(key=lambda item: item.name)
-    return valid, diagnostics
+    return sorted(seen.values(), key=lambda item: item.name), diagnostics
