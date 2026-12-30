@@ -29,6 +29,7 @@ from penguin.security.approval_owner import (
     credential_owner,
     isolated_approval_owner,
 )
+from penguin.security.credential_identity import local_identity_key
 from penguin.system.session_paths import is_session_id
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ DEFAULT_SESSION_COOKIE_SAMESITE = "lax"
 DEFAULT_SESSION_EXPIRATION_SECONDS = 12 * 60 * 60
 STARTUP_TOKEN_ENV = "PENGUIN_AUTH_STARTUP_TOKEN"
 SESSION_SECRET_ENV = "PENGUIN_SESSION_SECRET"
+_EPHEMERAL_COOKIE_SECRET = secrets.token_urlsafe(32)
 _AUTH_SECRET_LOCK = Lock()
 _AUTH_WARNING_LOCK = Lock()
 _AUTH_FAILURE_CACHE_LIMIT = 256
@@ -290,14 +292,17 @@ def get_session_secret(config: Optional[AuthConfig] = None) -> str:
         return explicit_secret
     if auth_config.jwt_secret:
         return auth_config.jwt_secret
-    return _load_or_create_secret(SESSION_SECRET_ENV, bytes_length=32)
+    return _EPHEMERAL_COOKIE_SECRET
 
 
 def _browser_owner(method: str, credential: str, config: AuthConfig) -> str:
     """Proof of the source credential, valid across a restart with stable secrets."""
-    return credential_owner(
-        method, credential, key=get_session_secret(config).encode()
-    )
+    configured = os.getenv(SESSION_SECRET_ENV, "").strip() or config.jwt_secret
+    try:
+        key = configured.encode() if configured else local_identity_key()
+    except (ValueError, OSError) as exc:
+        raise AuthenticationError("Credential identity storage unavailable") from exc
+    return credential_owner(method, credential, key=key)
 
 
 def authenticate_local_session_token(
@@ -623,9 +628,24 @@ def connection_approval_owner(
             method, extract_api_key(connection) or "", config or AuthConfig()
         )
     if method == "jwt":
-        return credential_owner(method, extract_bearer_token(connection) or "")
+        return _browser_owner(
+            method, extract_bearer_token(connection) or "", config or AuthConfig()
+        )
     # A service credential can represent multiple execution owners.
     return secrets.token_hex(32)
+
+
+def websocket_approval_owner(
+    websocket: WebSocket, auth: dict[str, Any] | None
+) -> str | None:
+    """Close a chat handshake if the verified identity cannot be loaded."""
+    try:
+        return connection_approval_owner(websocket, auth)
+    except AuthenticationError as exc:
+        raise WebSocketException(
+            code=status.WS_1013_TRY_AGAIN_LATER,
+            reason="Credential identity unavailable",
+        ) from exc
 
 
 class AuthenticationMiddleware(BaseHTTPMiddleware):
@@ -710,7 +730,13 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         request.state.auth_subject = auth_result.get("subject", "unknown")
         request.state.auth_metadata = auth_result.get("metadata", {})
 
-        owner = connection_approval_owner(request, auth_result, self.config)
+        try:
+            owner = connection_approval_owner(request, auth_result, self.config)
+        except AuthenticationError:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "Credential identity unavailable"},
+            )
         with approval_owner_scope(owner):
             return await call_next(request)
 

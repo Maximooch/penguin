@@ -35,9 +35,16 @@ _PROCESS_ONLY = frozenset(
     {
         "APPDATA",
         "HOME",
+        "LINK_API_KEY",
+        "PENGUIN_A2A_API_KEY",
+        "PENGUIN_ALLOW_INSECURE_NO_AUTH",
+        "PENGUIN_API_KEYS",
         "PENGUIN_CONFIG_PATH",
         "PENGUIN_CWD",
+        "PENGUIN_LINK_AUTH_REQUIRED",
+        "PENGUIN_PERMISSION_REPLY_REQUIRE_SESSION",
         "PENGUIN_PROJECT_ROOT",
+        "PENGUIN_PUBLIC_ENDPOINTS",
         "PENGUIN_ROOT",
         "PENGUIN_WORKSPACE",
         "PENGUIN_YOLO",
@@ -45,6 +52,7 @@ _PROCESS_ONLY = frozenset(
         "XDG_CONFIG_HOME",
     }
 )
+_AUTH_PREFIXES = ("PENGUIN_AUTH_", "PENGUIN_JWT_", "PENGUIN_SESSION_")
 
 
 def security_enabled() -> bool:
@@ -63,7 +71,10 @@ def load_env_defaults(path: str) -> None:
     }:
         return
     for key, value in dotenv_values(path).items():
-        if value is not None and key.upper() not in _PROCESS_ONLY:
+        name = key.upper()
+        if name in _PROCESS_ONLY or name.startswith(_AUTH_PREFIXES):
+            continue
+        if value is not None:
             os.environ.setdefault(key, value)
 
 

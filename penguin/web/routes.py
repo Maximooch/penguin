@@ -156,9 +156,9 @@ from penguin.web.middleware.auth import (
     authenticate_link_service_request,
     authenticate_local_session_token,
     build_session_cookie_settings,
-    connection_approval_owner,
     create_session_token,
     require_websocket_auth,
+    websocket_approval_owner,
 )
 from penguin.web.middleware.upload_limit import max_upload_bytes as _max_upload_bytes
 from penguin.web.services.system_status import (
@@ -4292,7 +4292,7 @@ async def _process_chat_message(
 async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core)):
     """Stream chat responses with the same approval identity as HTTP."""
     auth = await require_websocket_auth(websocket)
-    with approval_owner_scope(connection_approval_owner(websocket, auth)):
+    with approval_owner_scope(websocket_approval_owner(websocket, auth)):
         await _stream_authenticated_chat(websocket, core)
 
 
