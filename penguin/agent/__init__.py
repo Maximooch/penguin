@@ -7,7 +7,7 @@ from contextlib import aclosing
 from types import TracebackType
 from typing import Any, Self
 
-from penguin.agent._embedding import BlockingRunner, close_owned_core
+from penguin.agent._embedding import BlockingRunner
 from penguin.agent.base import BaseAgent
 from penguin.agent.basic_agent import BasicPenguinAgent
 from penguin.agent.container_executor import ContainerExecutor
@@ -15,6 +15,7 @@ from penguin.agent.launcher import AgentLauncher
 from penguin.agent.manager import AgentManager, get_agent_profile, get_agent_roster
 from penguin.agent.schema import AgentConfig
 from penguin.core import PenguinCore
+from penguin.core_runtime.client_runtime import close_owned_core
 
 __all__ = [
     "AgentConfig",

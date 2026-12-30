@@ -5,13 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
-from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from penguin.core import PenguinCore
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -74,22 +72,3 @@ class BlockingRunner:
         finally:
             self._closed = True
             self._runner.close()
-
-
-async def close_owned_core(core: PenguinCore) -> None:
-    """Stop this instance's workers before flushing its conversation stores.
-
-    The process-wide provider pools may still be in use by other clients.
-    """
-    manager = getattr(core, "tool_manager", None)
-    process_tools = getattr(manager, "_process_tools", None)
-    async with AsyncExitStack() as cleanup:
-        close = getattr(getattr(core, "conversation_manager", None), "close", None)
-        if callable(close):
-            cleanup.push_async_callback(asyncio.to_thread, close)
-        if process_tools is not None:
-            cleanup.push_async_callback(asyncio.to_thread, process_tools.cleanup)
-        for name in ("stop_memory_indexing", "shutdown_background_agents"):
-            stop = getattr(manager, name, None)
-            if callable(stop):
-                cleanup.push_async_callback(stop)
