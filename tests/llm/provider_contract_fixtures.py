@@ -446,8 +446,12 @@ def build_openrouter_handler(
             *,
             base_url: str,
             api_key: str,
-            timeout: float | None,
+            timeout: Any,
+            http_client: Any,
+            max_retries: int,
         ) -> None:
+            assert http_client is None
+            assert max_retries == 0
             self.base_url = base_url
             self.api_key = api_key
             self.timeout = timeout

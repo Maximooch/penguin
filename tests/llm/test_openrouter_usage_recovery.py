@@ -257,19 +257,15 @@ async def test_direct_stream_midstream_error_preserves_partial_content(
     async def _callback(chunk: str, message_type: str = "assistant") -> None:
         chunks.append((chunk, message_type))
 
-    result = await gateway._handle_streaming_response(
-        client=cast(Any, _DirectStreamClient(lines)),
-        url="https://openrouter.ai/api/v1/chat/completions",
-        headers={"Authorization": "Bearer test-key"},
-        params={"model": gateway.model_config.model, "messages": []},
-        stream_callback=cast(Any, _callback),
-    )
-
-    assert result == (
-        "partial answer\n\n"
-        "[Error: Stream interrupted by fixture-provider: "
-        "synthetic direct stream error]"
-    )
+    with pytest.raises(LLMProviderError, match="synthetic direct stream error") as raised:
+        await gateway._handle_streaming_response(
+            client=cast(Any, _DirectStreamClient(lines)),
+            url="https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            params={"model": gateway.model_config.model, "messages": []},
+            stream_callback=cast(Any, _callback),
+        )
+    assert raised.value.error is gateway.get_last_error()
     assert chunks == [("partial answer", "assistant")]
     assert gateway.get_last_finish_reason() == FinishReason.ERROR
     assert gateway.has_pending_tool_call() is False
@@ -324,17 +320,15 @@ async def test_direct_stream_incomplete_tool_call_releases_pending_state(
         ],
     }
 
-    result = await gateway._handle_streaming_response(
-        client=cast(Any, _DirectStreamClient([f"data: {json.dumps(tool_chunk)}"])),
-        url="https://openrouter.ai/api/v1/chat/completions",
-        headers={"Authorization": "Bearer test-key"},
-        params={"model": gateway.model_config.model, "messages": []},
-        stream_callback=None,
-    )
-
-    assert result == (
-        "[Error: OpenRouter stream ended before finish_reason (output_state=tool_call)]"
-    )
+    with pytest.raises(LLMProviderError, match="output_state=tool_call") as raised:
+        await gateway._handle_streaming_response(
+            client=cast(Any, _DirectStreamClient([f"data: {json.dumps(tool_chunk)}"])),
+            url="https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            params={"model": gateway.model_config.model, "messages": []},
+            stream_callback=None,
+        )
+    assert raised.value.error is gateway.get_last_error()
     assert gateway.get_last_finish_reason() == FinishReason.ERROR
     assert gateway.has_pending_tool_call() is False
     assert gateway.get_and_clear_pending_tool_calls() == []

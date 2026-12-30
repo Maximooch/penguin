@@ -64,6 +64,7 @@ class ErrorCategory(str, Enum):
     """Canonical error categories for retries and diagnostics."""
 
     AUTH = "auth"
+    BILLING = "billing"
     RATE_LIMIT = "rate_limit"
     TIMEOUT = "timeout"
     NETWORK = "network"
@@ -253,6 +254,7 @@ class LLMRequestLifecycle:
     finish_reason: Optional[FinishReason] = None
     error: Optional[LLMError] = None
     provider_data: Dict[str, Any] = field(default_factory=dict)
+    terminal_event: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize lifecycle metadata for session storage."""
@@ -271,6 +273,7 @@ class LLMRequestLifecycle:
             "ended_at": self.ended_at,
             "provider_response_id": self.provider_response_id,
             "last_event_type": self.last_event_type,
+            "terminal_event": self.terminal_event,
             "finish_reason": self.finish_reason.value
             if isinstance(self.finish_reason, FinishReason)
             else self.finish_reason,
@@ -385,6 +388,7 @@ class LLMRequestLifecycle:
             ended_at=payload.get("ended_at"),
             provider_response_id=payload.get("provider_response_id"),
             last_event_type=payload.get("last_event_type"),
+            terminal_event=payload.get("terminal_event"),
             finish_reason=finish_reason,
             error=error,
             provider_data=dict(payload.get("provider_data") or {}),

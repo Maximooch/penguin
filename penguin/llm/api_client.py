@@ -4,6 +4,7 @@ import io
 import logging
 import os
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import httpx
@@ -73,6 +74,7 @@ class ConnectionPoolConfig:
         connect_timeout: float = 10.0,
         read_timeout: Optional[float] = None,
         write_timeout: float = 10.0,
+        pool_timeout: float = 10.0,
     ):
         self.max_keepalive_connections = max_keepalive_connections
         self.max_connections = max_connections
@@ -80,6 +82,7 @@ class ConnectionPoolConfig:
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
         self.write_timeout = write_timeout
+        self.pool_timeout = pool_timeout
 
     def to_limits(self) -> httpx.Limits:
         return httpx.Limits(
@@ -94,6 +97,7 @@ class ConnectionPoolConfig:
             connect=self.connect_timeout,
             read=self.read_timeout,
             write=self.write_timeout,
+            pool=self.pool_timeout,
         )
 
 
@@ -551,6 +555,11 @@ class APIClient(RequestStateOwner):
 
         handler = self.client_handler
         attempt = handler._response if isinstance(handler, RequestStateOwner) else None
+        metadata = dict(provider_data or {})
+        if attempt is not None and not resolved_error:
+            details = attempt.provider_data.get("reasoning_details")
+            if details:
+                metadata["reasoning_details"] = deepcopy(details)
         return LLMCallResult(
             text=str(text or ""),
             usage=dict(attempt.usage) if attempt else {},
@@ -566,7 +575,7 @@ class APIClient(RequestStateOwner):
             lifecycle=lifecycle,
             completed_event_seen=completed_event_seen,
             pending_tool_call=self._handler_has_pending_tool_call(),
-            provider_data=dict(provider_data or {}),
+            provider_data=metadata,
         )
 
     def get_provider_capabilities(self) -> LLMProviderCapabilities:

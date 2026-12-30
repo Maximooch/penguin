@@ -15,7 +15,7 @@ from penguin.llm.adapters import anthropic as anthropic_adapter
 from penguin.llm.adapters import openai as openai_adapter
 from penguin.llm.adapters.litellm import LiteLLMGateway
 from penguin.llm.adapters.openai import OpenAIAdapter
-from penguin.llm.contracts import ErrorCategory, FinishReason
+from penguin.llm.contracts import ErrorCategory, FinishReason, LLMProviderError
 from penguin.llm.model_config import ModelConfig
 from penguin.llm.openrouter_gateway import OpenRouterGateway
 from penguin.llm.stream_end import (
@@ -241,13 +241,15 @@ async def test_openrouter_midstream_error_drops_the_partial_tool_call(
         f"data: {json.dumps(error_chunk)}",
     ]
 
-    await gateway._handle_streaming_response(
-        client=cast(Any, _DirectStreamClient(lines)),
-        url="https://openrouter.ai/api/v1/chat/completions",
-        headers={"Authorization": "Bearer test-key"},
-        params={"model": gateway.model_config.model, "messages": []},
-        stream_callback=None,
-    )
+    with pytest.raises(LLMProviderError, match="upstream died") as raised:
+        await gateway._handle_streaming_response(
+            client=cast(Any, _DirectStreamClient(lines)),
+            url="https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": "Bearer test-key"},
+            params={"model": gateway.model_config.model, "messages": []},
+            stream_callback=None,
+        )
+    assert raised.value.error is gateway.get_last_error()
 
     assert gateway.get_last_finish_reason() is FinishReason.ERROR
     assert gateway.has_pending_tool_call() is False

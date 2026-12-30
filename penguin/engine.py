@@ -53,6 +53,7 @@ from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.openai_continuation import Continuation
 from penguin.llm.openai_spending import Spending
 from penguin.llm.codex_routing import CodexRouting, CURRENT_CODEX_ROUTING
+from penguin.llm.openrouter_reasoning import OpenRouterReplay
 from penguin.llm.provider_transform import native_tool_format
 from penguin.llm.runtime import (
     EagerReadDispatcher,
@@ -591,6 +592,9 @@ class EngineRunState:
     provider_attempt_usage: Dict[str, Any] = field(default_factory=dict)
     openai_spending: Optional[Spending] = None
     codex_routing: Dict[tuple[int, str, str], CodexRouting] = field(default_factory=dict)
+    openrouter_replay: Dict[tuple[int, str, str, str], OpenRouterReplay] = field(
+        default_factory=dict
+    )
     context_epochs: Dict[tuple[int, str], ContextEpoch] = field(default_factory=dict)
     request_prefixes: Dict[tuple[int, str], RequestPrefix] = field(default_factory=dict)
 
@@ -3866,6 +3870,7 @@ class Engine:
         try:
             provider_started = time.perf_counter()
             routing = None
+            replay = None
             if run_state is not None:
                 target = agent_id or self.current_agent_id or self.default_agent_id
                 routing_key = (
@@ -3874,6 +3879,13 @@ class Engine:
                 routing = run_state.codex_routing.setdefault(
                     routing_key, CodexRouting(session_id=routing_key[1])
                 )
+                if getattr(model_config, "provider", None) == "openrouter":
+                    replay_key = (*routing_key, str(getattr(model_config, "model", "")))
+                    replay = run_state.openrouter_replay.get(replay_key)
+                    if replay is None or replay.client is not api_client:
+                        replay = OpenRouterReplay(api_client)
+                        run_state.openrouter_replay[replay_key] = replay
+                    messages = replay.prepare(messages)
                 if routing.session_id and getattr(model_config, "provider", None) == "openai":
                     if hasattr(cm.conversation, "_openai_background_id"):
                         cm.conversation._openai_background_id = None
@@ -3912,6 +3924,10 @@ class Engine:
                 assistant_response = await self._call_llm_with_retry(
                     api_client, messages, streaming, stream_callback, extra_kwargs
                 )
+                if replay is not None:
+                    get_result = getattr(api_client, "get_last_response_result", None)
+                    if callable(get_result):
+                        replay.record(get_result())
             except BaseException:
                 if eager_dispatcher is not None:
                     eager_dispatcher.cancel_all()
