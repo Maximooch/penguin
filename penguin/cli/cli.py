@@ -274,7 +274,10 @@ config_app = typer.Typer(help="Configuration management commands")
 app.add_typer(config_app, name="config")
 
 # Skills sub-application
-skill_app = typer.Typer(help="Agent Skills discovery and activation commands")
+skill_app = typer.Typer(
+    help="Discover and activate Agent Skills. Use penguin skill create, install "
+    "or remove --help to manage user skills."
+)
 app.add_typer(skill_app, name="skill")
 
 # MCP host diagnostics and lifecycle controls
@@ -368,6 +371,7 @@ def _print_skill_diagnostics(diagnostics: List[Any]) -> None:
         return
 
     from rich.table import Table
+    from rich.text import Text
 
     table = Table(title="Skill Diagnostics")
     table.add_column("Severity", style="bold")
@@ -382,14 +386,15 @@ def _print_skill_diagnostics(diagnostics: List[Any]) -> None:
             f"[{color}]{severity}[/{color}]",
             str(getattr(diagnostic, "code", "")),
             str(getattr(diagnostic, "source", "")),
-            str(getattr(diagnostic, "path", "")),
-            str(getattr(diagnostic, "message", "")),
+            Text(str(getattr(diagnostic, "path", ""))),
+            Text(str(getattr(diagnostic, "message", ""))),
         )
     console.print(table)
 
 
 def _manual_skill_install_message() -> str:
     return (
+        "Review a package with penguin skill install PATH --preview. "
         "Manual install: copy a skill folder containing SKILL.md into "
         "~/.penguin/skills/<skill-name>/ for user skills or "
         ".penguin/skills/<skill-name>/ for trusted project skills."
@@ -623,9 +628,14 @@ def skill_doctor(
     """Validate discovered skill directories and show install guidance."""
 
     async def _run() -> None:
+        from dataclasses import asdict
+
+        from penguin.skills.scanner import review_catalog
+
         manager = await _get_skill_manager_for_cli(workspace)
         payload = manager.list_payload()
-        diagnostics = manager.diagnostics
+        diagnostics = [*manager.diagnostics, *review_catalog(manager)]
+        payload["diagnostics"] = [asdict(item) for item in diagnostics]
         if json_output:
             print(json.dumps(payload, indent=2))
             return

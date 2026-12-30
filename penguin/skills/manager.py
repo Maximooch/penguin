@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from penguin.skills.discovery import discover_skills
 from penguin.skills.models import Skill, SkillCatalogEntry, SkillDiagnostic
+from penguin.skills.parser import SkillParseError, parse_skill_file
 from penguin.skills.renderer import render_activation, render_catalog
+
+__all__ = ["SkillManager"]
 
 
 class SkillManager:
@@ -24,6 +28,11 @@ class SkillManager:
     def refresh(self) -> None:
         """Refresh discovered skills from disk."""
         skills, diagnostics = discover_skills(self.config, project_root=self.project_root)
+        retained = {
+            skill.name for skill in skills if self._skills.get(skill.name) == skill
+        }
+        for activated in self._activated_by_session.copy().values():
+            activated.intersection_update(retained)
         self._skills = {skill.name: skill for skill in skills}
         self._diagnostics = diagnostics
 
@@ -41,14 +50,44 @@ class SkillManager:
                 path=str(skill.path),
             )
             for skill in sorted(self._skills.values(), key=lambda item: item.name)
+            if self._visible(skill)
         ]
+
+    def _forget(self, skill: Skill) -> None:
+        if self._skills.get(skill.name) is skill:
+            self._skills.pop(skill.name)
+            for activated in self._activated_by_session.copy().values():
+                activated.discard(skill.name)
+
+    def _visible(self, skill: Skill) -> bool:
+        """Drop removed manifests even in a long-running backend."""
+        try:
+            info = skill.skill_file.lstat()
+        except OSError:
+            pass
+        else:
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                return True
+        self._forget(skill)
+        return False
 
     def render_catalog_context(self) -> str:
         """Render compact catalog for startup/session CONTEXT loading."""
         return render_catalog(self.catalog())
 
     def get(self, name: str) -> Optional[Skill]:
-        return self._skills.get(name)
+        """Revalidate a selected manifest before returning cached instructions."""
+        skill = self._skills.get(name)
+        if skill is None or not self._visible(skill):
+            return None
+        try:
+            current = parse_skill_file(skill.skill_file, source=skill.source)
+        except SkillParseError:
+            current = None
+        if current != skill:
+            self._forget(skill)
+            return None
+        return skill
 
     def list_payload(self) -> Dict[str, Any]:
         return {
@@ -58,11 +97,15 @@ class SkillManager:
 
     def active_names(self, session_id: str = "default") -> List[str]:
         """Return activated skill names for a session."""
-        return sorted(self._activated_by_session.get(session_id, set()))
+        names = self._activated_by_session.get(session_id, set()).copy()
+        return sorted(name for name in names if self.get(name) is not None)
 
     def is_active(self, name: str, session_id: str = "default") -> bool:
         """Check whether a skill is already active for a session."""
-        return name in self._activated_by_session.get(session_id, set())
+        return (
+            name in self._activated_by_session.get(session_id, set())
+            and self.get(name) is not None
+        )
 
     def activate(
         self,

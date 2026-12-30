@@ -131,6 +131,12 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         return environment_main(argv[1:])
 
     args = _normalize_argv(argv)
+    if _first_arg(args) == "skill" and len(args) > 1 and args[1] in {
+        "create", "install", "remove"
+    }:
+        from penguin.cli.skill_packages import main as skill_main
+
+        return skill_main(args[1:])
     if args[:2] in (["mcp", "login"], ["mcp", "logout"]):
         from penguin.integrations.mcp.login import main as login_main
 

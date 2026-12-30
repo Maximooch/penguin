@@ -102,21 +102,65 @@ Optional frontmatter fields are preserved as metadata. `allowed-tools` is a
 list of tool names that the author expects to use. It neither grants access
 nor changes the active agent's permissions.
 
-## Manual Installation
+## Create, install and remove user skills
 
-For now, install skills by copying folders into a local skill directory:
+Use the local CLI to manage `~/.penguin/skills/<name>/`. These commands do
+not start a model, execute package code or update project configuration.
+Creating a skill writes an editable manifest. Installing copies the reviewed
+files into a new directory. Both commands refuse to replace an existing name.
 
 ```bash
-# User-level skills
-mkdir -p ~/.penguin/skills
-cp -R ./my-skill ~/.penguin/skills/my-skill
-
-# Project-level skills
-mkdir -p .penguin/skills
-cp -R ./my-skill .penguin/skills/my-skill
+penguin skill create csv-cleanup --description "Check a CSV before import"
+penguin skill install ./local-skill --preview
+penguin skill install ./local-skill
+penguin skill install ./skills.tar.gz --subdir packages/reporting --preview
+penguin skill doctor
+penguin skill remove csv-cleanup
 ```
 
-Review a project skill before enabling project discovery in your user file.
+Review the manifest and resources before installation. Preview lists filenames,
+static warnings and a SHA-256 digest without writing anything. For a local
+directory the digest covers sorted relative names, file sizes and bytes. For
+an archive it covers the original file. A local bundle with script warnings
+requires the skill name at an interactive prompt or a reviewed digest supplied
+with `--sha256`. Doctor flags scripts, executable resources and possible process,
+network, credential, dynamic evaluation or file deletion operations. Static
+checks can miss unsafe code and can also flag harmless text.
+
+Install accepts a local directory, ZIP, TAR or gzipped TAR. Select one manifest
+with `--subdir` when the source contains several skills. Penguin rejects links,
+special files, protected resources, nested manifests and ambiguous paths. The
+source may contain up to 512 entries, with 2 MiB per file and 12 MiB of total
+file content. Archives and decompressed TAR streams are capped at 16 MiB.
+
+Removal first verifies a ZIP backup under `~/.penguin/removed-skills/`. The CLI
+prints the restore command. Removal applies only to an ordinary user directory
+whose manifest and directory names match. Resolve extra ignored directories,
+links or other unsupported content manually before retrying. A removed package
+cannot be reactivated from an old catalog. Existing conversation history keeps
+text already sent. Use `list_skills` with `refresh: true` to discover new skills
+in a running session.
+
+### GitHub imports
+
+At a local interactive terminal, select a public HTTPS repository and prefer
+a reviewed commit for `--ref`. Without a revision GitHub serves `HEAD`.
+
+```bash
+penguin skill install https://github.com/OWNER/REPO --ref COMMIT --preview
+penguin skill install https://github.com/OWNER/REPO --ref COMMIT --sha256 DIGEST
+```
+
+Compare the digest against the archive you reviewed. The digest binds the
+downloaded bytes and does not attest to the publisher's identity. Penguin
+fetches the repository ZIP directly from GitHub's codeload service without
+credentials, redirects, environment proxies or Git hooks. After matching the
+digest it asks you to type the exact `OWNER/REPO`. Every remote install requires
+this confirmation. Project settings, model tools and the web API cannot initiate
+an install.
+
+You can also copy a reviewed skill directory into a configured local folder.
+Enable project discovery only after reviewing the project instructions.
 
 ## CLI Commands
 
