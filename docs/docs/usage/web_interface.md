@@ -35,6 +35,22 @@ After startup, the server prints:
 - API documentation URL at `/api/docs`
 - local authorization guidance when auth is enabled
 
+### Liveness and readiness
+
+`GET /api/v1/health` is public. Check its `ready` flag before sending work.
+
+| Runtime phase | HTTP status | Health fields |
+| --- | --- | --- |
+| Core initializing | 200 | `service: penguin`, `status: starting`, `ready: false` |
+| Serving requests | 200 | `ready: true`, `agent_capacity` and the current health status |
+| Initialization failed | 503 | `status: failed`, `ready: false` |
+
+During startup, authenticated requests that need the runtime receive HTTP 503
+with `Retry-After: 1`. WebSocket connections receive a close request with code
+1013. Authentication still applies. The launcher waits for the existing process
+when it sees Penguin starting. A failed startup requires a restart after
+correcting the configuration. Public health responses omit exception details.
+
 ---
 
 ## OpenAI speed modes
