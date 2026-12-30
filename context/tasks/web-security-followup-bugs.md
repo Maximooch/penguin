@@ -11,27 +11,19 @@ Branch: `refactor-web-security-overhaul`
 - `PORT` parsing in `penguin/web/server.py` now fails with a controlled startup error path.
 - Local auth token cache writes in `penguin/web/server.py` are now non-fatal.
 
-### Remaining security-relevant
-- The browser auth bootstrap fragment in `penguin/web/static/authorize.html` is only cleared after a successful auth POST.
+### Verified web follow-ups
+- The browser removes the startup token from the address bar before authentication.
+- `POST /api/v1/auth/session` accepts one uncompressed JSON object of up to 4 KiB with a `token` field. A successful exchange sets an HttpOnly cookie. Use loopback or HTTPS. Browser origins must match the request scheme, host and port for both sign-in and sign-out.
+- `POST /api/v1/auth/logout` clears the configured cookie. The browser endpoints and authenticated specification preview have no dependency on provider startup.
+- The loopback cache is shared by the launcher and server. The server publishes a private file by atomic replacement. The launcher ignores missing, malformed or redirected files. Use a user-owned directory under `PENGUIN_LOCAL_AUTH_CACHE_DIR` when overriding the default. On POSIX the file must be private and the cache directory must deny writes from other users. Avoid symlinks, Windows junctions and other reparse points in the cache path.
+- Dashboard teardown clears reconnect timers. The chat UI restores unsent drafts on authorization failure and renders only safe Markdown elements. Legacy launch scripts delegate to the canonical web entry point.
+- The project serializer accepts adapters without a phase and returns JSON null. Authentication route handling and serialization live in dedicated modules.
+- Browser auth fixtures restore process state and keep credential stores inside isolated test profiles.
 
-### Remaining medium risk / reliability
-- `task.phase` serialization in `penguin/web/routes.py` can raise `AttributeError` for tasks without a `phase` attribute.
-- Dashboard websocket reconnect timers in `penguin/web/static/dashboard.html` are not cleaned up on unmount.
-- Chat websocket auth-close handling in `penguin/web/static/index.html` can leave pending send state hanging.
+### TUI follow-ups held for the frontend track
 - TUI prompt send path in `penguin-tui/packages/opencode/src/cli/cmd/tui/component/prompt/index.tsx` only clears pending state on network exceptions, not non-2xx responses.
 - TUI bootstrap fetches in `penguin-tui/packages/opencode/src/cli/cmd/tui/context/sync.tsx` still swallow non-OK protected bootstrap responses.
-- Test fixtures in `tests/api/test_web_auth_hardening.py` mutate singleton-ish state without restoring it.
 
-### Low risk / consistency
-- Legacy `8000` values remain in `penguin/run_web.py` and `tests/run_server.py`.
+## Verification
 
-## Non-Bug Cleanup Items
-- `collections.abc.Mapping` / `contextlib.suppress` cleanup in `penguin/local_auth.py`.
-- Missing return annotations in `penguin/web/app.py` and `penguin/web/__init__.py`.
-- `api_auth_session` service extraction in `penguin/web/routes.py`.
-- Task serializer protocol typing in `penguin/web/routes.py`.
-- Package/static asset relocation discussion for `dashboard.html`.
-
-## Current Focus
-1. Clear bootstrap fragments before the auth network call.
-2. Defer lower-priority reliability and cleanup items until after the security-sensitive auth flow is settled.
+Run `uv run pytest -q tests/test_local_auth.py tests/api/test_browser_sessions.py tests/api/test_browser_status.py tests/api/test_web_auth_hardening.py` in an isolated profile. The browser script tests need Node.js. No provider credentials are required.

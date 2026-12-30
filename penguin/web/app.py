@@ -188,8 +188,9 @@ def create_app() -> "FastAPI":
     _ensure_env_loaded()
 
     try:
-        from fastapi import FastAPI
-        from fastapi.responses import FileResponse
+        from fastapi import FastAPI, Request, Response
+        from fastapi.responses import FileResponse, JSONResponse
+        from starlette.middleware.base import RequestResponseEndpoint
         from fastapi.staticfiles import StaticFiles
         from fastapi.middleware.cors import CORSMiddleware
         from .routes import router, get_capabilities
@@ -398,7 +399,7 @@ def create_app() -> "FastAPI":
     startup = CoreStartup(initialize)
 
     @asynccontextmanager
-    async def lifespan(app: "FastAPI"):
+    async def lifespan(app: "FastAPI") -> AsyncGenerator[None, None]:
         logger.info("Penguin web application starting up")
         app.state.managed_lifespan = True
         startup.start()
@@ -431,7 +432,9 @@ def create_app() -> "FastAPI":
     if _web_profile_enabled():
 
         @app.middleware("http")
-        async def profile_startup_endpoint(request, call_next):
+        async def profile_startup_endpoint(
+            request: Request, call_next: RequestResponseEndpoint
+        ) -> Response:
             """Log timing for TUI startup endpoints when profiling is enabled."""
             start = time.perf_counter()
             status_code = 500
@@ -494,41 +497,41 @@ def create_app() -> "FastAPI":
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
         @app.get("/")
-        async def read_root():
+        async def read_root() -> Response:
             """Serve the main web UI."""
             index_path = static_dir / "index.html"
             if index_path.exists():
                 return FileResponse(str(index_path), headers=NO_CACHE_HEADERS)
-            return {"message": "Penguin API is running. Web UI not found."}
+            return JSONResponse({"message": "Penguin API is running. Web UI not found."})
 
         @app.get("/chat")
-        async def read_chat():
+        async def read_chat() -> Response:
             """Serve the legacy chat UI at a stable explicit path."""
             index_path = static_dir / "index.html"
             if index_path.exists():
                 return FileResponse(str(index_path), headers=NO_CACHE_HEADERS)
-            return {"message": "Penguin chat UI not found."}
+            return JSONResponse({"message": "Penguin chat UI not found."})
 
         @app.get("/dashboard")
-        async def read_dashboard():
+        async def read_dashboard() -> Response:
             """Serve the dashboard UI."""
             dashboard_path = static_dir / "dashboard.html"
             if dashboard_path.exists():
                 return FileResponse(str(dashboard_path), headers=NO_CACHE_HEADERS)
-            return {"message": "Dashboard not found."}
+            return JSONResponse({"message": "Dashboard not found."})
 
         @app.get("/authorize")
-        async def read_authorize():
+        async def read_authorize() -> Response:
             """Serve the lightweight local authorization UI."""
             authorize_path = static_dir / "authorize.html"
             if authorize_path.exists():
                 return FileResponse(str(authorize_path), headers=NO_CACHE_HEADERS)
-            return {"message": "Authorization UI not found."}
+            return JSONResponse({"message": "Authorization UI not found."})
 
     else:
 
         @app.get("/")
-        async def api_root():
+        async def api_root() -> dict[str, Any]:
             """API root endpoint with service information."""
             core = app.state.core or await asyncio.to_thread(get_or_create_core)
             capabilities = await get_capabilities(core)
