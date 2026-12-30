@@ -44,15 +44,6 @@ def _content_chars(value: Any) -> int:
     return len(str(value))
 
 
-def _message_preview(value: Any, limit: int = 120) -> str:
-    """Return a compact single-line message preview for logs."""
-
-    text = str(value or "").replace("\n", "\\n")
-    if len(text) <= limit:
-        return text
-    return text[: max(limit - 3, 0)] + "..."
-
-
 @dataclass
 class TokenBudget:
     """Token budget for a message category"""
@@ -172,6 +163,9 @@ class ContextWindowManager:
         )
         self._explicit_counter = token_counter
         self.include_message_framing = False
+        self.protected_ids: frozenset[str] = frozenset()
+        self.extra_message_tokens: Callable[[Message], int] | None = None
+        self.reserved_tokens = 0
         self.max_context_images = max(
             0,
             DEFAULT_MAX_CONTEXT_IMAGES
@@ -196,6 +190,7 @@ class ContextWindowManager:
         )
         self.model_context_window_tokens = window
         self.input_ceiling = self.policy.input_limit(window, history)
+        self.reserved_tokens = 0
         self.max_context_window_tokens = self.input_ceiling
         self.token_counter = (
             self._explicit_counter
@@ -235,15 +230,19 @@ class ContextWindowManager:
             manager.input_ceiling = min(
                 manager.input_ceiling, self.max_context_window_tokens
             )
-        manager.max_context_window_tokens = manager.input_ceiling - max(
-            0, reserved_tokens
-        )
-        if manager.max_context_window_tokens <= 0:
+        manager.reserve_input(reserved_tokens)
+        return manager
+
+    def reserve_input(self, tokens: int) -> None:
+        """Reserve fixed prompt and schema overhead before category allocation."""
+        available = self.input_ceiling - max(0, tokens)
+        if available <= 0:
             raise ContextWindowExceededError(
                 "Fixed request overhead exceeds the configured input limit"
             )
-        manager._initialize_token_budgets()
-        return manager
+        self.reserved_tokens = max(0, tokens)
+        self.max_context_window_tokens = available
+        self._initialize_token_budgets()
 
     def estimate_tokens(self, content: Any) -> int:
         """Keep the safety bound active even with provider counting disabled."""
@@ -513,7 +512,11 @@ class ContextWindowManager:
                 continue
             # The transcript is append-only. Wall-clock timestamps can regress.
             for message in session.messages:
-                if message.category is not category or message.id in removed:
+                if (
+                    message.category is not category
+                    or message.id in removed
+                    or message.id in self.protected_ids
+                ):
                     continue
                 category_over = per_category[category] > budget.max_category_tokens
                 total_over = (
@@ -641,9 +644,11 @@ class ContextWindowManager:
         """Get token usage dictionary for tracking"""
         # Get base usage stats
         usage = {
-            "total": sum(budget.current_tokens for budget in self._budgets.values()),
+            "total": self.reserved_tokens
+            + sum(budget.current_tokens for budget in self._budgets.values()),
             "available": self.available_tokens,
-            "max": self.max_context_window_tokens,
+            "max": self.max_context_window_tokens + self.reserved_tokens,
+            "request_overhead": self.reserved_tokens,
             **{
                 str(category): budget.current_tokens
                 for category, budget in self._budgets.items()
@@ -652,8 +657,8 @@ class ContextWindowManager:
 
         # Add extra debug info
         usage["usage_percentage"] = (
-            (usage["total"] / self.max_context_window_tokens) * 100
-            if self.max_context_window_tokens
+            (usage["total"] / usage["max"]) * 100
+            if usage["max"]
             else 0
         )
 
@@ -716,7 +721,6 @@ class ContextWindowManager:
                     "category": _category_name(getattr(msg, "category", None)),
                     "tokens": int(getattr(msg, "tokens", 0) or 0),
                     "chars": _content_chars(getattr(msg, "content", "")),
-                    "preview": _message_preview(getattr(msg, "content", "")),
                 }
                 for msg in session.messages
             ],

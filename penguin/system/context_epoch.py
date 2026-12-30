@@ -61,6 +61,8 @@ class ContextEpoch:
                 manager.estimate_tokens,
                 include_framing=manager.include_message_framing,
             )
+            if manager.extra_message_tokens:
+                message.tokens += manager.extra_message_tokens(message)
 
     def select(self, source: Session, manager: ContextWindowManager | None) -> Session:
         """Select a detached request packet, leaving the durable session intact."""
