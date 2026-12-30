@@ -68,7 +68,7 @@ def get_web_app() -> FastAPI | None:
 class PenguinWeb:
     """Run the shared web application with a chosen host and port."""
 
-    def __init__(self, host: str = "localhost", port: int = DEFAULT_WEB_PORT):
+    def __init__(self, host: str = "localhost", port: int = DEFAULT_WEB_PORT) -> None:
         self.host = host
         self.port = port
         self.app = get_web_app()

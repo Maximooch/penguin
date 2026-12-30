@@ -394,6 +394,14 @@ def validate_session_token(token: str, config: Optional[AuthConfig] = None) -> d
     method = claims.get("auth_method")
     metadata = claims.get("metadata")
     owner = metadata.get("approval_owner") if isinstance(metadata, dict) else None
+    require_local_owner(method, owner, auth_config)
+    return claims
+
+
+def require_local_owner(
+    method: str | None, owner: str | None, auth_config: AuthConfig
+) -> None:
+    """Reject a grant whose original local credential has been revoked."""
     if method == "api_key":
         sources = auth_config.api_keys
     elif method == "startup_token":
@@ -410,7 +418,6 @@ def validate_session_token(token: str, config: Optional[AuthConfig] = None) -> d
         for credential in sources
     ):
         raise AuthenticationError("Local authorization changed. Sign in again.")
-    return claims
 
 
 def build_session_cookie_settings(
@@ -640,6 +647,9 @@ def websocket_approval_owner(
     websocket: WebSocket, auth: dict[str, Any] | None
 ) -> str | None:
     """Close a chat handshake if the verified identity cannot be loaded."""
+    ticket_owner = getattr(getattr(websocket, "state", None), "ws_ticket_owner", None)
+    if isinstance(ticket_owner, str):
+        return ticket_owner
     try:
         return connection_approval_owner(websocket, auth)
     except AuthenticationError as exc:
@@ -870,14 +880,30 @@ async def require_websocket_auth(
     config: Optional[AuthConfig] = None,
 ) -> dict:
     """Authenticate a WebSocket connection before accept()."""
-    auth_config = config or AuthConfig()
-    if not auth_config.auth_enabled or auth_config.is_public_endpoint(
-        websocket.url.path
-    ):
-        return {"method": "anonymous", "subject": "public", "metadata": {}}
+    from penguin.web.middleware.ws_ticket import check_ticket_handshake
+    from penguin.web.services.web_admission import AdmissionUnavailable
 
+    app = getattr(websocket, "scope", {}).get("app")
+    auth_config = (
+        config
+        or getattr(getattr(app, "state", None), "auth_config", None)
+        or AuthConfig()
+    )
     try:
-        auth_result = authenticate_connection(websocket, auth_config)
+        ticket = await check_ticket_handshake(websocket, auth_config)
+        if ticket is not None:
+            auth_result = ticket
+        elif not auth_config.auth_enabled or auth_config.is_public_endpoint(
+            websocket.url.path
+        ):
+            return {"method": "anonymous", "subject": "public", "metadata": {}}
+        else:
+            auth_result = authenticate_connection(websocket, auth_config)
+    except AdmissionUnavailable as exc:
+        raise WebSocketException(
+            code=status.WS_1013_TRY_AGAIN_LATER,
+            reason="WebSocket admission temporarily unavailable",
+        ) from exc
     except AuthenticationError as exc:
         log_auth_failure_once("websocket", websocket.url.path, auth_config)
         raise WebSocketException(
@@ -896,3 +922,13 @@ async def require_websocket_auth(
     websocket.state.auth_subject = auth_result.get("subject", "unknown")
     websocket.state.auth_metadata = auth_result.get("metadata", {})
     return auth_result
+
+
+async def accept_websocket(websocket: WebSocket) -> None:
+    """Never reflect the secret portion of a ticket offer to the peer."""
+    from penguin.web.middleware.ws_ticket import PROTOCOL
+
+    if getattr(getattr(websocket, "state", None), "ws_ticket_verified", False) is True:
+        await websocket.accept(subprotocol=PROTOCOL)
+    else:
+        await websocket.accept()

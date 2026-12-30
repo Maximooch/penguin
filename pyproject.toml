@@ -219,6 +219,7 @@ penguin = [
     "web/static/dashboard.html",
     "web/static/index.html",
     "web/static/chat-markdown.js",
+    "web/static/websocket-ticket.js",
     "web/static/utilities.css",
 ]
 

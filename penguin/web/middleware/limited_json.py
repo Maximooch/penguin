@@ -1,4 +1,4 @@
-"""Bound authenticated JSON bodies before FastAPI materializes them."""
+"""Bound JSON bodies before FastAPI materializes them."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from starlette.responses import Response
 
-__all__ = ["AuthenticatedJSONRoute"]
+__all__ = ["AuthenticatedJSONRoute", "BoundedJSONRoute"]
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -57,16 +57,18 @@ class _Request(Request):
             raise HTTPException(400, "Invalid JSON request") from exc
 
 
-class AuthenticatedJSONRoute(APIRoute):
-    """Require a verified caller and reject oversize or ambiguous JSON inputs."""
+class BoundedJSONRoute(APIRoute):
+    """Reject oversize or ambiguous JSON before validating a typed body."""
 
     max_body_bytes = 4096
+    require_authenticated = False
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
 
         async def limited(request: Request) -> Response:
-            await require_auth(request)
+            if self.require_authenticated:
+                await require_auth(request)
             headers = request.headers
             types = headers.getlist("content-type")
             if (
@@ -94,7 +96,13 @@ class AuthenticatedJSONRoute(APIRoute):
             try:
                 return await handler(_Request(request, self.max_body_bytes))
             except RequestValidationError as exc:
-                # Validation details may include the full submitted specification.
+                # Validation details may include a credential or private document.
                 raise HTTPException(422, "Invalid request fields") from exc
 
         return limited
+
+
+class AuthenticatedJSONRoute(BoundedJSONRoute):
+    """Require a verified caller before reading a JSON request."""
+
+    require_authenticated = True

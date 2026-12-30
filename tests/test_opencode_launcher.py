@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from penguin.cli import opencode_launcher
+from penguin.local_auth import write_local_auth_token
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -703,8 +704,7 @@ def test_prepare_local_auth_env_reads_existing_local_token_file(
 ) -> None:
     env: dict[str, str] = {}
     monkeypatch.setenv("PENGUIN_LOCAL_AUTH_CACHE_DIR", str(tmp_path))
-    token_file = tmp_path / "127.0.0.1-9000.token"
-    token_file.write_text("existing-token", encoding="utf-8")
+    write_local_auth_token("existing-token", host="127.0.0.1", port=9000)
 
     opencode_launcher._prepare_local_auth_env(
         "http://127.0.0.1:9000", env, server_running=True
@@ -722,10 +722,10 @@ def test_main_reuses_cached_local_auth_token_for_running_server(
     project_dir.mkdir()
     cache_dir = tmp_path / "auth-cache"
     cache_dir.mkdir()
-    (cache_dir / "127.0.0.1-9000.token").write_text("cached-token", encoding="utf-8")
     captured_run_env: dict[str, str] = {}
 
     monkeypatch.setenv("PENGUIN_LOCAL_AUTH_CACHE_DIR", str(cache_dir))
+    write_local_auth_token("cached-token", host="127.0.0.1", port=9000)
     monkeypatch.delenv("PENGUIN_AUTH_ENABLED", raising=False)
     monkeypatch.delenv("PENGUIN_API_KEYS", raising=False)
     monkeypatch.delenv("PENGUIN_AUTH_STARTUP_TOKEN", raising=False)
@@ -867,10 +867,7 @@ def test_main_refreshes_local_auth_token_from_running_server_cache(
 
     def _wait_for_server(*args, **kwargs) -> bool:
         del args, kwargs
-        (cache_dir / "127.0.0.1-9000.token").write_text(
-            "running-server-token",
-            encoding="utf-8",
-        )
+        write_local_auth_token("running-server-token", host="127.0.0.1", port=9000)
         return True
 
     monkeypatch.setattr(opencode_launcher, "_wait_for_server", _wait_for_server)

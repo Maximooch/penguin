@@ -9,6 +9,7 @@ include penguin/web/static/authorize.html
 include penguin/web/static/dashboard.html
 include penguin/web/static/index.html
 include penguin/web/static/chat-markdown.js
+include penguin/web/static/websocket-ticket.js
 include penguin/web/static/utilities.css
 
 # Package sources come from setuptools discovery. Only the runtime resources

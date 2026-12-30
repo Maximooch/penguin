@@ -6,6 +6,7 @@
     <title>Penguin Dashboard</title>
     <meta name="referrer" content="no-referrer">
     <link rel="stylesheet" href="/static/utilities.css">
+    <script src="/static/websocket-ticket.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/vue@3.5.35/dist/vue.global.prod.js"
             integrity="sha384-92TKQHpmyowEKvtWQ5XKenh4t8FXD6KN59zLma0/OrdAMzYRWtCkQAEI6cHw/03N"
             crossorigin="anonymous"></script>
@@ -604,10 +605,13 @@
                 let browserRequest = null
                 let disposed = false
                 const reconnectTimers = new Map()
+                const opening = new Map()
 
                 const defaultAuthMessage = 'This local Penguin dashboard is protected. Paste the startup token printed by penguin-web to authorize this browser.'
 
                 const closeSockets = () => {
+                    for (const controller of opening.values()) controller.abort()
+                    opening.clear()
                     for (const timer of reconnectTimers.values()) clearTimeout(timer)
                     reconnectTimers.clear()
                     for (const socketRef of [ws, eventsWs]) {
@@ -997,34 +1001,53 @@
                     }
                 }
 
-                // Each channel owns at most one socket or one reconnect timer.
+                // A channel can be authorizing, connected or waiting to retry.
                 const mayConnect = () => !disposed && !authRequired.value && !authBusy.value
-                const openChannel = (socketRef, path, reconnect) => {
-                    if (!mayConnect() || socketRef.value || reconnectTimers.has(socketRef)) return null
-                    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-                    const socket = new WebSocket(`${protocol}//${window.location.host}${path}`)
+                const scheduleReconnect = (socketRef, reconnect, delay = 3000) => {
+                    if (!mayConnect() || reconnectTimers.has(socketRef)) return
+                    const timer = setTimeout(() => {
+                        if (reconnectTimers.get(socketRef) !== timer) return
+                        reconnectTimers.delete(socketRef)
+                        reconnect()
+                    }, delay)
+                    reconnectTimers.set(socketRef, timer)
+                }
+                const openChannel = async (socketRef, path, reconnect) => {
+                    if (!mayConnect() || socketRef.value || opening.has(socketRef) ||
+                        reconnectTimers.has(socketRef)) return null
+                    const controller = new AbortController()
+                    opening.set(socketRef, controller)
+                    let socket
+                    try {
+                        socket = await window.PenguinWebSocket.connect(path, controller)
+                        if (!mayConnect() || opening.get(socketRef) !== controller) {
+                            socket.close()
+                            return null
+                        }
+                    } catch (err) {
+                        if (opening.get(socketRef) !== controller || !mayConnect()) return null
+                        if (err.authorizationRequired) setAuthRequired(defaultAuthMessage)
+                        else scheduleReconnect(socketRef, reconnect, err.retryAfter)
+                        return null
+                    } finally {
+                        if (opening.get(socketRef) === controller) opening.delete(socketRef)
+                    }
                     socketRef.value = socket
                     socket.onclose = (event) => {
                         if (socketRef.value !== socket) return
                         socketRef.value = null
                         if (socketRef === ws) connected.value = false
-                        if (event.code === 1008) {
+                        if (event.code === 1008 || event.code === 4008) {
                             setAuthRequired(event.reason || defaultAuthMessage)
                             return
                         }
-                        if (!mayConnect()) return
-                        const timer = setTimeout(() => {
-                            if (reconnectTimers.get(socketRef) !== timer) return
-                            reconnectTimers.delete(socketRef)
-                            reconnect()
-                        }, 3000)
-                        reconnectTimers.set(socketRef, timer)
+                        scheduleReconnect(socketRef, reconnect)
                     }
                     return socket
                 }
 
-                const connectWebSocket = () => {
-                    const socket = openChannel(ws, '/api/v1/ws/telemetry?interval=2', connectWebSocket)
+                const connectWebSocket = async () => {
+                    const socket = await openChannel(ws, '/api/v1/ws/telemetry?interval=2', connectWebSocket)
                     if (!socket) return
                     socket.onopen = () => {
                         if (ws.value !== socket) return
@@ -1049,8 +1072,8 @@
                 }
 
                 // Also connect to events WebSocket for tool executions
-                const connectEventsWebSocket = () => {
-                    const socket = openChannel(eventsWs, '/api/v1/events/ws', connectEventsWebSocket)
+                const connectEventsWebSocket = async () => {
+                    const socket = await openChannel(eventsWs, '/api/v1/events/ws', connectEventsWebSocket)
                     if (!socket) return
                     socket.onmessage = (event) => {
                         if (eventsWs.value !== socket) return
@@ -1090,8 +1113,7 @@
                     if (!mayConnect()) {
                         return
                     }
-                    connectWebSocket()
-                    connectEventsWebSocket()
+                    await Promise.all([connectWebSocket(), connectEventsWebSocket()])
                 })
 
                 onUnmounted(() => {

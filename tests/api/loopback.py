@@ -63,13 +63,21 @@ async def loopback(app: FastAPI) -> AsyncIterator[str]:
             await asyncio.wait_for(job, 5)
 
 
-def open_socket(address: str, path: str, headers: dict[str, str]) -> Any:
+def open_socket(
+    address: str,
+    path: str,
+    headers: dict[str, str],
+    *,
+    subprotocols: list[str] | None = None,
+) -> Any:
     """Use a direct local connection for both supported websockets APIs."""
     parameters = signature(websockets.connect).parameters
     parameter = (
         "additional_headers" if "additional_headers" in parameters else "extra_headers"
     )
     options: dict[str, Any] = {parameter: headers}
+    if subprotocols is not None:
+        options["subprotocols"] = subprotocols
     if "proxy" in parameters:
         options["proxy"] = None
     return websockets.connect(

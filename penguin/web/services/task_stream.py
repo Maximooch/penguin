@@ -17,7 +17,11 @@ from penguin.runtime.clarification_view import public_question, shared_status
 from penguin.security.approval_owner import approval_owner, approval_owner_scope
 from penguin.system.execution_context import get_current_execution_context
 from penguin.tools.providers.mcp_service import mcp_web_scope
-from penguin.web.middleware.auth import require_websocket_auth, websocket_approval_owner
+from penguin.web.middleware.auth import (
+    accept_websocket,
+    require_websocket_auth,
+    websocket_approval_owner,
+)
 from penguin.web.schemas.task_execution import TaskStreamRequest
 from penguin.web.services.task_execution import admit_launch
 
@@ -157,7 +161,7 @@ async def stream_task(socket: WebSocket, core: Any) -> None:
     """Authenticate before accepting one bounded text launch and its live statuses."""
     auth = await require_websocket_auth(socket)
     owner = websocket_approval_owner(socket, auth)
-    await socket.accept()
+    await accept_websocket(socket)
     code = 1000
     try:
         async with asyncio.timeout(_LAUNCH_TIMEOUT):

@@ -18,6 +18,17 @@ if TYPE_CHECKING:
 __all__ = ["CoreStartup", "StartupMiddleware"]
 logger = logging.getLogger(__name__)
 
+# These exact handlers only use credential state or the document in the request.
+# Authentication, origin checks and JSON limits still run for each request.
+_CORE_INDEPENDENT = frozenset(
+    {
+        ("GET", "/api/v1/auth/session"),
+        ("POST", "/api/v1/auth/session"),
+        ("POST", "/api/v1/auth/logout"),
+        ("POST", "/api/v1/specs/parse"),
+    }
+)
+
 
 class CoreStartup:
     """One initialization per lifespan, including failure and shutdown states."""
@@ -61,6 +72,12 @@ class StartupMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        if (
+            scope["type"] == "http"
+            and (scope["method"], scope["path"]) in _CORE_INDEPENDENT
+        ):
             await self.app(scope, receive, send)
             return
         if self.startup.phase == "idle":

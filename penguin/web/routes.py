@@ -14,7 +14,6 @@ from fastapi import (
     Query,
 )  # type: ignore
 from pydantic import BaseModel, Field, ValidationError
-from fastapi.responses import PlainTextResponse
 from datetime import datetime  # type: ignore
 import asyncio
 import base64
@@ -122,6 +121,7 @@ from penguin.web.services.session_view import (
     remove_session_info,
     update_session_info,
 )
+from penguin.web.schemas.operations import SERVER_EVENTS, SESSION_EXPORT, SESSION_IMPORT
 from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
     SessionGoalTimeRequest,
@@ -155,13 +155,11 @@ from penguin.security.approval_owner import (
     approval_owner_scope,
     isolated_approval_owner,
 )
+from penguin.web.auth_routes import router as browser_auth_router
 from penguin.web.middleware.auth import (
-    AuthenticationError,
     AuthConfig,
+    accept_websocket,
     authenticate_link_service_request,
-    authenticate_local_session_token,
-    build_session_cookie_settings,
-    create_session_token,
     require_websocket_auth,
     websocket_approval_owner,
 )
@@ -172,7 +170,7 @@ from penguin.web.services.system_status import (
     get_path_info,
     get_vcs_info,
 )
-from penguin.web.services.project_payloads import serialize_task_payload
+from penguin.web.services.project_payloads import TaskSummary, serialize_task_payload
 from penguin.web.services.project_execution import bound_task
 from penguin.web.schemas.task_execution import TaskRequest
 from penguin.web.services.task_execution import (
@@ -235,7 +233,7 @@ def _format_error_response(error: Exception, status_code: int = 500) -> HTTPExce
 
 
 def _serialize_task_payload(
-    task: Any, *, include_metadata: bool = True
+    task: TaskSummary, *, include_metadata: bool = True
 ) -> Dict[str, Any]:
     """Serialize a task for web responses using the shared PM payload shape."""
     return serialize_task_payload(task, include_metadata=include_metadata)
@@ -1810,6 +1808,7 @@ class SkillDeactivateRequest(BaseModel):
 
 
 router = APIRouter()
+router.include_router(browser_auth_router)
 router.include_router(specification_router)
 
 
@@ -2057,10 +2056,6 @@ class AgentDelegateRequest(BaseModel):
     parent: Optional[str] = None
 
 
-class LocalAuthSessionRequest(BaseModel):
-    token: str
-
-
 class MessageEnvelope(BaseModel):
     recipient: str
     content: Any
@@ -2102,7 +2097,7 @@ async def events_ws(websocket: WebSocket, core: PenguinCore = Depends(get_core))
       - include_bus: 'true'|'false' (default 'true')
     """
     await require_websocket_auth(websocket)
-    await websocket.accept()
+    await accept_websocket(websocket)
     params = websocket.query_params
     agent_filter = params.get("agent_id")
     type_filter = params.get("message_type")
@@ -2316,7 +2311,7 @@ async def telemetry_ws(
     core: PenguinCore = Depends(get_core),
 ):
     await require_websocket_auth(websocket)
-    await websocket.accept()
+    await accept_websocket(websocket)
     params = websocket.query_params
     agent_filter = params.get("agent_id")
     try:
@@ -3136,7 +3131,7 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/api/v1/link/session/{session_id}/export")
+@router.get("/api/v1/link/session/{session_id}/export", responses=SESSION_EXPORT)
 async def export_link_session(
     session_id: str, http_request: Request, core: PenguinCore = Depends(get_core)
 ) -> Response:
@@ -3147,7 +3142,15 @@ async def export_link_session(
     return await session_transfer.export_session(core, session_id)
 
 
-@router.put("/api/v1/link/session/{session_id}/import")
+@router.put(
+    "/api/v1/link/session/{session_id}/import",
+    openapi_extra=SESSION_IMPORT,
+    responses={
+        409: {"description": "The stored session conflicts with this snapshot"},
+        413: {"description": "The compressed or decoded body exceeds the limit"},
+        415: {"description": "Unsupported content encoding"},
+    },
+)
 async def import_link_session(
     session_id: str,
     http_request: Request,
@@ -3174,74 +3177,6 @@ async def api_provider_list(core: PenguinCore = Depends(get_core)):
 async def api_provider_auth(core: PenguinCore = Depends(get_core)):
     """Alias for OpenCode-compatible provider auth methods endpoint."""
     return await opencode_provider_auth(core=core)
-
-
-@router.post("/api/v1/auth/session")
-async def api_auth_session(
-    body: LocalAuthSessionRequest,
-    request: Request,
-    response: Response,
-):
-    """Exchange a local bootstrap token or configured API key for a browser session."""
-    auth_config = AuthConfig()
-    if not auth_config.auth_enabled:
-        raise HTTPException(
-            status_code=400,
-            detail="Penguin local session auth is not enabled for this server.",
-        )
-
-    try:
-        auth_result = authenticate_local_session_token(body.token, auth_config, request)
-        session_token = create_session_token(
-            auth_result.get("subject", "unknown"),
-            auth_method=auth_result["method"],
-            config=auth_config,
-            metadata=auth_result.get("metadata", {}),
-        )
-        response.set_cookie(
-            key=auth_config.session_cookie_name,
-            value=session_token,
-            **build_session_cookie_settings(request, auth_config),
-        )
-        return {
-            "authenticated": True,
-            "method": auth_result["method"],
-            "subject": auth_result.get("subject", "unknown"),
-        }
-    except AuthenticationError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
-
-
-@router.get("/api/v1/auth/session", response_class=PlainTextResponse)
-async def api_auth_session_info() -> str:
-    """Explain how to exchange a local startup token for a browser session."""
-    auth_config = AuthConfig()
-    if not auth_config.auth_enabled:
-        return (
-            "Penguin local session auth is not enabled for this server.\n"
-            "Protected local startup is the default: uv run penguin-web\n"
-            "To keep auth disabled intentionally: PENGUIN_AUTH_ENABLED=false uv run penguin-web\n"
-        )
-
-    return (
-        "Penguin local session bootstrap endpoint.\n"
-        'Use POST /api/v1/auth/session with JSON body: {"token": "<startup token>"}.\n'
-        "Use the startup token printed by penguin-web, or a configured API key if one is set.\n"
-        "TUI/CLI local sessions authenticate automatically.\n"
-        "CI/headless should prefer PENGUIN_API_KEYS plus X-API-Key header auth.\n"
-        "To run local-only without auth: PENGUIN_AUTH_ENABLED=false uv run penguin-web\n"
-    )
-
-
-@router.post("/api/v1/auth/logout")
-async def api_auth_logout(response: Response):
-    """Clear the local Penguin browser session cookie."""
-    auth_config = AuthConfig()
-    response.delete_cookie(
-        key=auth_config.session_cookie_name,
-        path=auth_config.session_cookie_path,
-    )
-    return {"authenticated": False}
 
 
 @router.put("/api/v1/auth/{providerID}")
@@ -3591,7 +3526,9 @@ async def handle_chat_message(
         )
 
 
-@router.post("/api/v1/link/child-events")
+@router.post(
+    "/api/v1/link/child-events", response_class=Response, responses=SERVER_EVENTS
+)
 async def link_child_events(
     request: MessageRequest,
     http_request: Request,
@@ -4303,7 +4240,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
 
 async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) -> None:
     """Process an authenticated chat socket until it closes."""
-    await websocket.accept()
+    await accept_websocket(websocket)
     _setup_approval_websocket_callbacks()
     _setup_question_event_callbacks()
 

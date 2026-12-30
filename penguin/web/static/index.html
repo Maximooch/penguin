@@ -13,6 +13,7 @@
             integrity="sha384-xitqJLqVApqEvkw/MVAOkioswwrPtXzz+I0mHqD0W2vQkcOVb3AEUOSxFsuJ8EgM"
             crossorigin="anonymous"></script>
     <script src="/static/chat-markdown.js"></script>
+    <script src="/static/websocket-ticket.js"></script>
     <style>
         :root {
             --background: 224 71% 4%;
@@ -456,6 +457,7 @@
                 const authToken = ref('')
                 const authStatus = ref('')
                 let disposed = false
+                let opening = null
                 let pendingOpen = null
                 let errorTimer = null
                 let replyIndex = null
@@ -470,6 +472,8 @@
                 }
 
                 const closeSocket = (reason) => {
+                    opening?.controller.abort()
+                    opening = null
                     const socket = ws.value
                     ws.value = null
                     pendingOpen?.(reason)
@@ -669,9 +673,30 @@
                 const connectWebSocket = () => {
                     if (disposed || authRequired.value || authBusy.value) return null
                     if (ws.value && ws.value.readyState <= WebSocket.OPEN) return ws.value
+                    if (opening) return opening.result
 
-                    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-                    const socket = new WebSocket(`${protocol}//${window.location.host}/api/v1/chat/stream`)
+                    const request = { controller: new AbortController() }
+                    opening = request
+                    request.result = window.PenguinWebSocket.connect('/api/v1/chat/stream', request.controller)
+                        .then(socket => {
+                            if (opening !== request || disposed || authRequired.value || authBusy.value) {
+                                socket.close()
+                                return null
+                            }
+                            return attachSocket(socket)
+                        })
+                        .catch(err => {
+                            if (opening === request && !disposed) {
+                                if (err.authorizationRequired) setAuthRequired(defaultAuthMessage)
+                                else showError('Chat connection unavailable. Try again.')
+                            }
+                            return null
+                        })
+                        .finally(() => { if (opening === request) opening = null })
+                    return request.result
+                }
+
+                const attachSocket = (socket) => {
                     ws.value = socket
                     socket.onopen = () => {
                         if (socket === ws.value) pendingOpen?.()
@@ -731,7 +756,7 @@
                     }
                     socket.onclose = (event) => {
                         if (socket !== ws.value) return
-                        if (event.code === 1008) {
+                        if (event.code === 1008 || event.code === 4008) {
                             setAuthRequired(event.reason || defaultAuthMessage)
                             return
                         }
@@ -769,7 +794,12 @@
                         !conversation || (!message && !uploadedImage.value)) return
                     isTyping.value = true
                     try {
-                        const socket = connectWebSocket()
+                        const socket = ws.value?.readyState <= WebSocket.OPEN
+                            ? ws.value : await connectWebSocket()
+                        if (!socket) {
+                            endTurn()
+                            return
+                        }
                         await waitForOpen(socket)
                         if (socket !== ws.value || socket.readyState !== WebSocket.OPEN ||
                             conversation !== selectedConversationId.value || disposed || authRequired.value) {
@@ -888,7 +918,7 @@
                     if (authRequired.value || disposed) return;
                     await startNewConversation();
                     if (authRequired.value || disposed) return;
-                    connectWebSocket();
+                    await connectWebSocket();
                     autoResize();
                 });
 

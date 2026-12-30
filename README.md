@@ -147,6 +147,9 @@ Penguin exposes the same runtime through several surfaces:
   Goal control and run operations use explicit `404`, `409`, and `422` responses
   for missing state, lifecycle conflicts, and invalid input.
 - `GET /api/v1/events/sse` streams OpenCode-compatible events and now includes session-scoped clarification status visibility for web clients.
+- The [HTTP operation index](docs/docs/api_reference/http_routes.md) lists
+  the default server's HTTP and WebSocket routes. Run
+  `uv run scripts/generate_http_reference.py --check` to check it locally.
 - [Approval replies](docs/docs/api_reference/api_server.md#session-ownership-of-replies)
   use the credential that raised the prompt. Sign in once after upgrading to
   replace older browser cookies. Include the session ID with each reply.

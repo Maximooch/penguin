@@ -126,18 +126,37 @@ Tool-related behavior to expect:
 
 ### Streaming Responses
 
-For real-time streaming of responses, use the WebSocket API:
+In a same-origin browser, first sign in through `/authorize`. Request one
+short-lived WebSocket ticket for the exact path you plan to open. This
+example runs in a browser module over HTTPS or on the loopback server.
+Replace the transcript ID with one returned by the conversation API.
 
 ```javascript
-// Create WebSocket connection
-const socket = new WebSocket('ws://127.0.0.1:9000/api/v1/chat/stream');
+const path = '/api/v1/chat/stream';
+const reply = await fetch('/api/v1/auth/ws-ticket', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    credentials: 'same-origin',
+    mode: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    body: JSON.stringify({path})
+});
+if (!reply.ok) throw new Error('Could not authorize the socket');
+const {ticket, protocol} = await reply.json();
+const url = new URL(path, location.origin);
+url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+const socket = new WebSocket(url, [protocol, 'penguin.ticket.' + ticket]);
 
 // Connection opened
 socket.addEventListener('open', (event) => {
+    if (socket.protocol !== 'penguin.ws.v1') {
+        socket.close();
+        return;
+    }
     socket.send(JSON.stringify({
         text: "Write a step-by-step guide to installing TensorFlow.",
-        session_id: "stream-session-1",
-        directory: "/absolute/path/to/repo"
+        conversation_id: "existing-conversation-id"
     }));
 });
 
@@ -148,13 +167,19 @@ socket.addEventListener('message', (event) => {
     if (data.event === 'start') {
         console.log('Response started');
     } else if (data.event === 'token') {
-        process.stdout.write(data.data.token);
+        console.log(data.data.token);
     } else if (data.event === 'complete') {
         console.log('\nResponse completed');
         console.log('Action results:', data.data.action_results);
     }
 });
 ```
+
+Each ticket allows one upgrade and lasts at most 30 seconds. Obtain a new
+ticket after disconnecting. Avoid logging or saving it. Existing API
+clients may still authenticate directly with request headers. See the
+[deployment requirements](web_interface.md#websocket-tickets) for multiple
+workers, cookie compatibility and servers with authentication disabled.
 
 ## Conversation Management
 

@@ -19,6 +19,7 @@ from penguin.security.approval import get_approval_manager
 from penguin.security.approval_owner import approval_owner, approval_owner_scope
 from penguin.system.runtime_events import opencode_payload_from_runtime_event
 from penguin.web.services.mcp_events import MCP_EVENTS, CatalogSubscription, caller_feed
+from penguin.web.schemas.operations import SERVER_EVENTS
 from penguin.web.services.opencode_events import (
     GLOBAL_STATUS_EVENTS,
     directory_matches,
@@ -83,7 +84,9 @@ def get_core_instance() -> PenguinCore:
 
 # Pydantic 1.x evaluates FastAPI endpoint annotations eagerly, so these parameters
 # intentionally use typing.Optional rather than PEP 604 unions.
-@router.get("/api/v1/events/sse")
+@router.get(
+    "/api/v1/events/sse", response_class=StreamingResponse, responses=SERVER_EVENTS
+)
 async def events_sse(
     session_id: Optional[str] = Query(  # noqa
         None, description="Filter to specific session"
