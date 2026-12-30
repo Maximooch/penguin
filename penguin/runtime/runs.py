@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from .action_files import FileObservation
     from .actions import Action, ActionResolution
+    from .connectors import KeyedConnector
     from .evidence import TaskEvidence
 
 __all__ = ["Run", "RunEvent", "Runs", "public_status"]
@@ -139,6 +140,22 @@ class Runs:
 
         with self.storage._get_connection() as db:
             return list_actions(db, run_id, limit=limit, offset=offset)
+
+    async def reconcile_connector(
+        self,
+        run_id: str,
+        operation_id: str,
+        connector: KeyedConnector,
+        payload: bytes,
+        *,
+        retry: bool = False,
+    ) -> str:
+        """Ask a trusted recipient for a receipt under current permissions."""
+        from .connectors import reconcile_connector
+
+        return await reconcile_connector(
+            self.storage, run_id, operation_id, connector, payload, retry=retry
+        )
 
     def reconcile_files(
         self, run_id: str, operation_id: str, *, root: Path

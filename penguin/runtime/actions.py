@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
 from penguin.system.execution_context import get_current_execution_context
-from penguin.system.process_owner import local_process_owner
+from penguin.system.process_owner import local_process_owner, owner_has_exited
 
 if TYPE_CHECKING:
     import sqlite3
@@ -223,6 +223,16 @@ def resolve_action(
         if row["resolution"] == decision and row["resolution_proof"] == proof:
             return Action.from_row(row)
         raise ValueError("This action is not awaiting a decision")
+    connector = db.execute(
+        "SELECT retry_owner,receipt_digest FROM action_connectors WHERE operation_id=?",
+        (operation_id,),
+    ).fetchone()
+    if connector:
+        owner = connector["retry_owner"]
+        if owner and not owner_has_exited(json.loads(owner)):
+            raise ValueError("A connector reconciliation is still in progress")
+        if connector["receipt_digest"] and decision != "applied":
+            raise ValueError("This effect already has a recipient receipt")
     at = _now()
     db.execute(
         "UPDATE run_actions SET resolution=?,resolved_at=?,resolution_proof=?,"

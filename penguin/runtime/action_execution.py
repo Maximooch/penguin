@@ -214,7 +214,9 @@ async def dispatch_tool(
             # A hard process exit skips this path. The persisted dispatch marker
             # then drives the identical conservative decision during recovery.
             try:
-                outcome = await asyncio.to_thread(journal.finish, operation_id)
+                outcome = await asyncio.to_thread(
+                    journal.finish, operation_id, rejected=dispatch.rejected
+                )
             except ActionBlocked:
                 logger.debug("Run stopped during action settlement")
             else:
