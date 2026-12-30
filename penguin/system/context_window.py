@@ -1077,11 +1077,20 @@ class ContextWindowManager:
         from_budget = self._budgets.get(from_category)
         to_budget = self._budgets.get(to_category)
 
-        if not from_budget or not to_budget:
+        if (
+            from_budget is None
+            or to_budget is None
+            or from_budget is to_budget
+            or isinstance(amount, bool)
+            or not isinstance(amount, int)
+            or amount <= 0
+        ):
             return False
 
-        # Check if from_category has enough unused tokens
-        available_from = from_budget.max_category_tokens - from_budget.current_tokens
+        # A category keeps both its guaranteed allocation and all in-use tokens.
+        available_from = from_budget.max_category_tokens - max(
+            from_budget.min_tokens, from_budget.current_tokens
+        )
         if available_from < amount:
             return False
 
@@ -1113,20 +1122,17 @@ class ContextWindowManager:
             context_over = (
                 context_budget.current_tokens - context_budget.max_category_tokens
             )
-            dialog_available = (
-                dialog_budget.max_category_tokens - dialog_budget.current_tokens
+            dialog_available = dialog_budget.max_category_tokens - max(
+                dialog_budget.min_tokens, dialog_budget.current_tokens
             )
 
             if context_over > 0 and dialog_available > 0:
-                # Borrow up to what's needed or available
-                borrow_amount = min(
-                    context_over, dialog_available, dialog_available // 2
-                )  # Max 50% of available
+                borrow_amount = min(context_over, dialog_available // 2)
 
                 if self.borrow_tokens(
                     MessageCategory.DIALOG, MessageCategory.CONTEXT, borrow_amount
                 ):
-                    movements[f"DIALOG -> CONTEXT"] = borrow_amount
+                    movements["DIALOG -> CONTEXT"] = borrow_amount
 
         return movements
 

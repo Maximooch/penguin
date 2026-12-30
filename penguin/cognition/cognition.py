@@ -1,160 +1,137 @@
-"""
-CognitionSystem acts as the brain of Penguin, handling all response generation and enhancement.
+"""Compatibility response parsing for the original public CognitionSystem API."""
 
-This system is responsible for:
-1. Core response generation through LLM
-2. Response enhancement through various cognitive modules
-3. Action parsing and validation
-4. Diagnostic tracking
-5. Future cognitive architectures (PID loops, Entropix, etc.)
+from __future__ import annotations
 
-The system maintains a modular structure to allow easy addition of new
-cognitive enhancement layers while keeping the core response logic clean.
-"""
-
+import inspect
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import warnings
+from typing import TYPE_CHECKING, Any
 
-from penguin.config import TASK_COMPLETION_PHRASE
-from penguin.utils.parser import parse_action
+from penguin.llm.contracts import FinishReason, LLMCallResult
+
+if TYPE_CHECKING:
+    from penguin.utils.parser import CodeActAction
+
+__all__ = ["CognitionSystem", "ResponseProcessor"]
 
 logger = logging.getLogger(__name__)
 
-# TODO: Implement cognitive enhancers in future iterations
-# class CognitiveEnhancer:
-#     """Base class for cognitive enhancement modules."""
-#     async def process(self, response: str) -> str:
-#         """Process and enhance a response."""
-#         return response
-
 
 class ResponseProcessor:
-    """Handles response parsing and formatting."""
+    """Normalize assistant text without turning error metadata into actions."""
 
-    def __init__(self):
-        # self.enhancers: List[CognitiveEnhancer] = []
-        pass
-
-    # def add_enhancer(self, enhancer: CognitiveEnhancer) -> None:
-    #     """Add a cognitive enhancement module."""
-    #     self.enhancers.append(enhancer)
-
-    async def process_response(self, raw_response: Any) -> Tuple[str, List[Dict]]:
-        """Process raw API response into structured format."""
-        # Handle different response formats
-        if isinstance(raw_response, dict):
-            assistant_response = raw_response.get("assistant_response", "") or str(
-                raw_response
-            )
-        elif hasattr(raw_response, "choices") and raw_response.choices:
-            assistant_response = raw_response.choices[0].message.content
+    async def process_response(
+        self, raw_response: Any, *, parse_actions: bool = True
+    ) -> tuple[str, list[CodeActAction]]:
+        """Accept completed calls, legacy text envelopes and SDK choices."""
+        if isinstance(raw_response, LLMCallResult):
+            if (
+                not raw_response.succeeded
+                or raw_response.error is not None
+                or raw_response.tool_calls
+                or raw_response.pending_tool_call
+                or raw_response.tool_call_started
+                or raw_response.finish_reason
+                not in {FinishReason.STOP, FinishReason.UNKNOWN}
+            ):
+                raise ValueError("This response requires Engine handling.")
+            text = raw_response.text
+        elif isinstance(raw_response, dict):
+            if raw_response.get("error") or raw_response.get("tool_calls"):
+                raise ValueError("The legacy client reported a failure.")
+            text = raw_response.get("assistant_response")
+        elif isinstance(raw_response, str):
+            text = raw_response
+        elif getattr(raw_response, "choices", None):
+            choice = raw_response.choices[0]
+            if (
+                getattr(choice, "finish_reason", None) not in {None, "stop"}
+                or getattr(choice.message, "tool_calls", None)
+                or getattr(choice.message, "function_call", None)
+            ):
+                raise ValueError("This response requires Engine handling.")
+            text = choice.message.content
         else:
-            assistant_response = str(raw_response)
+            raise TypeError("Unsupported response type.")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("The response did not contain assistant text.")
+        if not parse_actions:
+            return text, []
+        from penguin.utils.parser import parse_action
 
-        # TODO: Apply cognitive enhancements in future iterations
-        # enhanced_response = assistant_response
-        # for enhancer in self.enhancers:
-        #     enhanced_response = await enhancer.process(enhanced_response)
-
-        # Parse actions
-        actions = parse_action(assistant_response)
-
-        return assistant_response, actions
+        return text, parse_action(text)
 
 
 class CognitionSystem:
-    """Main cognitive processing system."""
+    """Legacy non-executing response helper. Use Penguin's client for new code."""
 
-    def __init__(self, api_client, diagnostics):
-        """Initialize the cognition system with required components."""
+    def __init__(self, api_client: Any, diagnostics: Any) -> None:
+        warnings.warn(
+            "CognitionSystem is deprecated. Use penguin.PenguinClient.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.api_client = api_client
         self.diagnostics = diagnostics
         self.processor = ResponseProcessor()
 
-    async def get_response(
-        self,
-        conversation_history: list,
-        current_iteration: Optional[int] = None,
-        max_iterations: Optional[int] = None,
-    ) -> Tuple[Dict[str, Any], bool]:
-        """
-        Generate and process a response through the LLM.
-
-        Args:
-            conversation_history: List of conversation messages
-            current_iteration: Current iteration count for multi-step tasks
-            max_iterations: Maximum allowed iterations
-
-        Returns:
-            Tuple[Dict[str, Any], bool]: Response data and continuation flag
-        """
-        try:
-            # Check if the last message contains an image
-            last_message = conversation_history[-1]
-            if isinstance(last_message["content"], list):
-                for content_item in last_message["content"]:
-                    if content_item["type"] == "image_url":
-                        # If an image is found, add the 'vision' parameter
-                        vision = True
-                        break
-                else:
-                    vision = False
-            else:
-                vision = False
-
-            # Get raw response from API
-            raw_response = self.api_client.create_message(
-                messages=conversation_history,
+    async def _request(self, messages: list[dict[str, Any]]) -> Any:
+        if not messages:
+            raise ValueError("A conversation must contain messages.")
+        client = self.api_client
+        result_method = getattr(client, "get_response_result", None)
+        if callable(result_method):
+            response = result_method(messages=messages, stream=False)
+        else:
+            content = messages[-1].get("content")
+            vision = isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "image_url"
+                for part in content
+            )
+            response = client.create_message(
+                messages=messages,
                 max_output_tokens=None,
                 temperature=None,
                 vision=vision,
             )
+        return await response if inspect.isawaitable(response) else response
 
-            # Process and enhance response
-            assistant_response, actions = await self.processor.process_response(
-                raw_response
+    async def get_response(
+        self,
+        conversation_history: list[dict[str, Any]],
+        current_iteration: int | None = None,
+        max_iterations: int | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Return the legacy result and stop flag. Never execute parsed actions."""
+        try:
+            raw = await self._request(conversation_history)
+            model = getattr(self.api_client, "model_config", None)
+            text, actions = await self.processor.process_response(
+                raw, parse_actions=not getattr(model, "native_tools", False)
             )
-
-            # Check for task/response completion via finish_task or finish_response tools
-            # NOTE: Phrase-based detection is deprecated. Use finish_task/finish_response tools.
-            exit_continuation = any(
-                action.action_type.value in ("finish_response", "finish_task", "task_completed")
-                for action in actions
-            )
-            # Legacy phrase detection (commented out):
-            # exit_continuation = TASK_COMPLETION_PHRASE in str(assistant_response)
-
-            # Log response details
-            logger.debug(f"Processed response: {assistant_response}")
-            logger.debug(f"Parsed actions: {actions}")
-            logger.debug(f"Exit continuation: {exit_continuation}")
-
-            # Track response tokens
-            response_tokens = self.diagnostics.count_tokens(assistant_response)
-            self.diagnostics.update_tokens("assistant_response", 0, response_tokens)
-
-            # Construct response dictionary
-            response_dict = {
-                "assistant_response": assistant_response,
-                "actions": actions,
-                "metadata": {
-                    "iteration": current_iteration,
-                    "max_iterations": max_iterations,
-                },
-            }
-
-            return response_dict, exit_continuation
-
-        except Exception as e:
-            logger.error(f"Error in cognitive processing: {str(e)}")
+        except Exception as error:
+            logger.warning("Legacy response failed (%s)", type(error).__name__)
             return {
-                "error": f"Cognitive processing error: {str(e)}",
-                "assistant_response": "I encountered an error while processing your request.",
+                "error": "Cognitive processing error",
+                "assistant_response": "I could not process this request.",
                 "actions": [],
             }, False
 
-    # TODO: Implement cognitive enhancer functionality in future iterations
-
-    # def add_cognitive_enhancer(self, enhancer: CognitiveEnhancer) -> None:
-    #     """Add a new cognitive enhancement module."""
-    #     self.processor.add_enhancer(enhancer)
+        if self.diagnostics is not None:
+            try:
+                self.diagnostics.update_tokens("main_model", "", text)
+            except Exception as error:
+                logger.warning("Token diagnostics failed (%s)", type(error).__name__)
+        completed = any(
+            action.action_type.value
+            in {"finish_response", "finish_task", "task_completed"}
+            for action in actions
+        )
+        return {
+            "assistant_response": text,
+            "actions": actions,
+            "metadata": {
+                "iteration": current_iteration,
+                "max_iterations": max_iterations,
+            },
+        }, completed
