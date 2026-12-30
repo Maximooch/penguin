@@ -29,9 +29,7 @@ from penguin.security import (
     detect_traversal,
     is_within_boundary,
     is_within_any_boundary,
-    validate_path_security,
     PathSecurityError,
-    PathTraversalError,
 )
 
 PROTECTED_FILE = (
@@ -320,7 +318,9 @@ class TestPermissionEnforcer:
         assert exc_info.value.operation == Operation.FILESYSTEM_WRITE
         assert exc_info.value.resource == PROTECTED_FILE
 
-    def test_enforcer_session_allowlist(self, temp_workspace):
+    def test_approval_store_cannot_override_global_policy(self, temp_workspace):
+        from penguin.security.approval import get_approval_manager
+
         workspace, project = temp_workspace
         enforcer = PermissionEnforcer(mode=PermissionMode.WORKSPACE)
 
@@ -335,12 +335,37 @@ class TestPermissionEnforcer:
         result = enforcer.check(Operation.FILESYSTEM_WRITE, "/tmp/external-test")
         assert result == PermissionResult.ASK
 
-        # Add to session allowlist
-        enforcer.add_session_allowlist("filesystem.write:/tmp/external-*")
+        approvals = get_approval_manager()
+        approvals.pre_approve("filesystem.write", "*", "one")
+        try:
+            for session_id in ("one", "two"):
+                result = enforcer.check(
+                    Operation.FILESYSTEM_WRITE,
+                    PROTECTED_FILE,
+                    {"session_id": session_id},
+                )
+                assert result == PermissionResult.DENY
+        finally:
+            approvals.clear_session_approvals("one")
 
-        # Now allowed
-        result = enforcer.check(Operation.FILESYSTEM_WRITE, "/tmp/external-test")
-        assert result == PermissionResult.ALLOW
+    def test_raise_uses_the_current_decision_when_audit_is_reentrant(self):
+        class Deny(PolicyEngine):
+            def check_operation(self, operation, resource, context=None):
+                return PermissionResult.DENY, f"denied {resource}"
+
+        enforcer = PermissionEnforcer()
+        enforcer.add_policy(Deny())
+        log = enforcer._log_check
+
+        def audit(operation, resource, *args):
+            log(operation, resource, *args)
+            if resource == "first":
+                enforcer.check(operation, "second")
+
+        enforcer._log_check = audit
+        with pytest.raises(PermissionDeniedError) as exc:
+            enforcer.check_and_raise(Operation.FILESYSTEM_WRITE, "first")
+        assert exc.value.reason == "denied first"
 
     def test_enforcer_audit_log(self, temp_workspace):
         workspace, project = temp_workspace

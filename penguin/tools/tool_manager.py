@@ -927,7 +927,13 @@ class ToolManager:
             # stdin payloads, agents, or policy snapshots.
             if (
                 tool_name not in PROCESS_TOOL_NAMES
-                and approval_manager.check_pre_approved(operation, resource, session_id)
+                and approval_manager.check_pre_approved(
+                    operation,
+                    resource,
+                    session_id,
+                    tool_name=tool_name,
+                    context=context,
+                )
             ):
                 logger.info("Tool '%s' pre-approved for %s", tool_name, resource)
                 return None

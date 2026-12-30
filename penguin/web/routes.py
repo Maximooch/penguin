@@ -8136,21 +8136,7 @@ async def reply_permission_request(
         elif reply == "once":
             resolved = manager.approve(request_id, scope=ApprovalScope.ONCE)
         elif reply == "always":
-            raw_pattern = existing_dict.get("resource")
-            pattern = (
-                raw_pattern.strip()
-                if isinstance(raw_pattern, str) and raw_pattern.strip()
-                else "*"
-            )
-            # A displayed literal target must not become a glob grant.
-            pattern = (
-                pattern.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
-            )
-            resolved = manager.approve(
-                request_id,
-                scope=ApprovalScope.PATTERN,
-                pattern=pattern,
-            )
+            resolved = manager.approve(request_id, scope=ApprovalScope.SESSION)
         else:
             raise HTTPException(
                 status_code=400,
@@ -8365,6 +8351,8 @@ async def get_session_approvals(session_id: str):
                 {
                     "operation": a.operation,
                     "pattern": a.pattern,
+                    "resource": a.resource,
+                    "tool_name": a.tool_name,
                     "created_at": a.created_at.isoformat(),
                     "expires_at": a.expires_at.isoformat() if a.expires_at else None,
                 }
@@ -8491,7 +8479,7 @@ async def approve_request(
 
         return {
             "success": True,
-            "message": f"Request approved with scope '{action.scope}'",
+            "message": f"Request approved with scope '{result.resolution_scope.value}'",
             "request": result.to_dict(),
         }
 

@@ -227,7 +227,10 @@ curl -X POST http://127.0.0.1:9000/api/v1/approvals/pre-approve \
 When approving a request, you can specify the scope:
 
 - `once` - Approve this single request only
-- `session` - Approve similar operations for the current session
+- `session` - Remember this tool, operation and literal resource in the current
+  session. The TUI's **always** reply uses this scope. A different agent, mode
+  or request policy requires a new decision. Process operations still require
+  a separate decision for each call.
 - `pattern` - Approve operations matching a resource pattern
 
 ## Multi-Agent Permissions
