@@ -625,26 +625,29 @@ class ProcessRuntime:
                         if record.process.poll() is not None:
                             return
                 # Killing only cmd.exe leaves its Python/build children alive.
-                result = subprocess.run(
-                    [
-                        str(
-                            Path(os.environ.get("SystemRoot", "C:\\Windows"))
-                            / "System32"
-                            / "taskkill.exe"
-                        ),
-                        "/PID",
-                        str(record.process.pid),
-                        "/T",
-                        "/F",
-                    ],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                    env=build_tool_environment(),
-                )
-                if result.returncode and record.process.poll() is None:
+                system = Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32"
+                helper = str(system / "taskkill.exe")
+                environment = build_tool_environment()
+                try:
+                    result = subprocess.run(
+                        [helper, "/PID", str(record.process.pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                        env=environment,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    failure = type(exc).__name__
+                else:
+                    failure = f"exit {result.returncode}" if result.returncode else None
+                # A timed-out helper might already have stopped the command.
+                # Recheck the retained handle before looking up its tree by PID.
+                if failure and record.process.poll() is None:
                     from penguin.tools.windows_process_tree import terminate_owned_tree
-                    logger.warning("taskkill failed; using native owned-tree cleanup")
+
+                    logger.warning(
+                        "Using native tree cleanup after taskkill %s", failure
+                    )
                     terminate_owned_tree(record.process)
             elif record.owns_group:
                 if record.process.returncode is not None and _pid_in_use(
