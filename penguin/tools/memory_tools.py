@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penguin.memory.access import MemoryScope, memory_tool_allowed
+from penguin.memory.local_notes import LocalNotes
 from penguin.security.scoped_paths import enforce_execution_path
 from penguin.system.context_hygiene import excluded_context
 
@@ -17,8 +18,10 @@ __all__ = [
     "index_files",
     "memory_identity",
     "note_file",
+    "note_workspace",
     "scan_root",
     "search",
+    "write_note",
 ]
 
 _PRIVATE_DIRS = frozenset(
@@ -45,6 +48,35 @@ def memory_identity(context: dict[str, Any] | None) -> dict[str, Any]:
         key: (context or {}).get(key)
         for key in ("session_id", "conversation_id", "agent_id")
     }
+
+
+def note_workspace(
+    manager: ToolManager, name: str, context: dict[str, Any] | None = None
+) -> Path:
+    """Require live local authority even for the direct manager API."""
+    if not memory_tool_allowed(manager, name, memory_identity(context)):
+        raise PermissionError("Local notes are unavailable in this scope.")
+    return Path(manager.workspace_root).expanduser().absolute()
+
+
+def write_note(
+    manager: ToolManager,
+    name: str,
+    arguments: dict[str, Any],
+    context: dict[str, Any],
+) -> str:
+    """Check the exact authorized workspace after approval, before any file access."""
+    workspace = note_workspace(manager, name, context)
+    if arguments.get("_note_workspace") != str(workspace):
+        raise PermissionError("The authorized note workspace changed.")
+    if name == "add_summary_note":
+        notes = LocalNotes.for_workspace(workspace, "summary")
+    elif name == "add_declarative_note":
+        notes = LocalNotes.for_workspace(workspace, "declarative")
+    else:
+        raise ValueError("Unknown note collection")
+    notes.add(arguments["category"], arguments["content"])
+    return "Note saved."
 
 
 async def search(

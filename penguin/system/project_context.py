@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from penguin.system.context_window import ContextWindowManager
     from penguin.system.state import Session
 
-__all__ = ["ProjectReferences", "reference_input"]
+__all__ = ["ProjectReferences", "available_reference_tokens", "reference_input"]
 logger = logging.getLogger(__name__)
 _WORD = re.compile(r"[^\W_]{3,}", re.UNICODE)
 _STOP = frozenset(
@@ -34,6 +34,32 @@ _MAX_RETRIEVAL_CHARS = 1024 * 1024
 
 def _terms(text: str) -> set[str]:
     return {token.casefold() for token in _WORD.findall(text)} - _STOP
+
+
+def available_reference_tokens(session: Session, window: ContextWindowManager) -> int:
+    """Reserve the exact wrapped cost of explicit context and protected rows."""
+    manual = fixed = 0
+    for row in session.messages:
+        if row.category not in {MessageCategory.CONTEXT, MessageCategory.SYSTEM} and (
+            row.id not in window.protected_ids
+        ):
+            continue
+        size = message_tokens(
+            row,
+            window.estimate_tokens,
+            include_framing=window.include_message_framing,
+        )
+        if row.category is MessageCategory.CONTEXT:
+            manual += size
+        else:
+            fixed += size
+    return max(
+        0,
+        min(
+            window.get_budget(MessageCategory.CONTEXT).max_category_tokens - manual,
+            window.max_context_window_tokens - manual - fixed,
+        ),
+    )
 
 
 def reference_input(session: Session) -> tuple[str, frozenset[str]]:
@@ -204,28 +230,11 @@ class ProjectReferences:
                 include_framing=window.include_message_framing,
             )
 
-        manual = sum(
-            size(row)
-            for row in session.messages
-            if row.category is MessageCategory.CONTEXT
-        )
-        fixed = sum(
-            size(row)
-            for row in session.messages
-            if (
-                row.category is MessageCategory.SYSTEM
-                or (
-                    row.id in window.protected_ids
-                    and row.category is not MessageCategory.CONTEXT
-                )
-            )
-        )
         policy = window.policy.project_context
         limit = min(
             policy.max_tokens,
             int(window.max_context_window_tokens * policy.autoload_budget),
-            window.get_budget(MessageCategory.CONTEXT).max_category_tokens - manual,
-            window.max_context_window_tokens - manual - fixed,
+            available_reference_tokens(session, window),
         )
         remaining = limit
         rows = []

@@ -1,50 +1,40 @@
-import os
-from datetime import datetime
-from typing import Any, Dict, List
+"""Compatibility API for the workspace summary note collection."""
 
-import yaml
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+
+from penguin.memory.local_notes import LocalNotes
+
+__all__ = ["SummaryNotes"]
 
 
 class SummaryNotes:
-    def __init__(self, file_path: str = "notes/summary_notes.yml"):
+    """Make stale writes explicit while retaining the existing list-based API."""
+
+    def __init__(self, file_path: str = "notes/summary_notes.yml") -> None:
         self.file_path = file_path
-        os.makedirs(os.path.dirname(self.file_path), exist_ok=True)
-        self.summaries: List[Dict[str, Any]] = self.load_summaries()
+        self._store = LocalNotes("summary", Path(file_path).expanduser().absolute())
+        self.summaries = self.load_summaries()
 
-    def load_summaries(self) -> List[Dict[str, Any]]:
-        """Load summaries from the file."""
-        try:
-            with open(self.file_path) as file:
-                return yaml.safe_load(file) or []
-        except FileNotFoundError:
-            return []
+    def load_summaries(self) -> list[dict[str, str]]:
+        self._snapshot = self._store.read()
+        return deepcopy(self._snapshot)
 
-    def save_summaries(self):
-        """Save summaries to the file."""
-        with open(self.file_path, "w") as file:
-            yaml.dump(self.summaries, file)
+    def save_summaries(self) -> None:
+        self._store.replace(self.summaries, expected=self._snapshot)
+        self._snapshot = deepcopy(self.summaries)
 
-    def add_summary(self, category: str, content: str):
-        """Add a new summary to the list and save it."""
-        summary = {
-            "timestamp": datetime.now().isoformat(),
-            "category": category,
-            "content": content,
-        }
+    def add_summary(self, category: str, content: str) -> None:
+        self._store.add(category, content)
+        self.summaries = self.load_summaries()
 
-        # Check for duplicate content using any() for efficiency
-        if not any(
-            s["category"] == category and s["content"] == content
-            for s in self.summaries
-        ):
-            self.summaries.append(summary)
-            self.save_summaries()
+    def get_summaries(self) -> list[dict[str, str]]:
+        self.summaries = self.load_summaries()
+        return deepcopy(self.summaries)
 
-    def get_summaries(self) -> List[Dict[str, Any]]:
-        """Retrieve all stored summaries."""
-        return self.summaries
-
-    def clear_summaries(self):
-        """Clear all stored summaries."""
+    def clear_summaries(self) -> None:
+        self._store.replace([], expected=self._snapshot)
+        self._snapshot = []
         self.summaries = []
-        self.save_summaries()

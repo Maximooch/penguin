@@ -54,9 +54,35 @@ supply an alternate store or override a user opt-out.
 - Use `conversation_search` and `conversation_open` for saved conversations.
   The memory scan excludes raw session files. Previous raw conversation
   records remain on disk and are hidden from memory results.
-- Summary and declarative notes are YAML files under `notes/`. Saving a note
-  does not insert it into the next prompt. Retrieval and context attachment
-  remain explicit operations.
+- The default local actor can add summary and declarative notes to
+  `notes/summary_notes.yml` and `notes/declarative_notes.yml` under the
+  workspace selected for that operation. These files are shared locally and
+  carry no tenant identity. Authenticated callers and child agents cannot
+  edit them through the memory tools. Saving a note does not insert it into
+  the next prompt.
+
+### Editing notes
+
+Use a block-style YAML list. Each entry needs a category of up to 128
+characters and content of up to 8,192 characters. A summary can also have
+a timestamp. Keep each file under one MiB and at most 2,048 entries. Plain
+scalar fields are supported. Anchors, duplicate keys, links, and nested
+values are rejected.
+
+```yaml
+- category: Release process
+  content: Run the offline checks before preparing the release notes.
+```
+
+You can edit or remove rows directly. Penguin serializes cooperating writers,
+reloads the file before appending, and refuses to overwrite malformed data.
+Keep a backup before editing a large document. A successful append normally
+preserves comments in block lists. Flow lists or explicit YAML document
+terminators may cause the document to be rewritten.
+
+Run `penguin memory notes` to review local content IDs. You can
+[select specific notes for a session](../usage/workspace_notes.md#select-individual-notes-for-a-session)
+in the operator's profile. Recall is off by default.
 
 ## Finding a previous conversation
 

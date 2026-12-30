@@ -21,6 +21,7 @@ _CLI_COMMANDS = {
     *_DAEMON_COMMANDS,
     "agent",
     "archive",
+    "memory",
     "chat",
     "config",
     "coord",
@@ -145,6 +146,10 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         from penguin.cli.archive import main as archive_main
 
         return archive_main(args[1:])
+    if _first_arg(args) == "memory":
+        from penguin.cli.memory import main as memory_main
+
+        return memory_main(args[1:])
     if _first_arg(args) == "prompt":
         from penguin.cli.prompt_controls import main as prompt_main
 

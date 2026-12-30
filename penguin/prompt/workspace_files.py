@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import os
 import stat
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from penguin.daemon.state import indirect as is_indirect_path
+from penguin.prompt.recall import Recall, approved_notes, memory_enabled
 from penguin.system.session_paths import is_session_id
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["read_workspace_notes"]
+__all__ = ["WorkspaceInput", "read_workspace_input", "read_workspace_notes"]
 
 _CONFIG_LIMIT = 512 * 1024
 _NOTE_LIMIT = 16 * 1024
@@ -43,9 +45,12 @@ def _trusted_file(path: Path, limit: int) -> str | None:
         or any(is_indirect_path(parent) for parent in path.parents)
     ):
         raise ValueError("Unsafe workspace input")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    flags |= getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    from penguin.tools.core.file_reads import open_no_follow
+
+    with (
+        open_no_follow(path) as descriptor,
+        os.fdopen(descriptor, "rb", closefd=False) as stream,
+    ):
         if not os.path.samestat(before, os.fstat(stream.fileno())):
             raise ValueError("Workspace input changed while opening")
         data = stream.read(limit + 1)
@@ -66,7 +71,29 @@ def _contained_by(path: Path, roots: Sequence[Path]) -> bool:
     return any(path.is_relative_to(root.resolve(strict=True)) for root in roots)
 
 
-def read_workspace_notes(
+@dataclass(frozen=True)
+class WorkspaceInput:
+    """Separate operator instructions from lower-authority memory records."""
+
+    instructions: str = field(repr=False)
+    recall: Recall | None = None
+
+
+class _ProfileLoader(yaml.SafeLoader):
+    """Reject duplicate and merged authorization keys before applying preferences."""
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Any, Any]:
+        if any(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value):
+            raise ValueError("Ambiguous operator profile")
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("Ambiguous operator profile")
+        return mapping
+
+
+def read_workspace_input(
     workspace: Path,
     model: tuple[str, str, str | None],
     agent_id: str,
@@ -74,7 +101,8 @@ def read_workspace_notes(
     *,
     main: bool,
     project: Path | None = None,
-) -> str | None:
+    allow_recall: bool = False,
+) -> WorkspaceInput | None:
     """Read one bounded snapshot of operator preferences for an approved target."""
     from penguin.config import get_user_config_path
 
@@ -84,7 +112,7 @@ def read_workspace_notes(
     text = _trusted_file(config_file, _CONFIG_LIMIT)
     if not text:
         return None
-    config = yaml.safe_load(text)
+    config = yaml.load(text, Loader=_ProfileLoader)
     policy = config.get("workspace_bootstrap") if isinstance(config, dict) else None
     if not isinstance(policy, dict):
         return None
@@ -120,9 +148,36 @@ def read_workspace_notes(
         data = _trusted_file(notes / name, _NOTE_LIMIT)
         if data:
             contents[name] = data
-    if not contents:
-        return None
-    prompt = _DIRECTIVE + json.dumps(contents, ensure_ascii=False)
+    prompt = _DIRECTIVE + json.dumps(contents, ensure_ascii=False) if contents else ""
     if len(prompt.encode()) > _TOTAL_LIMIT:
         raise ValueError("Combined workspace notes exceed the size limit")
-    return prompt
+    recall = None
+    if (
+        allow_recall
+        and main
+        and agent_id == "default"
+        and "recall" in policy
+        and memory_enabled(config)
+    ):
+        try:
+            recall = approved_notes(workspace, policy["recall"], session_id)
+        except (OSError, ValueError, RecursionError):
+            # A malformed workspace note cannot suppress the operator's policy.
+            recall = None
+    return WorkspaceInput(prompt, recall) if prompt or recall else None
+
+
+def read_workspace_notes(
+    workspace: Path,
+    model: tuple[str, str, str | None],
+    agent_id: str,
+    session_id: str,
+    *,
+    main: bool,
+    project: Path | None = None,
+) -> str | None:
+    """Return only the existing profile instructions for compatibility callers."""
+    selected = read_workspace_input(
+        workspace, model, agent_id, session_id, main=main, project=project
+    )
+    return selected.instructions if selected else None

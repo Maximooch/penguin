@@ -131,6 +131,11 @@ def prepare_tool_call(
                 arguments = normalize_process_launch(arguments, root)
             if name in {"conversation_search", "conversation_open"}:
                 ctx, arguments = manager._archive_permission_input(ctx, arguments)
+            if name in {"add_summary_note", "add_declarative_note"}:
+                arguments = {
+                    **arguments,
+                    "_note_workspace": str(manager.workspace_root),
+                }
         paths = filesystem_targets(name, arguments, ctx)
     except (ValueError, TypeError, OSError, RuntimeError):
         return json.dumps(
