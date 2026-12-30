@@ -62,6 +62,32 @@ async def test_text_after_a_tag_that_never_closes_is_still_shown() -> None:
 
 
 @pytest.mark.asyncio
+async def test_only_committed_streams_flush_the_tail_exactly_once() -> None:
+    bus = _EventBus()
+    adapter = PartEventAdapter(bus)
+    adapter.set_session("session_a")
+    first = await adapter.on_stream_start(agent_id="build")
+    await adapter.on_stream_chunk(*first, "<execute>abandoned")
+    await adapter.on_stream_abort(*first)
+    second = await adapter.on_stream_start(agent_id="build")
+    await adapter.on_stream_chunk(*second, "<execute>committed")
+    await adapter.on_stream_end(*first)
+    await adapter.on_stream_end(*second)
+    await adapter.on_stream_end(*second)
+
+    assert _shown(bus, "text") == "<execute>committed"
+    tails = [
+        data["properties"]
+        for name, data in bus.events
+        if name == "opencode_event"
+        and data.get("type") == "message.part.updated"
+        and data["properties"].get("delta")
+    ]
+    assert len(tails) == 1
+    assert tails[0]["transient"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_tag_opened_in_reasoning_does_not_hide_the_answer() -> None:
     bus = await _stream(
         [
