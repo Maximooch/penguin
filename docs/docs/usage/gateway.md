@@ -85,9 +85,9 @@ the browser session cookie. The dashboard offers six views.
 | --- | --- |
 | Overview | See registered agents, their current state and last activity, and available channels. |
 | Sessions | Open recent conversations and read user and assistant messages. System instructions and tool internals are omitted. |
-| Tasks | Inspect the ProjectManager task board by status. |
+| Tasks | Inspect the ProjectManager task board by status and open the Run history for a task. |
 | Schedules | Add and remove jobs, inspect run history and open available transcripts. |
-| Activity | Watch the last 100 events, including tool names, token counts and failures. A slow subscriber drops older events. |
+| Activity | Open workspace Runs, filter for outstanding actions and checks, or watch the latest 100 live events. A slow subscriber drops older live events. |
 | Configuration | Edit the project's `.penguin/config.yml` with a revision check and atomic save. |
 
 The operator API can read prompts, transcripts and project configuration. Treat its
@@ -184,7 +184,7 @@ turns, including budget and iteration limits, skip delivery.
 
 ### Inspect a scheduled Run
 
-Open **Schedules → Run history → Events** on the dashboard, or run
+Open **Schedules → Run history → Inspect** on the dashboard, or run
 `penguin schedule runs standup`. Each row includes a `run_id` and the separate
 `session_id` for its transcript. Use the Run ID with the authenticated
 [Run API](./task_management.md#run-history) or `ProjectManager.runs`. CLI
@@ -197,6 +197,7 @@ Ordinary chat replies keep their existing format.
 | `status_reason` and `error` | The Run's reason code and, for failed executions, its error code. |
 | `delivery_status` | `not_attempted`, `pending`, `delivered`, `failed` or `unknown`. A receipt confirms acceptance by the destination adapter. |
 | `delivery_error` | A separate reason code when the send failed or its outcome is uncertain. |
+| `unresolved_actions` | Number of tool effects awaiting a decision. A positive count holds future occurrences of this schedule. |
 | `due`, `started` and `finished` | Unix seconds for the scheduled tick, reservation and release. `finished` stays null while delivery is pending. The Run's `finished_at` records the end of execution. |
 
 **Stop just this occurrence** with `penguin schedule cancel RUN_ID` or
@@ -205,11 +206,17 @@ worker may have finished first. After execution settles, cancellation cannot
 recall a message. The next tick stays scheduled.
 
 **After a restart**, the scheduler holding the project lock closes abandoned
-executions as `interrupted` and honors pending stops. If execution finished
-but the worker lost the delivery acknowledgement, that Run keeps its execution
-status and the receipt becomes `unknown`. Check the recipient before sending
-again. Recovery never replays the original prompt or automatically resends its
-result. An independent later tick can still run.
+executions as `interrupted` and honors pending stops. It commits the completed
+execution and the private result for delivery in one transaction. The new
+owner can deliver a queued result without running the model again, even if
+the schedule was removed. A changed webhook destination or corrupted payload
+blocks the send.
+
+If sending already began and its acknowledgement was lost, the delivery
+becomes `unknown`. Penguin keeps the execution outcome and never automatically
+retries that send. Check the recipient before sending again. Later ticks are
+independent. An [unresolved tool action](./run_recovery.md) blocks the
+schedule across restarts and even removal and recreation under the same ID.
 
 For example, `succeeded` with `delivery_status: failed` means the worker
 finished but the destination rejected the send or was unavailable. Inspect

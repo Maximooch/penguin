@@ -37,7 +37,8 @@ A Run is one execution attempt. A task may need several attempts before a
 reviewer approves it. A successful Run has status `succeeded`. A Run waiting for
 input or review retains `waiting_input` or `pending_review`.
 
-The local workspace API provides four ways to inspect attempts.
+Inspect attempts through the local workspace API or `penguin runs`. See
+[Run recovery and verification](./run_recovery.md) for the operator workflow.
 
 | Request | Response |
 | --- | --- |
@@ -45,9 +46,13 @@ The local workspace API provides four ways to inspect attempts.
 | `GET /api/v1/runs/{run_id}` | Current status, timestamps, attempt and parent IDs, environment ID, cancellation intent and links |
 | `GET /api/v1/runs/{run_id}/events?after=0&limit=100` | Committed lifecycle events in ascending sequence order, plus a `next_after` cursor |
 | `GET /api/v1/runs/{run_id}/evidence` | Evidence categories, outcomes and counts without file paths or command text |
+| `GET /api/v1/runs/{run_id}/actions?offset=0&limit=100` | Ordered intents, receipt digests, recovery decisions and `next_offset` |
+| `GET /api/v1/runs/{run_id}/completion` | Execution, acceptance, review, delivery, outstanding action count and current per-criterion evidence |
 
-Use the returned `next_after` value for the next page. Sequence numbers can have
-gaps because other Runs share the journal. Both lists accept limits from 1 to
+Use `next_after` to page through events and `next_offset` for actions.
+Add `needs_attention=true` to the Run list for action holds and pending
+verification requests. Sequence numbers can have gaps because other Runs share
+the journal. All lists accept limits from 1 to
 500. Existing databases upgrade in place. Existing attempts remain visible,
 with events recorded from the upgrade onward. The journal and status updates
 commit together. Each entry records a state change and a reason code when
@@ -100,6 +105,12 @@ Each new review submission commits five outcomes for one Run. The project
 manager rejects missing or contradictory evidence before recording
 `pending_review`. Human approval remains a separate step. Opening an older
 workspace leaves stored task states and approvals intact.
+
+This review record distinguishes reported results from validated evidence.
+Only a passing, current [operator-approved check plan](./run_recovery.md#verify-a-result)
+produces `acceptance: verified`. An approved task can still be unverified
+if it had no checks. A later change to a checked input can make the evidence
+stale while the historical approval stays visible.
 
 | Evidence | Requirement |
 | --- | --- |
@@ -165,8 +176,10 @@ settled outcomes. This prevents two recovery processes from racing each other.
 
 Recovery only repairs the exact interrupted `running` task claim. The `active`
 queue remains available to its scheduler. A successful orphaned claim needs
-valid evidence for all five categories to reach review. An interrupted or
-unverified claim moves to `failed` for inspection. A cancelled claim moves to
+valid evidence for all five categories to reach review. A saved submission
+waiting for local verification stays off the ready queue. Use the original
+Run ID to [verify and submit it](./run_recovery.md#verify-a-result). Other
+interrupted or unverified claims move to `failed` for inspection. A cancelled claim moves to
 `cancelled`. Open questions, newer claims and active sibling attempts prevent
 automatic repair. Recovery never dispatches a model or retries a tool.
 

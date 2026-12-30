@@ -143,6 +143,8 @@ Penguin exposes the same runtime through several surfaces:
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
 - Inspect durable [Run history](docs/docs/usage/task_management.md#run-history) at `GET /api/v1/runs` or through `ProjectManager.runs`.
+- Use `penguin runs list --needs-attention` to find [interrupted actions and pending checks](docs/docs/usage/run_recovery.md). Penguin holds uncertain writes for reconciliation and resumes unsent scheduled results without repeating the model turn.
+- Pin JSON, CSV or Python regression checks before starting a task. `penguin runs show RUN_ID` separates execution, verified acceptance, human review and delivery.
 - Use [local automations](docs/docs/usage/task_management.md#local-automations) to deduplicate task deliveries and limit concurrent Runs and spending.
   - Task payloads include `status`, `phase`, `dependencies`, `dependency_specs`, `artifact_evidence`, `recipe`, `metadata`, and `clarification_requests` where relevant.
 - `POST /api/v1/tasks/{task_id}/execute` now routes through `RunMode`, so non-terminal outcomes like `waiting_input` and clarification-needed results are preserved instead of being flattened into fake completion/failure states.

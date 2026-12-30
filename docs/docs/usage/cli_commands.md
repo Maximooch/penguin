@@ -152,6 +152,25 @@ Manage the Penguin configuration file and first-run setup wizard.
 | `penguin-cli config test-routing` | Debug provider/model routing logic |
 | `penguin-cli config debug`        | Print an extended diagnostic report |
 
+### `runs`
+
+Select an existing workspace with `penguin runs --workspace PATH COMMAND`.
+These commands read the local database without starting a model or daemon.
+See [Run recovery and verification](./run_recovery.md) before resolving a write
+or executing a code check.
+
+| Command | What it does |
+| --- | --- |
+| `penguin runs list [--task-id ID] [--project-id ID] [--status STATUS] [--needs-attention]` | Find recent attempts, optionally limited to outstanding effects and verification requests |
+| `penguin runs show RUN_ID [--private]` | Inspect the latest evidence and independent outcomes. Private mode includes criterion text and checker details. |
+| `penguin runs actions RUN_ID [--offset N] [--limit N]` | Inspect action identities, original states, receipt digests and resolution |
+| `penguin runs compare-files RUN_ID OPERATION_ID --root PATH` | Check a held edit and mark it applied if every target matches the expected result |
+| `penguin runs resolve RUN_ID OPERATION_ID --outcome OUTCOME --proof REF` | Record independent evidence for `applied` or `not_applied` |
+| `penguin runs approve-checks TASK_ID PLAN.json` | Pin a check for each criterion before execution |
+| `penguin runs verify RUN_ID` | Run the approved checks locally. Code checks execute project code. |
+| `penguin runs submit RUN_ID` | Submit a verified one-shot or saved result for review |
+| `penguin runs approve RUN_ID --reviewer NAME` | Approve the current submission after another freshness check |
+
 ### `daemon` and `schedule`
 
 | Command | What it does |

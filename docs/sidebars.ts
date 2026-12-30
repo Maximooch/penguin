@@ -50,6 +50,7 @@ const sidebars: SidebarsConfig = {
         'usage/basic_usage',
         'usage/automode',
         'usage/task_management',
+        'usage/run_recovery',
         'usage/checkpointing',
         'usage/cli_commands',
         'usage/daemon',
