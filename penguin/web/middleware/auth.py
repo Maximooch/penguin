@@ -66,7 +66,8 @@ class AuthenticationError(Exception):
 class AuthConfig:
     """Authentication configuration."""
 
-    def __init__(self):
+    def __init__(self, *, daemon: bool = False):
+        self.daemon = daemon
         self.reload_from_env()
 
     def reload_from_env(self) -> None:
@@ -97,6 +98,17 @@ class AuthConfig:
 
         # General auth settings
         self.auth_enabled = is_web_auth_enabled()
+        self.webhook_key = (
+            (os.getenv("PENGUIN_WEBHOOK_KEY", "").strip() or None)
+            if self.daemon else None
+        )
+        if self.webhook_key and self.webhook_key in {
+            *self.api_keys,
+            self.link_api_key,
+            self.a2a_api_key,
+            os.getenv("PENGUIN_AUTH_STARTUP_TOKEN"),
+        }:
+            raise ValueError("PENGUIN_WEBHOOK_KEY requires a dedicated credential.")
         self.public_endpoints = self._load_public_endpoints()
         self.session_cookie_name = os.getenv(
             "PENGUIN_SESSION_COOKIE_NAME", DEFAULT_SESSION_COOKIE_NAME
@@ -150,7 +162,7 @@ class AuthConfig:
 
         # Load additional public endpoints from environment
         public_str = os.getenv("PENGUIN_PUBLIC_ENDPOINTS", "")
-        if public_str:
+        if public_str and not self.daemon:
             public.update(p.strip() for p in public_str.split(",") if p.strip())
 
         return public
@@ -554,6 +566,14 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         """Process request and validate authentication."""
+        if request.method == "POST" and request.url.path == "/api/v1/gateway/webhook":
+            key = self.config.webhook_key
+            supplied = request.headers.get("X-Penguin-Webhook-Key", "")
+            if key and secrets.compare_digest(supplied.encode(), key.encode()):
+                request.state.authenticated = True
+                request.state.auth_method = "gateway_webhook"
+                request.state.auth_subject = "webhook_relay"
+                return await call_next(request)
         if request.url.path.startswith("/a2a/"):
             authorization = request.headers.get("authorization", "")
             token = authorization[7:] if authorization.startswith("Bearer ") else ""

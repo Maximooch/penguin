@@ -312,9 +312,20 @@ async def test_process_runtime_async_bridge_running_then_wait_and_drain(
             quick_wait_ms=20,
         )
         assert bg_msg["status"] == "running"
-        await asyncio.sleep(0.22)
+        # Wait for the process without consuming the bridge's output cursor.
+        final = await asyncio.to_thread(
+            runtime.poll,
+            bg_msg["metadata"]["process_id"],
+            wait_for_exit=True,
+            wait_ms=5000,
+            since_sequence=0,
+            max_chars=0,
+        )
+        assert final["process_status"] == "exited"
         drained = await bridge.drain_completed_results()
         assert len(drained) == 1
+        assert await bridge.drain_completed_results() == []
+        assert not bridge.has_open_processes()
         assert drained[0]["tool_call_id"] == "toolu_bg"
         assert drained[0]["status"] == "completed"
         assert "bg done" in drained[0]["content"]

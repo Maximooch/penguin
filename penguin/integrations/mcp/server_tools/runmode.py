@@ -14,6 +14,8 @@ from penguin.project.runtime_jobs import (
     TERMINAL_RUNTIME_JOB_STATUSES,
     build_runtime_job_record,
 )
+from penguin.project.storage import ProjectStorage
+from penguin.runtime.action_execution import action_scope
 from penguin.runtime.attempts import bind_attempt
 from penguin.system.process_owner import local_process_owner
 from penguin.web.services.project_payloads import serialize_task_payload
@@ -261,9 +263,17 @@ class RunModeJobRegistry:
             record.status = "running"
             record.updated_at = datetime.now(timezone.utc).isoformat()
         self._persist(record)
+
+        async def tracked_runner() -> dict[str, Any]:
+            storage = getattr(self.project_manager, "storage", None)
+            if not isinstance(storage, ProjectStorage):
+                return await runner(record)
+            async with action_scope(storage, record.job_id):
+                return await runner(record)
+
         try:
             with bind_attempt(record.job_id):
-                result = asyncio.run(runner(record))
+                result = asyncio.run(tracked_runner())
             with self._lock:
                 record.result = result
                 mapped_status = _job_status_from_result(result)

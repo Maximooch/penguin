@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <title>Penguin · Local gateway</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/control.css">
+  <script src="/static/control.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="penguin" viewBox="0 0 40 40">
+      <path fill="#142337" d="M7 19C7 7 13 2 20 2s13 5 13 17c6 10 5 14 0 10-2 7-7 9-13 9S9 36 7 29c-5 4-6 0 0-10Z"/>
+      <path fill="white" d="M11 23c1-4 0-12 5-12 2 0 3 1 4 3 1-2 2-3 4-3 5 0 4 8 5 12 2 8-3 12-9 12s-11-4-9-12Z"/>
+      <g fill="#142337"><circle cx="16" cy="17" r="1.5"/><circle cx="24" cy="17" r="1.5"/></g>
+      <path fill="#f6aa24" d="m16 21 4-2 4 2-4 3Z"/>
+    </symbol>
+  </svg>
+
+  <section id="gate" class="gate">
+    <form id="login" class="box sign-in">
+      <svg class="brand-icon" aria-hidden="true"><use href="#penguin"/></svg>
+      <h1>Penguin gateway</h1>
+      <p id="auth-hint">Connecting to your local runtime…</p>
+      <div id="credentials" hidden>
+        <label>Startup token or API key<input id="token" type="password" autocomplete="off" required></label>
+        <button class="primary">Connect</button>
+        <p class="hint">You can also run <code>penguin daemon dashboard</code> to open an authorized tab.</p>
+      </div>
+    </form>
+  </section>
+
+  <div id="shell" hidden>
+    <aside>
+      <div class="brand"><svg class="brand-icon" aria-hidden="true"><use href="#penguin"/></svg>Penguin</div>
+      <div class="nav-label">Workspace</div>
+      <nav aria-label="Control pages" id="nav"></nav>
+      <div class="sidebar-foot">
+        <div><span class="dot" id="light"></span><b id="connection">Connecting</b></div>
+        <code id="address"></code>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div class="crumb"><span id="project" class="ellipsis">Local gateway</span><span>/</span><strong id="page-name"></strong></div>
+        <div class="actions">
+          <button class="icon-btn" data-action="refresh" aria-label="Refresh data" title="Refresh data"></button>
+          <a href="/chat" class="button" id="open-chat">Open chat</a>
+          <button class="icon-btn" data-action="logout" aria-label="Sign out" title="Sign out"></button>
+        </div>
+      </header>
+      <div class="content">
+        <div id="notice" role="status" hidden></div>
+        <div class="page-title">
+          <h1 id="title"></h1>
+          <button class="primary" data-action="new" id="new-job">New schedule</button>
+        </div>
+        <section id="view" aria-label="Gateway data"></section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="schedule">
+    <form id="add">
+      <div class="box-title"><h2>New schedule</h2><button type="button" class="icon-btn" data-action="close" aria-label="Close"></button></div>
+      <div class="fields">
+        <div class="pair">
+          <label>Job ID<input name="id" placeholder="morning-review" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,95}" maxlength="96" required></label>
+          <label>Agent<select name="agent_id" id="agents"></select></label>
+        </div>
+        <label>Prompt<textarea name="prompt" placeholder="What should Penguin do?" rows="3" maxlength="65536" required></textarea></label>
+        <div class="pair">
+          <label>Repeat<select id="type" name="type"><option value="interval">Interval</option><option value="cron">Cron in UTC</option></select></label>
+          <label><span id="cadence-label">Every (seconds)</span><input name="cadence" type="number" min="1" value="3600" required></label>
+        </div>
+        <div class="pair">
+          <label>Offset (seconds)<input name="offset" type="number" min="0" max="86400" value="0" required></label>
+          <label>Timeout (seconds)<input name="timeout" type="number" min="1" max="86400" value="600" required></label>
+        </div>
+        <div class="pair">
+          <label>Send results to<select name="delivery" id="delivery"><option value="human">Message bus</option><option value="cli">CLI listener</option><option value="session">Session</option><option value="webhook">Webhook</option></select></label>
+          <label id="target-label" hidden><span>Destination</span><input name="target" maxlength="160"></label>
+        </div>
+        <p class="hint" id="listener-hint" hidden>Keep <code>penguin daemon listen</code> running to receive results.</p>
+        <p class="hint">Each run starts a separate session. Private memory stays out of scheduled prompts.</p>
+        <p id="form-error" role="alert" hidden></p>
+      </div>
+      <div class="form-actions"><button type="button" data-action="close">Cancel</button><button class="primary">Create schedule</button></div>
+    </form>
+  </dialog>
+  <dialog id="attempt" aria-labelledby="attempt-title">
+    <form method="dialog">
+      <div class="fields">
+        <h2 id="attempt-title">Run details</h2>
+        <code id="attempt-id"></code>
+        <div id="timeline" aria-live="polite"></div>
+      </div>
+      <div class="form-actions">
+        <a class="link" id="attempt-link" target="_blank" rel="noopener">Run JSON</a>
+        <button type="button" data-action="refresh-run">Refresh</button>
+        <button class="primary" autofocus>Close</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="confirm">
+    <form method="dialog">
+      <div class="fields">
+        <h2>Remove schedule?</h2>
+        <p id="removal"></p>
+      </div>
+      <div class="form-actions"><button value="cancel">Cancel</button><button value="remove" class="danger">Remove</button></div>
+    </form>
+  </dialog>
+  <noscript>This dashboard requires JavaScript.</noscript>
+</body>
+</html>

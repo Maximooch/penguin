@@ -7,23 +7,31 @@ Penguin TUI while preserving explicit routes for headless CLI workflows.
 from __future__ import annotations
 
 import sys
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _FORCE_TUI_ALIASES = {"tui", "ptui"}
 _FORCE_CLI_ALIASES = {"cli", "headless"}
+_DAEMON_COMMANDS = {"daemon", "maintenance", "service"}
 
 _CLI_COMMANDS = {
+    *_DAEMON_COMMANDS,
     "agent",
     "chat",
     "config",
     "coord",
     "help",
+    "mcp",
     "msg",
     "permissions",
     "perf-test",
     "perf_test",
     "profile",
     "project",
+    "runs",
+    "schedule",
     "skill",
 }
 
@@ -35,6 +43,7 @@ _CLI_FLAGS = {
     "--247",
     "--continuous",
     "--continue",
+    "--daemon",
     "--description",
     "--fast-startup",
     "--help",
@@ -115,6 +124,23 @@ def _to_exit_code(value: object) -> int:
 def main_cli(argv: Sequence[str] | None = None) -> int:
     """Run the headless Penguin CLI directly."""
     args = _normalize_argv(argv)
+    if _first_arg(args) in _DAEMON_COMMANDS:
+        from penguin.daemon.cli import main as daemon_main
+
+        return daemon_main(args)
+
+    if (command := _first_arg(args)) in {"runs", "schedule"}:
+        if command == "runs":
+            from .runs import runs_app as client
+        else:
+            from .daemon import schedule_app as client
+
+        try:
+            client(args=args[1:], prog_name=f"penguin {command}")
+        except SystemExit as exc:
+            return _to_exit_code(exc.code)
+        return 0
+
     from .cli import app as cli_app
 
     try:
@@ -181,7 +207,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from penguin.integrations.acp.server import main as acp_main
         except ImportError as exc:
             if exc.name == "acp" or (exc.name or "").startswith("acp."):
-                print("ACP requires the optional extra: pip install 'penguin-ai[acp]'", file=sys.stderr)
+                print(
+                    "ACP requires the optional extra: pip install 'penguin-ai[acp]'",
+                    file=sys.stderr,
+                )
                 return 2
             raise
         return acp_main()

@@ -16,7 +16,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
-from penguin.core_runtime import conversations, process_lifecycle
+from penguin.core_runtime import conversations, goal_authorization, process_lifecycle
+from penguin.core_runtime.goal_attempts import GoalAttempts
+from penguin.core_runtime.goal_budget import (
+    GoalBudgetElapsed,
+    account_progress,
+    budget_result,
+    budget_window,
+    remaining_goal_seconds,
+)
+from penguin.core_runtime.goal_continuation import (
+    confirmed_dead_owner,
+    goal_owner_host,
+    has_unsettled_tools,
+    maybe_continue_goal_if_idle,
+)
 from penguin.core_runtime.session_goal_store import (
     get_session_goal_lock,
     load_session_goal_record,
@@ -24,11 +38,16 @@ from penguin.core_runtime.session_goal_store import (
 )
 from penguin.core_runtime.session_goals import (
     GoalNotFoundError,
+    GoalValidationError,
     goal_status_from_run_result,
 )
 from penguin.llm.runtime import apply_reasoning_variant_override
 from penguin.run_mode import RunMode
-from penguin.system.execution_context import ExecutionContext, execution_context_scope
+from penguin.system.execution_context import (
+    ExecutionContext,
+    execution_context_scope,
+    get_current_execution_context,
+)
 from penguin.web.services.session_events import emit_session_goal_updated_events
 
 if TYPE_CHECKING:
@@ -59,6 +78,7 @@ __all__ = [
     "GoalRunNotFoundError",
     "GoalRunStateError",
     "GoalRunValidationError",
+    "maybe_continue_goal_if_idle",
     "run_session_goal",
 ]
 
@@ -112,7 +132,7 @@ async def _await_with_run_deadline(
     awaitable: Awaitable[_T],
     *,
     started: float,
-    timeout_seconds: int | None,
+    timeout_seconds: float | None,
 ) -> _T:
     """Await one setup/execution step within the run's wall-clock deadline."""
 
@@ -186,7 +206,7 @@ def _directories_match(left: str, right: str) -> bool:
 def goal_run_owner_id(pid: int | None = None) -> str:
     """Return a new goal-run owner id naming this host and a process id."""
 
-    return f"goalowner_{uuid4().hex}@{socket.gethostname()}:{pid or os.getpid()}"
+    return f"goalowner_{uuid4().hex}@{goal_owner_host()}:{pid or os.getpid()}"
 
 
 def _live_owner_pid_elsewhere(owner: Any) -> int | None:
@@ -201,10 +221,15 @@ def _live_owner_pid_elsewhere(owner: Any) -> int | None:
     if not isinstance(owner, str) or "@" not in owner:
         return None
     host, _, pid_text = owner.rpartition("@")[2].rpartition(":")
-    if host != socket.gethostname() or not pid_text.isdigit():
+    if (
+        host not in {socket.gethostname(), goal_owner_host()}
+        or len(pid_text) > 10
+        or not pid_text.isascii()
+        or not pid_text.isdigit()
+    ):
         return None
     pid = int(pid_text)
-    if pid == os.getpid():
+    if pid == os.getpid() or not 0 < pid <= 2**31 - 1:
         return None
     if os.name == "nt":
         import psutil
@@ -241,32 +266,6 @@ def _string(metadata: dict[str, Any], *keys: str) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
-
-
-def _resolve_agent_id(core: Any, manager: Any, metadata: dict[str, Any]) -> str:
-    conversation_manager = getattr(core, "conversation_manager", None)
-    agent_managers = getattr(conversation_manager, "agent_session_managers", {})
-    metadata_agent = _string(metadata, "agent_id", "agentID")
-    if metadata_agent and isinstance(agent_managers, dict) and agent_managers:
-        if metadata_agent not in agent_managers:
-            raise GoalRunStateError(
-                f"Persisted session agent {metadata_agent} is no longer available"
-            )
-        bound_manager = agent_managers.get(metadata_agent)
-        if bound_manager is not None and bound_manager is not manager:
-            raise GoalRunStateError(
-                f"Session agent {metadata_agent} does not own the persisted session"
-            )
-    if metadata_agent:
-        return metadata_agent
-    if isinstance(agent_managers, dict):
-        for agent_id, candidate in agent_managers.items():
-            if candidate is manager and isinstance(agent_id, str) and agent_id:
-                return agent_id
-    current = getattr(conversation_manager, "current_agent_id", None)
-    if isinstance(current, str) and current:
-        return current
-    return str(getattr(getattr(core, "engine", None), "default_agent_id", "default"))
 
 
 def _resolve_scope(
@@ -324,7 +323,12 @@ def _resolve_scope(
             "Persisted session model scope must include both provider and model IDs"
         )
 
-    agent_id = _resolve_agent_id(core, record.manager, session_metadata)
+    try:
+        agent_id = goal_authorization.resolve_goal_agent_id(
+            core, record.manager, session_metadata
+        )
+    except GoalValidationError as exc:
+        raise GoalRunStateError(str(exc)) from exc
     agent_mode = _string(session_metadata, _AGENT_MODE_KEY, "agent_mode") or "build"
     if agent_mode not in {"build", "plan"}:
         raise GoalRunStateError(f"Unsupported persisted agent mode: {agent_mode}")
@@ -364,10 +368,19 @@ async def _resolve_model_runtime(
 
 
 def _goal_prompt(goal: dict[str, Any]) -> str:
+    budget = ""
+    if (remaining := remaining_goal_seconds(goal)) is not None:
+        budget = (
+            f"About {int(remaining)} seconds remain in the wall-clock budget. "
+            "Verify the existing work before repeating any action. Use the remaining "
+            "time to improve and test the result until the acceptance criteria pass. "
+            "Report concrete evidence and any remaining work at each checkpoint.\n"
+        )
     return (
         "You are executing the active session goal.\n\n"
         f"Goal: {goal['objective']}\n"
         f"Status: {goal['status']}\n\n"
+        f"{budget}"
         "Work toward this goal using the available tools. Make concrete progress.\n"
         "When fully satisfied, call finish_task with status done and a concise "
         "user-facing summary.\n"
@@ -421,6 +434,24 @@ def _persisted_result(result: dict[str, Any]) -> dict[str, Any]:
     """Return a bounded, JSON-safe goal result summary for session metadata."""
 
     persisted: dict[str, Any] = {}
+    evidence = result.get("evidence")
+    if result.get("status") == "time_budget_reached" and isinstance(evidence, dict):
+        accounting = {
+            key: value
+            for key in (
+                "attempts",
+                "iterations",
+                "actions",
+                "goal_tokens_used",
+                "time_budget_seconds",
+            )
+            if type(value := evidence.get(key)) is int and value >= 0
+        }
+        deadline = evidence.get("deadline")
+        if isinstance(deadline, str):
+            accounting["deadline"] = deadline[:64]
+        accounting["acceptance_confirmed"] = False
+        persisted["evidence"] = accounting
     for key in ("status", "completion_type", "finish_status"):
         value = result.get(key)
         if isinstance(value, str) and value:
@@ -461,6 +492,8 @@ def _completion_text(
     goal: dict[str, Any],
 ) -> str | None:
     result_status = result.get("status")
+    if result_status == "time_budget_reached":
+        return result.get("message")
     if result_status == "budget_limited":
         token_budget = goal.get("token_budget")
         if isinstance(token_budget, int):
@@ -602,16 +635,29 @@ async def _bind_conversation(
     *,
     session_id: str,
     agent_id: str,
+    require_existing: bool = False,
 ) -> Any:
     conversation_manager = conversations.resolve_conversation_manager(
         core,
         agent_id,
         log=logger,
     )
+    options = {}
+    if require_existing:
+        from penguin.system.session_paths import session_path
+
+        store = conversation_manager.session_manager
+        if not session_path(store.base_path, session_id).is_file():
+            raise GoalRunStateError("Goal session no longer exists")
+        if _factory_accepts(
+            conversations.load_process_conversation, "require_existing_session"
+        ):
+            options["require_existing_session"] = True
     load_result = conversations.load_process_conversation(
         conversation_manager,
         session_id,
         log=logger,
+        **options,
     )
     if not load_result.ok or load_result.scoped_session_id != session_id:
         raise GoalRunStateError(f"Failed to bind goal run to session {session_id}")
@@ -640,6 +686,8 @@ def _finalize_goal_locked(
     claimed_revision: int,
     result: dict[str, Any],
     elapsed_seconds: float,
+    action_start: int,
+    daemon_shutdown: bool,
 ) -> tuple[dict[str, Any] | None, bool, str | None]:
     """Finalize goal state while the caller owns the session goal lock."""
 
@@ -675,8 +723,33 @@ def _finalize_goal_locked(
     updated = deepcopy(latest)
     updated["tokens_used"] += _run_tokens(result)
     updated["time_used_seconds"] += max(elapsed_seconds, 0.0)
+    if updated.get("time_budget_seconds") is not None:
+        records = getattr(record.session, "tool_result_records", ())
+        account_progress(updated, result, recorded_actions=len(records) - action_start)
+        if result.get("status") == "time_budget_reached":
+            result.clear()
+            result.update(budget_result(updated))
     if latest["revision"] == claimed_revision and latest["status"] == "active":
         next_status = goal_status_from_run_result(result)
+        if updated.get("time_budget_seconds") is not None:
+            if result.get("finish_status") == "partial":
+                # A checkpoint cannot override a required clarification, a
+                # provider failure or another explicit stop.
+                next_status = goal_status_from_run_result(
+                    {**result, "finish_status": None}
+                )
+            if daemon_shutdown:
+                next_status = "active"
+            elif next_status == "active" and (
+                result.get("status") in {"iterations_exceeded", "max_iterations"}
+                or not (
+                    result.get("finish_status") == "partial"
+                    or result.get("status") == "partial"
+                )
+            ):
+                # A saved checkpoint can continue. A pending review, ambiguous
+                # response or explicit per-run limit needs an operator.
+                next_status = "paused"
         token_budget = updated.get("token_budget")
         if (
             next_status == "active"
@@ -725,6 +798,9 @@ async def _complete_claimed_goal_run(
     model_id: str | None,
     provider_id: str | None,
     infrastructure_error: Exception | None,
+    action_start: int,
+    daemon_shutdown: bool,
+    attempts: GoalAttempts,
 ) -> dict[str, Any]:
     """Finalize state and transcript while the caller owns the session gate."""
 
@@ -732,6 +808,12 @@ async def _complete_claimed_goal_run(
     lock = get_session_goal_lock(core, session_id)
     try:
         async with lock:
+            if await asyncio.to_thread(attempts.held):
+                daemon_shutdown = False
+                result = {
+                    "status": "uncertain_tool_outcome",
+                    "message": "Inspect this Run's actions before resuming the goal.",
+                }
             final_goal, goal_changed, completion_text = _finalize_goal_locked(
                 core,
                 session_id,
@@ -740,6 +822,8 @@ async def _complete_claimed_goal_run(
                 claimed_revision=claimed_revision,
                 result=result,
                 elapsed_seconds=elapsed,
+                action_start=action_start,
+                daemon_shutdown=daemon_shutdown,
             )
 
             completion_error: GoalRunExecutionError | None = None
@@ -769,9 +853,16 @@ async def _complete_claimed_goal_run(
         raise GoalRunExecutionError(str(infrastructure_error)) from infrastructure_error
     if completion_error is not None:
         raise completion_error
+    status = final_goal["status"] if final_goal is not None else "cleared"
+    if (
+        status == "paused"
+        and completion_text
+        and result.get("status") == "time_budget_reached"
+    ):
+        status = "time_budget_reached"
     return {
         "goal": final_goal,
-        "status": final_goal["status"] if final_goal is not None else "cleared",
+        "status": status,
         "result": _persisted_result(result),
     }
 
@@ -783,6 +874,7 @@ async def run_session_goal(
     max_iterations: int | None = None,
     timeout_seconds: int | None = None,
     directory: str | None = None,
+    continuation: bool = False,
     run_mode_factory: Callable[..., Any] = RunMode,
 ) -> dict[str, Any]:
     """Run a persisted active goal until a configured or terminal outcome."""
@@ -803,6 +895,8 @@ async def run_session_goal(
     request_gate: asyncio.Lock | None = None
     gate_acquired = False
     admission_failed = False
+    daemon_shutdown = False
+    permit = None
     result: dict[str, Any] = {"status": "error", "message": "Goal run failed"}
     infrastructure_error: Exception | None = None
     model_config: Any | None = None
@@ -820,6 +914,16 @@ async def run_session_goal(
         started=started,
         timeout_seconds=resolved_timeout,
     ):
+        if continuation:
+            if (
+                session_id in process_lifecycle.busy_session_ids(core)
+                or process_lifecycle.get_session_request_gate(core, session_id).locked()
+                or getattr(core, "_goal_supervisor_stopping", False)
+            ):
+                raise GoalRunConflictError("Session is busy or shutting down")
+            permit = goal_authorization.approved_session(core, session_id)
+            if permit is None:
+                raise GoalRunStateError("No matching local continuation authorization")
         try:
             (
                 _session,
@@ -850,6 +954,29 @@ async def run_session_goal(
             raise GoalRunNotFoundError(str(exc)) from exc
         current = record.goal
         assert current is not None
+        caller = get_current_execution_context()
+        if caller is not None:
+            if caller.session_id and caller.session_id != session_id:
+                raise GoalRunConflictError("Goal belongs to another session")
+            if caller.agent_id and caller.agent_id != agent_id:
+                raise GoalRunConflictError("Goal belongs to another agent")
+            if caller.agent_mode and caller.agent_mode != agent_mode:
+                raise GoalRunConflictError("Goal belongs to another agent mode")
+            if caller.allowed_roots is not None and not any(
+                Path(resolved_directory).is_relative_to(root)
+                for root in caller.allowed_roots
+            ):
+                raise GoalRunStateError("Goal is outside the calling execution roots")
+        if current.get("time_budget_seconds") or (
+            caller and caller.allowed_roots is not None
+        ):
+            allowed_roots = (resolved_directory,)
+        if continuation and (not permit or permit["goal_id"] != current["id"]):
+            raise GoalRunConflictError("Authorized goal was replaced")
+        action_start = len(getattr(record.session, "tool_result_records", ()))
+        attempts = await asyncio.to_thread(
+            GoalAttempts, core, session_id, current["id"]
+        )
 
         active_run_id = current.get("active_run_id")
         if active_run_id:
@@ -858,6 +985,12 @@ async def run_session_goal(
                 and live_runs.get(session_id) == active_run_id
             ):
                 raise GoalRunConflictError("Goal is already running")
+            if continuation and not confirmed_dead_owner(
+                current.get("active_run_owner")
+            ):
+                raise GoalRunConflictError(
+                    "Cannot confirm the previous goal owner exited"
+                )
             live_pid = _live_owner_pid_elsewhere(current.get("active_run_owner"))
             if live_pid is not None:
                 raise GoalRunConflictError(
@@ -872,6 +1005,18 @@ async def run_session_goal(
                 "status": "orphaned_run",
                 "message": "Recovered an unfinished goal run after server restart",
             }
+            held = await asyncio.to_thread(attempts.recover, active_run_id)
+            if held or (held is None and has_unsettled_tools(record.session)):
+                recovered["last_result"] = {
+                    "status": "uncertain_tool_outcome",
+                    "message": "Review unfinished tool calls before resuming.",
+                }
+            elif continuation:
+                recovered["status"] = "active"
+                recovered["last_result"] = {
+                    "status": "interrupted",
+                    "message": "Recovered an interrupted attempt after restart.",
+                }
             recovered["revision"] += 1
             recovered["updated_at"] = _timestamp()
             if not save_session_goal(
@@ -884,10 +1029,20 @@ async def run_session_goal(
             ):
                 raise GoalRunConflictError("Goal changed during orphan recovery")
             await _emit_goal_events_bounded(core, session_id, recovered)
+            if continuation:
+                return {
+                    "goal": recovered,
+                    "status": recovered["last_result"]["status"],
+                    "result": recovered["last_result"],
+                }
         elif current["status"] != "active":
             raise GoalRunStateError(f"Goal status {current['status']} is not runnable")
+        elif await asyncio.to_thread(attempts.held):
+            raise GoalRunConflictError(
+                "Another goal Run is active or its actions need reconciliation"
+            )
         else:
-            if process_lifecycle.session_has_active_request(core, session_id):
+            if session_id in process_lifecycle.busy_session_ids(core):
                 raise GoalRunConflictError("Session already has active work")
             request_gate = process_lifecycle.get_session_request_gate(
                 core,
@@ -897,9 +1052,28 @@ async def run_session_goal(
                 raise GoalRunConflictError("Session request gate is already reserved")
 
             token_budget = current.get("token_budget")
-            if isinstance(token_budget, int) and current["tokens_used"] >= token_budget:
+            expired = remaining_goal_seconds(current) == 0
+            unsettled = continuation and has_unsettled_tools(record.session)
+            if (
+                expired
+                or unsettled
+                or (
+                    isinstance(token_budget, int)
+                    and current["tokens_used"] >= token_budget
+                )
+            ):
                 limited = deepcopy(current)
                 limited["status"] = "budget_limited"
+                if expired or unsettled:
+                    limited["status"] = "paused"
+                    limited["last_result"] = (
+                        budget_result(limited)
+                        if expired
+                        else {
+                            "status": "uncertain_tool_outcome",
+                            "message": "Review unfinished calls before resuming.",
+                        }
+                    )
                 limited["revision"] += 1
                 limited["updated_at"] = _timestamp()
                 if not save_session_goal(
@@ -911,6 +1085,12 @@ async def run_session_goal(
                 ):
                     raise GoalRunConflictError("Goal changed before budget update")
                 await _emit_goal_events_bounded(core, session_id, limited)
+                if expired or unsettled:
+                    return {
+                        "goal": limited,
+                        "status": limited["last_result"]["status"],
+                        "result": limited["last_result"],
+                    }
             else:
                 # Take the gate before recording the claim, in this task: an
                 # unlocked gate is taken without waiting, so no request can
@@ -938,18 +1118,30 @@ async def run_session_goal(
                 claimed["active_run_started_at"] = _timestamp()
                 claimed["last_run_id"] = run_id
                 claimed["updated_at"] = _timestamp()
-                if not save_session_goal(
-                    core,
-                    session_id,
-                    claimed,
-                    expected_goal_id=current["id"],
-                    expected_revision=current["revision"],
-                ):
+                if "time_budget_seconds" in claimed:
+                    claimed["budget_attempts"] += 1
+                try:
+                    if not save_session_goal(
+                        core,
+                        session_id,
+                        claimed,
+                        expected_goal_id=current["id"],
+                        expected_revision=current["revision"],
+                    ):
+                        raise GoalRunConflictError(
+                            "Goal changed before execution started"
+                        )
+                except BaseException:
                     request_gate.release()
                     gate_acquired = False
-                    raise GoalRunConflictError("Goal changed before execution started")
+                    raise
                 live_runs[session_id] = run_id
                 try:
+                    admission_timeout = resolved_timeout
+                    budget_left = remaining_goal_seconds(claimed)
+                    if budget_left is not None:
+                        ceiling = budget_left + (time.monotonic() - started)
+                        admission_timeout = min(resolved_timeout or ceiling, ceiling)
                     tracked = await _await_with_run_deadline(
                         process_lifecycle.register_opencode_process_request(
                             core,
@@ -957,12 +1149,12 @@ async def run_session_goal(
                             asyncio.current_task(),
                         ),
                         started=started,
-                        timeout_seconds=resolved_timeout,
+                        timeout_seconds=admission_timeout,
                     )
                     await _await_with_run_deadline(
                         _emit_goal_events_bounded(core, session_id, claimed),
                         started=started,
-                        timeout_seconds=resolved_timeout,
+                        timeout_seconds=admission_timeout,
                     )
                 except _GoalRunDeadlineExceeded:
                     admission_failed = True
@@ -973,6 +1165,8 @@ async def run_session_goal(
                         ),
                         "completion_type": "timeout",
                     }
+                    if budget_left is not None and admission_timeout == ceiling:
+                        result = budget_result(claimed)
                 except asyncio.CancelledError:
                     admission_failed = True
                     result = {
@@ -1003,6 +1197,13 @@ async def run_session_goal(
             1,
         )
 
+    require_existing = bool(
+        claimed.get("time_budget_seconds")
+        or (caller and getattr(caller, "require_existing_session", False))
+    )
+    strict_scope = {}
+    if _factory_accepts(ExecutionContext, "require_existing_session"):
+        strict_scope["require_existing_session"] = require_existing
     execution_context = ExecutionContext(
         session_id=session_id,
         conversation_id=session_id,
@@ -1013,6 +1214,14 @@ async def run_session_goal(
         workspace_root=resolved_directory,
         request_id=run_id,
         allowed_roots=allowed_roots,
+        permission_mode=caller.permission_mode if caller else None,
+        approval_policy=caller.approval_policy if caller else None,
+        subagents_enabled=(
+            caller.subagents_enabled
+            if caller
+            else (permit or {}).get("subagents_enabled")
+        ),
+        **strict_scope,
     )
     context = {
         "run_kind": "session_goal",
@@ -1029,56 +1238,71 @@ async def run_session_goal(
     }
     if remaining_budget is not None:
         context["run_token_budget"] = remaining_budget
+    if "time_budget_deadline" in claimed:
+        context["time_budget_deadline"] = claimed["time_budget_deadline"]
 
     try:
         if not admission_failed:
             with execution_context_scope(execution_context):
-                (
-                    model_config,
-                    api_client,
-                    provider_id,
-                    model_id,
-                    variant,
-                ) = await _await_with_run_deadline(
-                    _resolve_model_runtime(core, session_metadata),
-                    started=started,
-                    timeout_seconds=resolved_timeout,
-                )
-                if provider_id:
-                    context["provider_id"] = provider_id
-                if model_id:
-                    context["model_id"] = model_id
-                if variant:
-                    context["variant"] = variant
+                async with budget_window(core, session_id, claimed):
+                    (
+                        model_config,
+                        api_client,
+                        provider_id,
+                        model_id,
+                        variant,
+                    ) = await _await_with_run_deadline(
+                        _resolve_model_runtime(core, session_metadata),
+                        started=started,
+                        timeout_seconds=resolved_timeout,
+                    )
+                    if provider_id:
+                        context["provider_id"] = provider_id
+                    if model_id:
+                        context["model_id"] = model_id
+                    if variant:
+                        context["variant"] = variant
 
-                await _await_with_run_deadline(
-                    _bind_conversation(
+                    await _await_with_run_deadline(
+                        _bind_conversation(
+                            core,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            require_existing=bool(
+                                require_existing
+                                and getattr(record.manager, "base_path", None)
+                            ),
+                        ),
+                        started=started,
+                        timeout_seconds=resolved_timeout,
+                    )
+                    run_mode = _make_run_mode(
+                        run_mode_factory,
                         core,
-                        session_id=session_id,
-                        agent_id=agent_id,
-                    ),
-                    started=started,
-                    timeout_seconds=resolved_timeout,
-                )
-                run_mode = _make_run_mode(
-                    run_mode_factory,
-                    core,
-                    max_iterations=resolved_iterations,
-                    api_client=api_client,
-                    model_config=model_config,
-                )
-                result_value = await _await_with_run_deadline(
-                    run_mode.start(
-                        name=f"Session goal: {claimed['objective']}",
-                        description=_goal_prompt(claimed),
-                        context=context,
-                    ),
-                    started=started,
-                    timeout_seconds=resolved_timeout,
-                )
-                if not isinstance(result_value, dict):
-                    raise GoalRunExecutionError("RunMode returned a non-object result")
-                result = result_value
+                        max_iterations=resolved_iterations,
+                        api_client=api_client,
+                        model_config=model_config,
+                    )
+                    result_value = await _await_with_run_deadline(
+                        attempts.execute(
+                            run_id,
+                            agent_id,
+                            lambda: run_mode.start(
+                                name=f"Session goal: {claimed['objective']}",
+                                description=_goal_prompt(claimed),
+                                context=context,
+                            ),
+                        ),
+                        started=started,
+                        timeout_seconds=resolved_timeout,
+                    )
+                    if not isinstance(result_value, dict):
+                        raise GoalRunExecutionError(
+                            "RunMode returned a non-object result"
+                        )
+                    result = result_value
+    except GoalBudgetElapsed:
+        result = budget_result(claimed)
     except _GoalRunDeadlineExceeded:
         result = {
             "status": "timeout",
@@ -1102,12 +1326,23 @@ async def run_session_goal(
     finally:
         _discard_pending_scope(core, run_id, agent_id)
 
+    if (
+        continuation
+        and getattr(core, "_goal_supervisor_stopping", False)
+        and (result.get("status") in {"cancelled", "interrupted", "stopped", "aborted"})
+    ):
+        daemon_shutdown = True
+        result = {
+            "status": "interrupted",
+            "message": "Saved progress during daemon shutdown.",
+            "completion_type": "daemon_shutdown",
+        }
     completion_task = asyncio.create_task(
         _complete_claimed_goal_run(
             core,
             session_id,
             claimed=claimed,
-            claimed_revision=claimed_revision,
+            claimed_revision=claimed["revision"],
             run_id=run_id,
             result=result,
             started=started,
@@ -1117,6 +1352,9 @@ async def run_session_goal(
             model_id=model_id,
             provider_id=provider_id,
             infrastructure_error=infrastructure_error,
+            action_start=action_start,
+            daemon_shutdown=daemon_shutdown,
+            attempts=attempts,
         )
     )
     cancellation: asyncio.CancelledError | None = None

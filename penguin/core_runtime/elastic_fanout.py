@@ -799,8 +799,15 @@ def build_elastic_fanout_spec(tool_manager: Any) -> Any:
         requested_concurrency = int(req_conc) if isinstance(req_conc, int) else None
 
         async def _exec_read(tool_name: str, tool_args: dict[str, Any]) -> Any:
-            return await asyncio.to_thread(
-                tool_manager.execute_tool, tool_name, tool_args, context
+            from penguin.runtime.action_execution import dispatch_child
+
+            async def invoke(name: str, args: dict[str, Any]) -> Any:
+                return await asyncio.to_thread(
+                    tool_manager.execute_tool, name, args, context
+                )
+
+            return await dispatch_child(
+                f"read_{uuid.uuid4().hex}", tool_name, tool_args, invoke
             )
 
         primary_mc = getattr(getattr(tool_manager, "config", None), "model_config", None)

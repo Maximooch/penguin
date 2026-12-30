@@ -147,6 +147,11 @@ class AsyncToolDispatcher:
         context: dict[str, Any] | None = None,
     ) -> str | dict[str, Any]:
         """Resolve permissions on the event loop before starting any worker."""
+        from penguin.runtime.action_execution import (
+            authorize_dispatch,
+            current_dispatch,
+            reject_dispatch,
+        )
         from penguin.security.tool_approval import (
             approval_identity,
             authorized_call,
@@ -156,9 +161,11 @@ class AsyncToolDispatcher:
         manager = self._tool_manager
         name = manager._canonical_tool_name(tool_name)
         if not manager.tool_capability_policy.allows(tool_name, name):
+            reject_dispatch()
             return manager.tool_capability_policy.denial_json(tool_name)
         ctx = manager._merged_execution_context(context)
         if name in SUBAGENT_TOOL_NAMES and not subagents_enabled(ctx):
+            reject_dispatch()
             return json.dumps(disabled_subagent_result(name))
         root = manager._resolve_file_root(ctx)
         for key in ("directory", "project_root", "workspace_root"):
@@ -183,8 +190,10 @@ class AsyncToolDispatcher:
         if response is not None:
             payload = json.loads(response) if isinstance(response, str) else response
             if payload.get("status") != "pending_approval" or not ctx.get("session_id"):
+                reject_dispatch()
                 return response
             if not await wait_for_tool_approval(response):
+                reject_dispatch()
                 return json.dumps(
                     {
                         "error": "permission_denied",
@@ -192,6 +201,8 @@ class AsyncToolDispatcher:
                         "reason": "The permission request was rejected or expired.",
                     }
                 )
+        if current_dispatch() is not None:
+            await asyncio.to_thread(authorize_dispatch, name, arguments, resources)
         with authorized_call(name, arguments, ctx, resources):
             from penguin.tools.providers.client import active_client_tools
 

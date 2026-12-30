@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from penguin.system.process_owner import owner_has_exited
 
+from .actions import action_hold
 from .attempts import claim_attempt, settle_attempt
 from .evidence import list_evidence
 from .lifecycle import (
@@ -19,6 +20,7 @@ from .lifecycle import (
 )
 from .lifecycle.decisions import evaluate_run_staleness
 from .persistence import append_event
+from .verification_plans import assess
 
 if TYPE_CHECKING:
     import sqlite3
@@ -31,9 +33,12 @@ __all__ = ["RecoveryResult", "recovery_sweep"]
 
 logger = logging.getLogger(__name__)
 _PAGE_SIZE = 128
+# Scheduled Runs are recovered with their delivery reservation under the
+# scheduler's project lock. A workspace sweep cannot claim that authority.
 _CANDIDATES = """
 WITH candidates(id) AS (
-    SELECT rowid FROM runtime_jobs WHERE rowid > ?1 AND status IN
+    SELECT rowid FROM runtime_jobs
+    WHERE rowid > ?1 AND kind != 'scheduled_job' AND status IN
         ('pending','queued','starting','running','cancelling','cancel_requested')
     UNION
     SELECT r.rowid FROM tasks t
@@ -74,7 +79,14 @@ def _defer(
         )
 
 
-def _ready(db: sqlite3.Connection, run: RuntimeJobRecord, task: Task) -> bool:
+def _ready(
+    db: sqlite3.Connection, storage: ProjectStorage, run: RuntimeJobRecord, task: Task
+) -> bool:
+    acceptance = assess(db, storage, run.job_id, task.id)
+    if action_hold(db, f"task:{task.id}") or (
+        acceptance.required and acceptance.status != "verified"
+    ):
+        return False
     records = list_evidence(db, run.job_id)
     if (
         not records
@@ -114,6 +126,10 @@ def _reconcile_task(
     ).fetchone()
     if not row:
         return False
+    if db.execute(
+        "SELECT 1 FROM verification_submissions WHERE run_id=?", (run.job_id,)
+    ).fetchone():
+        return False
     current = claim_attempt(db, storage, run.task_id)
     if not current or current.job_id != run.job_id:
         _defer(db, run, now, "newer_claim")
@@ -135,7 +151,7 @@ def _reconcile_task(
         _defer(db, run, now, "another_attempt_active")
         return False
     if run.status in {"completed", "succeeded", "pending_review"}:
-        if _ready(db, run, task):
+        if _ready(db, storage, run, task):
             target, reason = TaskStatus.PENDING_REVIEW, "evidence_verified"
         else:
             target, reason = TaskStatus.FAILED, "missing_review_evidence"
@@ -172,6 +188,13 @@ def _reconcile_task(
     if changed.rowcount != 1:
         return False
     storage._insert_state_transition(db, task.id, transition)
+    if target == TaskStatus.PENDING_REVIEW:
+        db.execute(
+            """INSERT OR IGNORE INTO run_reviews(run_id,task_id,decision,report_id)
+               VALUES(?,?,'pending',(SELECT report_id FROM verification_reports
+               WHERE run_id=? ORDER BY rowid DESC LIMIT 1))""",
+            (run.job_id, task.id, run.job_id),
+        )
     append_event(
         db, run.job_id, f"task.{target.value}", run.status, now.isoformat(), reason
     )

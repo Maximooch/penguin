@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from penguin.core_runtime import session_lookup
+from penguin.core_runtime import goal_authorization, session_lookup
+from penguin.core_runtime.goal_budget import live_budget
 from penguin.core_runtime.session_goals import (
     GOAL_METADATA_KEY,
     UNFINISHED_GOAL_STATUSES,
@@ -17,17 +19,24 @@ from penguin.core_runtime.session_goals import (
     GoalValidationError,
     create_goal,
     normalize_goal,
+    remaining_goal_seconds,
+    set_goal_time_budget,
     transition_goal_status,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 __all__ = [
     "SessionGoalRecord",
     "clear_session_goal",
     "get_session_goal_lock",
+    "goal_write_guard",
     "load_session_goal",
     "load_session_goal_record",
     "save_session_goal",
     "set_session_goal",
+    "sync_goal_authorization",
 ]
 
 
@@ -54,24 +63,11 @@ def get_session_goal_lock(core: Any, session_id: str) -> asyncio.Lock:
     return lock
 
 
-def _load_without_switching(manager: Any, session_id: str) -> Any | None:
-    previous = getattr(manager, "current_session", None)
-    try:
-        loader = getattr(manager, "load_session", None)
-        session = loader(session_id) if callable(loader) else None
-        if session is None or str(getattr(session, "id", "")) != session_id:
-            return None
-        return session
-    finally:
-        if hasattr(manager, "current_session"):
-            manager.current_session = previous
-
-
 def _session_store(core: Any, session_id: str) -> tuple[Any, Any]:
     session, manager = session_lookup.find_session_store(
         core,
         session_id,
-        load_session=_load_without_switching,
+        load_session=session_lookup.load_without_switching,
     )
     if session is None or manager is None:
         raise GoalNotFoundError(f"Session {session_id} not found")
@@ -163,6 +159,44 @@ def _persist_metadata_goal(
         ) from exc
 
 
+@contextmanager
+def goal_write_guard(
+    record: SessionGoalRecord, *, adding_budget: bool = False
+) -> Iterator[None]:
+    """Check the native primary under the same lock used to commit changes.
+
+    A second process may retain an old in-memory session while the daemon has
+    claimed, paused or completed a timed goal. Never let that cache overwrite
+    the current checkpoint or resurrect a deleted primary.
+    """
+    transaction = getattr(record.manager, "transaction", None)
+    if not callable(transaction):
+        yield
+        return
+    from penguin.system.session_paths import session_path
+    from penguin.system.state import Session
+
+    timed = adding_budget or (record.goal or {}).get("time_budget_seconds")
+    with transaction():
+        try:
+            path = session_path(record.manager.base_path, record.session.id)
+            disk = Session.from_json(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            if timed or record.goal is not None:
+                raise GoalConflictError("Goal session no longer exists") from exc
+        except (OSError, ValueError, TypeError) as exc:
+            raise GoalPersistenceError("Could not verify current session goal") from exc
+        else:
+            persisted = normalize_goal(disk.metadata.get(GOAL_METADATA_KEY))
+            if disk.id != record.session.id or persisted != record.goal:
+                raise GoalConflictError("Session goal changed in another process")
+            if timed and disk.metadata.get("directory") != record.session.metadata.get(
+                "directory"
+            ):
+                raise GoalConflictError("Session goal directory changed")
+        yield
+
+
 def save_session_goal(
     core: Any,
     session_id: str,
@@ -188,8 +222,27 @@ def save_session_goal(
     if expected_run_id is not None and current.get("active_run_id") != expected_run_id:
         return False
 
-    _persist_metadata_goal(session, manager, normalized)
+    record = SessionGoalRecord(session, manager, current)
+    try:
+        with goal_write_guard(record):
+            with goal_authorization.advance_checkpoint(core, record, normalized):
+                _persist_metadata_goal(session, manager, normalized)
+            if current.get("time_budget_seconds") and normalized["status"] != "active":
+                goal_authorization.revoke(core, session_id, current["id"])
+    except GoalConflictError:
+        return False
     return True
+
+
+def sync_goal_authorization(
+    core: Any, record: SessionGoalRecord, updated: dict[str, Any] | None
+) -> None:
+    """Reconcile a user mutation after its transcript and goal are durable."""
+    previous = record.goal
+    if updated and updated.get("time_budget_seconds") and updated["status"] == "active":
+        goal_authorization.enroll(core, record, updated)
+    elif previous and previous.get("time_budget_seconds"):
+        goal_authorization.revoke(core, record.session.id, previous["id"])
 
 
 def set_session_goal(
@@ -200,6 +253,7 @@ def set_session_goal(
     status: str | None = None,
     replace: bool = False,
     token_budget: int | None = None,
+    time_budget_seconds: int | None = None,
     metadata: dict[str, Any] | None = None,
     persist: bool = True,
 ) -> dict[str, Any]:
@@ -212,9 +266,13 @@ def set_session_goal(
     session, manager = _session_store(core, session_id)
     session_metadata = _metadata(session)
     current = _goal_from_metadata(session_metadata, require_goal=False)
+    record = SessionGoalRecord(session=session, manager=manager, goal=current)
+    active_window = None
 
     if objective is not None and status is not None:
         raise GoalValidationError("objective and status cannot be updated together")
+    if status is not None and time_budget_seconds is not None:
+        raise GoalValidationError("status and time budget cannot be updated together")
 
     if objective is not None:
         if current is not None and current.get("active_run_id"):
@@ -230,6 +288,7 @@ def set_session_goal(
             objective,
             revision=next_revision,
             token_budget=token_budget,
+            time_budget_seconds=time_budget_seconds,
             metadata=metadata,
         )
     elif status is not None:
@@ -244,11 +303,30 @@ def set_session_goal(
         }:
             raise GoalConflictError("Goal is currently running")
         goal = transition_goal_status(current, status, actor="user")
+        if goal["status"] == "active" and remaining_goal_seconds(goal) == 0:
+            raise GoalConflictError("Set a new time budget before resuming this goal")
+    elif time_budget_seconds is not None:
+        if current is None:
+            raise GoalNotFoundError("Session goal not found")
+        active_window = live_budget(core, session_id, current)
+        goal = set_goal_time_budget(current, time_budget_seconds)
     else:
-        raise GoalValidationError("objective or status is required")
+        raise GoalValidationError(
+            "objective, status or time_budget_seconds is required"
+        )
 
+    if goal.get("time_budget_seconds") and goal["status"] == "active":
+        goal_authorization.validate_enrollment(core, record)
     if persist:
-        _persist_metadata_goal(session, manager, goal)
+        with goal_write_guard(record, adding_budget=time_budget_seconds is not None):
+            _persist_metadata_goal(session, manager, goal)
+            try:
+                sync_goal_authorization(core, record, goal)
+            except (GoalPersistenceError, GoalValidationError, OSError):
+                _persist_metadata_goal(session, manager, current)
+                raise
+            if active_window is not None:
+                active_window.arm(goal)
     else:
         session_metadata[GOAL_METADATA_KEY] = deepcopy(goal)
     return goal
@@ -270,7 +348,10 @@ def clear_session_goal(
     if current is not None and current.get("active_run_id"):
         raise GoalConflictError("Goal is currently running")
     if persist:
-        _persist_metadata_goal(session, manager, None)
+        record = SessionGoalRecord(session, manager, current)
+        with goal_write_guard(record):
+            _persist_metadata_goal(session, manager, None)
+            sync_goal_authorization(core, record, None)
     else:
         metadata.pop(GOAL_METADATA_KEY, None)
     return True

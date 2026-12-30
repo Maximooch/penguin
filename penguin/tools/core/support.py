@@ -87,6 +87,11 @@ def create_file(
     content: str = "",
     workspace_path: Optional[str] = None,
 ) -> str:
+    import locale
+
+    from penguin.runtime.action_files import stage_edits
+    from penguin.runtime.actions import ActionBlocked
+
     try:
         logging.getLogger(__name__).debug(
             f"Attempting to create file at: {os.path.abspath(path)}"
@@ -104,10 +109,17 @@ def create_file(
             root_pref=root_pref,
             cwd_override=workspace_path,
         )
+        stage_edits(
+            [{"resolved_path": safe_path, "new_content": content}],
+            workspace_path,
+            encoding=locale.getpreferredencoding(False),
+        )
         safe_path.parent.mkdir(parents=True, exist_ok=True)
         with open(safe_path, "w") as f:
             f.write(content)
         return f"File created successfully at {os.path.abspath(safe_path)}"
+    except ActionBlocked:
+        raise
     except Exception as e:
         return f"Error creating file: {str(e)}\nStack trace: {traceback.format_exc()}"
 

@@ -17,6 +17,7 @@ TERMINAL_RUNTIME_JOB_STATUSES = frozenset(
         "succeeded",
         "failed",
         "cancelled",
+        "interrupted",
         "stale",
         "timed_out",
         "skipped",

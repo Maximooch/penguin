@@ -4,6 +4,15 @@ Penguin's project subsystem manages projects and tasks with a SQLite backend and
 
 ---
 
+## Run inspection
+
+`ProjectManager.runs` reads the workspace [Run journal](../usage/task_management.md#run-history).
+For a [scheduled occurrence](../usage/gateway.md#inspect-a-scheduled-run),
+pass the ID from `penguin schedule runs NAME` to `runs.get(run_id)`,
+`runs.events(run_id)`, `runs.evidence(run_id)` or `runs.cancel(run_id)`.
+Cancellation requests stop one execution and preserve the recurring schedule.
+The event stream records delivery separately from execution.
+
 ## Quick-start
 ```python
 from uuid import uuid4

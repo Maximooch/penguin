@@ -39,6 +39,7 @@ penguin_workspace/
 # Local config files – users should not commit personal config
 penguin/penguin/config.yml
 penguin/config.yml
+.penguin/workspace/MEMORY.md
 
 # Embeddings
 embeddings/

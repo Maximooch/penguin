@@ -24,7 +24,6 @@ from penguin.constants import UI_ASYNC_SLEEP_SECONDS
 import re
 import time
 
-# Removed unused: import multiprocessing as mp
 from typing import (
     Any,
     Awaitable,
@@ -38,15 +37,16 @@ from typing import (
 )
 from penguin.utils.errors import LLMEmptyResponseError
 
-from penguin.system.conversation_manager import ConversationManager  # type: ignore
-from penguin.utils.parser import (  # type: ignore
+from penguin.system.conversation import ConversationSystem
+from penguin.system.conversation_manager import ConversationManager
+from penguin.utils.parser import (
     ActionExecutor,
     ActionType,
     CodeActAction,
     parse_action,
 )
-from penguin.system.state import MessageCategory  # type: ignore
-from penguin.llm.api_client import APIClient  # type: ignore
+from penguin.system.state import MessageCategory
+from penguin.llm.api_client import APIClient
 from penguin.llm.contracts import FinishReason, LLMProviderError
 from penguin.system.context_epoch import ContextEpoch
 from penguin.system.request_prefix import RequestPrefix
@@ -617,6 +617,10 @@ class _ScopedConversationManager:
             conversation = getattr(base_manager, "conversation", None)
         self._replay_owner = conversation
         self._conversation = self._clone_conversation(conversation)
+        if self._conversation is not conversation and isinstance(
+            self._conversation, ConversationSystem
+        ):
+            self._conversation.bootstrap_agent_id = agent_id
 
     def _clone_conversation(self, conversation: Any) -> Any:
         if conversation is None:

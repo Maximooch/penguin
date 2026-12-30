@@ -10,11 +10,19 @@ from urllib.parse import quote
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Sequence
+    from pathlib import Path
 
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
+    from .action_files import FileObservation
+    from .actions import Action, ActionResolution
+    from .connectors import KeyedConnector
     from .evidence import TaskEvidence
+    from .outcomes import Completion
+    from .verification_plans import Acceptance
+    from .verifiers import Check
 
 __all__ = ["Run", "RunEvent", "Runs", "public_status"]
 
@@ -85,7 +93,10 @@ class Run:
     def to_dict(self) -> dict[str, Any]:
         """Include stable public links without exposing database identifiers."""
         prefix = f"/api/v1/runs/{quote(self.run_id, safe='')}"
-        links = {"events": f"{prefix}/events", "evidence": f"{prefix}/evidence"}
+        links = {
+            key: f"{prefix}/{key}"
+            for key in ("events", "evidence", "actions", "completion")
+        }
         if self.task_id:
             links["task"] = f"/api/v1/tasks/{quote(self.task_id, safe='')}"
         return {**asdict(self), "id": self.run_id, "links": links}
@@ -128,6 +139,74 @@ class Runs:
         record = self.storage.get_runtime_job(run_id)
         return Run.from_record(record) if record else None
 
+    def actions(
+        self, run_id: str, *, limit: int = 100, offset: int = 0
+    ) -> list[Action]:
+        """List durable intents and receipts without exposing arguments or output."""
+        from .actions import list_actions
+
+        with self.storage._get_connection() as db:
+            return list_actions(db, run_id, limit=limit, offset=offset)
+
+    def approve_checks(self, task_id: str, checks: Sequence[Check]) -> str:
+        """Pin one operator-owned verifier per task criterion before execution."""
+        from .verification_plans import approve_checks
+
+        return approve_checks(self.storage, task_id, checks)
+
+    def verify(self, run_id: str) -> Acceptance:
+        """Run the approved checks locally and retain new immutable observations."""
+        from .verification_plans import verify
+
+        return verify(self.storage, run_id)
+
+    def completion(self, run_id: str) -> Completion | None:
+        """Inspect execution, independent acceptance, review and delivery."""
+        from .outcomes import completion
+
+        return completion(self.storage, run_id)
+
+    async def reconcile_connector(
+        self,
+        run_id: str,
+        operation_id: str,
+        connector: KeyedConnector,
+        payload: bytes,
+        *,
+        retry: bool = False,
+    ) -> str:
+        """Ask a trusted recipient for a receipt under current permissions."""
+        from .connectors import reconcile_connector
+
+        return await reconcile_connector(
+            self.storage, run_id, operation_id, connector, payload, retry=retry
+        )
+
+    def reconcile_files(
+        self, run_id: str, operation_id: str, *, root: Path
+    ) -> list[FileObservation]:
+        """Compare a held edit under the operator's currently authorized root."""
+        from .action_files import reconcile_files
+
+        return reconcile_files(self.storage, run_id, operation_id, root)
+
+    def resolve_action(
+        self,
+        run_id: str,
+        operation_id: str,
+        decision: ActionResolution,
+        *,
+        proof: str,
+    ) -> Action:
+        """Settle an uncertain effect after an independent operator observation."""
+        from .actions import resolve_action
+
+        with self.storage._get_connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            action = resolve_action(db, run_id, operation_id, decision, proof)
+            db.commit()
+            return action
+
     def evidence(self, run_id: str) -> list[TaskEvidence]:
         """Read workspace-local evidence including bounded private review details."""
         from .evidence import list_evidence
@@ -157,7 +236,14 @@ class Runs:
             if (
                 decision is None
                 or record.process_owner is None
-                or record.kind not in {"task_execution", "runmode_task", "automation"}
+                or record.kind
+                not in {
+                    "task_execution",
+                    "runmode_task",
+                    "automation",
+                    "scheduled_job",
+                    "session_goal",
+                }
             ):
                 raise ValueError("This attempt cannot accept cancellation")
             record = replace(
@@ -179,10 +265,18 @@ class Runs:
         task_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
+        needs_attention: bool = False,
     ) -> list[Run]:
         """Filter before limiting, including legacy spellings of public statuses."""
         query = "SELECT * FROM runtime_jobs WHERE 1=1"
         params: list[Any] = []
+        if needs_attention:
+            query += (
+                " AND (EXISTS(SELECT 1 FROM run_actions a WHERE "
+                "a.run_id=runtime_jobs.job_id AND a.review_required=1) "
+                "OR EXISTS(SELECT 1 FROM verification_submissions s "
+                "WHERE s.run_id=runtime_jobs.job_id))"
+            )
         for column, value in (("project_id", project_id), ("task_id", task_id)):
             if value is not None:
                 query += f" AND {column}=?"

@@ -1451,7 +1451,11 @@ class Config:
         if not isinstance(config_data, dict):
             config_data = {}
 
-        if not config_data:
+        # A daemon or service may supply the model entirely through the
+        # environment before its first project configuration file exists.
+        if not config_data and not (
+            os.getenv("PENGUIN_DEFAULT_MODEL") or os.getenv("PENGUIN_DEFAULT_PROVIDER")
+        ):
             logging.getLogger(__name__).warning(
                 "No resolved config found. Falling back to environment defaults."
             )

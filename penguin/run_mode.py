@@ -18,6 +18,7 @@ from penguin.config import (
     NEED_USER_CLARIFICATION_PHRASE,
 )
 from penguin.project.claims import scheduled_task
+from penguin.project.exceptions import VerificationPending
 from penguin.runtime.attempts import active_run
 from penguin.runtime.evidence import observed_changes
 from penguin.runtime.execution import execute_attempt, execute_claim
@@ -846,8 +847,8 @@ class RunMode:
                     }
 
                 task_id = (task_data.get("context") or {}).get("id")
-                project_manager = getattr(self.core, "project_manager", None)
-                async with scheduled_task(project_manager, task_id) as claim:
+                manager = getattr(self.core, "project_manager", None)
+                async with scheduled_task(manager, task_id) as claim:
                     if not claim.acquired:
                         # A stale selection must never enter the Engine. Re-select
                         # the frontier without racing the successful claimant.
@@ -856,7 +857,7 @@ class RunMode:
                             break
                         continue
                     task_result = await execute_claim(
-                        project_manager,
+                        manager,
                         task_id,
                         claim.owner,
                         lambda: self._execute_task(
@@ -872,18 +873,32 @@ class RunMode:
                         project_task
                         and task_result.get("completion_type") == "pending_review"
                     )
-                    if review_ready and project_manager:
-                        await project_manager.mark_task_execution_ready_for_review_async(
-                            task_id=task_id,
-                            executor_id="runmode",
-                            response=task_result.get("message", ""),
-                            task_prompt=f"RunMode execution: {task_data['name']}",
-                            context={
-                                "source": "runmode_continuous",
-                                **observed_changes(task_result),
-                            },
-                            **({"claim_id": claim.owner} if claim.owner else {}),
-                        )
+                    if review_ready and manager:
+                        try:
+                            submit = manager.mark_task_execution_ready_for_review_async
+                            await submit(
+                                task_id=task_id,
+                                executor_id="runmode",
+                                response=task_result.get("message", ""),
+                                task_prompt=f"RunMode execution: {task_data['name']}",
+                                context={
+                                    "source": "runmode_continuous",
+                                    **observed_changes(task_result),
+                                },
+                                **({"claim_id": claim.owner} if claim.owner else {}),
+                            )
+                        except VerificationPending as pending:
+                            await self._emit_event(
+                                {
+                                    "type": "status",
+                                    "status_type": "task_awaiting_verification",
+                                    "data": {
+                                        "task_id": task_id,
+                                        "run_id": pending.run_id,
+                                    },
+                                }
+                            )
+                            continue
                 if review_ready:
                     await self._emit_event(
                         {

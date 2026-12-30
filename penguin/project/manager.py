@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 from penguin.runtime import Runs
 from penguin.runtime.attempts import claim_attempt
 from penguin.runtime.automations import Automations
+from penguin.runtime.outcomes import prepare_file_review
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -460,7 +461,10 @@ class ProjectManager:
         with self.storage._get_connection() as db:
             run = claim_attempt(db, self.storage, task.id)
         if run and run.claim_id == owner:
-            if run.status == "waiting_input":
+            if (
+                run.status == "waiting_input"
+                or run.status_reason == "awaiting_verification"
+            ):
                 return False
             if run.status in {"timed_out", "stale"}:
                 target = TaskStatus.FAILED
@@ -590,6 +594,14 @@ class ProjectManager:
                 task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
             )
         previous, version = task.status, task.updated_at
+        prepare_file_review(
+            self.storage,
+            task,
+            executor_id=executor_id,
+            task_prompt=task_prompt,
+            response=response,
+            context=context or {},
+        )
         if not task.get_current_execution():
             task.start_execution(
                 executor_id=executor_id,
@@ -814,8 +826,12 @@ class ProjectManager:
         if not active_tasks:
             return None
 
-        # Filter out tasks that are blocked by dependencies
-        unblocked_tasks: list[Task] = [t for t in active_tasks if not self._is_task_blocked(t)]
+        held = self.storage.held_task_ids()
+        unblocked_tasks = [
+            task
+            for task in active_tasks
+            if task.id not in held and not self._is_task_blocked(task)
+        ]
         if not unblocked_tasks:
             return None
 
@@ -1128,9 +1144,14 @@ class ProjectManager:
         self._check_dependency_cycles({task.id: task.dependencies for task in tasks})
         task_map = {t.id: t for t in tasks}
         
+        held = self.storage.held_task_ids()
         ready = []
         for task in tasks:
-            if task.status != TaskStatus.ACTIVE or self._waiting_for_answer(task):
+            if (
+                task.status != TaskStatus.ACTIVE
+                or task.id in held
+                or self._waiting_for_answer(task)
+            ):
                 continue
 
             dependency_specs = task.dependency_specs or [

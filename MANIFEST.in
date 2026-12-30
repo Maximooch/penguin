@@ -33,6 +33,8 @@ recursive-exclude penguin/llm test_*.py
 recursive-exclude penguin/llm streaming_smoke_test.py
 recursive-exclude penguin/local_task test_*.py
 recursive-exclude penguin/utils test_*.py
+# ToolManager imports the runtime test-selection tool during daemon startup.
+include penguin/tools/test_selector.py
 recursive-exclude penguin/tools/notes *
 exclude penguin/run_web.py
 exclude penguin/main.py

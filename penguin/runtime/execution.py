@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from penguin.system.process_owner import local_process_owner
 
+from .action_execution import action_scope
+from .actions import ActionBlocked, action_hold
 from .attempts import (
     active_run,
     begin_attempt,
@@ -29,7 +31,13 @@ if TYPE_CHECKING:
     from penguin.project.runtime_jobs import RuntimeJobRecord
     from penguin.project.storage import ProjectStorage
 
-__all__ = ["RunStopped", "execute_attempt", "execute_claim", "observe_attempt"]
+__all__ = [
+    "RunStopped",
+    "execute_attempt",
+    "execute_claim",
+    "monitor_attempt",
+    "observe_attempt",
+]
 
 _T = TypeVar("_T")
 
@@ -50,6 +58,12 @@ def _begin(
 ) -> RuntimeJobRecord:
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        if action_hold(db, f"task:{task.id}", current_run=resume):
+            raise RunStopped(Decision("interrupted", "action_requires_review"))
+        if db.execute(
+            "SELECT 1 FROM verification_submissions WHERE task_id=?", (task.id,)
+        ).fetchone():
+            raise RunStopped(Decision("interrupted", "awaiting_verification"))
         if answer_version is not None:
             changed = db.execute(
                 "UPDATE tasks SET metadata=?, updated_at=? WHERE id=? AND updated_at=? "
@@ -91,7 +105,10 @@ def _begin(
 
 
 def _checkpoint(
-    storage: ProjectStorage, run_id: str, policy: LifecyclePolicy
+    storage: ProjectStorage,
+    run_id: str,
+    policy: LifecyclePolicy,
+    clock: Callable[[], datetime] | None = None,
 ) -> Decision | float:
     with storage._get_connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -105,7 +122,7 @@ def _checkpoint(
             return Decision(run.status, "lost_run")
         if run.cancel_requested:
             return Decision("cancelled", "cancel_requested")
-        now = datetime.now(timezone.utc)
+        now = clock() if clock is not None else datetime.now(timezone.utc)
         timeout = evaluate_run_timeout(run, policy, now)
         if timeout:
             return timeout
@@ -156,6 +173,47 @@ def _result(value: Any) -> Decision:
     return Decision("failed", "unfinished_execution")
 
 
+async def monitor_attempt(
+    storage: ProjectStorage,
+    run_id: str,
+    operation: Callable[[], Coroutine[Any, Any, _T]],
+    *,
+    policy: LifecyclePolicy = LifecyclePolicy(),
+    clock: Callable[[], datetime] | None = None,
+) -> _T:
+    """Bind an attempt and observe stop requests. The caller owns settlement."""
+
+    async def tracked_operation() -> _T:
+        try:
+            async with action_scope(storage, run_id):
+                return await operation()
+        except ActionBlocked as exc:
+            record = await asyncio.to_thread(storage.get_runtime_job, run_id)
+            if record and record.cancel_requested:
+                raise RunStopped(Decision("cancelled", "cancel_requested")) from exc
+            raise RunStopped(Decision("interrupted", str(exc))) from exc
+
+    worker: asyncio.Task[_T] | None = None
+    try:
+        with bind_attempt(run_id):
+            while True:
+                checkpoint = await asyncio.to_thread(
+                    _checkpoint, storage, run_id, policy, clock
+                )
+                if isinstance(checkpoint, Decision):
+                    raise RunStopped(checkpoint)
+                if worker is None:
+                    worker = asyncio.create_task(tracked_operation())
+                done, _ = await asyncio.wait({worker}, timeout=checkpoint)
+                if done:
+                    return worker.result()
+    finally:
+        if worker is not None:
+            if not worker.done():
+                worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
 async def observe_attempt(
     storage: ProjectStorage,
     run_id: str,
@@ -165,32 +223,18 @@ async def observe_attempt(
     complete: bool = False,
 ) -> _T:
     """Keep a heartbeat while the owning operation executes, draining on exit."""
-    worker: asyncio.Task[_T] | None = None
     try:
-        with bind_attempt(run_id):
-            while True:
-                checkpoint = await asyncio.to_thread(
-                    _checkpoint, storage, run_id, policy
-                )
-                if isinstance(checkpoint, Decision):
-                    raise RunStopped(checkpoint)
-                if worker is None:
-                    worker = asyncio.create_task(operation())
-                done, _ = await asyncio.wait({worker}, timeout=checkpoint)
-                if done:
-                    result = worker.result()
-                    break
+        result = await monitor_attempt(storage, run_id, operation, policy=policy)
     except BaseException as exc:
-        if worker is not None:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
         if isinstance(exc, RunStopped):
             outcome = exc.decision
         elif isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
             outcome = Decision("cancelled", "executor_stopped")
         else:
             outcome = Decision("failed", "execution_failed")
-        if complete or isinstance(exc, RunStopped):
+        if (complete or isinstance(exc, RunStopped)) and (
+            outcome.reason != "lost_action_owner"
+        ):
             await asyncio.to_thread(_finish, storage, run_id, outcome)
         raise
     outcome = _result(result)

@@ -9,9 +9,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from .actions import action_hold
 from .attempts import claim_attempt
 from .lifecycle.review import Evidence, ReviewPolicy, evaluate_review_readiness
+from .outcomes import verified_evidence
 from .persistence import append_event, write_job
+from .verification_plans import assess
 
 if TYPE_CHECKING:
     import sqlite3
@@ -457,6 +460,9 @@ def admit_review(
     def rejected(reason: str) -> StateTransitionError:
         return StateTransitionError(reason, previous, "pending_review", task.id)
 
+    run = claim_attempt(db, storage, task.id) if previous == "running" else None
+    if action_hold(db, f"task:{task.id}", current_run=run.job_id if run else None):
+        raise rejected("An action still needs reconciliation")
     if context is None or not task.execution_history or task.phase != TaskPhase.DONE:
         raise rejected(
             "Submit a completed execution and review evidence through ProjectManager"
@@ -475,7 +481,6 @@ def admit_review(
         or previous not in {"active", "running"}
     ):
         raise rejected("Missing a successful execution for this task")
-    run = claim_attempt(db, storage, task.id) if previous == "running" else None
     reference = context.get("run_id")
     if run is None and reference:
         row = db.execute(
@@ -503,6 +508,14 @@ def admit_review(
     }:
         raise rejected("The current Run cannot submit review evidence")
 
+    if db.execute("SELECT 1 FROM run_reviews WHERE run_id=?", (run.job_id,)).fetchone():
+        raise rejected("This Run was already submitted for review")
+    acceptance = assess(db, storage, run.job_id, task.id)
+    if acceptance.required and (
+        acceptance.status != "verified"
+        or [item.criterion for item in acceptance.checks] != task.acceptance_criteria
+    ):
+        raise rejected(f"Current verification is {acceptance.status} for this Run")
     records = list_evidence(db, run.job_id)
     if any(
         row.task_id != task.id or row.producer_task_id != task.id for row in records
@@ -520,9 +533,26 @@ def admit_review(
             or any(record.evidence_type == "change" for record in prior)
         ),
     )
-    items = _review_items(policy, execution, run, context, prior)
+    verified = verified_evidence(
+        acceptance,
+        prior,
+        recipe=policy.recipe,
+        reported_change=bool(
+            context.get("changed_files")
+            or (isinstance(reports, dict) and "change" in reports)
+        ),
+    )
+    items = [
+        *verified,
+        *_review_items(policy, execution, run, context, [*prior, *verified]),
+    ]
     decision = evaluate_review_readiness(policy, [*prior, *items])
     if not decision.ready:
         raise rejected("Review requires " + ", ".join(decision.issues))
     for item in items:
         _save(db, run, item)
+    db.execute(
+        "INSERT INTO run_reviews(run_id,task_id,decision,report_id) "
+        "VALUES(?,?,'pending',?)",
+        (run.job_id, task.id, acceptance.report_id),
+    )

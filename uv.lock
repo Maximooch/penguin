@@ -616,6 +616,18 @@ wheels = [
 ]
 
 [[package]]
+name = "croniter"
+version = "6.2.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "python-dateutil" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/37/57/2e2a65aee2a70483cb28e2b7e15a072d00a523207593b44400d4717bb100/croniter-6.2.4.tar.gz", hash = "sha256:fc124f751b1b04805c2a04b061898b436b45ab2320b045e1e052ea895de65189", size = 166267, upload-time = "2026-07-10T09:52:59.955Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cd/ba/d678e5bd329646ca51d3c92addbc77804e86d21f4b6b6a027218e6abb010/croniter-6.2.4-py3-none-any.whl", hash = "sha256:8ef3d544107a5c05a150a2d78f8bf5a8eb9c5c4d93405a736b824109574e3f4d", size = 46677, upload-time = "2026-07-10T09:52:58.425Z" },
+]
+
+[[package]]
 name = "cryptography"
 version = "51.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2516,7 +2528,10 @@ source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk", extra = ["http-server", "sqlite"] },
     { name = "anthropic" },
+    { name = "anyio" },
+    { name = "croniter" },
     { name = "fastapi" },
+    { name = "filelock" },
     { name = "gitpython" },
     { name = "httpx" },
     { name = "ipython" },
@@ -2671,13 +2686,16 @@ requires-dist = [
     { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.12.1,<0.13" },
     { name = "anthropic", specifier = ">=0.3.0" },
     { name = "anthropic", marker = "extra == 'minimal'", specifier = ">=0.3.0" },
+    { name = "anyio", specifier = ">=4,<5" },
     { name = "bitsandbytes", marker = "sys_platform != 'darwin' and extra == 'all'", specifier = ">=0.43.0" },
     { name = "bitsandbytes", marker = "sys_platform != 'darwin' and extra == 'llm-transformers'", specifier = ">=0.43.0" },
     { name = "black", marker = "extra == 'dev'", specifier = ">=26.10.1" },
     { name = "build", marker = "extra == 'dev'" },
+    { name = "croniter", specifier = ">=6,<7" },
     { name = "faiss-cpu", marker = "extra == 'all'", specifier = ">=1.7.4" },
     { name = "faiss-cpu", marker = "extra == 'memory-faiss'", specifier = ">=1.7.4" },
     { name = "fastapi", specifier = ">=0.68.0,<1.0" },
+    { name = "filelock", specifier = ">=3.20,<5" },
     { name = "gitpython", specifier = ">=3.2.1" },
     { name = "httpx", specifier = ">=0.24.0" },
     { name = "httpx", marker = "extra == 'minimal'", specifier = ">=0.24.0" },

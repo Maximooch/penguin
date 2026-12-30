@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 
+import pytest
+
 from penguin.llm.model_config import ModelConfig
 from penguin.llm.openrouter_gateway import OpenRouterGateway
 from penguin.tools.tool_manager import ToolManager
@@ -191,7 +193,7 @@ def test_telemetry_counters():
     assert updated["streamed_bytes"] == 1024
 
 
-def test_tool_timeout_structured_errors():
+def test_tool_timeout_structured_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Comprehensive test for timeout handling across multiple tool types.
     Verifies all tools return structured JSON errors on timeout.
@@ -199,7 +201,7 @@ def test_tool_timeout_structured_errors():
     tm = ToolManager(config={}, log_error_func=_dummy_log_error, fast_startup=True)
 
     # Test 1: Code execution timeout
-    os.environ["PENGUIN_TOOL_TIMEOUT_CODE"] = "0"
+    monkeypatch.setenv("PENGUIN_TOOL_TIMEOUT_CODE", "0")
     result = tm.execute_code("import time; time.sleep(10)")
     assert isinstance(result, str)
     try:
@@ -214,7 +216,7 @@ def test_tool_timeout_structured_errors():
         assert "timeout" in result.lower()
 
     # Test 2: Command execution timeout
-    os.environ["PENGUIN_TOOL_TIMEOUT"] = "0"
+    monkeypatch.setenv("PENGUIN_TOOL_TIMEOUT", "0")
     result = tm.execute_command("sleep 10")
     assert isinstance(result, str)
     try:
@@ -225,10 +227,6 @@ def test_tool_timeout_structured_errors():
         assert "timeout_seconds" in data
     except json.JSONDecodeError:
         assert "timeout" in result.lower()
-
-    # Reset env vars
-    os.environ.pop("PENGUIN_TOOL_TIMEOUT_CODE", None)
-    os.environ.pop("PENGUIN_TOOL_TIMEOUT", None)
 
 
 def test_responses_tools_web_search_included():

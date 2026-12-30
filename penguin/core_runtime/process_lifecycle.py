@@ -7,6 +7,7 @@ import logging
 import traceback
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 __all__ = [
     "SessionRun",
@@ -108,17 +109,40 @@ async def _emit_session_status_best_effort(
         )
 
 
+class _SessionRequestGate(asyncio.Lock):
+    """Keep an acquired lock alive even when its caller retains only the ID."""
+
+    def __init__(self, held: set[asyncio.Lock]) -> None:
+        super().__init__()
+        self._held = held
+
+    async def acquire(self) -> bool:
+        """Pin a reservation until an explicit release."""
+        await super().acquire()
+        self._held.add(self)
+        return True
+
+    def release(self) -> None:
+        """Allow idle locks to disappear once all callers and waiters leave."""
+        super().release()
+        self._held.discard(self)
+
+
 def get_session_request_gate(owner: Any, session_id: Any) -> asyncio.Lock:
     """Return the shared request-execution lock for one session."""
 
     sid = _session_id(session_id) or _FALLBACK_REQUEST_GATE_KEY
     gates = getattr(owner, "_opencode_request_gates", None)
-    if not isinstance(gates, dict):
-        gates = {}
+    if not isinstance(gates, (dict, WeakValueDictionary)):
+        gates = WeakValueDictionary()
         owner._opencode_request_gates = gates
     gate = gates.get(sid)
     if not isinstance(gate, asyncio.Lock):
-        gate = asyncio.Lock()
+        held = getattr(owner, "_acquired_request_gates", None)
+        if held is None:
+            held = set()
+            owner._acquired_request_gates = held
+        gate = _SessionRequestGate(held)
         gates[sid] = gate
     return gate
 

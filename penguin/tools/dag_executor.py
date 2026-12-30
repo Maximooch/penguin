@@ -302,6 +302,8 @@ async def execute_tool_dag(
     stop_on_error: bool = True,
 ) -> DagExecutionReport:
     """Execute a promise-pipelined DAG in topological concurrent waves."""
+    from penguin.runtime.action_execution import dispatch_child
+
     if not steps:
         return DagExecutionReport(status="completed", waves=0, elapsed_ms=0.0, results={})
     if len(steps) > max_steps:
@@ -323,7 +325,9 @@ async def execute_tool_dag(
                 if not isinstance(resolved_args, dict):
                     resolved_args = {}
                 async with active_arbiter.acquire(step.tool, resolved_args):
-                    out = await execute_one(step.tool, resolved_args)
+                    out = await dispatch_child(
+                        step.id, step.tool, resolved_args, execute_one
+                    )
                 structured = extract_structured_tool_fields(step.tool, out)
                 step_error: str | None = None
                 step_status = "completed"

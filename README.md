@@ -57,10 +57,41 @@ Other entrypoints:
 - `ptui` - direct TUI alias
 - `penguin-cli` - headless CLI for automation and scripts
 - `penguin-web` - FastAPI server for web/API usage
+- [`penguin daemon`](docs/docs/usage/daemon.md) - local workspace gateway with
+  optional per-user supervision on Linux and macOS
+
+### Run Penguin in the background
+
+From a trusted project, start one local daemon and connect as many clients as you need.
+It serves the existing FastAPI application and the control dashboard on loopback.
+
+```bash
+penguin daemon start
+penguin daemon dashboard
+penguin --daemon -p "What should I review first?" --output-format json
+penguin schedule add morning "Review open tasks" --cron "0 9 * * 1-5"
+penguin schedule runs morning
+penguin schedule remove morning
+penguin daemon stop
+```
+
+The daemon defaults to `127.0.0.1:18789`. If that port is occupied, use
+`penguin daemon start --port 8080`. Chat and scheduled turns require a configured
+model. Schedules persist across restarts and use UTC. Each occurrence has a
+[Run ID](docs/docs/usage/gateway.md#inspect-a-scheduled-run). The dashboard
+and `penguin schedule runs NAME` show execution and delivery separately. Use
+`penguin schedule cancel RUN_ID` to stop one attempt and keep future ticks.
+
+See the [daemon guide](docs/docs/usage/gateway.md) for workspace instructions,
+webhooks, MCP, the dashboard and user services. You can also
+[create a Python skill](docs/docs/usage/skills.md#python-skill-packages) or
+[move a workspace from OpenClaw](docs/docs/usage/openclaw_migration.md).
 
 ### Web Server Logs
 
 `penguin-web --host 127.0.0.1 --port 9000` overrides `HOST` and `PORT`.
+Check `GET /api/v1/health` for `ready: true` before submitting work. The
+[web interface guide](docs/docs/usage/web_interface.md) describes startup responses.
 Use `--debug` for development reload. By default each run writes a server log to
 
 ```text
@@ -112,6 +143,8 @@ Penguin exposes the same runtime through several surfaces:
 
 - Task/project endpoints now expose current runtime state rather than only legacy task summaries.
 - Inspect durable [Run history](docs/docs/usage/task_management.md#run-history) at `GET /api/v1/runs` or through `ProjectManager.runs`.
+- Use `penguin runs list --needs-attention` to find [interrupted actions and pending checks](docs/docs/usage/run_recovery.md). Penguin holds uncertain writes for reconciliation and resumes unsent scheduled results without repeating the model turn.
+- Pin JSON, CSV or Python regression checks before starting a task. `penguin runs show RUN_ID` separates execution, verified acceptance, human review and delivery.
 - Use [local automations](docs/docs/usage/task_management.md#local-automations) to deduplicate task deliveries and limit concurrent Runs and spending.
   - Task payloads include `status`, `phase`, `dependencies`, `dependency_specs`, `artifact_evidence`, `recipe`, `metadata`, and `clarification_requests` where relevant.
 - `POST /api/v1/tasks/{task_id}/execute` now routes through `RunMode`, so non-terminal outcomes like `waiting_input` and clarification-needed results are preserved instead of being flattened into fake completion/failure states.
@@ -262,13 +295,14 @@ You can also override the release endpoint for staging/testing with `PENGUIN_TUI
 
 Session goals require a persisted session. `/goal <objective>` stores durable
 lifecycle state, then starts RunMode execution. With no user-configured
-`max_iterations`, `timeout_seconds`, or goal `token_budget`, Penguin adds no
+`max_iterations`, `timeout_seconds`, `time_budget_seconds` or goal `token_budget`, Penguin adds no
 local iteration, wall-clock, or token stop. Replacing an unfinished goal requires
 `--replace`. `/247` is only a slash-command alias for `/goal`; the headless
 `--247` / `--continuous` flag still means continuous RunMode and is a different
-interface. Session-goal run ownership is process-local in this release, so a
-shared conversation store must be served by one Penguin web process rather than
-multiple workers.
+interface. To continue work across daemon restarts, attach an explicit
+[wall-clock budget](docs/docs/usage/daemon.md#timed-session-goals) through
+the goal API or send `/time 5h` through HTTP chat. A single daemon owns the
+workspace. Pauses and downtime count against the deadline.
 
 Penguin prompts for
 `Co-authored-by: penguin-agent[bot] <penguin-agent[bot]@users.noreply.github.com>`

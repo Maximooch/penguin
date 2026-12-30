@@ -1,43 +1,50 @@
-from __future__ import annotations
-
-"""Lightweight MessageBus for agent/human routing (Phase 3).
+"""Lightweight MessageBus for agent and human routing.
 
 Provides a minimal protocol envelope and a singleton bus for publishing
 messages between agents and to UI adapters. Built on top of the existing
 EventBus for fan-out while allowing direct handler registration by id.
 """
 
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, Optional
+from __future__ import annotations
+
 import asyncio
 import inspect
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
 
 from penguin.utils.events import EventBus
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["MessageBus", "ProtocolMessage"]
+
 
 @dataclass
 class ProtocolMessage:
-    sender: Optional[str]  # agent_id or "human"
-    recipient: Optional[str]  # target agent_id or "human" or None (broadcast)
+    sender: str | None  # agent_id or "human"
+    recipient: str | None  # target agent_id or "human" or None (broadcast)
     content: Any
     message_type: str = "message"  # message|action|status|event
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    channel: Optional[str] = None  # Logical room/channel identifier
+    metadata: dict[str, Any] = field(default_factory=dict)
+    channel: str | None = None  # Logical room/channel identifier
     timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
-    session_id: Optional[str] = None
-    message_id: Optional[str] = None
+    session_id: str | None = None
+    message_id: str | None = None
+
+
+_Handler = Callable[[ProtocolMessage], Awaitable[None] | None]
 
 
 class MessageBus:
-    _instance: Optional["MessageBus"] = None
+    _instance: MessageBus | None = None
 
     @classmethod
-    def get_instance(cls) -> "MessageBus":
+    def get_instance(cls) -> MessageBus:
         from penguin.core_runtime.isolation import scoped_service
+
         scoped = scoped_service("message_bus", cls)
         if scoped is not None:
             return scoped
@@ -46,28 +53,38 @@ class MessageBus:
         return cls._instance
 
     def __init__(self) -> None:
-        self._handlers: Dict[str, Callable[[ProtocolMessage], Awaitable[None]] | Callable[[ProtocolMessage], None]] = {}
+        self._handlers: dict[str, _Handler] = {}
         self._lock = asyncio.Lock()
         self._event_bus = EventBus.get_instance()
 
     def register_handler(
         self,
         target_id: str,
-        handler: Callable[[ProtocolMessage], Awaitable[None]] | Callable[[ProtocolMessage], None],
+        handler: _Handler,
         *,
-        channel: Optional[str] = None,
+        channel: str | None = None,
     ) -> None:
-        """Register a handler for messages addressed to `target_id` within an optional channel."""
+        """Register a recipient, optionally restricted to one channel."""
         key = self._handler_key(target_id, channel)
         self._handlers[key] = handler
 
-    def unregister_handler(self, target_id: str, *, channel: Optional[str] = None) -> None:
+    def unregister_handler(self, target_id: str, *, channel: str | None = None) -> None:
         key = self._handler_key(target_id, channel)
         if key in self._handlers:
             del self._handlers[key]
 
-    async def send(self, msg: ProtocolMessage) -> bool:
-        """Dispatch a message and return whether a recipient handled it."""
+    async def publish(self, msg: ProtocolMessage) -> None:
+        """Notify observers without sending the message into an agent mailbox."""
+        await self._event_bus.publish("bus.message", msg.__dict__)
+
+    async def send(
+        self, msg: ProtocolMessage, *, raise_on_handler_error: bool = False
+    ) -> bool:
+        """Acknowledge a completed handler, optionally preserving an uncertain send.
+
+        A missing recipient always returns False. Durable callers can distinguish
+        it from a handler that performed work and then lost its acknowledgement.
+        """
         logger.debug(
             "MessageBus.send sender=%s recipient=%s",
             msg.sender,
@@ -76,10 +93,10 @@ class MessageBus:
 
         # Publish to EventBus so UI/Web can observe
         try:
-            await self._event_bus.publish("bus.message", msg.__dict__)
+            await self.publish(msg)
         except Exception:
-            # EventBus is best-effort
-            pass
+            # Observer failures must not prevent delivery to the intended handler.
+            logger.warning("Could not notify message observers")
 
         # Deliver to specific recipient when registered
         recipient = msg.recipient or "human"
@@ -102,6 +119,8 @@ class MessageBus:
                 await result
             return True
         except Exception as e:
+            if raise_on_handler_error:
+                raise
             logger.error(
                 "MessageBus handler error for recipient '%s': %s",
                 recipient,
@@ -110,5 +129,5 @@ class MessageBus:
             )
             return False
 
-    def _handler_key(self, target_id: str, channel: Optional[str]) -> str:
+    def _handler_key(self, target_id: str, channel: str | None) -> str:
         return f"{target_id}:::{channel or '*'}"

@@ -78,6 +78,7 @@ def test_human_history_excludes_category_and_metadata_private_messages() -> None
     manager.session_manager = SimpleNamespace(
         load_session=lambda _session_id: conversation.session
     )
-    history = manager.get_conversation_history("session")
+    history = manager.get_conversation_history(conversation.session.id)
 
     assert [entry["content"] for entry in history] == ["Visible user message"]
+    assert manager.get_conversation_history("different-session") == []

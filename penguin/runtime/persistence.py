@@ -6,6 +6,7 @@ import json
 import uuid
 from typing import TYPE_CHECKING
 
+from .actions import close_actions, ensure_action_schema
 from .runs import public_status
 
 if TYPE_CHECKING:
@@ -28,11 +29,17 @@ _COLUMNS = {
     "process_owner": "TEXT",
     "claim_id": "TEXT",
     "claim_started_at": "TEXT",
+    "action_owner": "TEXT",
+    "action_generation": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
 def ensure_run_schema(db: sqlite3.Connection) -> None:
     """Upgrade existing projects in place under the project's writer lock."""
+    from .action_files import ensure_file_schema
+    from .connectors import ensure_connector_schema
+    from .verification_plans import ensure_verification_schema
+
     existing = {row["name"] for row in db.execute("PRAGMA table_info(runtime_jobs)")}
     for column, definition in _COLUMNS.items():
         if column not in existing:
@@ -60,6 +67,10 @@ def ensure_run_schema(db: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_run_events_cursor "
         "ON run_events(run_id, sequence)"
     )
+    ensure_action_schema(db)
+    ensure_file_schema(db)
+    ensure_connector_schema(db)
+    ensure_verification_schema(db)
 
 
 def append_event(
@@ -78,12 +89,15 @@ def append_event(
     )
 
 
-def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
+def write_job(
+    db: sqlite3.Connection, record: RuntimeJobRecord, *, imported: bool = False
+) -> bool:
     """Insert or advance an attempt. Callers must hold the SQLite writer lock.
 
     The initial write fixes the task, generation, process and idempotency identity.
     In-flight progress must not resurrect a terminal attempt or drop a pending
     cancellation. The executor may report the actual outcome after a request.
+    An imported observation records no synthetic execution transitions.
     """
     from penguin.project.runtime_jobs import TERMINAL_RUNTIME_JOB_STATUSES
 
@@ -92,12 +106,16 @@ def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
         (record.job_id,),
     ).fetchone()
     if current is not None:
+        if imported:
+            raise ValueError("Cannot import over an existing Run")
         if current["status"] in TERMINAL_RUNTIME_JOB_STATUSES:
             return False
         if current["cancel_requested"] and not (
             record.terminal or record.cancel_requested
         ):
             return False
+        if record.terminal or record.status == "waiting_input":
+            close_actions(db, record.job_id, record.status, record.updated_at)
     params = vars(record).copy()
     params.update(
         metadata_json=json.dumps(record.metadata, default=str)
@@ -147,7 +165,7 @@ def write_job(db: sqlite3.Connection, record: RuntimeJobRecord) -> bool:
         append_event(
             db,
             record.job_id,
-            f"run.{public_status(record.status)}",
+            "run.imported" if imported else f"run.{public_status(record.status)}",
             record.status,
             record.updated_at,
             record.status_reason,

@@ -46,6 +46,7 @@ dependencies = [
     "fastapi>=0.68.0,<1.0",
     "uvicorn>=0.15.0",
     "websockets>=10.0",
+    "anyio>=4,<5",
     "python-multipart>=0.0.7",
 
     # LLM and API
@@ -62,6 +63,8 @@ dependencies = [
     "IPython",
     "watchdog>=2.3.0",
     "PyGithub>=1.55",
+    "croniter>=6,<7",
+    "filelock>=3.20,<5",
 
     # Git and Image Processing
     "GitPython>=3.2.1",
@@ -220,6 +223,9 @@ penguin = [
     "*.yaml",
     "*.css",
     "cli/*.css",
+    "web/static/*.html",
+    "web/static/control.css",
+    "web/static/control.js",
     "bundled_skills/*/SKILL.md",
     "bundled_skills/*/interaction-skills/*.md",
     "bundled_skills/*/domain-skills/*.md",

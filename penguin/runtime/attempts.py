@@ -28,7 +28,9 @@ __all__ = [
     "begin_attempt",
     "bind_attempt",
     "claim_attempt",
+    "is_local_operator",
     "record_task_transition",
+    "require_local_operator",
     "settle_attempt",
 ]
 
@@ -40,8 +42,25 @@ def active_run() -> str | None:
     return _CURRENT.get()
 
 
+def is_local_operator() -> bool:
+    """Exclude model turns and tool callbacks from trusted local operations."""
+    from .action_execution import tracking_actions
+
+    return (
+        active_run() is None
+        and not tracking_actions()
+        and get_current_execution_context() is None
+    )
+
+
+def require_local_operator() -> None:
+    """Reject worker-initiated decisions before any I/O or authorization."""
+    if not is_local_operator():
+        raise PermissionError("This operation requires a local operator")
+
+
 def _environment_id() -> str | None:
-    """Read the active lease without booting an optional provider in a DB transaction."""
+    """Read the active lease without booting a provider in a DB transaction."""
     provider = sys.modules.get("penguin.environments.manager")
     lookup = getattr(provider, "active_environment", None)
     current = lookup() if callable(lookup) else None
@@ -160,6 +179,12 @@ def record_task_transition(
     run = claim_attempt(db, storage, task.id)
     if run is None:
         return
+    if run.status_reason == "awaiting_verification":
+        if status != "pending_review":
+            from .actions import close_actions
+
+            close_actions(db, run.job_id, "cancelled", task.updated_at)
+        db.execute("DELETE FROM verification_submissions WHERE run_id=?", (run.job_id,))
     if status == "pending_review" and (
         run.cancel_requested or run.status not in {"running", "completed", "succeeded"}
     ):

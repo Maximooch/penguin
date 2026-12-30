@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from penguin.system.process_owner import local_process_owner
 
+from .actions import action_hold
 from .attempts import settle_attempt
 from .automation_policy import (
     AutomationBudget,
@@ -244,6 +245,10 @@ class Automations:
                 ), False
             state = _state(db, name)
             reason = evaluate_trigger(state, maximum)
+            if action_hold(db, f"automation:{name}") or (
+                task_id and action_hold(db, f"task:{task_id}")
+            ):
+                reason = reason or "action_requires_review"
             project_id = None
             if task_id:
                 task = db.execute(
@@ -382,6 +387,7 @@ class Automations:
 
         async def dispatch(budget: AutomationBudget) -> AutomationOutcome:
             from penguin.project.claims import scheduled_task
+            from penguin.project.exceptions import VerificationPending
             from penguin.runtime.evidence import observed_changes
             from penguin.runtime.execution import execute_claim
 
@@ -413,13 +419,16 @@ class Automations:
                     or value.get("error")
                 ):
                     return AutomationOutcome("failed", cost)
-                await manager.mark_task_execution_ready_for_review_async(
-                    task.id,
-                    claim_id=claim.owner,
-                    executor_id="automation",
-                    response=value.get("message") or "",
-                    context=observed_changes(value),
-                )
+                try:
+                    await manager.mark_task_execution_ready_for_review_async(
+                        task.id,
+                        claim_id=claim.owner,
+                        executor_id="automation",
+                        response=value.get("message") or "",
+                        context=observed_changes(value),
+                    )
+                except VerificationPending:
+                    return AutomationOutcome("succeeded", cost)
                 return AutomationOutcome("pending_review", cost)
 
         return await self.trigger(

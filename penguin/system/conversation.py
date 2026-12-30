@@ -14,7 +14,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from penguin.system.tool_environment import build_tool_environment
 from penguin.config import CONVERSATION_CONFIG
+from penguin.system.session_paths import validate_session_id
 from penguin.system.state import Message, MessageCategory, Session
+from penguin.system.bootstrap import WorkspaceBootstrap
 from penguin.system.context_epoch import ContextEpoch
 from penguin.utils.diagnostics import diagnostics
 
@@ -66,6 +68,8 @@ class ConversationSystem:
         session_manager=None,
         system_prompt: str = "",
         checkpoint_manager=None,
+        bootstrap: WorkspaceBootstrap | None = None,
+        agent_id: str = "default",
     ):
         """
         Initialize the conversation system.
@@ -79,6 +83,8 @@ class ConversationSystem:
         self.context_window = context_window_manager
         self.session_manager = session_manager
         self.checkpoint_manager = checkpoint_manager
+        self.bootstrap = bootstrap
+        self.bootstrap_agent_id = agent_id
         self.system_prompt = system_prompt
         self.system_prompt_sent = False
 
@@ -175,8 +181,11 @@ class ConversationSystem:
         # Sync modified state to SessionManager's cache for auto-save reliability
         if self.session_manager and self.session:
             try:
-                self.session_manager.mark_session_modified(self.session.id)
-            except Exception:
+                if hasattr(self.session_manager, "track_modified_session"):
+                    self.session_manager.track_modified_session(self.session)
+                else:
+                    self.session_manager.mark_session_modified(self.session.id)
+            except (KeyError, ValueError, OSError):
                 logger.warning(
                     "Failed to mark session modified during message append: session=%s",
                     getattr(self.session, "id", "unknown"),
@@ -479,9 +488,10 @@ class ConversationSystem:
         self, *, epoch: Optional[ContextEpoch] = None
     ) -> List[Dict[str, Any]]:
         """Derive a budgeted model request without changing persisted history."""
-        request_session = (epoch or ContextEpoch()).select(
-            self.session, self.context_window
-        )
+        source = self.session
+        if self.bootstrap is not None:
+            source = self.bootstrap.prepare(source, self.bootstrap_agent_id)
+        request_session = (epoch or ContextEpoch()).select(source, self.context_window)
         return self._format_session_messages(request_session)
 
     def _format_session_messages(self, session: Session) -> List[Dict[str, Any]]:
@@ -642,12 +652,13 @@ class ConversationSystem:
             return success
         return False
 
-    def load(self, session_id: str) -> bool:
+    def load(self, session_id: str, *, require_existing_session: bool = False) -> bool:
         """
         Load a session by ID via session manager, or create a new one if it doesn't exist.
 
         Args:
             session_id: ID of the session to load
+            require_existing_session: Refuse to create a missing conversation.
 
         Returns:
             True if successful (loaded or created), False on error
@@ -656,8 +667,12 @@ class ConversationSystem:
             logger.error("Cannot load: No session manager available")
             return False
 
+        validate_session_id(session_id)
         loaded_session = self.session_manager.load_session(session_id)
         if loaded_session:
+            if loaded_session.id != session_id:
+                logger.warning("Session %s could not be recovered in place", session_id)
+                return False
             self.session = loaded_session
             self._modified = False
             # Update sent status
@@ -666,10 +681,14 @@ class ConversationSystem:
             )
             logger.debug(f"Loaded existing session: {session_id}")
             return True
+        elif require_existing_session:
+            return False
         else:
             # Session doesn't exist - create a new one with this ID
             logger.info(f"Session {session_id} not found, creating new session")
             self.session = Session(id=session_id)
+            if hasattr(self.session_manager, "track_modified_session"):
+                self.session_manager.track_modified_session(self.session)
             self._modified = True  # Mark as modified so it gets saved
             self.system_prompt_sent = False
             return True

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any, Literal
 from uuid import uuid4
@@ -25,6 +26,8 @@ GOAL_METADATA_KEY = "_penguin_goal_v1"
 UNFINISHED_GOAL_STATUSES = GOAL_STATUSES - {"complete"}
 MAX_GOAL_OBJECTIVE_CHARS = 8_000
 MAX_GOAL_METADATA_BYTES = 32_768
+MAX_TIME_BUDGET_SECONDS = 2**31 - 1
+_DURATION = re.compile(r"(?:(\d{1,10})h)?(?:(\d{1,10})m)?(?:(\d{1,10})s)?", re.ASCII)
 
 _USER_TRANSITIONS = {
     "active": frozenset({"paused"}),
@@ -48,6 +51,7 @@ __all__ = [
     "GOAL_STATUSES",
     "MAX_GOAL_METADATA_BYTES",
     "MAX_GOAL_OBJECTIVE_CHARS",
+    "MAX_TIME_BUDGET_SECONDS",
     "UNFINISHED_GOAL_STATUSES",
     "GoalActor",
     "GoalConflictError",
@@ -58,6 +62,9 @@ __all__ = [
     "create_goal",
     "goal_status_from_run_result",
     "normalize_goal",
+    "parse_goal_duration",
+    "remaining_goal_seconds",
+    "set_goal_time_budget",
     "transition_goal_status",
     "update_goal_status",
 ]
@@ -139,6 +146,66 @@ def _token_budget(value: Any) -> int | None:
     return _strict_int(value, field="token_budget", minimum=1)
 
 
+def _time_budget(value: Any) -> int:
+    seconds = _strict_int(value, field="time_budget_seconds", minimum=1)
+    if seconds > MAX_TIME_BUDGET_SECONDS:
+        raise GoalValidationError("Time budget exceeds the supported duration")
+    return seconds
+
+
+def parse_goal_duration(value: str) -> int:
+    """Parse an explicit duration such as 5h, 1h30m or 90s."""
+    match = (
+        _DURATION.fullmatch(value.strip().lower()) if isinstance(value, str) else None
+    )
+    if not match or not match.group(0):
+        raise GoalValidationError("Use /time with a duration such as 5h, 1h30m or 90s")
+    hours, minutes, seconds = (int(item or 0) for item in match.groups())
+    return _time_budget(hours * 3600 + minutes * 60 + seconds)
+
+
+def _deadline(value: Any) -> datetime:
+    try:
+        deadline = datetime.fromisoformat(value)
+        if deadline.tzinfo is not None:
+            return deadline.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    raise GoalValidationError(
+        "time_budget_deadline must be a timestamp with a timezone"
+    )
+
+
+def remaining_goal_seconds(goal: dict[str, Any]) -> float | None:
+    """Read the fixed UTC deadline. Restarts and pauses never replenish it."""
+    seconds = goal.get("time_budget_seconds")
+    if seconds is None:
+        return None
+    deadline = _deadline(goal.get("time_budget_deadline"))
+    remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, min(float(_time_budget(seconds)), remaining))
+
+
+def set_goal_time_budget(
+    goal: dict[str, Any], seconds: int, *, creating: bool = False
+) -> dict[str, Any]:
+    """Start a new wall-clock allowance without reviving paused or blocked work."""
+    if goal.get("status") == "complete":
+        raise GoalConflictError("A completed goal cannot receive another budget")
+    updated = deepcopy(goal)
+    now = datetime.now(timezone.utc)
+    updated["time_budget_seconds"] = _time_budget(seconds)
+    updated["time_budget_deadline"] = (now + timedelta(seconds=seconds)).isoformat()
+    updated["budget_attempts"] = int(bool(goal.get("active_run_id")))
+    updated["budget_iterations"] = 0
+    updated["budget_actions"] = 0
+    updated.pop("budget_last_progress", None)
+    if not creating:
+        updated["revision"] += 1
+        updated["updated_at"] = now.isoformat()
+    return updated
+
+
 def _goal_metadata(value: Any) -> dict[str, Any]:
     if value is None:
         return {}
@@ -184,6 +251,13 @@ def normalize_goal(value: Any) -> dict[str, Any] | None:
         goal["time_used_seconds"] = _non_negative_float(
             goal.get("time_used_seconds", 0), field="time_used_seconds"
         )
+        if "time_budget_seconds" in goal or "time_budget_deadline" in goal:
+            goal["time_budget_seconds"] = _time_budget(goal.get("time_budget_seconds"))
+            goal["time_budget_deadline"] = _deadline(
+                goal.get("time_budget_deadline")
+            ).isoformat()
+            for key in ("budget_attempts", "budget_iterations", "budget_actions"):
+                goal[key] = _strict_int(goal.get(key, 0), field=key, minimum=0)
         goal["active_run_id"] = _optional_non_empty_string(
             goal.get("active_run_id"), field="active_run_id"
         )
@@ -224,6 +298,7 @@ def create_goal(
     revision: int = 1,
     status: Any = "active",
     token_budget: int | None = None,
+    time_budget_seconds: int | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a validated, JSON-serializable session goal."""
@@ -234,7 +309,7 @@ def create_goal(
     normalized_revision = _strict_int(revision, field="revision", minimum=1)
     normalized_budget = _token_budget(token_budget)
     now = _timestamp()
-    return {
+    goal = {
         "id": f"goal_{uuid4().hex}",
         "objective": _objective(objective),
         "status": normalized_status,
@@ -251,6 +326,9 @@ def create_goal(
         "last_result": None,
         "metadata": _goal_metadata(metadata),
     }
+    if time_budget_seconds is not None:
+        return set_goal_time_budget(goal, time_budget_seconds, creating=True)
+    return goal
 
 
 def transition_goal_status(
@@ -316,7 +394,15 @@ def goal_status_from_run_result(result: dict[str, Any]) -> str:
         "provider_recoverable_error",
     }:
         return "usage_limited"
-    if status in {"aborted", "cancelled", "interrupted", "stopped", "timeout"}:
+    if status in {
+        "aborted",
+        "cancelled",
+        "interrupted",
+        "stopped",
+        "timeout",
+        "time_budget_reached",
+        "uncertain_tool_outcome",
+    }:
         return "paused"
     if status in {
         "error",

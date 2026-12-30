@@ -152,6 +152,55 @@ Manage the Penguin configuration file and first-run setup wizard.
 | `penguin-cli config test-routing` | Debug provider/model routing logic |
 | `penguin-cli config debug`        | Print an extended diagnostic report |
 
+### `runs`
+
+Select an existing workspace with `penguin runs --workspace PATH COMMAND`.
+These commands read the local database without starting a model or daemon.
+See [Run recovery and verification](./run_recovery.md) before resolving a write
+or executing a code check.
+
+| Command | What it does |
+| --- | --- |
+| `penguin runs list [--task-id ID] [--project-id ID] [--status STATUS] [--needs-attention]` | Find recent attempts, optionally limited to outstanding effects and verification requests |
+| `penguin runs show RUN_ID [--private]` | Inspect the latest evidence and independent outcomes. Private mode includes criterion text and checker details. |
+| `penguin runs actions RUN_ID [--offset N] [--limit N]` | Inspect action identities, original states, receipt digests and resolution |
+| `penguin runs compare-files RUN_ID OPERATION_ID --root PATH` | Check a held edit and mark it applied if every target matches the expected result |
+| `penguin runs resolve RUN_ID OPERATION_ID --outcome OUTCOME --proof REF` | Record independent evidence for `applied` or `not_applied` |
+| `penguin runs approve-checks TASK_ID PLAN.json` | Pin a check for each criterion before execution |
+| `penguin runs verify RUN_ID` | Run the approved checks locally. Code checks execute project code. |
+| `penguin runs submit RUN_ID` | Submit a verified one-shot or saved result for review |
+| `penguin runs approve RUN_ID --reviewer NAME` | Approve the current submission after another freshness check |
+
+### `daemon` and `schedule`
+
+| Command | What it does |
+|---------|--------------|
+| `penguin daemon start [--workspace PATH] [--project PATH] [--port 8080]` | Start the local gateway and wait for readiness. The default port is 18789. |
+| `penguin daemon run` | Keep the same supervised gateway in the foreground |
+| `penguin daemon status --json` | Show the state, PID, project, port and worker generation |
+| `penguin daemon logs -n 50 --follow` | Tail the detached supervisor and worker log |
+| `penguin daemon dashboard` | Open the local control dashboard |
+| `penguin daemon chat [MESSAGE]` | Send one prompt or open an interactive conversation |
+| `penguin daemon listen [--json]` | Receive live results from schedules created with `--channel cli` |
+| `penguin --daemon -p MESSAGE --resume ID` | Continue a daemon CLI thread |
+| `penguin daemon unit systemd` or `penguin daemon unit launchd` | Print a user service definition |
+| `penguin schedule add NAME PROMPT --every 1800` | Run a heartbeat every 30 minutes |
+| `penguin schedule add NAME PROMPT --cron "0 9 * * 1-5"` | Run at 09:00 UTC on weekdays |
+| `penguin schedule list` | List jobs and next due times for the daemon project |
+| `penguin schedule runs NAME` | Inspect up to 100 recent Run IDs, execution outcomes and delivery receipts |
+| `penguin schedule cancel RUN_ID` | Ask the worker to stop one occurrence in this project, keeping the next tick |
+| `penguin schedule remove NAME` | Stop future occurrences |
+| `penguin daemon stop` | Drain and stop the daemon |
+| `penguin service install --dry-run` | Preview user services without installing them |
+| `penguin maintenance run --dry-run` | Preview local index and retention maintenance |
+
+For a specific workspace, use `penguin daemon status --workspace PATH`,
+`penguin schedule --workspace PATH list` or set `PENGUIN_WORKSPACE` for all
+commands. See [workspace ownership and timed goals](./daemon.md).
+
+See [Run the Penguin daemon](./gateway.md) for authentication, scheduling options,
+service setup and the WebSocket protocol.
+
 ### `skill`
 Discover, inspect, activate, and diagnose local Agent Skills.
 
@@ -159,6 +208,9 @@ Discover, inspect, activate, and diagnose local Agent Skills.
 |---------|--------------|
 | `penguin-cli skill list` | List discovered skills and surface a count of invalid skill diagnostics |
 | `penguin-cli skill list --json` | Emit compact catalog and diagnostics as JSON |
+| `penguin skill create NAME` | Scaffold a Python package in `penguin-skill-NAME` |
+| `penguin skill install PATH_OR_URL [--project]` | Install a reviewed local directory or public HTTPS Git repository |
+| `penguin skill remove NAME [--project]` | Remove an unchanged, managed installation |
 | `penguin-cli skill show <NAME>` | Show the full `SKILL.md` body and metadata for a discovered skill |
 | `penguin-cli skill show <NAME> --json` | Emit full skill metadata and body as JSON |
 | `penguin-cli skill activate <NAME>` | Load the named skill into the current runtime session as `MessageCategory.CONTEXT` |
@@ -168,7 +220,9 @@ Discover, inspect, activate, and diagnose local Agent Skills.
 
 The default `penguin` launcher routes the `skill` subcommand to the same headless CLI path, so `penguin skill list` also works. For scripts and automation, prefer `penguin-cli`.
 
-Manual install is currently folder-copy based: put skill directories containing `SKILL.md` under `~/.penguin/skills/<skill-name>/` for user skills or `.penguin/skills/<skill-name>/` for trusted project skills. Package-manager install flows are deferred.
+For Markdown-only instructions, copy skill directories containing `SKILL.md` into
+`~/.penguin/skills/` or a trusted project's `.penguin/skills/`. The daemon only
+imports Python tools from explicitly installed packages. Restart it after changing packages.
 
 See [Agent Skills](./skills.md) for the runtime behavior and security model.
 
@@ -266,6 +320,11 @@ starting duplicate work.
 
 `/247` is branding for the same session-goal state and commands. It does not
 mean the `--247` / `--continuous` CLI flag described above.
+
+The HTTP chat parser also accepts `/time 5h` on a saved goal, or a trailing
+`/time 5h` on a new objective. See [timed session goals](daemon.md#timed-session-goals)
+for automatic continuation, pause behavior and expiry evidence. Use the API
+for these controls when your terminal client handles slash commands locally.
 
 ### Run Mode (Autonomous Execution)
 ```text

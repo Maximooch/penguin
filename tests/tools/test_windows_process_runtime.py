@@ -11,11 +11,15 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
 
 from penguin.tools.process_runtime import ProcessRuntime
 from penguin.tools.process_tools import ProcessTools
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Native Windows pipe contract")
 
@@ -410,13 +414,23 @@ async def test_bound_process_events_arrive_after_start_returns(runtime, command)
         service.cleanup()
 
 
-def test_native_fallback_stops_tree_when_taskkill_fails(runtime, command, monkeypatch):
+@pytest.mark.parametrize("failure", ["exit", "timeout", "unavailable"])
+def test_native_fallback_stops_tree_when_taskkill_fails(
+    runtime: ProcessRuntime,
+    command: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
     import psutil
 
     real_run = subprocess.run
 
-    def unavailable(argv, **kwargs):
+    def unavailable(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         if str(argv[0]).lower().endswith("taskkill.exe"):
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if failure == "unavailable":
+                raise FileNotFoundError(argv[0])
             return subprocess.CompletedProcess(argv, 1, b"", b"ERROR: Quota violation")
         return real_run(argv, **kwargs)
 
@@ -425,5 +439,30 @@ def test_native_fallback_stops_tree_when_taskkill_fails(runtime, command, monkey
     pid = runtime.start(command(source))["process_id"]
     output = runtime.poll(pid, wait_ms=2000)["output"]
     child = psutil.Process(int(output.split()[-1]))
-    assert runtime.stop(pid)["process_status"] == "exited"
+    stopped = runtime.stop(pid)
+    assert stopped["process_status"] == "exited"
+    assert stopped["completion_reason"] == "cancelled"
     assert not child.is_running()
+
+
+def test_taskkill_timeout_after_exit_skips_native_cleanup(
+    runtime: ProcessRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed helper cannot authorize a new lookup of a released PID."""
+    from penguin.tools import windows_process_tree
+
+    process = SimpleNamespace(pid=123, returncode=None)
+    process.poll = lambda: process.returncode
+
+    def late_exit(argv: list[str], **kwargs: Any) -> NoReturn:
+        process.returncode = 0
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", late_exit)
+    monkeypatch.setattr(
+        windows_process_tree,
+        "terminate_owned_tree",
+        lambda _: pytest.fail("Tried to stop a released process"),
+    )
+    runtime._signal(SimpleNamespace(process=process), "kill")
+    assert process.returncode == 0
