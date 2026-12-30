@@ -351,10 +351,11 @@ opt-in request per route. To verify a route, select an available model with
 `PENGUIN_LIVE_OPENAI_MODEL` and enable only the intended account.
 
 * For native API billing, set `PENGUIN_LIVE_OPENAI_NATIVE=1` and provide
-  `OPENAI_API_KEY` in the test process environment.
+  the API key as `PENGUIN_LIVE_OPENAI_NATIVE_TOKEN`.
 * For a ChatGPT subscription, set `PENGUIN_LIVE_OPENAI_SUBSCRIPTION=1` and
-  provide a current `OPENAI_OAUTH_ACCESS_TOKEN` and, if required,
-  `OPENAI_ACCOUNT_ID`. The test does not refresh credentials.
+  provide a current access token as `PENGUIN_LIVE_OPENAI_SUBSCRIPTION_TOKEN`
+  and, if required, `PENGUIN_LIVE_OPENAI_SUBSCRIPTION_ACCOUNT_ID`.
+  The test does not refresh credentials.
 
 Run `uv run pytest -q -m live tests/llm/test_openai_responses_live.py`.
 Each selected route consumes tokens or credits. Both routes use a short

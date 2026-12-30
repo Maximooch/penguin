@@ -171,6 +171,24 @@ class ToolDeliveries:
                 raise OSError("Unsafe tool receipt path")
         return sqlite3.connect(self._path, timeout=3.0)
 
+    def recorded_claims(self, signatures: dict[str, tuple[str, str]]) -> set[str]:
+        """Check prior exact admissions without claiming or finishing any new work."""
+        if not signatures or self._path is None or not self._path.exists():
+            return set()
+        claimed: set[str] = set()
+        with closing(self._open()) as db:
+            for call_id, (name, arguments_hash) in signatures.items():
+                row = db.execute(
+                    "SELECT signature FROM deliveries WHERE id = ?",
+                    (self._key(call_id),),
+                ).fetchone()
+                if row is None:
+                    continue
+                if row[0] != _digest(name, arguments_hash):
+                    raise ValueError("Conflicting background tool admission")
+                claimed.add(call_id)
+        return claimed
+
     def _admit(self, calls: list[ToolCall]) -> DeliveryPlan:
         with closing(self._open()) as db, db:
             db.execute("BEGIN IMMEDIATE")

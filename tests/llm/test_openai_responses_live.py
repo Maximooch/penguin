@@ -24,8 +24,9 @@ def _adapter(monkeypatch: pytest.MonkeyPatch, route: str) -> OpenAIAdapter:
     if not model:
         pytest.fail("Select PENGUIN_LIVE_OPENAI_MODEL for this route")
     subscription = route == "subscription"
-    required = "OPENAI_OAUTH_ACCESS_TOKEN" if subscription else "OPENAI_API_KEY"
-    if not os.environ.get(required, "").strip():
+    required = f"{switch}_TOKEN"
+    token = os.environ.get(required, "").strip()
+    if not token:
         pytest.fail(f"Set {required} for the selected route")
 
     # No implicit use or refresh of a saved account, and no cross-route fallback.
@@ -37,16 +38,18 @@ def _adapter(monkeypatch: pytest.MonkeyPatch, route: str) -> OpenAIAdapter:
         "PENGUIN_OPENAI_COMPACT_THRESHOLD",
         "OPENAI_OAUTH_REFRESH_TOKEN",
         "OPENAI_OAUTH_EXPIRES_AT_MS",
+        "OPENAI_ACCOUNT_ID",
+        "OPENAI_API_KEY",
+        "OPENAI_OAUTH_ACCESS_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
     if subscription:
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        for key in ("OPENAI_OAUTH_ACCESS_TOKEN", "OPENAI_ACCOUNT_ID"):
-            if key in os.environ:
-                monkeypatch.setenv(key, os.environ[key].strip())
+        monkeypatch.setenv("OPENAI_OAUTH_ACCESS_TOKEN", token)
+        account = os.environ.get(f"{switch}_ACCOUNT_ID", "").strip()
+        if account:
+            monkeypatch.setenv("OPENAI_ACCOUNT_ID", account)
     else:
-        monkeypatch.delenv("OPENAI_OAUTH_ACCESS_TOKEN", raising=False)
-        monkeypatch.delenv("OPENAI_ACCOUNT_ID", raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", token)
     monkeypatch.setenv("PENGUIN_OPENAI_TRANSPORT", "http")
     return OpenAIAdapter(
         ModelConfig(
@@ -79,8 +82,11 @@ async def test_live_smoke_preflight_isolates_routes_without_network(
     monkeypatch.setenv("PENGUIN_LIVE_OPENAI_MODEL", "gpt-5.2")
     monkeypatch.setenv("PENGUIN_OPENAI_TRANSPORT", "background")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://incompatible.invalid")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    monkeypatch.setenv("OPENAI_OAUTH_ACCESS_TOKEN", "test-token")
+    monkeypatch.setenv("PENGUIN_LIVE_OPENAI_NATIVE_TOKEN", "sk-test")
+    monkeypatch.setenv("PENGUIN_LIVE_OPENAI_SUBSCRIPTION_TOKEN", "test-token")
+    monkeypatch.setenv("PENGUIN_LIVE_OPENAI_SUBSCRIPTION_ACCOUNT_ID", "acct-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "wrong-key")
+    monkeypatch.setenv("OPENAI_OAUTH_ACCESS_TOKEN", "wrong-token")
     monkeypatch.setenv("OPENAI_OAUTH_REFRESH_TOKEN", "never-use")
     adapter = _adapter(monkeypatch, route)
     prepared = await adapter.prepare_request([{"role": "user", "content": "OK"}])
@@ -90,6 +96,12 @@ async def test_live_smoke_preflight_isolates_routes_without_network(
     assert "background" not in prepared.body
     assert "OPENAI_OAUTH_REFRESH_TOKEN" not in os.environ
     assert "OPENAI_BASE_URL" not in os.environ
+    assert adapter._client_kwargs["api_key"] == (
+        "sk-test" if route == "native" else "test-token"
+    )
+    assert os.environ.get("OPENAI_ACCOUNT_ID") == (
+        None if route == "native" else "acct-test"
+    )
 
 
 @pytest.mark.live
