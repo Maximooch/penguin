@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 
 from penguin.cli.events import EventBus
 from penguin.system.execution_context import ExecutionContext
@@ -220,6 +221,9 @@ class _ServerSocket:
     def __init__(self) -> None:
         self.inbox: asyncio.Queue[Any] = asyncio.Queue()
         self.sent: list[dict[str, Any]] = []
+        self.headers = Headers()
+        self.scope: dict[str, Any] = {}
+        self.state = SimpleNamespace()
         self.client_state = SimpleNamespace(name="CONNECTED")
         self.url = SimpleNamespace(path="/api/v1/chat/stream")
 
@@ -242,11 +246,13 @@ class _ServerSocket:
 @pytest.mark.asyncio
 async def test_a_client_that_leaves_mid_reply_stops_the_work(connect) -> None:
     del connect  # applies the route stubs
+    started = asyncio.Event()
     cancelled = asyncio.Event()
 
     async def process(**_kwargs: Any) -> dict:
         try:
-            await asyncio.sleep(3)
+            started.set()
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
             raise
@@ -255,14 +261,11 @@ async def test_a_client_that_leaves_mid_reply_stops_the_work(connect) -> None:
     socket = _ServerSocket()
     handler = asyncio.create_task(routes.stream_chat(socket, core=_Core(process)))
     await socket.inbox.put({"text": "long", "session_id": "A"})
-    for _ in range(100):
-        if any(message["event"] == "start" for message in socket.sent):
-            break
-        await asyncio.sleep(0.01)
-
-    await socket.inbox.put(_DISCONNECT)
     try:
-        await asyncio.wait_for(cancelled.wait(), 1)
+        await asyncio.wait_for(started.wait(), 2)
+        assert any(message["event"] == "start" for message in socket.sent)
+        await socket.inbox.put(_DISCONNECT)
+        await asyncio.wait_for(cancelled.wait(), 2)
     finally:
         handler.cancel()
         await asyncio.gather(handler, return_exceptions=True)

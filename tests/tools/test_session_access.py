@@ -69,7 +69,7 @@ async def test_full_access_writes_multiple_external_files_without_prompts(runtim
         ctx["session_id"], SessionAccessRequest(mode="full_access"), core
     )
     assert response["mode"] == "full_access"
-    for name in ["first.ts", "second.ts", ".env"]:
+    for name in ["first.ts", "second.ts", ".env.example"]:
         result = await asyncio.wait_for(
             tools.execute_tool_async(
                 "write_file",
@@ -79,6 +79,17 @@ async def test_full_access_writes_multiple_external_files_without_prompts(runtim
             2,
         )
         assert (outside / name).read_text() == name, result
+    denied = await asyncio.wait_for(
+        tools.execute_tool_async(
+            "write_file",
+            {"path": str(outside / ".env"), "content": "do not write"},
+            ctx,
+        ),
+        2,
+    )
+    payload = json.loads(denied) if isinstance(denied, str) else denied
+    assert payload["error"] == "permission_denied"
+    assert not (outside / ".env").exists()
     assert not get_approval_manager().get_pending()
     assert get_session_access(other) == "workspace"
     assert get_session_access("new-session") == "workspace"
