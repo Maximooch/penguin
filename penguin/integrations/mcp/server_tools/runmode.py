@@ -14,6 +14,8 @@ from penguin.project.runtime_jobs import (
     TERMINAL_RUNTIME_JOB_STATUSES,
     build_runtime_job_record,
 )
+from penguin.runtime.attempts import bind_attempt
+from penguin.system.process_owner import local_process_owner
 from penguin.web.services.project_payloads import serialize_task_payload
 
 
@@ -260,7 +262,8 @@ class RunModeJobRegistry:
             record.updated_at = datetime.now(timezone.utc).isoformat()
         self._persist(record)
         try:
-            result = asyncio.run(runner(record))
+            with bind_attempt(record.job_id):
+                result = asyncio.run(runner(record))
             with self._lock:
                 record.result = result
                 mapped_status = _job_status_from_result(result)
@@ -307,7 +310,10 @@ class RunModeJobRegistry:
             updated_at=record.updated_at,
             finished_at=record.finished_at,
             cancel_requested=record.cancel_requested,
+            cancel_requested_at=record.cancel_requested_at,
             cancel_reason=record.metadata.get("cancel_reason"),
+            heartbeat_at=record.updated_at,
+            process_owner=local_process_owner(),
             result=record.result,
             error=record.error,
             metadata=record.metadata,

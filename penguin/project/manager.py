@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from penguin.runtime import Runs
+from penguin.runtime.attempts import claim_attempt
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -409,7 +410,8 @@ class ProjectManager:
             owner=owner,
             reason=reason,
             ready=lambda task, dependencies: (
-                not self._get_unsatisfied_dependencies(task, dependencies)
+                not self._waiting_for_answer(task)
+                and not self._get_unsatisfied_dependencies(task, dependencies)
             ),
         )
         if claimed is not None:
@@ -453,6 +455,15 @@ class ProjectManager:
             return False
         version = task.updated_at
         target = TaskStatus.FAILED if failed else TaskStatus.ACTIVE
+        with self.storage._get_connection() as db:
+            run = claim_attempt(db, self.storage, task.id)
+        if run and run.claim_id == owner:
+            if run.status == "waiting_input":
+                return False
+            if run.status in {"timed_out", "stale"}:
+                target = TaskStatus.FAILED
+            elif run.cancel_requested:
+                target = TaskStatus.CANCELLED
         if not task.transition_to(target, reason, owner):
             return False
         if target == TaskStatus.ACTIVE:
@@ -1010,9 +1021,17 @@ class ProjectManager:
 
         return blockers
 
+    @staticmethod
+    def _waiting_for_answer(task: Task) -> bool:
+        """An open clarification is resumed explicitly, never by the scheduler."""
+        return any(
+            isinstance(item, dict) and item.get("status") == "open"
+            for item in (task.metadata or {}).get("clarification_requests", []) or []
+        )
+
     def _is_task_blocked(self, task: Task) -> bool:
         """Check if a task is blocked by incomplete dependencies."""
-        return bool(self._get_unsatisfied_dependencies(task))
+        return self._waiting_for_answer(task) or bool(self._get_unsatisfied_dependencies(task))
     
     def _publish_event(self, event_type: str, data: Dict[str, Any]) -> None:
         """Publish an event if EventBus is available."""
@@ -1095,7 +1114,7 @@ class ProjectManager:
         
         ready = []
         for task in tasks:
-            if task.status != TaskStatus.ACTIVE:
+            if task.status != TaskStatus.ACTIVE or self._waiting_for_answer(task):
                 continue
 
             dependency_specs = task.dependency_specs or [

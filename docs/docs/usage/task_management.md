@@ -68,6 +68,22 @@ Use opaque identifiers for idempotency keys. The public projection omits raw
 results, prompts, job metadata, errors, cancellation text and process ownership.
 Link and A2A service credentials cannot enumerate local workspace Runs.
 
+Claiming a task creates its Run in the same database transaction. Native
+workflows, scheduled project tasks and one-shot RunMode executions update their
+heartbeat while they execute. A one-shot invocation returns its `run_id` and
+leaves task approval to the project workflow. If a Run asks a question,
+the scheduler waits. Answer it with
+`POST /api/v1/tasks/{task_id}/clarification/resume`. Only the first answer can
+resume that attempt.
+
+Send `POST /api/v1/runs/{run_id}/cancel` to request cooperative cancellation of a
+local project task or one-shot RunMode attempt. The worker observes the durable
+request at its next checkpoint and drains the operation. A request can race
+completion. Inspect the final status to see which outcome was recorded. Repeated
+requests return the existing state. The API returns 409 for an unsupported owner
+or a paused clarification. An execution budget in minutes limits the Run's
+elapsed wall time. No elapsed limit applies by default.
+
 ## Creating Effective Tasks
 
 ### Task Design Principles
