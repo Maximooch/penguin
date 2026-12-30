@@ -5,6 +5,12 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from penguin.prompt.controls import (
+    PromptOptions,
+    PromptSettings,
+    PromptUpdate,
+    prompt_options,
+)
 from penguin.prompt.session import current_prompt_key, prompt_sessions
 from penguin.system_prompt import (
     get_system_prompt,
@@ -65,6 +71,7 @@ class PromptCoreFacade:
     def _install_prompt_sessions(self, sessions: PromptSessions) -> None:
         """Bind a registry once while initializing this core."""
 
+        sessions.bind(self)
         self._prompt_sessions = sessions
 
     @property
@@ -75,6 +82,27 @@ class PromptCoreFacade:
     def get_rendered_prompt(self) -> RenderedPrompt:
         """Return the current session prompt and section fingerprints."""
         return self._prompt_sessions.read(current_prompt_key(self)).rendered
+
+    @staticmethod
+    def get_prompt_options() -> PromptOptions:
+        """List the public dimensions supported by this runtime."""
+        return prompt_options()
+
+    async def get_prompt_settings(
+        self, session_id: str, *, agent_id: str = "default"
+    ) -> PromptSettings:
+        """Inspect a stored session without activating it."""
+        from penguin.prompt.service import get_prompt_settings
+
+        return await get_prompt_settings(self, session_id, agent_id=agent_id)
+
+    async def update_prompt_settings(
+        self, session_id: str, update: PromptUpdate, *, agent_id: str = "default"
+    ) -> PromptSettings:
+        """Apply an explicit selection to the next turn of the named session."""
+        from penguin.prompt.service import update_prompt_settings
+
+        return await update_prompt_settings(self, session_id, update, agent_id=agent_id)
 
     def set_prompt_mode(self, mode: str) -> str:
         """Rebuild and set the system prompt using the prompt builder mode."""

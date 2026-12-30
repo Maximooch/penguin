@@ -4,6 +4,10 @@ Install Penguin in your application with `uv add penguin-ai`. In a source
 checkout, use `uv sync --locked` and run scripts with `uv run`. Configure a
 [model provider](../configuration.md) before making a model request.
 
+Use the [session prompt controls](./prompt_controls.md) to inspect or change
+work mode, response style, quality overlays and personality through
+`PenguinClient` or `PenguinCore`.
+
 ## Choosing a client
 
 | Interface | Use it for | Who owns the runtime |

@@ -15,8 +15,11 @@ __all__ = [
     "PromptComposition",
     "PromptSection",
     "RenderedPrompt",
+    "ResponseStyle",
     "describe_section",
 ]
+
+ResponseStyle = Literal["steps_final", "plain", "json_guided", "explanatory"]
 
 
 class PromptComposition(BaseModel):
@@ -25,9 +28,7 @@ class PromptComposition(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     work_mode: str = "build"
-    output_style: Literal["steps_final", "plain", "json_guided", "explanatory"] = (
-        "steps_final"
-    )
+    output_style: ResponseStyle = "steps_final"
     personality_profile: str = "penguin"
     personality_overlay: str = Field(default="", repr=False)
     quality_overlays: tuple[str, ...] = ()

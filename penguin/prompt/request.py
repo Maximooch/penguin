@@ -51,7 +51,7 @@ class RequestPrompt:
         text = snapshot.rendered.text
         explicit = getattr(client, "system_prompt", None)
         if (
-            snapshot is sessions.default
+            not snapshot.custom
             and isinstance(explicit, str)
             and explicit != sessions.default.rendered.text
         ):

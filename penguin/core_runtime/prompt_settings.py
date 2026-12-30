@@ -84,7 +84,7 @@ def set_work_mode(
         work_mode = normalize_work_mode(str(mode).strip().lower())
         sessions = prompt_sessions(owner)
         if sessions is not None:
-            sessions.change(current_prompt_key(owner), mode=work_mode)
+            sessions.change(current_prompt_key(owner), work_mode=work_mode)
             return f"Work mode set to '{work_mode}'."
         prompt = get_system_prompt(
             work_mode=work_mode,

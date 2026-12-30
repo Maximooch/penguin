@@ -13,6 +13,7 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
 from .core import PenguinCore
 from .core_runtime.client_runtime import ClientStream, close_owned_core, response_text
+from .prompt.controls import PromptOptions, PromptSettings, PromptUpdate
 
 __all__ = [
     "ChatOptions",
@@ -216,6 +217,24 @@ class PenguinClient:
     async def create_conversation(self) -> str:
         """Create a new conversation."""
         return self.core.create_conversation()
+
+    def get_prompt_options(self) -> PromptOptions:
+        """List work modes, overlays, response styles and personality profiles."""
+        return self.core.get_prompt_options()
+
+    async def get_prompt_settings(
+        self, session_id: str, *, agent_id: str = "default"
+    ) -> PromptSettings:
+        """Read an existing session's composition, revision and diagnostics."""
+        return await self.core.get_prompt_settings(session_id, agent_id=agent_id)
+
+    async def update_prompt_settings(
+        self, session_id: str, update: PromptUpdate, *, agent_id: str = "default"
+    ) -> PromptSettings:
+        """Change selected dimensions only if the supplied revision is current."""
+        return await self.core.update_prompt_settings(
+            session_id, update, agent_id=agent_id
+        )
 
     # Checkpoint Management Methods
     # ------------------------------------------------------------------
