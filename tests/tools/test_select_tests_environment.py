@@ -12,6 +12,7 @@ from penguin.system.tool_environment import (
     tool_environment_scope,
 )
 from penguin.tools import test_selector
+from penguin.tools.test_selector.__main__ import main
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,7 +38,7 @@ def test_hosted_selector_filters_git_and_pytest(
 
     monkeypatch.setattr(test_selector.subprocess, "run", run)
     with tool_environment_scope({"TRUSTED_LABEL": "selector"}):
-        assert test_selector._main(["--base", "HEAD~1", "--run"]) == 0
+        assert main(["--base", "HEAD~1", "--run"]) == 0
     assert len(calls) == 3
     assert calls[0][-3:] == ["--end-of-options", "HEAD~1", "--"]
     assert "ls-files" in calls[1]

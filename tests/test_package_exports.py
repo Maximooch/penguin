@@ -13,7 +13,7 @@ penguin package are properly exported and importable, including:
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -441,24 +441,12 @@ class TestImportErrorHandling:
             except ImportError as e:
                 pytest.fail(f"Core import failed: {import_stmt} - {e}")
     
-    def test_import_warnings_for_missing_components(self):
-        """Test that appropriate warnings are issued for missing components."""
-        # This would test the warning system for missing agent components
-        # The actual implementation has warning handling for PenguinAgent
-        
-        with patch('warnings.warn') as mock_warn:
-            try:
-                # Try to import when agent is missing
-                with patch.dict(sys.modules, {'penguin.agent': None}):
-                    import importlib
-                    importlib.reload(sys.modules.get('penguin.penguin', penguin))
-                    
-                    # Check if warning was called (implementation specific)
-                    # This tests the warning system exists, actual behavior may vary
-                    
-            except Exception:
-                # This test is more about structure than specific behavior
-                pass
+    def test_missing_agent_preserves_the_actual_import_error(self) -> None:
+        import penguin
+
+        with patch.dict(sys.modules, {"penguin.agent": None}):
+            with pytest.raises(ModuleNotFoundError, match="penguin.agent"):
+                getattr(penguin, "PenguinAgent")
 
 
 class TestDocumentationConsistency:

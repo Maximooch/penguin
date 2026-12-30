@@ -4,6 +4,15 @@ Install Penguin in your application with `uv add penguin-ai`. In a source
 checkout, use `uv sync --locked` and run scripts with `uv run`. Configure a
 [model provider](../configuration.md) before making a model request.
 
+Import Penguin through the installed `penguin` package. The same imports work
+in a source checkout. The package resolves the runtime on first access and
+keeps the caller's module search path intact. `from penguin import config`
+consistently returns the configuration module. For the settings dictionary,
+use `from penguin.config import config`, or call `penguin.config.load_config()`
+to read the current files again. An unqualified `config.yml` in the checkout
+root has no automatic precedence. Select one with `PENGUIN_CONFIG_PATH` or
+use the documented user and project locations.
+
 Use the [session prompt controls](./prompt_controls.md) to inspect or change
 work mode, response style, quality overlays and personality through
 `PenguinClient` or `PenguinCore`.
@@ -13,7 +22,7 @@ work mode, response style, quality overlays and personality through
 | Interface | Use it for | Who owns the runtime |
 | --- | --- | --- |
 | `from penguin import PenguinAgent` | Blocking single turns, text streams and free-form tasks | The agent owns one event loop on its creating thread. Use `with`. |
-| `from penguin.agent import PenguinAgentAsync` | The same operations in a running event loop | `await PenguinAgentAsync.create()` owns a core. `PenguinAgentAsync(core)` borrows it. Use `async with`. |
+| `from penguin import PenguinAgentAsync` | The same operations in a running event loop | `await PenguinAgentAsync.create()` owns a core. `PenguinAgentAsync(core)` borrows it. Use `async with`. |
 | `from penguin import PenguinClient` | An async client with [chat options, checkpoints and model selection](../api_reference/python_api_reference.md) | `async with PenguinClient()` starts and closes one core. |
 | `from penguin import PenguinAPI` | Chat results, persisted conversations, project tasks and clarification | `PenguinAPI(core)` borrows your core. `PenguinAPI()` borrows the shared web core. Neither starts an HTTP server. |
 | `from penguin import ProjectManager` | Create, edit and inspect project data directly | The manager uses the workspace supplied at construction. |
