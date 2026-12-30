@@ -20,6 +20,7 @@ from penguin.config import (
 from penguin.project.claims import scheduled_task
 from penguin.project.exceptions import StateTransitionError
 from penguin.project.turns import ProjectTurnError, project_turn
+from penguin.runtime.clarification_view import shared_status, turn_metadata
 from penguin.runtime.clarifications import record_question
 from penguin.runtime.evidence import observed_changes
 from penguin.runtime.execution import RunStopped, execute_attempt, execute_claim, ready_for_review
@@ -270,13 +271,12 @@ class RunMode:
 
     async def _on_task_needs_input(self, data):
         """Handle task needs input event."""
-        prompt = data.get("prompt", "Task needs input")
-        logger.warning(f"Event: Task needs user input - {prompt}.")
+        logger.info("Task needs user input")
         await self._emit_event(
             {
                 "type": "status",
                 "status_type": "clarification_needed_eventbus",
-                "data": {"prompt": prompt, **data},
+                "data": shared_status("clarification_needed_eventbus", data),
             }
         )
 
@@ -678,7 +678,7 @@ class RunMode:
         resumed_context = {
             "task_id": task.id,
             "project_id": getattr(task, "project_id", None),
-            "metadata": metadata,
+            "internal_prompt": True,
             "clarification_answer": answer,
             "clarification_prompt": clarification.get("prompt"),
             "clarification_answered_by": answered_by,
@@ -687,7 +687,7 @@ class RunMode:
         async def resume_task() -> Dict[str, Any]:
             resumed_context.update(
                 phase=task.phase, phase_value=task.phase.value,
-                status=task.status.value, metadata=task.metadata,
+                status=task.status.value, metadata=turn_metadata(task.metadata),
             )
             await self._emit_event(
                 {
@@ -695,9 +695,8 @@ class RunMode:
                     "status_type": "clarification_answered",
                     "data": {
                         "task_id": task.id,
-                        "prompt": clarification.get("prompt"),
-                        "answer": answer,
-                        "answered_by": answered_by,
+                        "question_id": clarification.get("question_id"),
+                        "run_id": clarification.get("run_id"),
                     },
                 }
             )
@@ -1301,7 +1300,7 @@ class RunMode:
                 "id": task.id,
                 "project_id": task.project_id,
                 "priority": task.priority,
-                "metadata": getattr(task, "metadata", {}),
+                "metadata": turn_metadata(getattr(task, "metadata", {})),
                 "status": task.status.value,
                 "progress": getattr(task, "progress", 0),
                 "due_date": task.due_date,
@@ -1602,7 +1601,10 @@ class RunMode:
                 "task_id": task_id,
                 "task_name": name,
                 "completion_phrases": completion_phrases,
-                "enable_events": not self._is_session_goal_context(context),
+                # The Engine's generic event bus includes the full task prompt
+                # and context. A resumed turn contains a private operator reply.
+                "enable_events": not self._is_session_goal_context(context)
+                and "clarification_answer" not in (context or {}),
                 "message_callback": message_callback,
                 "agent_id": agent_override,
                 "agent_role": agent_role,
@@ -1617,6 +1619,7 @@ class RunMode:
             async with project_turn(self.core, run_task_kwargs):
                 result = await self.core.engine.run_task(**run_task_kwargs)
                 provider_error_emitted = await self._emit_provider_error_message(result)
+                completion_type = self._determine_completion_type(name, context, result)
 
                 # Non-streaming providers return the final assistant text without
                 # invoking message_callback. Forward that result once so transcript
@@ -1627,6 +1630,7 @@ class RunMode:
                     and final_assistant_response
                     and not assistant_chunk_forwarded
                     and not provider_error_emitted
+                    and completion_type != "clarification_needed"
                 ):
                     try:
                         await self.core._handle_stream_chunk(
@@ -1656,9 +1660,6 @@ class RunMode:
                 f"Task '{name}' finished with Engine - status: {result.get('status')}"
             )
 
-            # Determine completion type
-            completion_type = self._determine_completion_type(name, context, result)
-
             if completion_type == "clarification_needed":
                 prompt = (
                     result.get("question") or result.get("assistant_response")
@@ -1672,13 +1673,11 @@ class RunMode:
                     {
                         "type": "status",
                         "status_type": "clarification_needed",
-                        "data": {
-                            "task_name": name,
+                        "data": shared_status("clarification_needed", {
                             "task_id": (context or {}).get("task_id")
                             or (context or {}).get("id"),
-                            "prompt": prompt,
                             "clarification": clarification,
-                        },
+                        }),
                     }
                 )
 

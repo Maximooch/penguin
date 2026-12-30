@@ -1,4 +1,4 @@
-"""Bind HTTP project launches to existing transcripts and configured roots."""
+"""Bind HTTP and Python project launches to existing transcripts and roots."""
 
 from __future__ import annotations
 
@@ -46,17 +46,28 @@ def _binding(
     core: Any, session_id: str | None, directory: str | None
 ) -> ExecutionContext:
     parent = get_current_execution_context() or ExecutionContext()
+    if (
+        parent.session_id is not None
+        and parent.conversation_id is not None
+        and parent.session_id != parent.conversation_id
+    ):
+        raise SessionAdmissionError(409, "session_mismatch")
     prior = parent.conversation_id or parent.session_id
     if prior and session_id is not None and prior != session_id:
         raise SessionAdmissionError(409, "session_mismatch")
     target = session_id if session_id is not None else prior
+    if parent.require_existing_session and not target:
+        raise SessionAdmissionError(409, "session_id_required")
     actor, mode = parent.agent_id, parent.agent_mode
     selected = resolve_directory(core, directory) if directory is not None else None
-    if parent.directory:
-        bound = resolve_directory(core, parent.directory)
-        if selected and not Path(selected).is_relative_to(bound):
+    caller_directory = parent.directory or parent.project_root or parent.workspace_root
+    caller_root = None
+    if caller_directory:
+        caller_root = resolve_directory(core, caller_directory)
+        if selected and not Path(selected).is_relative_to(caller_root):
             raise SessionAdmissionError(409, "directory_mismatch")
-        selected = selected or bound
+        if not selected and (parent.directory or target is None):
+            selected = caller_root
     if target is not None:
         session = read_existing_session(core, target, agent_id=actor)
         actor = (
@@ -75,6 +86,8 @@ def _binding(
         mode = saved_mode or mode
         bound = resolve_directory(core, effective_directory(core, session))
         if selected and Path(selected) != Path(bound):
+            raise SessionAdmissionError(409, "directory_mismatch")
+        if caller_root and not Path(bound).is_relative_to(caller_root):
             raise SessionAdmissionError(409, "directory_mismatch")
         selected = bound
         saved_roots = saved.get("execution_allowed_roots")
