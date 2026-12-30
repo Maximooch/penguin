@@ -191,45 +191,45 @@ def test_telemetry_counters():
     assert updated["streamed_bytes"] == 1024
 
 
-def test_tool_timeout_structured_errors():
-    """
-    Comprehensive test for timeout handling across multiple tool types.
-    Verifies all tools return structured JSON errors on timeout.
-    """
+def test_tool_timeout_structured_errors() -> None:
+    """Both timeout paths must return structured errors and clean up workers."""
+    import shlex
+    import subprocess
+    import sys
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
     tm = ToolManager(config={}, log_error_func=_dummy_log_error, fast_startup=True)
+    release = threading.Event()
+    executor = SimpleNamespace(execute_code=lambda _: release.wait(timeout=5))
 
-    # Test 1: Code execution timeout
-    os.environ["PENGUIN_TOOL_TIMEOUT_CODE"] = "0"
-    result = tm.execute_code("import time; time.sleep(10)")
-    assert isinstance(result, str)
-    try:
-        data = json.loads(result)
-        assert "error" in data
-        assert data["error"] == "timeout"
-        assert "tool" in data
-        assert data["tool"] == "code_execution"
-        assert "timeout_seconds" in data
-    except json.JSONDecodeError:
-        # If not JSON, at least check for timeout indicator
-        assert "timeout" in result.lower()
+    with (
+        patch.dict(os.environ, PENGUIN_TOOL_TIMEOUT_CODE="0", PENGUIN_TOOL_TIMEOUT="0"),
+        patch.object(ToolManager, "notebook_executor", executor),
+    ):
+        try:
+            response = json.loads(tm.execute_code("pending"))
+            assert response["error"] == "timeout"
+            assert response["tool"] == "code_execution"
+            assert response["timeout_seconds"] == 0
+        finally:
+            release.set()
+            worker = tm._abandoned_code_thread
+            if worker is not None:
+                worker.join(timeout=5)
+                assert not worker.is_alive()
 
-    # Test 2: Command execution timeout
-    os.environ["PENGUIN_TOOL_TIMEOUT"] = "0"
-    result = tm.execute_command("sleep 10")
-    assert isinstance(result, str)
-    try:
-        data = json.loads(result)
-        assert "error" in data
-        assert data["error"] == "timeout"
-        assert "tool" in data
-        assert "timeout_seconds" in data
-    except json.JSONDecodeError:
-        assert "timeout" in result.lower()
-
-    # Reset env vars
-    os.environ.pop("PENGUIN_TOOL_TIMEOUT_CODE", None)
-    os.environ.pop("PENGUIN_TOOL_TIMEOUT", None)
-
+        # Use a command that stays alive until the deadline on both cmd and sh.
+        args = [sys.executable, "-c", "import time; time.sleep(10)"]
+        command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+        try:
+            response = json.loads(tm.execute_command(command))
+            assert response["error"] == "timeout"
+            assert response["tool"] == "execute_command"
+            assert response["timeout_seconds"] == 0
+        finally:
+            tm.process_tools.close()
 
 def test_responses_tools_web_search_included():
     """
