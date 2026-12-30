@@ -20,8 +20,11 @@ _JSON_MIME = "application/json"
 def register_penguin_resources_and_prompts(mcp: Any, server: Any) -> None:
     """Register conservative MCP resources and prompts on a FastMCP instance."""
     core = getattr(server, "core", None)
-    _register_resources(mcp, core)
-    _register_prompts(mcp)
+    config = getattr(server, "config", None)
+    if getattr(config, "expose_resources", True):
+        _register_resources(mcp, core)
+    if getattr(config, "expose_prompts", True):
+        _register_prompts(mcp)
 
 
 def _register_resources(mcp: Any, core: Any) -> None:

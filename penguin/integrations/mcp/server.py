@@ -121,11 +121,10 @@ class PenguinMCPServer:
         self._runmode_job_registry = RunModeJobRegistry(project_manager)
         self._runtime_tools = self._build_runtime_tools()
         self._runtime_tool_map = {tool.name: tool for tool in self._runtime_tools}
-        self._tool_schemas = self._select_tool_schemas()
 
     def list_exposed_tools(self) -> list[dict[str, Any]]:
         """Return the selected ToolManager schemas exposed over MCP."""
-        return list(self._tool_schemas)
+        return self._select_tool_schemas()
 
     def create_fastmcp(self) -> Any:
         """Create and populate a FastMCP server instance."""
@@ -135,20 +134,9 @@ class PenguinMCPServer:
                 "on Python 3.10+."
             )
 
-        if any(tool.native_handler is not None for tool in self._runtime_tools):
-            from penguin.integrations.mcp.server_tools.dynamic import workflow_lifespan
+        from penguin.integrations.mcp.server_catalogs import CatalogServer
 
-            mcp = FastMCP(self.config.name, lifespan=workflow_lifespan(self.core))
-        else:
-            mcp = FastMCP(self.config.name)
-        for schema in self._tool_schemas:
-            handler = self._build_tool_handler(schema)
-            mcp.add_tool(
-                handler,
-                name=schema["name"],
-                description=schema.get("description") or "Penguin tool",
-                structured_output=False,
-            )
+        mcp = CatalogServer(self)
         if self.config.expose_resources or self.config.expose_prompts:
             register_penguin_resources_and_prompts(mcp, self)
         return mcp
@@ -196,7 +184,15 @@ class PenguinMCPServer:
 
     def _select_tool_schemas(self) -> list[dict[str, Any]]:
         schemas: list[dict[str, Any]] = []
-        for schema in self.tool_manager.get_tools():
+        # A default Penguin server does not advertise upstream MCP tools.
+        # Listing it must not run programs from the client configuration.
+        local = getattr(self.tool_manager, "get_local_tools", None)
+        lookup = (
+            local
+            if callable(local) and "mcp__*" in self.config.deny_patterns
+            else self.tool_manager.get_tools
+        )
+        for schema in lookup():
             name = schema.get("name")
             if not isinstance(name, str) or not self._is_allowed(name):
                 continue

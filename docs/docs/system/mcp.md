@@ -213,6 +213,18 @@ servers should not be able to flood the model context for free.
 
 ## Penguin As MCP Server
 
+Connected SDK clients receive `notifications/tools/list_changed` when
+`ToolManager.register_tool_spec` publishes or replaces an allowed tool.
+Registration still requires a permission classification before a call can
+run. Resources, resource templates and prompts registered on the running
+FastMCP server send their corresponding list-change notifications. Each
+connection receives changes only for lists it has requested. Request that
+list again to see the current descriptors.
+
+Resource and prompt exposure flags work independently. By default, listing
+Penguin's server tools reads local schemas only and does not start external
+MCP clients.
+
 Run Penguin's MCP stdio server:
 
 ```bash

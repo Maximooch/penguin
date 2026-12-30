@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+
+from penguin.tools.registry_events import RegistryEvents
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -45,34 +46,8 @@ class MCPChange:
         }
 
 
-class MCPChangeFeed:
+class MCPChangeFeed(RegistryEvents[MCPChange]):
     """Notify subscribers on one provider. Publishers can run on the SDK thread."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._listeners: dict[object, Callable[[MCPChange], None]] = {}
-
-    def subscribe(self, listener: Callable[[MCPChange], None]) -> Callable[[], None]:
-        """Return an idempotent unsubscribe function without starting discovery."""
-        key = object()
-        with self._lock:
-            self._listeners[key] = listener
-
-        def unsubscribe() -> None:
-            with self._lock:
-                self._listeners.pop(key, None)
-
-        return unsubscribe
-
-    def publish(self, change: MCPChange) -> None:
-        """An individual broken consumer cannot interrupt the MCP receive loop."""
-        with self._lock:
-            listeners = tuple(self._listeners.values())
-        for listener in listeners:
-            try:
-                listener(change)
-            except Exception as exc:
-                logger.warning("MCP change listener failed (%s)", type(exc).__name__)
 
 
 def install_listeners(session: Any, notify: Callable[[MCPList], None]) -> None:
