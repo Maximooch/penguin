@@ -87,6 +87,8 @@ export PENGUIN_WEB_LOG_ENABLED=false
   artifacts, docs cache, and daily journal continuity.
 - Multi-agent execution supports isolated or shared-context subagents, delegation,
   background tasks, and [replay-safe child creation](docs/docs/tools/subagent-reliability.md).
+  Inspect saved children with `penguin agent tree` and control individual
+  attempts with the [agent CLI](docs/docs/usage/cli_commands.md#child-agent-administration).
 - [Execution environments](docs/docs/usage/execution_environments.md) let you run
   a task in a detached Git worktree and inspect the changes before deciding
   what to keep. Penguin leaves your original checkout untouched.

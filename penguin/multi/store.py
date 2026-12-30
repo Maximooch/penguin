@@ -74,6 +74,13 @@ class AgentStore:
                     """CREATE INDEX IF NOT EXISTS agent_task_history
                         ON agent_tasks(root, agent)"""
                 )
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS agent_cancellations (
+                        task TEXT PRIMARY KEY,
+                        root TEXT NOT NULL,
+                        runtime TEXT NOT NULL
+                    )"""
+                )
                 self._local.connection = connection
                 try:
                     yield connection
@@ -221,7 +228,40 @@ class AgentStore:
                     os.getpid(),
                 ),
             )
+            if changed.rowcount and record.outcome.terminal_outcome:
+                db.execute(
+                    "DELETE FROM agent_cancellations WHERE task = ?", (record.task_id,)
+                )
             return changed.rowcount == 1
+
+    def request_cancel(self, root: str, task_id: str) -> bool:
+        """Queue an idempotent request against exactly one live attempt."""
+        with self.transaction() as db:
+            db.execute(
+                """INSERT OR IGNORE INTO agent_cancellations (task, root, runtime)
+                   SELECT task, root, runtime FROM agent_tasks
+                   WHERE task = ? AND root = ? AND state IN ('pending', 'running')""",
+                (task_id, root),
+            )
+            return (
+                db.execute(
+                    "SELECT 1 FROM agent_cancellations WHERE task = ? AND root = ?",
+                    (task_id, root),
+                ).fetchone()
+                is not None
+            )
+
+    def controls(self, root: str) -> tuple[set[str], set[str]]:
+        """Read live generations and cancellation requests in a single snapshot."""
+        with closing(sqlite3.connect(self.path, timeout=1)) as db:
+            db.execute("BEGIN")
+            runtimes = db.execute(
+                "SELECT runtime FROM agent_runtimes WHERE root = ?", (root,)
+            )
+            cancellations = db.execute(
+                "SELECT task FROM agent_cancellations WHERE root = ?", (root,)
+            )
+            return {row[0] for row in runtimes}, {row[0] for row in cancellations}
 
     @staticmethod
     def _read_task(row: sqlite3.Row) -> AgentTaskRecord:
@@ -283,6 +323,10 @@ class AgentStore:
                         row["record"],
                     ),
                 )
+                if changed.rowcount:
+                    db.execute(
+                        "DELETE FROM agent_cancellations WHERE task = ?", (row["task"],)
+                    )
                 count += changed.rowcount
         return count
 

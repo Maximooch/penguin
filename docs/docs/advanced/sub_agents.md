@@ -108,8 +108,14 @@ See `penguin/prompt_actions.py` for the full syntax and examples.
 - Pause/Resume:
   - `penguin agent pause child`
   - `penguin agent resume child`
-- Agent info:
-  - `penguin agent info child --json`
+- Inspect, cancel and retire a child
+  - `penguin agent tree --json`
+  - `penguin agent status child --json`
+  - `penguin agent tasks --agent child --watch`
+  - `penguin agent cancel "$TASK_ID"`
+  - `penguin agent delete child`
+  - See [child agent administration](../usage/cli_commands.md#child-agent-administration)
+    for workspace, root selection and cancellation semantics.
 - REST convenience:
   - `POST /api/v1/agents` to spawn (parent optional)
   - `POST /api/v1/agents/{id}/delegate` to route work with channel metadata
