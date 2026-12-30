@@ -455,12 +455,23 @@ class SessionManager:
         return SessionRead("corrupt" if found else "missing")
 
     @synchronized_store
-    def load_session(self, session_id: str) -> Session | None:
+    def load_session(
+        self, session_id: str, *, require_existing_session: bool = False
+    ) -> Session | None:
         """Activate the exact session or return a separate recovery notice."""
-        result = self.read_session(session_id)
+        if require_existing_session and not any(
+            session_path(
+                self.base_path, session_id, self.format, backup=backup
+            ).is_file()
+            for backup in (False, True)
+        ):
+            return None
+        result = self.read_session(session_id, refresh=require_existing_session)
         if result.status == "missing":
             return None
         if result.status == "corrupt":
+            if require_existing_session:
+                return None
             return self._create_recovery_session(session_id)
         if result.status == "backup":
             # Never clobber a primary fixed by a peer between read and repair.
@@ -481,7 +492,10 @@ class SessionManager:
                         )
         if result.session is None:
             return None
-        if session_id not in self.sessions:
+        if (
+            session_id not in self.sessions
+            or self.sessions[session_id][0] is not result.session
+        ):
             self._add_to_session_cache(session_id, result.session)
         self.sessions.move_to_end(session_id)
         self.current_session = result.session

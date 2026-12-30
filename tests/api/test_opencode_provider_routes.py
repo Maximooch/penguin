@@ -1754,6 +1754,7 @@ async def test_concurrent_assignment_policy_contexts_are_isolated(
                 request=MessageRequest(
                     text=f"assignment {decision}",
                     session_id=f"policy-{decision}",
+                    require_existing_session=False,
                     approval_policy={"shell": decision},
                 ),
                 core=core,

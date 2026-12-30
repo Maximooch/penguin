@@ -662,7 +662,12 @@ class ConversationSystem:
             return False
 
         validate_session_id(session_id)
-        loaded_session = self.session_manager.load_session(session_id)
+        if require_existing_session:
+            loaded_session = self.session_manager.load_session(
+                session_id, require_existing_session=True
+            )
+        else:
+            loaded_session = self.session_manager.load_session(session_id)
         if loaded_session:
             if loaded_session.id != session_id:
                 logger.warning("Session %s could not be recovered in place", session_id)

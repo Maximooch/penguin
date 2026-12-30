@@ -310,6 +310,7 @@ async def test_http_requests_progress_during_acceptance(tmp_path, monkeypatch):
         "session_id": "s",
         "client_message_id": "m",
         "durable_request": True,
+        "require_existing_session": False,
         "link_execution": {
             "workspace_id": "w",
             "user_id": "u",
