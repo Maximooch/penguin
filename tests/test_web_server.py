@@ -11,6 +11,7 @@ from penguin.web import server
 @pytest.fixture(autouse=True)
 def disable_web_file_logging(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["penguin-web"])
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
     monkeypatch.setenv("PENGUIN_LOCAL_AUTH_CACHE_DIR", str(tmp_path / "auth"))
     monkeypatch.setenv("PENGUIN_WEB_LOG_ENABLED", "false")
     yield
@@ -176,6 +177,7 @@ def test_main_defaults_to_localhost_without_auth(monkeypatch, capsys):
     monkeypatch.delenv("PENGUIN_ALLOW_INSECURE_NO_AUTH", raising=False)
     monkeypatch.delenv("PENGUIN_API_KEYS", raising=False)
     monkeypatch.delenv("PENGUIN_AUTH_STARTUP_TOKEN", raising=False)
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
 
     assert server.main() == 0
 
@@ -193,6 +195,8 @@ def test_main_defaults_to_localhost_without_auth(monkeypatch, capsys):
     assert calls[0][0][0] is app
     assert calls[0][1]["host"] == "127.0.0.1"
     assert calls[0][1]["port"] == 9000
+    assert calls[0][1]["proxy_headers"] is False
+    assert calls[0][1]["forwarded_allow_ips"] == ""
     assert calls[0][1]["log_config"] is None
 
 
@@ -516,3 +520,38 @@ def test_ctrl_c_closes_socket_without_traceback(monkeypatch, debug):
     monkeypatch.setenv("PENGUIN_AUTH_ENABLED", "false")
     server.start_server(port=9010, debug=debug)
     sock.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("value", ["*", "127.0.0.1,*", "0.0.0.0/0", "::/0", "bad-host"])
+def test_listener_rejects_unsafe_proxy_configuration(monkeypatch, value):
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", value)
+    with pytest.raises(ValueError, match="FORWARDED_ALLOW_IPS"):
+        server._trusted_proxies()
+
+
+def test_only_explicit_proxy_addresses_enable_forwarded_headers(monkeypatch):
+    calls = []
+    _mock_uvicorn(monkeypatch, calls)
+    monkeypatch.setenv("PENGUIN_API_KEYS", "listener-test-key")
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "192.0.2.4, ::1, 198.51.100.0/28")
+    monkeypatch.setattr(server, "create_app_factory", lambda: object())
+    server.start_server()
+    assert calls[0][1]["proxy_headers"] is True
+    assert calls[0][1]["forwarded_allow_ips"] == "192.0.2.4,::1,198.51.100.0/28"
+
+
+def test_embedding_listener_enforces_the_same_trusted_proxy_policy(monkeypatch):
+    from penguin import web
+
+    run = MagicMock()
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=run))
+    monkeypatch.setattr(web, "get_web_app", lambda: object())
+    listener = web.PenguinWeb()
+    listener.run(proxy_headers=True)
+    assert run.call_args.kwargs["proxy_headers"] is False
+    listener.run(forwarded_allow_ips=["192.0.2.4", "::1"])
+    assert run.call_args.kwargs["proxy_headers"] is True
+    assert run.call_args.kwargs["forwarded_allow_ips"] == "192.0.2.4,::1"
+    with pytest.raises(ValueError, match="FORWARDED_ALLOW_IPS"):
+        listener.run(forwarded_allow_ips="*")
+    assert run.call_count == 2

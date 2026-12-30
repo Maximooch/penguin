@@ -79,4 +79,10 @@ class PenguinWeb:
         """Run the web server using Uvicorn."""
         import uvicorn
 
+        from .server import _trusted_proxies, validate_startup_security
+
+        validate_startup_security(self.host)
+        proxies = _trusted_proxies(kwargs.get("forwarded_allow_ips"))
+        kwargs["forwarded_allow_ips"] = proxies
+        kwargs["proxy_headers"] = bool(proxies) and kwargs.get("proxy_headers", True)
         uvicorn.run(self.app, host=self.host, port=self.port, **kwargs)

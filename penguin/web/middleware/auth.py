@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from ipaddress import ip_address
 from threading import Lock
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import jwt
 from fastapi import HTTPException, Request, WebSocket, WebSocketException, status
@@ -25,12 +25,24 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from penguin.local_auth import is_web_auth_enabled
 from penguin.security.approval_owner import (
+    approval_owner,
     approval_owner_scope,
     credential_owner,
     isolated_approval_owner,
 )
 from penguin.security.credential_identity import local_identity_key
 from penguin.system.session_paths import is_session_id
+from penguin.web.middleware.web_limits import (
+    RateLimited,
+    WebLimits,
+    credential_bucket,
+    http_failure,
+)
+from penguin.web.services.web_admission import AdmissionUnavailable
+
+if TYPE_CHECKING:
+    from starlette.middleware.base import RequestResponseEndpoint
+    from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +104,7 @@ class AuthConfig:
     """Authentication configuration."""
 
     def __init__(self):
+        self.limits = WebLimits()
         self.reload_from_env()
 
     def reload_from_env(self) -> None:
@@ -666,14 +679,45 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.config = config or AuthConfig()
 
-    async def dispatch(self, request: Request, call_next):
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         """Process request and validate authentication."""
+        limits = self.config.limits
+
+        async def admitted(current: Request) -> Response:
+            if limits.enabled:
+                principal = credential_bucket(
+                    getattr(current.state, "auth_method", None),
+                    approval_owner(),
+                    getattr(current.state, "auth_metadata", {}),
+                    self.config.jwt_secret,
+                )
+                await limits.admit(current, principal)
+            response = await call_next(current)
+            if (
+                current.method == "POST"
+                and current.url.path == "/api/v1/auth/session"
+                and response.status_code == 401
+            ):
+                await limits.failed(current)
+            return response
+
+        try:
+            return await self._authenticated(request, admitted)
+        except (RateLimited, AdmissionUnavailable) as exc:
+            return http_failure(exc)
+
+    async def _authenticated(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
         if request.url.path.startswith("/a2a/"):
             authorization = request.headers.get("authorization", "")
             token = authorization[7:] if authorization.startswith("Bearer ") else ""
             if not self.config.a2a_api_key or not secrets.compare_digest(
                 token, self.config.a2a_api_key
             ):
+                await self.config.limits.failed(request)
                 return JSONResponse(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     content={"detail": "A2A bearer credential required."},
@@ -695,6 +739,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         try:
             auth_result = await self._authenticate_request(request)
         except AuthenticationError:
+            await self.config.limits.failed(request)
             log_auth_failure_once("http", request.url.path, self.config)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -881,7 +926,6 @@ async def require_websocket_auth(
 ) -> dict:
     """Authenticate a WebSocket connection before accept()."""
     from penguin.web.middleware.ws_ticket import check_ticket_handshake
-    from penguin.web.services.web_admission import AdmissionUnavailable
 
     app = getattr(websocket, "scope", {}).get("app")
     auth_config = (
@@ -896,7 +940,7 @@ async def require_websocket_auth(
         elif not auth_config.auth_enabled or auth_config.is_public_endpoint(
             websocket.url.path
         ):
-            return {"method": "anonymous", "subject": "public", "metadata": {}}
+            auth_result = {"method": "anonymous", "subject": "public", "metadata": {}}
         else:
             auth_result = authenticate_connection(websocket, auth_config)
     except AdmissionUnavailable as exc:
@@ -905,6 +949,13 @@ async def require_websocket_auth(
             reason="WebSocket admission temporarily unavailable",
         ) from exc
     except AuthenticationError as exc:
+        try:
+            await auth_config.limits.failed(websocket)
+        except (RateLimited, AdmissionUnavailable) as failure:
+            raise WebSocketException(
+                code=status.WS_1013_TRY_AGAIN_LATER,
+                reason="WebSocket admission temporarily unavailable",
+            ) from failure
         log_auth_failure_once("websocket", websocket.url.path, auth_config)
         raise WebSocketException(
             code=status.WS_1008_POLICY_VIOLATION,
@@ -917,6 +968,26 @@ async def require_websocket_auth(
             reason=LINK_SERVICE_FORBIDDEN_DETAIL,
         )
 
+    if auth_config.limits.enabled:
+        try:
+            principal = getattr(websocket.state, "ws_quota_principal", None)
+            if principal is None:
+                principal = credential_bucket(
+                    auth_result["method"],
+                    connection_approval_owner(websocket, auth_result, auth_config),
+                    auth_result.get("metadata", {}),
+                    auth_config.jwt_secret,
+                )
+            buckets = await auth_config.limits.admit(websocket, principal)
+            if websocket.url.path == "/api/v1/chat/stream":
+                websocket.state.chat_admission = (auth_config.limits, buckets, True)
+        except (AuthenticationError, RateLimited, AdmissionUnavailable) as failure:
+            raise WebSocketException(
+                code=status.WS_1013_TRY_AGAIN_LATER,
+                reason="WebSocket admission temporarily unavailable",
+            ) from failure
+    if auth_result["method"] == "anonymous":
+        return auth_result
     websocket.state.authenticated = True
     websocket.state.auth_method = auth_result["method"]
     websocket.state.auth_subject = auth_result.get("subject", "unknown")

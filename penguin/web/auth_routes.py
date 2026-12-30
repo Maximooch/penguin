@@ -31,6 +31,8 @@ _bootstrap = APIRouter(route_class=BoundedJSONRoute)
         403: {"description": "Browser origin mismatch"},
         413: {"description": "JSON request exceeds 4 KiB"},
         415: {"description": "Expected uncompressed application/json"},
+        429: {"description": "Failed login limit reached. Observe Retry-After."},
+        503: {"description": "Login admission temporarily unavailable"},
     },
 )
 async def api_auth_session(
@@ -57,6 +59,7 @@ async def api_auth_session(
         403: {"description": "Credential, origin or target not allowed"},
         413: {"description": "JSON request exceeds 4 KiB"},
         415: {"description": "Expected uncompressed application/json"},
+        429: {"description": "Request limit reached. Observe Retry-After."},
         503: {"description": "WebSocket admission unavailable"},
     },
 )
