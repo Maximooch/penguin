@@ -129,9 +129,9 @@ def _work_key(db: sqlite3.Connection, run: sqlite3.Row) -> str:
     """Hold related work across fresh model call IDs and worker generations."""
     if run["task_id"]:
         return f"task:{run['task_id']}"
-    if run["kind"] == "scheduled_job":
+    if run["kind"] in {"scheduled_job", "session_goal"}:
         key = run["idempotency_key"]
-        if key and key.startswith("schedule:"):
+        if key and key.startswith(("schedule:", "goal:")):
             return key.rsplit(":", 1)[0]
     if run["kind"] == "automation":
         row = db.execute(
@@ -310,6 +310,20 @@ class ActionJournal:
         if self.stop_reason:
             raise ActionBlocked(self.stop_reason)
         with self.storage._get_connection() as db:
+            current = db.execute(
+                "SELECT action_owner,status,cancel_requested FROM runtime_jobs "
+                "WHERE job_id=?",
+                (self.run_id,),
+            ).fetchone()
+            if (
+                not current
+                or current["cancel_requested"]
+                or (
+                    current["action_owner"] != self._token
+                    and current["status"] not in _SUCCESS
+                )
+            ):
+                raise ActionBlocked("lost_action_owner")
             if db.execute(
                 "SELECT 1 FROM run_actions WHERE run_id=? AND "
                 "(review_required OR state IN ('prepared','dispatching')) LIMIT 1",
@@ -387,13 +401,13 @@ class ActionJournal:
                     raise ActionBlocked("action_requires_review")
                 if db.execute(
                     """SELECT 1 FROM run_actions WHERE work_key=? AND input_digest=?
-                       AND ((? IS NOT NULL AND resolution='applied') OR
+                       AND ((? AND resolution='applied') OR
                             (run_id=? AND generation<? AND state='acknowledged'))
                        LIMIT 1""",
                     (
                         work,
                         identity,
-                        run["task_id"],
+                        bool(run["task_id"] or run["kind"] == "session_goal"),
                         self.run_id,
                         run["action_generation"],
                     ),

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from penguin.core_runtime import conversations, goal_authorization, process_lifecycle
+from penguin.core_runtime.goal_attempts import GoalAttempts
 from penguin.core_runtime.goal_budget import (
     GoalBudgetElapsed,
     account_progress,
@@ -799,6 +800,7 @@ async def _complete_claimed_goal_run(
     infrastructure_error: Exception | None,
     action_start: int,
     daemon_shutdown: bool,
+    attempts: GoalAttempts,
 ) -> dict[str, Any]:
     """Finalize state and transcript while the caller owns the session gate."""
 
@@ -806,6 +808,12 @@ async def _complete_claimed_goal_run(
     lock = get_session_goal_lock(core, session_id)
     try:
         async with lock:
+            if await asyncio.to_thread(attempts.held):
+                daemon_shutdown = False
+                result = {
+                    "status": "uncertain_tool_outcome",
+                    "message": "Inspect this Run's actions before resuming the goal.",
+                }
             final_goal, goal_changed, completion_text = _finalize_goal_locked(
                 core,
                 session_id,
@@ -966,6 +974,9 @@ async def run_session_goal(
         if continuation and (not permit or permit["goal_id"] != current["id"]):
             raise GoalRunConflictError("Authorized goal was replaced")
         action_start = len(getattr(record.session, "tool_result_records", ()))
+        attempts = await asyncio.to_thread(
+            GoalAttempts, core, session_id, current["id"]
+        )
 
         active_run_id = current.get("active_run_id")
         if active_run_id:
@@ -994,18 +1005,18 @@ async def run_session_goal(
                 "status": "orphaned_run",
                 "message": "Recovered an unfinished goal run after server restart",
             }
-            if continuation:
-                if has_unsettled_tools(record.session):
-                    recovered["last_result"] = {
-                        "status": "uncertain_tool_outcome",
-                        "message": "Review unfinished tool calls before resuming.",
-                    }
-                else:
-                    recovered["status"] = "active"
-                    recovered["last_result"] = {
-                        "status": "interrupted",
-                        "message": "Recovered an interrupted attempt after restart.",
-                    }
+            held = await asyncio.to_thread(attempts.recover, active_run_id)
+            if held or (held is None and has_unsettled_tools(record.session)):
+                recovered["last_result"] = {
+                    "status": "uncertain_tool_outcome",
+                    "message": "Review unfinished tool calls before resuming.",
+                }
+            elif continuation:
+                recovered["status"] = "active"
+                recovered["last_result"] = {
+                    "status": "interrupted",
+                    "message": "Recovered an interrupted attempt after restart.",
+                }
             recovered["revision"] += 1
             recovered["updated_at"] = _timestamp()
             if not save_session_goal(
@@ -1026,6 +1037,10 @@ async def run_session_goal(
                 }
         elif current["status"] != "active":
             raise GoalRunStateError(f"Goal status {current['status']} is not runnable")
+        elif await asyncio.to_thread(attempts.held):
+            raise GoalRunConflictError(
+                "Another goal Run is active or its actions need reconciliation"
+            )
         else:
             if session_id in process_lifecycle.busy_session_ids(core):
                 raise GoalRunConflictError("Session already has active work")
@@ -1269,10 +1284,14 @@ async def run_session_goal(
                         model_config=model_config,
                     )
                     result_value = await _await_with_run_deadline(
-                        run_mode.start(
-                            name=f"Session goal: {claimed['objective']}",
-                            description=_goal_prompt(claimed),
-                            context=context,
+                        attempts.execute(
+                            run_id,
+                            agent_id,
+                            lambda: run_mode.start(
+                                name=f"Session goal: {claimed['objective']}",
+                                description=_goal_prompt(claimed),
+                                context=context,
+                            ),
                         ),
                         started=started,
                         timeout_seconds=resolved_timeout,
@@ -1335,6 +1354,7 @@ async def run_session_goal(
             infrastructure_error=infrastructure_error,
             action_start=action_start,
             daemon_shutdown=daemon_shutdown,
+            attempts=attempts,
         )
     )
     cancellation: asyncio.CancelledError | None = None

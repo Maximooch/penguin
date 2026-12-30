@@ -401,6 +401,7 @@ def goal_status_from_run_result(result: dict[str, Any]) -> str:
         "stopped",
         "timeout",
         "time_budget_reached",
+        "uncertain_tool_outcome",
     }:
         return "paused"
     if status in {

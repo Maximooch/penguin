@@ -192,6 +192,94 @@ def test_partially_corrupt_budgets_fail_closed(reopen: Callable[[], _Core]) -> N
 
 
 @pytest.mark.asyncio
+async def test_lost_goal_tool_ack_pauses_without_a_transcript_record(
+    reopen: Callable[[], _Core],
+) -> None:
+    from penguin.project import ProjectManager
+    from penguin.tools.runtime import ToolCall, execute_tool_calls_serially
+
+    writes = []
+
+    class LostReceipt(_BlockingRunMode):
+        async def _start(self, **_kwargs: Any) -> dict[str, Any]:
+            def send(call: ToolCall) -> None:
+                writes.append(call.operation_id)
+                raise ConnectionError("Lost reply")
+
+            await execute_tool_calls_serially(
+                [ToolCall("one", "send", {}, "responses")], send
+            )
+            return _DONE
+
+    core = reopen()
+    _timed(core)
+    result = await maybe_continue_goal_if_idle(core, _SID, run_mode_factory=LostReceipt)
+    assert result["status"] == "paused"
+    assert result["result"]["status"] == "uncertain_tool_outcome"
+    assert not _pending(core)
+    restarted = reopen()
+    assert not await maybe_continue_goal_if_idle(
+        restarted, _SID, run_mode_factory=LostReceipt
+    )
+    assert restarted.run_mode is None
+    manager = ProjectManager(core.conversation_manager.workspace_path)
+    [run] = manager.runs.list()
+    assert run.kind == "session_goal" and run.status == "interrupted"
+    [action] = manager.runs.actions(run.run_id)
+    assert action.state == "unknown" and writes == [action.operation_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["read_file", "send"])
+async def test_goal_receipt_precedes_session_checkpoint(
+    reopen: Callable[[], _Core], tool: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from penguin.core_runtime import session_goal_runtime
+    from penguin.core_runtime.goal_attempts import GoalAttempts
+    from penguin.project import ProjectManager
+    from penguin.tools.runtime import ToolCall, execute_tool_calls_serially
+
+    core = reopen()
+    goal = _timed(core)
+    run_id = "goalrun_checkpoint"
+    claimed = {
+        **goal,
+        "active_run_owner": goal_run_owner_id(2**30),
+        "active_run_id": run_id,
+        "revision": goal["revision"] + 1,
+    }
+    assert save_session_goal(core, _SID, claimed, expected_revision=goal["revision"])
+
+    async def worker() -> dict[str, Any]:
+        await execute_tool_calls_serially(
+            [ToolCall("once", tool, {}, "responses")], lambda _: "received"
+        )
+        return _PARTIAL
+
+    await GoalAttempts(core, _SID, goal["id"]).execute(run_id, "default", worker)
+    # Simulate process loss after the local receipt, before saving the session.
+    monkeypatch.setattr(session_goal_runtime, "confirmed_dead_owner", lambda _: True)
+    monkeypatch.setattr(
+        session_goal_runtime, "_live_owner_pid_elsewhere", lambda _: None
+    )
+    restarted = reopen()
+    response = await maybe_continue_goal_if_idle(
+        restarted, _SID, run_mode_factory=_RunMode
+    )
+    assert restarted.run_mode is None
+    manager = ProjectManager(core.conversation_manager.workspace_path)
+    [action] = manager.runs.actions(run_id)
+    assert action.state == "acknowledged"
+    assert action.review_required == (tool == "send")
+    if tool == "send":
+        assert response["status"] == "uncertain_tool_outcome"
+        assert _current(restarted)["status"] == "paused" and not _pending(restarted)
+    else:
+        assert response["status"] == "interrupted"
+        assert _current(restarted)["status"] == "active"
+
+
+@pytest.mark.asyncio
 async def test_partial_then_done_across_manager_restart(
     reopen: Callable[[], _Core],
 ) -> None:

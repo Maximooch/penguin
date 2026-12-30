@@ -200,6 +200,7 @@ class Runs:
                     "runmode_task",
                     "automation",
                     "scheduled_job",
+                    "session_goal",
                 }
             ):
                 raise ValueError("This attempt cannot accept cancellation")
