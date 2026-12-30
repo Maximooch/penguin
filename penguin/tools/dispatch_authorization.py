@@ -12,6 +12,7 @@ from penguin.multi.policy import (
     disabled_subagent_result,
     subagents_enabled,
 )
+from penguin.security.session_access import ToolScopeMismatch
 from penguin.security.tool_approval import (
     PreparedToolCall,
     filesystem_targets,
@@ -42,7 +43,12 @@ def prepare_tool_call(
     name = manager._canonical_tool_name(requested_name)
     if not manager.tool_capability_policy.allows(requested_name, name):
         return manager.tool_capability_policy.denial_json(requested_name)
-    ctx = manager._merged_execution_context(context)
+    try:
+        ctx = manager._merged_execution_context(context)
+    except ToolScopeMismatch as exc:
+        return json.dumps(
+            {"error": "permission_denied", "tool": name, "reason": str(exc)}
+        )
     agent = ctx.get("agent_id") or "default"
     ctx["agent_policy_revision"] = manager.agent_policies.revision(agent)
     if manager._permission_enabled and manager.agent_policies.get(agent) is None:

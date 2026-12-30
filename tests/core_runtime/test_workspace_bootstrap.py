@@ -114,6 +114,7 @@ async def _turn(
         api_client=harness.client,
         engine=SimpleNamespace(run_single_turn=handler or prepare),
         project_manager=harness.owner.project_manager,
+        conversation_manager=getattr(harness.owner, "conversation_manager", None),
     )
     session = SimpleNamespace(id=sid, metadata=metadata or {})
     manager = SimpleNamespace(conversation=SimpleNamespace(session=session))
@@ -144,6 +145,77 @@ async def _turn(
             scoped_conversation_id=sid,
             trace_log_info=lambda *a, **kw: None,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["reader", "default"])
+async def test_registered_child_cannot_inherit_notes_by_session_or_agent(
+    harness: SimpleNamespace,
+    agent: str,
+) -> None:
+    harness.owner.conversation_manager = SimpleNamespace(
+        sub_agent_parent={"reader": "default"},
+        agent_sessions={
+            "reader": SimpleNamespace(session=SimpleNamespace(id="main")),
+            "default": SimpleNamespace(session=SimpleNamespace(id="parent")),
+        },
+    )
+    with workspace_session():
+        result = await _turn(harness, agent=agent, overrides={"session_id": None})
+    assert result == "Authoritative policy"
+
+
+@pytest.mark.asyncio
+async def test_workspace_notes_follow_the_scoped_prompt_and_its_budget(
+    harness: SimpleNamespace,
+) -> None:
+    import json
+
+    from penguin.config_context import ContextPolicy
+    from penguin.llm.model_config import ModelConfig
+    from penguin.prompt.schema import PromptComposition
+    from penguin.prompt.session import PromptSessions, PromptSnapshot
+    from penguin.system.context_packet import build_context_packet
+    from penguin.system.context_window import ContextWindowManager
+    from penguin.system.conversation import ConversationSystem
+
+    async def provider(*args: Any, **kwargs: Any) -> None:
+        sessions = PromptSessions(
+            PromptSnapshot.create("direct", PromptComposition(), "Authoritative policy")
+        )
+        sessions.change(("main", "default"), text="Scoped policy")
+        model = ModelConfig(
+            model="trusted", provider="local", max_context_window_tokens=100_000
+        )
+        window = ContextWindowManager(
+            model_config=model, policy=ContextPolicy(), token_counter=len
+        )
+        conversation = ConversationSystem(context_window_manager=window)
+        conversation.session.id = "main"
+        conversation.prepare_conversation("question")
+        packet = build_context_packet(
+            conversation,
+            api_client=harness.client,
+            model_config=model,
+            tool_kwargs={},
+            apply_notice=lambda rows: rows,
+            core=SimpleNamespace(_prompt_sessions=sessions),
+        )
+        with packet.activate(harness.client):
+            prepared = await harness.client.prepare_request(packet.messages)
+        rows = prepared.body["messages"]
+        assert [row["role"] for row in rows] == ["system", "user"]
+        assert rows[0]["content"].startswith("Scoped policy")
+        assert rows[0]["content"].count("Only for the operator") == 1
+        assert packet.window
+        usage = packet.window.get_token_usage()
+        assert usage["request_overhead"] == len(
+            json.dumps(rows[:1], ensure_ascii=False)
+        )
+        assert "Only for the operator" not in repr(conversation.session)
+
+    with workspace_session():
+        await _turn(harness, handler=provider)
 
 
 @pytest.mark.asyncio

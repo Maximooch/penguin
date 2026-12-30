@@ -15,6 +15,7 @@ from penguin.prompt.builder import (
     build_system_prompt,
     get_builder,
     list_output_styles,
+    render_prompt,
 )
 from penguin.prompt.profiles import (
     get_mode_description,
@@ -25,6 +26,7 @@ from penguin.prompt.profiles import (
     normalize_prompt_mode,
     normalize_work_mode,
 )
+from penguin.prompt.schema import PromptComposition, PromptSection, RenderedPrompt
 from penguin.prompt.soul import list_personality_profiles
 
 __all__ = [
@@ -37,6 +39,9 @@ __all__ = [
     "SYSTEM_PROMPT_CORE",
     "VOICE_AND_COUNSEL",
     "PromptBuilder",
+    "PromptComposition",
+    "PromptSection",
+    "RenderedPrompt",
     "build_system_prompt",
     "get_builder",
     "get_mode_description",
@@ -49,6 +54,7 @@ __all__ = [
     "list_quality_overlays",
     "normalize_prompt_mode",
     "normalize_work_mode",
+    "render_prompt",
 ]
 
 

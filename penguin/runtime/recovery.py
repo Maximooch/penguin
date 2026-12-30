@@ -36,6 +36,7 @@ _CANDIDATES = """
 WITH candidates(id) AS (
     SELECT rowid FROM runtime_jobs WHERE rowid > ?1 AND status IN
         ('pending','queued','starting','running','cancelling','cancel_requested')
+        AND kind NOT IN ('dynamic_workflow','dynamic_workflow_step')
     UNION
     SELECT r.rowid FROM tasks t
     JOIN state_transitions s ON s.task_id=t.id

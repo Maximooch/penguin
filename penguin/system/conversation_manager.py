@@ -142,32 +142,19 @@ class ConversationManager:
         except Exception:
             pass
 
-        # Initialize context loader
-        self.context_loader = SimpleContextLoader(context_manager=self.conversation)
-
-        # Load core context files if configured
-        try:
-            loaded_files = self.context_loader.load_core_context()
-            if loaded_files:
-                logger.info(f"Loaded {len(loaded_files)} core context files")
-        except Exception as e:
-            logger.warning(f"Failed loading core context files: {e}")
-
-        # Auto-load project docs (PENGUIN.md/AGENTS.md/README.md) into CONTEXT if enabled
-        autoload = getattr(self.context_window.policy, "autoload_project_docs", True)
-        if autoload and self.context_window:
-            try:
-                content, info = self.context_window.load_project_instructions(
-                    str(self.workspace_path)
-                )
-                if content:
-                    # Add project docs content as a CONTEXT message
-                    self.conversation.add_context(content, source="project_docs")
-                    logger.info(
-                        f"Project docs autoloaded: {', '.join(info.get('loaded_files', []))}"
-                    )
-            except Exception as e:
-                logger.debug(f"Project docs autoload skipped due to error: {e}")
+        # Source handles survive scoped conversation copies. File content is
+        # selected once per user turn, never written to shared startup history.
+        self.context_loader = SimpleContextLoader(
+            context_manager=self.conversation,
+            workspace=self.workspace_path,
+            project=(
+                Path(project_root or self.workspace_path)
+                if self.context_window.policy.load_from_project
+                else None
+            ),
+            authorize=self._allow_context_read,
+        )
+        self.conversation.context_files = self.context_loader.source
 
         # Auto-load compact Agent Skills catalog into CONTEXT if skills are enabled.
         # Full skill instructions are loaded later through activate_skill and remain
@@ -235,6 +222,31 @@ class ConversationManager:
         # Track parent/sub-agent relationships
         self.sub_agent_parent: Dict[str, str] = {}
         self.parent_sub_agents: Dict[str, List[str]] = {}
+
+    def _allow_context_read(self, path: Path) -> bool:
+        """Apply live read policy, without implicitly accepting an approval."""
+
+        from penguin.memory.access import private_agent
+        from penguin.security.permission_engine import PermissionResult
+        from penguin.system.execution_context import get_current_execution_context
+
+        core = getattr(self, "core", None)
+        if core is None:
+            # A standalone manager has only its explicitly configured roots.
+            return True
+        scope = get_current_execution_context()
+        agent_id = getattr(scope, "agent_id", None) or self.current_agent_id
+        session_id = (scope.session_id or scope.conversation_id) if scope else None
+        if private_agent(core, agent_id, session_id):
+            return False
+        manager = getattr(core, "tool_manager", None)
+        check = getattr(manager, "check_tool_permission", None)
+        if not callable(check):
+            return False
+        result, _ = check("read_file", {"path": str(path)})
+        return result == PermissionResult.ALLOW or (
+            result is None and getattr(manager, "_permission_enabled", None) is False
+        )
 
     def _get_live_config(self):
         """Best-effort accessor for the live Config instance used by Core.
@@ -329,6 +341,7 @@ class ConversationManager:
                 system_prompt=self.conversation.system_prompt,
                 checkpoint_manager=agent_cp,
             )
+            agent_conv.context_files = self.context_loader.source
             agent_conv.session.metadata.setdefault("agent_id", agent_id)
         except BaseException:
             try:
@@ -727,12 +740,24 @@ class ConversationManager:
             self.set_current_agent(agent_id)
         return ok
 
+    def _forget_prompt(self, conversation_id: str) -> None:
+        from penguin.prompt.session import prompt_sessions
+
+        registry = prompt_sessions(getattr(self, "core", None))
+        if registry is not None:
+            registry.forget(conversation_id)
+        for conversation in getattr(self, "agent_sessions", {}).values():
+            cache = getattr(conversation, "summary_cache", None)
+            if cache is not None:
+                cache.forget(conversation_id)
+
     def delete_agent_conversation(self, agent_id: str, conversation_id: str) -> bool:
         """Delete a specific conversation for a given agent."""
         self._ensure_agent(agent_id)
         sm = self.agent_session_managers[agent_id]
         success = sm.delete_session(conversation_id)
         if success:
+            self._forget_prompt(conversation_id)
             try:
                 conv = self.agent_sessions[agent_id]
                 if conv.session and conv.session.id == conversation_id:
@@ -1387,6 +1412,8 @@ class ConversationManager:
             True if successful, False otherwise
         """
         success = self.session_manager.delete_session(conversation_id)
+        if success:
+            self._forget_prompt(conversation_id)
 
         # If we deleted the current session, reset
         if (

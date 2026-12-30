@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 
-import asyncio
-
 from penguin.config import config
+from penguin.core_runtime.session_lookup import close_session_stores
 from penguin.integrations.mcp.server import (
     MCPServerUnavailableError,
     build_penguin_mcp_server,
@@ -60,19 +60,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--allow-runtime-tools",
         action="store_true",
-        help="Expose opt-in RunMode and ITUV runtime/orchestration MCP tools.",
+        help="Expose opt-in RunMode, ITUV and enabled read-only workflow tools.",
+    )
+    parser.add_argument(
+        "--workflow-session",
+        help="Select an existing local source session for approved dynamic audits.",
     )
     parser.add_argument(
         "--minimal-core",
         action="store_true",
         help="Use a bare ToolManager only; PM tools require full PenguinCore.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.workflow_session is not None:
+        from penguin.system.session_paths import is_session_id
+
+        if not args.allow_runtime_tools or args.minimal_core:
+            parser.error(
+                "--workflow-session requires --allow-runtime-tools and full Core"
+            )
+        if not is_session_id(args.workflow_session):
+            parser.error("--workflow-session requires a valid local session ID")
+    return args
 
 
-def main() -> None:
-    args = parse_args()
-    configure_stdio_logging()
+async def _serve(args: argparse.Namespace) -> None:
     core = None
     if args.minimal_core:
         tool_manager = ToolManager(
@@ -81,11 +93,29 @@ def main() -> None:
     else:
         from penguin.core import PenguinCore
 
-        core = asyncio.run(
-            PenguinCore.create(show_progress=False, fast_startup=True)
-        )
+        core = await PenguinCore.create(show_progress=False, fast_startup=True)
         tool_manager = core.tool_manager
 
+    try:
+        if args.workflow_session is not None:
+            if not core or not core.conversation_manager.load(
+                args.workflow_session, require_existing_session=True
+            ):
+                raise SystemExit("Workflow source session is unavailable.")
+        await _run_stdio(args, tool_manager, core)
+    finally:
+        if core is not None:
+            from penguin.multi.controller import shutdown_agent_trees
+
+            try:
+                await shutdown_agent_trees(core)
+            finally:
+                close_session_stores(core)
+
+
+async def _run_stdio(
+    args: argparse.Namespace, tool_manager: ToolManager, core: object | None
+) -> None:
     expose_pm_tools = not args.no_pm_tools and not args.minimal_core
 
     server = build_penguin_mcp_server(
@@ -101,8 +131,15 @@ def main() -> None:
         expose_resources=not args.no_resources,
         expose_prompts=not args.no_prompts,
     )
+    await server.create_fastmcp().run_stdio_async()
+
+
+def main() -> None:
+    """Run Core and all managed children on the same stdio event loop."""
+    args = parse_args()
+    configure_stdio_logging()
     try:
-        server.run("stdio")
+        asyncio.run(_serve(args))
     except MCPServerUnavailableError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(2) from exc

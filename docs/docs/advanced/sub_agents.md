@@ -23,11 +23,10 @@ Sub-agents let a primary Penguin agent break large objectives into delegated tas
 
 ### Shared Context
 
-Sub-agents have access to:
-
-- Conversation history provided by the parent at time of spawn
-- Registered tools (file editing, shell access, web search, etc.)
-- Memory recall, including vector search results and semantic summaries
+The parent controls session and context sharing. With `context_policy="task"`,
+set both `share_session=False` and `share_context_window=False`. Give each
+child its own task and identify the files it should read. Its effective
+permissions and tool list determine what it can access.
 
 ### Scoped State
 
@@ -79,7 +78,11 @@ asyncio.run(research_and_write("Compile highlights from the latest changelog."))
 
 Under the hood the conversation manager clones the parent's system and context state, optionally clamping context-window budgets so the delegated run cannot exceed agreed limits. `PenguinCore.register_agent` remains available as an explicit compatibility shim, but new code should prefer conversation-centered helpers and client/CLI agent APIs rather than depending on a core-owned registry.
 
-Need repeatable personas? Define them in `config.yml` under the `agents:` section with system prompts, default tools, and model overrides (including alternate providers such as OpenRouter). Pass `persona="research"` through the supported client/CLI creation path, or through the compatibility `register_agent` shim when maintaining older integrations.
+Define reusable personas under `agents` in your configuration. The
+[recommended teams](../recommended-models.md#multi-agent-teams) include
+`researcher` and `reviewer`. Each persona's `model.id` selects an entry in
+`model_configs`. Passing a different `model_config_id` when creating a
+child overrides the persona's model selection.
 
 The CLI exposes these persona presets via `penguin agent personas`, and you can register or update agents with `penguin agent spawn` / `penguin agent set-persona`. The TUI mirrors the same affordances through `/agent …` commands so multi-agent rosters stay visible while you experiment.
 
@@ -104,7 +107,7 @@ See `penguin/prompt_actions.py` for the full syntax and examples.
   - `penguin agent list` (table)
   - `penguin agent list --json` (script-friendly)
 - Spawn sub-agent:
-  - `penguin agent spawn child --parent default --isolate-session --isolate-context [--persona research] [--model-id kimi-lite]`
+  - `penguin agent spawn child --parent default --isolate-session --isolate-context --persona researcher`
 - Pause/Resume:
   - `penguin agent pause child`
   - `penguin agent resume child`
@@ -123,17 +126,19 @@ See `penguin/prompt_actions.py` for the full syntax and examples.
 
 ### Live Script Example
 
-The repository includes `scripts/phaseD_live_sub_agent_demo.py`, a Python client
-demo that spawns two sub-agents, runs focused prompts through the engine, and
-prints conversation summaries. Run it with:
+This opt-in demo submits two potentially billable research tasks. Configure a
+[team](../recommended-models.md#multi-agent-teams), check the selected models
+and permissions, and run it only if you intend to make live provider calls.
 
 ```bash
-uv run python scripts/phaseD_live_sub_agent_demo.py
+uv run scripts/phaseD_live_sub_agent_demo.py --live
 ```
 
-It respects the same model requirements documented above (defaulting to the
-OpenRouter Moonshot model). Use this as a template for richer experiments or
-integration tests.
+The script uses `researcher` or an existing `research` persona. Set
+`PENGUIN_MODEL_ID` to an exact `model_configs` key to override its model.
+Each child has an isolated session and can run up to three iterations.
+Setting `PENGUIN_PHASED_DUMP` saves visible text dialogue to that file.
+Treat the resulting export as private.
 
 ## Message Flow & Ordering
 

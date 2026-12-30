@@ -216,7 +216,6 @@ def create_app() -> "FastAPI":
         except Exception:
             logger.info("Model configs loaded: unknown")
         router.core = core
-        github_webhook_router.core = core
 
         # Set core for SSE router
         set_core_instance(core)
@@ -244,9 +243,11 @@ def create_app() -> "FastAPI":
             start_vcs_watcher(core)
         except Exception:
             logger.debug("Unable to start VCS watcher", exc_info=True)
+        from penguin.web.services.github_worker import start_github_worker
         from penguin.web.services.run_recovery import start_run_recovery
 
         await start_run_recovery(app, core)
+        await start_github_worker(app, core)
         # Pre-warm TLS keep-alive connection to Link inference broker in background
         # so the first inference request skips TCP + TLS handshake (~100ms).
         prewarm_url = (
@@ -326,8 +327,10 @@ def create_app() -> "FastAPI":
 
     async def shutdown(core: PenguinCore) -> None:
         from penguin.web.services.chat_requests import stop_chat_requests
+        from penguin.web.services.github_worker import stop_github_worker
         from penguin.web.services.run_recovery import stop_run_recovery
 
+        await stop_github_worker(app)
         await stop_run_recovery(app)
         await stop_chat_requests()
         prewarm = getattr(app.state, "prewarm", None)
@@ -353,6 +356,12 @@ def create_app() -> "FastAPI":
             await stop_vcs_watcher()
         except Exception:
             logger.debug("Unable to stop VCS watcher", exc_info=True)
+        try:
+            from penguin.orchestration.dynamic.service import close_workflows
+
+            await close_workflows(core)
+        except Exception:
+            logger.warning("Unable to drain dynamic workflows", exc_info=True)
         try:
             shutdown_agents = getattr(
                 getattr(core, "tool_manager", None),
@@ -460,8 +469,12 @@ def create_app() -> "FastAPI":
     app.add_middleware(AuthenticationMiddleware, config=auth_config)
 
     # Include API routes
+    from penguin.web.browser_routes import browser_router
+    from penguin.web.dynamic_routes import dynamic_router
     from penguin.web.environment_routes import environment_router
 
+    app.include_router(dynamic_router)
+    app.include_router(browser_router)
     app.include_router(environment_router)
     app.include_router(router)
     app.include_router(sse_router)

@@ -635,7 +635,7 @@ models = requests.get("http://127.0.0.1:9000/api/v1/models").json()["models"]
 # Switch model
 requests.post(
     "http://127.0.0.1:9000/api/v1/models/load",
-    json={"model_id": "openai/gpt-4o"}
+    json={"model_id": "openai/gpt-5.5"}
 )
 
 # Get current model

@@ -29,3 +29,11 @@ tmp*/
 !**/.env.example
 workspace/
 **/.log_cache/
+**/*.pem
+**/*.key
+**/credentials.json
+**/.penguin/
+**/.cloudflare/
+**/server-logs/
+reference/
+prototypes/

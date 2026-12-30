@@ -98,6 +98,8 @@ def _matches(scope: Any, session_id: str, agent_id: str) -> bool:
 async def _binding(owner: Any, arguments: dict[str, Any]) -> _Binding | None:
     import yaml
 
+    from penguin.memory.access import private_agent
+
     from .workspace_files import read_workspace_notes
 
     client = arguments.get("api_client_override") or getattr(owner, "api_client", None)
@@ -120,6 +122,7 @@ async def _binding(owner: Any, arguments: dict[str, Any]) -> _Binding | None:
         or arguments.get("scoped_conversation_id") not in (None, session_id)
         or arguments.get("request_session_id") not in (None, session_id)
         or not _matches(scope, session_id, agent_id)
+        or private_agent(owner, agent_id, session_id)
     ):
         return None
     metadata = getattr(session, "metadata", {})
@@ -205,7 +208,9 @@ def add_workspace_context(
         scope, binding.session_id, binding.agent_id
     ):
         return messages
-    base = getattr(client, "system_prompt", None)
+    from .request import request_system_prompt
+
+    base = request_system_prompt(client)
     if (
         messages
         and isinstance(base, str)
