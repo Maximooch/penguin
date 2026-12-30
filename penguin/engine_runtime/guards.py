@@ -140,24 +140,13 @@ class GuardEngineFacade:
 
         is_empty_or_trivial, should_break = loop_state.check_trivial(last_response)
 
-        # DIAGNOSTIC: Log trivial responses
         if is_empty_or_trivial or len(last_response or "") < 20:
-            last_action = (
-                iteration_results[-1].get("action") if iteration_results else "none"
-            )
             logger.warning(
-                f"[WALLET_GUARD] Trivial response in {mode}: "
-                f"raw={last_response!r}, "
-                f"stripped_len={len(stripped_response)}, "
-                f"last_action={last_action}, "
-                f"iter={self.current_iteration}"
-            )
-
-        if is_empty_or_trivial:
-            logger.debug(
-                f"Empty/trivial response #{loop_state.empty_response_count} "
-                f"({mode}): "
-                f"'{stripped_response[:20] if stripped_response else '(empty)'}'"
+                "Trivial %s reply at iteration %s, chars=%s consecutive=%s",
+                mode,
+                self.current_iteration,
+                len(stripped_response),
+                loop_state.empty_response_count,
             )
 
         if should_break:
@@ -203,7 +192,6 @@ class GuardEngineFacade:
                         logger.debug(
                             "Failed to mark session modified after suppressing "
                             "empty tool-only placeholder",
-                            exc_info=True,
                         )
                 logger.info(
                     "Suppressed generic empty-response placeholder for valid "
@@ -212,7 +200,6 @@ class GuardEngineFacade:
         except Exception:
             logger.debug(
                 "Failed to suppress empty tool-only placeholder",
-                exc_info=True,
             )
         return ""
 
@@ -318,14 +305,14 @@ class GuardEngineFacade:
     ) -> None:
         """Ask the model to repair the broken tool syntax in ``response``."""
         request_id, session_id = self._trace_request_fields()
-        preview = self._trace_preview(response)
+        response_chars = len(response)
         logger.warning(
             "[WALLET_GUARD] Malformed action syntax in %s response request=%s "
-            "session=%s preview=%r",
+            "session=%s response_chars=%s",
             mode,
             request_id,
             session_id or "unknown",
-            preview,
+            response_chars,
         )
         try:
             cm.conversation.add_message(
@@ -342,22 +329,22 @@ class GuardEngineFacade:
                 metadata={
                     "type": "malformed_action_output",
                     "mode": mode,
-                    "preview": preview,
+                    "response_chars": response_chars,
                 },
                 message_type="status",
             )
         except Exception:
-            logger.exception("Failed to record malformed action repair note")
+            logger.warning("Failed to record malformed action repair note")
             return
 
         _trace_log_info(
             "engine.action.repair request=%s session=%s mode=%s conv_session=%s "
-            "preview=%r",
+            "response_chars=%s",
             request_id,
             session_id or "unknown",
             mode,
             self._conversation_session_id(cm) or "unknown",
-            preview,
+            response_chars,
         )
 
     def _check_termination_signal(
