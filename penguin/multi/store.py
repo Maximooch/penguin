@@ -177,6 +177,12 @@ class AgentStore:
             )
             if retired.rowcount != 1:
                 raise ValueError("Agent has active tasks, children or no longer exists")
+            if spec.environment_id:
+                # Local CLI and live controls share this idle-leaf guard. A
+                # failed checkout retirement rolls back the runtime deletion.
+                from penguin.multi.environments import close_checkout
+
+                close_checkout(self.path.parent, spec)
 
     def start_task(self, record: AgentTaskRecord, prompt: str) -> None:
         """Claim at most one active task per admitted runtime, across processes."""

@@ -1523,6 +1523,11 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "number",
                         "description": "Optional positive execution deadline in seconds after admission. Omit for no deadline.",
                     },
+                    "isolation": {
+                        "type": "string",
+                        "enum": ["inherit", "worktree"],
+                        "description": "Use worktree for a separate detached checkout of committed HEAD. A worktree parent always gives each child its own checkout. Requires an isolated session and context window.",
+                    },
                     "parent": {
                         "type": "string",
                         "description": "Parent agent ID (default: current agent)",

@@ -61,6 +61,11 @@ def release_runtime(
             store.close()
     if archive and tree.store:
         tree.store.archive(spec)
+    elif archive and spec.environment_id:
+        from penguin.environments.manager import workspace_for
+        from penguin.multi.environments import close_checkout
+
+        close_checkout(workspace_for(core), spec)
     registry = agent_registry_for(core)
     if registry is not None:
         registry.unregister(agent)

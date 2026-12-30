@@ -31,6 +31,7 @@ class AgentSpawnRequest(BaseModel):
     share_session: bool = False
     share_context_window: bool = False
     context_policy: str | None = None
+    isolation: str | None = None
     shared_cw_max_tokens: int | None = None
     shared_context_window_max_tokens: int | None = None
     model_overrides: dict[str, Any] | None = None
@@ -46,6 +47,8 @@ async def create_agent(core: Any, request: AgentSpawnRequest) -> dict[str, Any]:
     """Create a primary agent or submit a child to the same service as tools."""
     options = request.model_dump(exclude_none=True, exclude={"activate"})
     if request.parent is not None:
+        if request.activate and request.isolation == "worktree":
+            raise ValueError("Worktree agents must run through their managed tasks")
         receipt = await AgentAdmissionService(core).spawn(options)
         result = receipt.payload()
         if result.get("error"):

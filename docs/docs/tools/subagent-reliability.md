@@ -51,6 +51,12 @@ They receive system instructions and the assignment. Set `context_policy` to
 endpoint using `model_config_id`. Inline model overrides support generation
 settings and reject endpoint URLs and unknown keys.
 
+For independent edits, request an
+[isolated worktree](../usage/execution_environments.md#isolated-subagents)
+with `"isolation": "worktree"`. A worktree parent automatically gives each
+child a separate checkout. Admission and task status expose the environment
+ID and review counts. Retrying a task reuses its checkout.
+
 ## Controlling a child
 
 All controls use the same root session and check the caller's ancestry.

@@ -21,6 +21,7 @@ _ALLOWED_FIELDS = {
     "request_id",
     "id",
     "initial_prompt",
+    "isolation",
     "model_config_id",
     "model_output_max_tokens",
     "model_overrides",
@@ -129,6 +130,12 @@ def validate_spawn_request(payload: Mapping[str, Any]) -> None:
 
     if payload.get("context_policy", "inherit") not in ("inherit", "task"):
         raise ValueError("context_policy must be 'inherit' or 'task'")
+    if payload.get("isolation", "inherit") not in ("inherit", "worktree"):
+        raise ValueError("isolation must be 'inherit' or 'worktree'")
+    if payload.get("isolation") == "worktree" and (
+        payload.get("share_session") or payload.get("share_context_window")
+    ):
+        raise ValueError("Worktrees require an isolated session and context window")
     if "execution_timeout" in payload:
         timeout = payload["execution_timeout"]
         if (

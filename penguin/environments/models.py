@@ -115,6 +115,7 @@ class ExecutionEnvironment:
     revision: int = 1
     run_id: str | None = None
     parent_environment_id: str | None = None
+    runtime_binding: str | None = None
     base_commit: str | None = None
     source_dirty: bool = False
     source_identity: str | None = None

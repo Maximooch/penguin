@@ -1118,6 +1118,9 @@ async def run_agent_prompt_in_session(
     streaming: bool | None = None,
 ) -> dict[str, Any]:
     """Run an agent prompt inside that agent's session-scoped execution context."""
+    from penguin.multi.environments import check_active_checkout
+
+    check_active_checkout(core, agent_id, session_id, directory)
     parent_context = get_current_execution_context()
     scope = resolve_agent_execution_scope(
         core,

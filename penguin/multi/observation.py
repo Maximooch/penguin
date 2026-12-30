@@ -40,6 +40,13 @@ def _status(
         "metadata": {k: v for k, v in status["metadata"].items() if k in allowed},
         "outcome": outcome.to_dict(public=not include_result),
     }
+    owner = executor.owner
+    spec = owner.runtimes.get(task.agent_id) if owner else None
+    if spec and spec.environment_id and task.runtime_id == spec.runtime_id:
+        from penguin.multi.environments import environment_view
+
+        result["environment_id"] = spec.environment_id
+        result["environment"] = environment_view(owner.core, spec)
     if include_result:
         result["result"] = outcome.summary or None
     else:

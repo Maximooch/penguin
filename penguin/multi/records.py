@@ -73,6 +73,7 @@ class AgentTaskRecord:
     restarts_task_id: str | None = None
     execution_timeout: float | None = None
     process_owner: dict[str, Any] | None = None
+    environment_id: str | None = None
 
     @classmethod
     def snapshot(cls, task: AgentTask, runtime: AgentRuntimeSpec) -> AgentTaskRecord:
@@ -93,6 +94,7 @@ class AgentTaskRecord:
             restarts_task_id=task.restarts_task_id,
             execution_timeout=task.execution_timeout,
             process_owner=local_process_owner(),
+            environment_id=runtime.environment_id,
         )
 
     def to_dict(self) -> dict[str, Any]:

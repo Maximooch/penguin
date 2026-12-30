@@ -130,7 +130,11 @@ class EnvironmentManager:
         self.git = GitWorktrees(self.store)
 
     def create(
-        self, directory: Path, *, provider: str = "local"
+        self,
+        directory: Path,
+        *,
+        provider: str = "local",
+        runtime_binding: str | None = None,
     ) -> ExecutionEnvironment:
         """Capture a local directory or provision a sibling at committed HEAD."""
         if provider not in {"local", "worktree"}:
@@ -163,6 +167,7 @@ class EnvironmentManager:
             created_at=now,
             updated_at=now,
             parent_environment_id=parent.environment_id if parent else None,
+            runtime_binding=runtime_binding,
             status=State.PENDING,
             **_owner(),
         )
@@ -270,11 +275,13 @@ class EnvironmentManager:
         review, details = self._review(record)
         return {**record.local_view(), **details, "review": review.view()}
 
-    def acquire(self, environment_id: str, run_id: str) -> ExecutionEnvironment:
-        """Claim exactly one healthy checkout for a trusted run identifier."""
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", run_id):
-            raise EnvironmentFailure("Invalid environment run identifier")
+    def verify_ready(
+        self, environment_id: str, *, runtime_binding: str | None = None
+    ) -> ExecutionEnvironment:
+        """Verify checkout provenance and the immutable child runtime, if any."""
         record = self.store.get(environment_id)
+        if record.runtime_binding != runtime_binding:
+            raise EnvironmentConflict("Checkout belongs to a different runtime")
         if record.status != State.READY:
             raise EnvironmentConflict("Environment is not ready")
         try:
@@ -282,6 +289,15 @@ class EnvironmentManager:
         except (EnvironmentFailure, OSError, ValueError):
             self.store.transition(record, State.STALE, reason="inspection_failed")
             raise
+        return record
+
+    def acquire(
+        self, environment_id: str, run_id: str, *, runtime_binding: str | None = None
+    ) -> ExecutionEnvironment:
+        """Claim exactly one healthy checkout for a trusted run identifier."""
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", run_id):
+            raise EnvironmentFailure("Invalid environment run identifier")
+        record = self.verify_ready(environment_id, runtime_binding=runtime_binding)
         return self.store.transition(record, State.RUNNING, run_id=run_id, **_owner())
 
     def release(self, lease: ExecutionEnvironment) -> ExecutionEnvironment:
@@ -313,7 +329,9 @@ class EnvironmentManager:
             owner_host=None,
         )
 
-    def _claim_scoped(self, environment_id: str, run_id: str) -> ExecutionEnvironment:
+    def _claim_scoped(
+        self, environment_id: str, run_id: str, runtime_binding: str | None = None
+    ) -> ExecutionEnvironment:
         prior = get_current_execution_context()
         record = self.store.get(environment_id)
         if prior and prior.allowed_roots is not None:
@@ -326,7 +344,9 @@ class EnvironmentManager:
                     raise EnvironmentConflict(
                         "Checkout is outside the calling scope"
                     ) from exc
-        return self.acquire(environment_id, run_id)
+        if runtime_binding is None:
+            return self.acquire(environment_id, run_id)
+        return self.acquire(environment_id, run_id, runtime_binding=runtime_binding)
 
     @contextmanager
     def _bind(self, lease: ExecutionEnvironment) -> Iterator[ExecutionEnvironment]:
@@ -359,11 +379,13 @@ class EnvironmentManager:
 
     @asynccontextmanager
     async def async_execution(
-        self, environment_id: str, run_id: str
+        self, environment_id: str, run_id: str, *, runtime_binding: str | None = None
     ) -> AsyncIterator[ExecutionEnvironment]:
         """Offload Git I/O and settle ownership even when a waiter is cancelled."""
         claim = asyncio.create_task(
-            asyncio.to_thread(self._claim_scoped, environment_id, run_id)
+            asyncio.to_thread(
+                self._claim_scoped, environment_id, run_id, runtime_binding
+            )
         )
         try:
             lease = await asyncio.shield(claim)

@@ -361,6 +361,27 @@ class AgentExecutor:
 
     async def _execute_turn(self, agent_task: AgentTask) -> Any:
         """Use the admitted model and session for both foreground and background."""
+        spec = self.owner.runtimes.get(agent_task.agent_id) if self.owner else None
+        if spec and spec.environment_id:
+            from penguin.multi.environments import child_checkout
+
+            if agent_task.runtime_id != spec.runtime_id:
+                raise ValueError("Child environment belongs to another runtime")
+            if not asyncio.iscoroutinefunction(
+                getattr(self._core, "run_agent_prompt_in_session", None)
+            ):
+                raise ValueError("Isolated child requires scoped execution")
+            async with child_checkout(self._core, spec, agent_task.task_id):
+                agent_task.metadata.update(
+                    environment_id=spec.environment_id,
+                    session_id=spec.session_id,
+                    directory=spec.directory,
+                    agent_mode=spec.agent_mode,
+                )
+                return await self._dispatch_prompt(agent_task)
+        return await self._dispatch_prompt(agent_task)
+
+    async def _dispatch_prompt(self, agent_task: AgentTask) -> Any:
         # Execute via core.process
         run_scoped = getattr(self._core, "run_agent_prompt_in_session", None)
         if callable(run_scoped) and asyncio.iscoroutinefunction(run_scoped):

@@ -15,6 +15,12 @@ from uuid import uuid4
 
 from penguin.multi.admission import validate_spawn_request
 from penguin.multi.controller import agent_tree_for, agent_trees_for
+from penguin.multi.environments import (
+    WorktreeProvision,
+    bind_checkout,
+    environment_view,
+    requires_worktree,
+)
 from penguin.multi.executor import AgentState, current_agent_task
 from penguin.multi.outcomes import ChildExecutionOutcome
 from penguin.multi.records import AgentRuntimeSpec
@@ -26,6 +32,7 @@ from penguin.system.execution_context import get_current_execution_context
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from penguin.environments import ExecutionEnvironment
     from penguin.multi.executor import AgentTask
 
 __all__ = ["AgentAdmissionService", "SpawnReceipt"]
@@ -52,11 +59,21 @@ class SpawnReceipt:
     task: AgentTask | None = None
     replayed: bool = False
     session_info: dict[str, Any] = field(default_factory=dict)
+    environment: dict[str, Any] | None = None
 
     def payload(self) -> dict[str, Any]:
         """Project the same child outcome for native, ActionXML and HTTP callers."""
         spec = self.spec
-        session_id = self.session_info.get("id") or spec.session_id
+        session_id = (
+            spec.session_id
+            if spec.environment_id
+            else (self.session_info.get("id") or spec.session_id)
+        )
+        checkout = (
+            {"environment_id": spec.environment_id, "environment": self.environment}
+            if spec.environment_id
+            else {}
+        )
         task = self.task
         if (
             task
@@ -66,6 +83,7 @@ class SpawnReceipt:
         ):
             aborted = task.state == AgentState.ABORTED
             failure = {
+                **checkout,
                 "error": f"child_execution_{task.state.value}",
                 "agent_id": spec.agent_id,
                 "task_id": task.task_id,
@@ -81,6 +99,7 @@ class SpawnReceipt:
                 failure["aborted"] = True
             return failure
         result = {
+            **checkout,
             "status": "ok",
             "agent_id": spec.agent_id,
             "runtime_id": spec.runtime_id,
@@ -155,6 +174,23 @@ def _effective_tools(core: Any, agent_id: str) -> tuple[str, ...] | None:
     return tuple(sorted(names)) if names is not None else None
 
 
+@dataclass(frozen=True)
+class _Admission:
+    agent_id: str
+    display_name: str
+    parent: str
+    parent_execution: str
+    parent_spec: AgentRuntimeSpec | None
+    request_id: str | None
+    digest: str
+    options: dict[str, Any]
+    prompt: str | None
+    background: bool
+    execution_timeout: float | None
+    runtime_id: str
+    isolated: bool
+
+
 class AgentAdmissionService:
     """Publish one child only after its runtime, policy and initial task exist."""
 
@@ -175,13 +211,13 @@ class AgentAdmissionService:
                 raise ValueError("Core has no create_sub_agent method")
             creator(agent_id, **kwargs)
 
-    def admit(
+    def _plan(
         self,
         payload: Mapping[str, Any],
         *,
-        default_parent: str = "default",
-    ) -> SpawnReceipt:
-        """Complete every mutation synchronously before notifying any observer."""
+        default_parent: str,
+    ) -> _Admission:
+        """Resolve identity and isolation before mutating runtime state."""
         validate_spawn_request(payload)
         agent_id = payload.get("id")
         if not agent_id:
@@ -218,6 +254,9 @@ class AgentAdmissionService:
             or getattr(context, "tool_call_id", None)
         )
         options = _request_options(payload)
+        isolated = requires_worktree(payload.get("isolation", "inherit"), parent_spec)
+        if isolated and (options["share_session"] or options["share_context_window"]):
+            raise ValueError("Worktrees require an isolated session and context window")
         prompt = payload.get("initial_prompt")
         background = payload.get("background", False)
         display_name = payload.get("display_name") or agent_id
@@ -231,11 +270,61 @@ class AgentAdmissionService:
                     prompt,
                     background,
                     payload.get("execution_timeout"),
+                    *(["worktree"] if isolated else []),
                 ],
                 sort_keys=True,
                 allow_nan=False,
             ).encode()
         ).hexdigest()
+        return _Admission(
+            agent_id,
+            display_name,
+            parent,
+            parent_execution,
+            parent_spec,
+            request_id,
+            digest,
+            options,
+            prompt,
+            background,
+            payload.get("execution_timeout"),
+            uuid4().hex,
+            isolated,
+        )
+
+    def _provision(self, plan: _Admission) -> WorktreeProvision | None:
+        if not plan.isolated:
+            return None
+        with self.tree.reserve(
+            plan.agent_id, plan.parent_execution, plan.request_id, plan.digest
+        ) as previous:
+            if previous is not None:
+                return None
+            AdmissionSnapshot(self.core, plan.agent_id, plan.parent, False)
+            return WorktreeProvision.plan(
+                self.core,
+                root=self.tree.root_id,
+                runtime=plan.runtime_id,
+                agent=plan.agent_id,
+                parent_id=plan.parent,
+                parent_spec=plan.parent_spec,
+                parent_execution=plan.parent_execution,
+                digest=plan.digest,
+            )
+
+    def _commit(
+        self, plan: _Admission, checkout: ExecutionEnvironment | None
+    ) -> SpawnReceipt:
+        """The synchronous reservation never spans Git provisioning or an await."""
+        agent_id = plan.agent_id
+        parent = plan.parent
+        parent_spec = plan.parent_spec
+        parent_execution = plan.parent_execution
+        request_id = plan.request_id
+        digest = plan.digest
+        options = plan.options
+        prompt = plan.prompt
+        background = plan.background
         with self.tree.reserve(
             agent_id, parent_execution, request_id, digest
         ) as previous:
@@ -249,6 +338,14 @@ class AgentAdmissionService:
                         else None
                     ),
                     replayed=True,
+                )
+            if (
+                parent in self.tree.retiring
+                or self.tree.runtimes.get(parent) is not parent_spec
+                or plan.isolated != (checkout is not None)
+            ):
+                raise ValueError(
+                    "Parent or execution environment changed during admission"
                 )
             snapshot = AdmissionSnapshot(
                 self.core, agent_id, parent, options["share_session"]
@@ -272,10 +369,10 @@ class AgentAdmissionService:
                 window = windows.get(agent_id) if isinstance(windows, dict) else None
                 limit = getattr(window, "max_context_window_tokens", None)
                 spec = AgentRuntimeSpec(
-                    runtime_id=uuid4().hex,
+                    runtime_id=plan.runtime_id,
                     root_session_id=self.tree.root_id,
                     agent_id=agent_id,
-                    display_name=display_name,
+                    display_name=plan.display_name,
                     parent_agent_id=parent,
                     parent_execution_id=parent_execution,
                     session_id=session_id,
@@ -297,8 +394,12 @@ class AgentAdmissionService:
                     agent_mode=scope.get("agent_mode"),
                     initial_task_id=task.task_id if task else None,
                 )
+                if checkout is not None:
+                    spec = bind_checkout(self.core, spec, checkout)
                 if task is not None:
-                    task.execution_timeout = payload.get("execution_timeout")
+                    task.execution_timeout = plan.execution_timeout
+                    if spec.environment_id:
+                        task.metadata["environment_id"] = spec.environment_id
                     task.metadata.update(
                         parent=parent,
                         parent_execution_id=parent_execution,
@@ -323,11 +424,42 @@ class AgentAdmissionService:
                 raise
             return SpawnReceipt(spec, background, task)
 
+    def _publish(
+        self,
+        plan: _Admission,
+        provision: WorktreeProvision | None,
+        checkout: ExecutionEnvironment | None,
+    ) -> SpawnReceipt:
+        receipt = None
+        try:
+            receipt = self._commit(plan, checkout)
+            if receipt.spec.environment_id:
+                receipt.environment = environment_view(self.core, receipt.spec)
+            return receipt
+        finally:
+            if checkout and provision and (not receipt or receipt.replayed):
+                provision.retire(checkout)
+
+    def admit(
+        self, payload: Mapping[str, Any], *, default_parent: str = "default"
+    ) -> SpawnReceipt:
+        """Support synchronous callers while keeping graph publication atomic."""
+        plan = self._plan(payload, default_parent=default_parent)
+        provision = self._provision(plan)
+        return self._publish(plan, provision, provision.create() if provision else None)
+
     async def spawn(
         self, payload: Mapping[str, Any], *, default_parent: str = "default"
     ) -> SpawnReceipt:
         """Notify observers after commit, then release the initial turn."""
-        receipt = self.admit(payload, default_parent=default_parent)
+        plan = self._plan(payload, default_parent=default_parent)
+        if plan.isolated:
+            async with self.tree.worktree_lock:
+                provision = self._provision(plan)
+                checkout = await provision.provision() if provision else None
+                receipt = self._publish(plan, provision, checkout)
+        else:
+            receipt = self._publish(plan, None, None)
         if receipt.replayed:
             return receipt
         spec = receipt.spec
@@ -342,7 +474,7 @@ class AgentAdmissionService:
                 )
                 if isinstance(info, dict):
                     receipt.session_info = info
-                    if task:
+                    if task and not spec.environment_id:
                         task.metadata.update(
                             session_id=info.get("id") or spec.session_id,
                             directory=info.get("directory"),
@@ -364,4 +496,6 @@ class AgentAdmissionService:
                 if asyncio.current_task().cancelling():
                     await self.tree.executor.cancel(spec.agent_id)
                     raise
+        if spec.environment_id:
+            receipt.environment = environment_view(self.core, spec)
         return receipt
