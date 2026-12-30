@@ -1,89 +1,4 @@
-"""
-Penguin CLI - Unified Command-Line Interface
-
-This module provides the main CLI for the Penguin AI Assistant, combining:
-- Interactive chat sessions with Rich-based display and event-driven streaming
-- Project and task management commands
-- Multi-agent coordination and messaging
-- Configuration and setup wizards
-- Performance profiling and diagnostics
-
-Architecture:
-────────────
-Entry Point Chain:
-  pyproject.toml [project.scripts]
-      ↓
-  penguin.cli.cli:app (this file)
-      ↓
-  PenguinCLI class (interactive session manager)
-      ↓
-  PenguinInterface (business logic layer in interface.py)
-      ↓
-  PenguinCore (AI engine in core.py)
-
-Key Components:
-───────────────
-1. Typer Application Setup (lines ~1-200)
-   - Global app with subcommands: project, agent, msg, coord, config, task
-   - Core component initialization
-   - Configuration management
-
-2. Main Entry Point (lines ~430-600)
-   - main_entry(): Handles all CLI flags and routing
-   - Headless mode detection (--no-tui, -p/--prompt)
-   - Session management (--continue, --resume)
-   - Task execution (--run, --247/--continuous)
-
-3. Subcommand Groups (lines ~750-1900)
-   - config_app: Setup wizard, config editing, validation
-   - agent_app: Multi-agent management (spawn, personas, pause/resume, activate)
-   - project_app: Project creation, listing, deletion, workflow execution
-   - task_app: Task CRUD operations and status management
-   - msg_app: Message routing to agents and human
-   - coord_app: Multi-agent coordinator workflows (spawn, broadcast, role-chains)
-
-4. PenguinCLI Class (lines ~1900-3380)
-   - Interactive session manager with event-based streaming
-   - Rich panel display with syntax highlighting
-   - Code block detection and formatting (20+ languages)
-   - Reasoning token display (separate gray panels)
-   - Tool result buffering for chronological ordering
-   - Multi-line input with prompt_toolkit (Alt+Enter for newlines)
-   - Conversation menu and session management
-
-   Key Features:
-   - ✅ Event-driven streaming from Core (no legacy callbacks)
-   - ✅ Separate reasoning/content buffers
-   - ✅ Tool results buffer during streaming
-   - ✅ Automatic code detection and highlighting
-   - ✅ Progress indicators with proper cleanup
-   - ✅ Duplicate message prevention
-
-5. Top-Level Commands (lines ~3380-3780)
-   - chat: Start interactive session
-   - perf_test: Startup performance benchmarking
-   - profile: cProfile-based profiling with snakeviz integration
-
-History:
-────────
-This file is the result of merging old_cli.py (polished PenguinCLI implementation)
-into cli.py (comprehensive subcommand structure). The merge preserves:
-- All subcommands from cli.py (agent, msg, coord, project, task, config)
-- Polished PenguinCLI class from old_cli.py with all Round 6 fixes
-- Event-based streaming system (no stream_callback bugs)
-- Diff rendering, reasoning display, tool result buffering
-
-For TUI interface, use: penguin-tui-proto (experimental)
-For command documentation, see: penguin/cli/commands.yml
-
-Maintainer Notes:
-─────────────────
-- PenguinCLI class handles ALL display logic (don't duplicate in commands)
-- Use PenguinInterface for business logic (shared with TUI/Web)
-- All streaming goes through Core events (handle_event method)
-- Tool results auto-buffer during streaming for correct ordering
-- Update commands.yml when adding new slash commands
-"""
+"""Penguin CLI registration, application startup and interactive shell."""
 
 import asyncio
 import datetime
@@ -100,22 +15,6 @@ import sys
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
-
-# Ensure UTF-8 encoding for stdout/stderr to prevent emoji encoding issues
-# This is especially important on Windows and some terminal environments
-try:
-    # Only wrap if not already wrapped and if buffer is available
-    if hasattr(sys.stdout, "buffer") and not isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-    if hasattr(sys.stderr, "buffer") and not isinstance(sys.stderr, io.TextIOWrapper):
-        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8")
-except (AttributeError, OSError):
-    # If wrapping fails, continue with existing streams
-    pass
-
-# Display command help without attempting an interactive setup.
-if not any(option in sys.argv for option in ("--help", "-h")):
-    os.environ.setdefault("PENGUIN_SETUP_ON_IMPORT", "1")
 
 # Add import timing for profiling if enabled
 import time
@@ -235,6 +134,8 @@ from penguin.cli.model_runtime import (
 )
 from penguin.cli.environment import bind_roots, configure_roots, set_workspace
 from penguin.cli.interface import PenguinInterface
+from penguin.cli.prompt_output import direct_prompt, structured_command
+from penguin.cli.run_dispatch import Invocation, resume_conversation
 from penguin.cli.project_execution import execute_project
 from penguin.cli.project_list import project_list
 from penguin.config import (
@@ -246,7 +147,6 @@ from penguin.config import (
     _ensure_env_loaded,  # Lazy env loading for startup performance
 )
 from penguin.core import PenguinCore
-from penguin.prompt.workspace import workspace_session
 from penguin.llm.api_client import APIClient
 from penguin.llm.model_config import ModelConfig
 from penguin.system.state import MessageCategory, parse_iso_datetime
@@ -313,10 +213,10 @@ except ImportError as e:
 
 
 app = typer.Typer(
-    help="Penguin AI Assistant - Your command-line AI companion.\n"
-    "Run with -p/--prompt for non-interactive mode, or with a subcommand (e.g., 'chat').\n"
-    "If no prompt or subcommand is given, starts an interactive CLI chat session.\n"
-    "For experimental TUI, use: penguin-tui-proto"
+    help=(
+        "Run Penguin in a terminal. Use -p for a single prompt or choose a "
+        "command. With no arguments, penguin-cli opens interactive chat."
+    )
 )
 console = RichConsole()  # Use the renamed import
 CLI_PANEL_PADDING = None  # Use per-panel defaults; override via config if needed
@@ -438,116 +338,11 @@ async def _initialize_core_components_globally(
     logger.info("Initialized CLI runtime in %.2fs", time.monotonic() - started)
 
 
-async def _run_penguin_direct_prompt(prompt_text: str, output_format: str):
-    global _core
-    if not _core:
-        logger.error("Core not initialized for direct prompt execution.")
-        # Attempt to initialize if called directly without main_entry doing it
+async def _run_penguin_direct_prompt(prompt_text: str, output_format: str) -> None:
+    """Run one direct prompt using the current CLI runtime."""
+    if _core is None:
         await _initialize_core_components_globally()
-        if not _core:
-            console.print("[red]Error: Core components failed to initialize.[/red]")
-            raise typer.Exit(code=1)
-
-    actual_prompt = ""
-    if prompt_text == "-":
-        if not sys.stdin.isatty():
-            actual_prompt = sys.stdin.read().strip()
-            logger.info("Reading prompt from stdin for direct execution.")
-        else:
-            logger.warning(
-                "Prompt specified as '-' but stdin is a TTY. No input read for direct prompt."
-            )
-            if output_format == "text":
-                console.print(
-                    "[yellow]Warning: Prompt was '-' but no data piped from stdin.[/yellow]"
-                )
-            elif output_format in ["json", "stream-json"]:
-                print(
-                    json.dumps(
-                        {
-                            "error": "Prompt was '-' but no data piped from stdin.",
-                            "assistant_response": "",
-                            "action_results": [],
-                        }
-                    )
-                )
-            return
-    else:
-        actual_prompt = prompt_text
-
-    if not actual_prompt:
-        logger.info("No prompt provided for direct execution.")
-        if output_format == "text":
-            console.print("[yellow]No prompt provided.[/yellow]")
-        elif output_format in ["json", "stream-json"]:
-            print(
-                json.dumps(
-                    {
-                        "error": "No prompt provided",
-                        "assistant_response": "",
-                        "action_results": [],
-                    }
-                )
-            )
-        return
-
-    logger.info(
-        f"Processing direct prompt (output format: {output_format}): '{actual_prompt[:100]}...'"
-    )
-
-    # Non-interactive implies not using the Rich-based streaming UI from PenguinCLI.
-    # `core.process` with `streaming=False` will get the full response.
-    # For `stream-json`, `core.process` would need to support yielding JSON chunks.
-    # For now, `stream-json` will output the full response as a single JSON object.
-
-    # TODO: Implement actual streaming for "stream-json" output format.
-    # This might involve modifying `_core.process` or having a separate streaming method
-    # that yields structured event data (init, user_message, assistant_chunk, tool_call, etc.).
-    if output_format == "stream-json":
-        # Placeholder for future actual streaming implementation
-        # For now, it will behave like "json"
-        logger.info(
-            "stream-json output format selected; will output full JSON for now. True streaming TODO."
-        )
-        # Example of initial messages for true stream-json:
-        # session_id_for_stream = _core.conversation_manager.get_current_session_id() # Needs method in ConversationManager
-        # print(json.dumps({"type": "system", "subtype": "init", "session_id": "placeholder_session_id"}))
-        # print(json.dumps({"type": "user", "message": {"content": actual_prompt}, "session_id": "placeholder_session_id"}))
-        pass
-
-    with workspace_session():
-        response = await _core.process({"text": actual_prompt}, streaming=False)
-
-    if output_format == "text":
-        assistant_response_text = response.get("assistant_response", "")
-        if assistant_response_text:  # Only print if there's something
-            console.print(assistant_response_text)
-
-        action_results = response.get("action_results", [])
-        if action_results:
-            for i, res in enumerate(action_results):
-                if i == 0 and assistant_response_text:
-                    console.print("")
-                panel_content = (
-                    f"[bold cyan]Action:[/bold cyan] {res.get('action', res.get('action_name', 'Unknown'))}\n"
-                    f"[bold cyan]Status:[/bold cyan] {res.get('status', 'unknown')}\n"
-                    f"[bold cyan]Result:[/bold cyan]\n{res.get('result', res.get('output', 'N/A'))}"
-                )
-                console.print(
-                    Panel(
-                        panel_content,
-                        title=f"Action Result {i + 1}",
-                        padding=1,
-                        border_style="yellow",
-                    )
-                )
-    elif output_format == "json" or output_format == "stream-json":
-        print(json.dumps(response, indent=2))
-    else:
-        console.print(
-            f"[red]Error: Unknown output format '{output_format}'. Valid options are 'text', 'json', 'stream-json'.[/red]"
-        )
-        raise typer.Exit(code=1)
+    await direct_prompt(_core, prompt_text, output_format, console=console)
 
 
 async def _get_skill_manager_for_cli(workspace: Optional[Path] = None):
@@ -891,7 +686,30 @@ def _preconfigure_cli_environment(
     return selected, WORKSPACE_PATH
 
 
+def _ensure_interactive_setup() -> None:
+    """Run the wizard only when entering an unconfigured interactive CLI."""
+    if not setup_available or not check_first_run():
+        return
+    console.print("Welcome to Penguin. Configure a provider to begin.")
+    try:
+        result = run_setup_wizard_sync()
+    except KeyboardInterrupt:
+        raise typer.Exit(0) from None
+    except Exception as exc:
+        logger.warning("CLI setup failed (%s)", type(exc).__name__)
+        console.print("Setup failed. Run penguin-cli config setup to try again.")
+        raise typer.Exit(1) from None
+    if not result:
+        console.print("Setup cancelled.")
+        raise typer.Exit(0)
+    if "error" in result:
+        console.print("Setup failed. Run penguin-cli config setup to try again.")
+        raise typer.Exit(1)
+    # The startup factory reads the new configuration after the wizard returns.
+
+
 @app.callback(invoke_without_command=True)
+@structured_command
 def main_entry(
     ctx: typer.Context,
     prompt: Optional[str] = typer.Option(
@@ -903,9 +721,8 @@ def main_entry(
     output_format: str = typer.Option(
         "text",
         "--output-format",
-        help="Output format for -p mode (text, json, stream-json).",
+        help="Print text, one json result or incremental stream-json records.",
         case_sensitive=False,
-        # autocompletion=lambda: ["text", "json", "stream-json"] # Requires Typer 0.9+
     ),
     continue_last: bool = typer.Option(
         False, "--continue", "-c", help="Continue the most recent conversation."
@@ -937,7 +754,7 @@ def main_entry(
         None,
         "--model",
         "-m",
-        help="Specify the model to use (e.g., 'anthropic/claude-3-5-sonnet-20240620'). Overrides config.",
+        help="Use the selected model and its configured capabilities.",
     ),
     workspace: Optional[Path] = typer.Option(
         None, "--workspace", "-w", help="Set custom workspace path. Overrides config."
@@ -957,7 +774,7 @@ def main_entry(
     project: Optional[str] = typer.Option(
         None,
         "--project",
-        help="Route tasks to a project; if omitted, tasks are independent",
+        help="Select an existing project directory, ID or unique name.",
     ),
     root: Optional[str] = typer.Option(
         None,
@@ -968,12 +785,24 @@ def main_entry(
         None, "--version", "-V", help="Show Penguin version and exit.", is_eager=True
     ),
 ):
-    """
-    Penguin AI Assistant - Your command-line AI companion.
-    """
+    """Run Penguin interactively, execute one prompt or manage a project."""
     if version:
         console.print(f"Penguin {__version__}")
         raise typer.Exit()
+
+    output_format = output_format.lower()
+    invocation = Invocation(
+        prompt=prompt,
+        output_format=output_format,
+        resume=resume_session,
+        continue_last=continue_last,
+        run_task=run_task,
+        continuous=continuous,
+        time_limit=time_limit,
+        description=task_description,
+        subcommand=ctx.invoked_subcommand,
+    )
+    invocation.validate()
 
     try:
         resolved_project_path, _ = _preconfigure_cli_environment(
@@ -987,63 +816,11 @@ def main_entry(
         return  # Let the subcommand handle its own logic without core initialization
 
     # Create a sync wrapper around our async code
-    async def _async_init_and_run():
-        # Check if setup is needed before initializing core components
-        if not setup_available:
-            console.print(
-                f"[yellow]⚠️ Setup wizard not available: {setup_import_error}[/yellow]"
-            )
-            console.print(
-                "[yellow]You may need to install additional dependencies:[/yellow]"
-            )
-            console.print("[yellow]  pip install questionary PyYAML rich[/yellow]")
-            console.print("[yellow]Or manually create a config file.[/yellow]\n")
-        elif check_first_run():
-            console.print(
-                "[bold yellow]🐧 Welcome to Penguin! First-time setup is required.[/bold yellow]"
-            )
-            console.print("Running setup wizard...\n")
-
-            try:
-                config_result = run_setup_wizard_sync()
-                if config_result:
-                    if "error" in config_result:
-                        console.print(
-                            f"[red]Setup error: {config_result['error']}[/red]"
-                        )
-                        console.print(
-                            "Try running 'penguin config setup' manually or check dependencies."
-                        )
-                        raise typer.Exit(code=1)
-                    else:
-                        console.print(
-                            "[bold green]Setup completed successfully![/bold green]"
-                        )
-                        # Re-read config after setup to pick up user-selected model
-                        from penguin.config import Config
-                        globals()['_loaded_config'] = Config.load_config()
-                        # Update DEFAULT_MODEL from fresh config
-                        if hasattr(globals()['_loaded_config'], 'model_config'):
-                            _mc = globals()['_loaded_config'].model_config
-                            if _mc:
-                                globals()['DEFAULT_MODEL'] = getattr(_mc, 'model', 'openai/gpt-5')
-                                globals()['DEFAULT_PROVIDER'] = getattr(_mc, 'provider', 'openai')
-                        console.print("Starting Penguin...\n")
-                else:
-                    console.print(
-                        "[yellow]Setup was cancelled. Run 'penguin config setup' when ready.[/yellow]"
-                    )
-                    raise typer.Exit(code=0)
-            except KeyboardInterrupt:
-                console.print(
-                    "\n[yellow]Setup interrupted. Run 'penguin config setup' when ready.[/yellow]"
-                )
-                raise typer.Exit(code=0)
-            except Exception as e:
-                console.print(f"[red]Setup failed: {e}[/red]")
-                console.print("You can try running 'penguin config setup' manually.")
-                console.print(f"[dim]Error details: {traceback.format_exc()}[/dim]")
-                raise typer.Exit(code=1)
+    async def _async_init_and_run() -> None:
+        # Non-interactive commands must never consume stdin for setup.
+        if prompt is None and ctx.invoked_subcommand in {None, "chat"}:
+            if run_task is None and not continuous:
+                _ensure_interactive_setup()
 
         # Initialize core components once, passing global CLI options as overrides
         try:
@@ -1053,17 +830,14 @@ def main_entry(
                 no_streaming_override=no_streaming,
                 fast_startup_override=fast_startup,
             )
-        except Exception as e:
-            logger.error(
-                f"Fatal error during core component initialization: {e}", exc_info=True
+        except Exception as exc:
+            logger.error("CLI initialization failed (%s)", type(exc).__name__)
+            console.print(
+                "[red]Initialization failed. Check your Penguin configuration.[/red]"
             )
-            console.print(f"[bold red]Fatal Initialization Error:[/bold red] {e}")
-            console.print("Please check logs for more details.")
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=1) from None
 
-        global _tool_manager
-
-        if isinstance(output_format, str) and output_format.lower() == "text":
+        if output_format == "text":
             _print_ascii_banner(console)
 
         try:
@@ -1089,37 +863,13 @@ def main_entry(
         ctx.obj = ctx.obj or {}
         ctx.obj["project"] = project
 
-        # Check for priority flags in order of precedence:
-        # 1. Task execution (--run)
-        if run_task is not None:
-            await _handle_run_mode(run_task, continuous, time_limit, task_description)
-        # 2. Session management (--continue/--resume)
-        elif continue_last or resume_session:
-            # We'll always go into interactive mode for session management
-            if prompt is not None:
-                # Combine -p with -c/--resume
-                await _handle_session_management(
-                    continue_last, resume_session, prompt, output_format
-                )
-            else:
-                # Just go into interactive mode with loaded session
-                await _handle_session_management(continue_last, resume_session)
-        # 3. Direct prompt (-p/--prompt)
-        elif prompt is not None:
-            # Standard non-interactive mode if -p or --prompt was used
-            await _run_penguin_direct_prompt(prompt, output_format)
-        # 4. Continuous mode without task (just --247)
-        elif continuous:
-            await _handle_run_mode(None, continuous, time_limit, task_description)
-        # 5. Default: interactive chat session
-        elif ctx.invoked_subcommand is None:
-            # No subcommand invoked, default to interactive chat
-            await _run_interactive_chat()
-        # Else: a subcommand was invoked (e.g., `penguin chat`, `penguin profile`).
-        # Typer will handle calling the subcommand.
+        await invocation.dispatch(
+            direct=_run_penguin_direct_prompt,
+            session=_handle_session_management,
+            run=_handle_run_mode,
+            chat=_run_interactive_chat,
+        )
 
-    # Run the async function in the current thread
-    # Run the async function in the current thread
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -1143,62 +893,23 @@ def main_entry(
 
 async def _handle_session_management(
     continue_last: bool,
-    resume_session: Optional[str],
-    prompt: Optional[str] = None,
+    resume_session: str | None,
+    prompt: str | None = None,
     output_format: str = "text",
 ) -> None:
-    """
-    Handle session management flags by loading the appropriate conversation.
-
-    Args:
-        continue_last: Whether to continue the last session
-        resume_session: Session ID to resume
-        prompt: Optional prompt to run after loading session
-        output_format: Output format (text, json, etc.)
-    """
-    global _core
-
-    if not _core:
-        logger.error("Core not initialized for session management.")
-        console.print("[red]Error: Core not initialized[/red]")
-        return
-
-    # Resume specific session
-    if resume_session:
-        try:
-            _core.load_conversation(resume_session)
-            console.print(f"[green]Resumed session: {resume_session}[/green]")
-        except Exception as e:
-            console.print(f"[red]Error resuming session: {e}[/red]")
-            return
-
-    # Continue last session
-    elif continue_last:
-        try:
-            # Get most recent checkpoint
-            checkpoints = _core.list_checkpoints()
-            checkpoint_list = checkpoints.get("checkpoints", [])
-
-            if checkpoint_list:
-                last_checkpoint = checkpoint_list[0]["id"]
-                _core.load_conversation(last_checkpoint)
-                console.print(f"[green]Continued last session: {last_checkpoint}[/green]")
-            else:
-                console.print("[yellow]No previous session found. Starting fresh.[/yellow]")
-        except Exception as e:
-            console.print(f"[red]Error continuing last session: {e}[/red]")
-            return
-
-    # Run prompt if provided
-    if prompt:
-        # Use direct prompt mode for non-interactive execution
+    """Resume a stored conversation before one prompt or interactive input."""
+    if not continue_last and resume_session is None:
+        raise typer.BadParameter("Choose a saved conversation.")
+    restored = resume_conversation(_core, resume_session)
+    if output_format == "text":
+        if restored is None:
+            console.print("No previous conversation found. Starting fresh.")
+        else:
+            console.print(f"Resumed conversation {restored}", markup=False)
+    if prompt is not None:
         await _run_penguin_direct_prompt(prompt, output_format)
     else:
-        # Enter interactive mode
-        cli = PenguinCLI(_core)
-        await cli.chat_loop()
-
-
+        await _run_interactive_chat()
 
 
 async def _handle_run_mode(
@@ -2246,8 +1957,6 @@ def project_delete(
                 raise typer.Exit(code=1)
 
             if not force:
-                import typer
-
                 confirm = typer.confirm(
                     f"Are you sure you want to delete project '{project.name}' ({project_id[:8]})?"
                 )
@@ -2584,8 +2293,6 @@ def task_delete(
                 raise typer.Exit(code=1)
 
             if not force:
-                import typer
-
                 confirm = typer.confirm(
                     f"Are you sure you want to delete task '{task.title}' ({task_id[:8]})?"
                 )
