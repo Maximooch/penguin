@@ -112,14 +112,6 @@ def test_unknown_legacy_category_loads_as_dialog_without_losing_message(
     assert loaded.messages[0].category is MessageCategory.DIALOG
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Message.from_dict requires category instead of applying a legacy default; "
-        "the observed load shape discards access to otherwise valid messages by "
-        "returning a recovery session"
-    ),
-)
 def test_missing_legacy_category_preserves_otherwise_valid_message(
     tmp_path: Path,
 ) -> None:
@@ -212,13 +204,6 @@ def test_failed_primary_replace_preserves_good_primary_and_backup_then_retry_suc
     ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SessionManager._save_index swallows persistence errors, so save_session "
-        "reports success even when the durable index was not updated"
-    ),
-)
 def test_index_replace_failure_makes_save_fail_and_retry_updates_index(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -226,11 +211,10 @@ def test_index_replace_failure_makes_save_fail_and_retry_updates_index(
     session_id = "session_index_retry"
     manager = _manager(tmp_path)
     session = _session(session_id, "message requiring indexed persistence")
-    index_temp = Path(f"{manager.index_path}.temp")
     real_replace = session_manager_module.os.replace
 
     def fail_index_replace(source: object, destination: object) -> None:
-        if Path(source) == index_temp and Path(destination) == manager.index_path:
+        if Path(destination) == manager.index_path:
             raise OSError("synthetic index replace failure")
         real_replace(source, destination)
 

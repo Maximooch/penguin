@@ -21,6 +21,7 @@ from penguin.system.context_loader import SimpleContextLoader
 from penguin.system.context_window import ContextPolicy, ContextWindowManager
 from penguin.system.conversation import ConversationSystem, is_human_visible_message
 from penguin.system.session_manager import SessionManager
+from penguin.system.session_paths import session_path
 from penguin.system.state import Message, MessageCategory, Session
 from penguin.system.checkpoint_manager import (
     CheckpointManager,
@@ -1100,7 +1101,9 @@ class ConversationManager:
         """
         return self.conversation.save()
 
-    def load(self, conversation_id: str) -> bool:
+    def load(
+        self, conversation_id: str, *, require_existing_session: bool = False
+    ) -> bool:
         """
         Load a specific conversation.
 
@@ -1110,7 +1113,9 @@ class ConversationManager:
         Returns:
             True if successful, False otherwise
         """
-        return self.conversation.load(conversation_id)
+        return self.conversation.load(
+            conversation_id, require_existing_session=require_existing_session
+        )
 
     def list_conversations(
         self,
@@ -1149,12 +1154,13 @@ class ConversationManager:
                         session = self.session_manager.sessions[session_id][0]
                     else:
                         # Load session file but only scan for title
-                        session_path = (
-                            self.session_manager.base_path
-                            / f"{session_id}.{self.session_manager.format}"
+                        path = session_path(
+                            self.session_manager.base_path,
+                            session_id,
+                            self.session_manager.format,
                         )
-                        if session_path.exists():
-                            with open(session_path, "r", encoding="utf-8") as f:
+                        if path.exists():
+                            with open(path, "r", encoding="utf-8") as f:
                                 data = json.load(f)
                                 # Find first user message
                                 title = None
@@ -1235,9 +1241,18 @@ class ConversationManager:
         """Return conversation messages annotated with agent metadata."""
 
         session = self.session_manager.load_session(session_id)
-        if session is None:
+        if session is None or session.id != session_id:
             return []
 
+        return self.history_for_session(
+            session, include_system=include_system, limit=limit
+        )
+
+    @staticmethod
+    def history_for_session(
+        session: Session, *, include_system: bool = True, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Serialize a history snapshot without changing the active session."""
         messages: List[Dict[str, Any]] = []
         for message in session.messages:
             if not is_human_visible_message(message):
@@ -1318,7 +1333,8 @@ class ConversationManager:
 
         # If we deleted the current session, reset
         if (
-            self.conversation.session
+            success
+            and self.conversation.session
             and self.conversation.session.id == conversation_id
         ):
             self.reset()
@@ -1355,14 +1371,11 @@ class ConversationManager:
             "max_messages_per_session": self.session_manager.max_messages_per_session,
         }
 
-    def __del__(self):
-        """Ensure resources are properly cleaned up."""
-        # Save the current session if needed
-        try:
-            if hasattr(self, "conversation") and self.conversation:
-                self.save()
-        except Exception:
-            pass
+    def close(self) -> None:
+        """Flush all owned sessions explicitly, never from garbage collection."""
+        from penguin.core_runtime.session_lookup import close_session_stores
+
+        close_session_stores(self)
 
     # ------------------------------------------------------------------
     # Snapshot / Branching API (delegates to SnapshotManager)
@@ -1674,6 +1687,9 @@ class ConversationManager:
         self.conversation.session = session
         self.conversation._modified = True
         if session is not None:
+            self.conversation.system_prompt_sent = any(
+                message.category is MessageCategory.SYSTEM for message in session.messages
+            )
             self.session_manager.adopt_current_session(session)
 
     async def branch_from_checkpoint(

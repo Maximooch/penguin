@@ -77,6 +77,7 @@ async def _open_task(client: httpx.AsyncClient, message_id: str) -> tuple[str, s
     "stored",
     [
         {"response": "Error occurred: no answer", "status": "error"},
+        {"response": "", "status": "interrupted", "outcome_unknown": True},
         {
             "response": "Provider error occurred: denied",
             "status": "provider_error",
@@ -84,7 +85,7 @@ async def _open_task(client: httpx.AsyncClient, message_id: str) -> tuple[str, s
             "recoverable": False,
         },
     ],
-    ids=["engine-error", "provider-error"],
+    ids=["engine-error", "owner-interrupted", "provider-error"],
 )
 async def test_a_receipt_repaired_on_lookup_maps_like_the_executor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: dict[str, Any]

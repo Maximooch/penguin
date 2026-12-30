@@ -149,6 +149,7 @@ def test_http_contract_auth_replay_conflict_and_lookup(tmp_path, monkeypatch):
         "session_id": "s",
         "client_message_id": "m",
         "durable_request": True,
+        "require_existing_session": False,
         "link_execution": {
             "workspace_id": "w",
             "user_id": "u",

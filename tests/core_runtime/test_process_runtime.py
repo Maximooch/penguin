@@ -105,6 +105,45 @@ async def test_process_with_retry_returns_exception_after_retry_exhaustion(
 
 
 @pytest.mark.asyncio
+async def test_strict_chat_never_uses_a_previous_turn_after_failed_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from penguin.system.execution_context import (
+        ExecutionContext,
+        execution_context_scope,
+    )
+
+    seen: list[tuple[str, bool]] = []
+
+    def load(session_id: str, *, require_existing_session: bool) -> bool:
+        seen.append((session_id, require_existing_session))
+        return False
+
+    previous = SimpleNamespace(id="previous")
+    conversation = SimpleNamespace(session=previous, load=load)
+    owner = SimpleNamespace(
+        conversation_manager=SimpleNamespace(conversation=conversation)
+    )
+    lifecycle = process_runtime.core_process_lifecycle
+    finish = AsyncMock()
+    monkeypatch.setattr(
+        lifecycle, "register_opencode_process_request", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(lifecycle, "finalize_opencode_process_request", finish)
+    log = _log()
+    log.warning = lambda *_: None
+    context = ExecutionContext(session_id="missing", require_existing_session=True)
+    with execution_context_scope(context):
+        result = await process_runtime.process(
+            owner, **_process_kwargs(conversation_id="missing", log=log)
+        )
+    assert seen == [("missing", True)]
+    assert result["status"] == "session_not_found"
+    assert conversation.session is previous
+    finish.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_process_empty_input_returns_without_resolving_conversation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -168,10 +207,12 @@ async def test_process_engine_path_orchestrates_and_releases_request(
     monkeypatch.setattr(
         process_runtime.core_conversations,
         "load_process_conversation",
-        lambda manager, conversation_id, *, log: calls.append(
-            ("load_conversation", conversation_id)
-        )
-        or SimpleNamespace(via="manager", ok=True, scoped_session_id="loaded-session"),
+        lambda manager, conversation_id, *, log, require_existing_session: (
+            calls.append(("load_conversation", conversation_id))
+            or SimpleNamespace(
+                via="manager", ok=True, scoped_session_id="loaded-session"
+            )
+        ),
     )
     monkeypatch.setattr(
         process_runtime.core_conversations,
