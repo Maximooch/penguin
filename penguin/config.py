@@ -1,25 +1,27 @@
+import logging
 import os
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
-import logging
 from logging.handlers import RotatingFileHandler
-
-logger = logging.getLogger(__name__)
-
-# import logging
-from typing import Any, Dict, Optional, Literal, List, Callable, Union
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Union
 
 import yaml
 from dotenv import find_dotenv
 
 from penguin.config_context import ContextPolicy
+from penguin.config_memory import memory_settings, tool_settings
 from penguin.config_security import (
     DEFAULT_RESTRICTIONS,
     load_env_defaults,
     project_settings,
     security_enabled,
 )
+
+if TYPE_CHECKING:
+    from penguin.security.agent_permissions import AgentPermissionConfig
+
+logger = logging.getLogger(__name__)
 
 # LinkAI Workspace Configuration
 # LINKAI_WORKSPACE_ID = os.getenv('LINKAI_WORKSPACE_ID')
@@ -1360,6 +1362,8 @@ class Config:
     mcp: Dict[str, Any] = field(default_factory=dict)
     elastic: Any = field(default=None)
     context: ContextPolicy = field(default_factory=ContextPolicy)
+    memory: dict[str, Any] = field(default_factory=memory_settings)
+    tools: dict[str, Any] = field(default_factory=tool_settings)
     
     # Dictionary-like access to model settings
     @property
@@ -1610,6 +1614,8 @@ class Config:
             mcp=mcp_config,
             elastic=elastic_config,
             context=ContextPolicy.from_config(config_data),
+            memory=memory_settings(config_data),
+            tools=tool_settings(config_data),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1621,6 +1627,8 @@ class Config:
         return {
             "default_model_config": model_config,
             "context": self.context.model_dump(mode="json"),
+            "memory": memory_settings(self),
+            "tools": tool_settings(self),
             "global_temperature": self.temperature,
             "global_max_output_tokens": self.max_output_tokens,
             "diagnostics": {

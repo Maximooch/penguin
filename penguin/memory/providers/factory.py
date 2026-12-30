@@ -55,10 +55,9 @@ class MemoryProviderFactory:
         # Ensure providers are loaded
         cls._load_available_providers()
         
-        provider_type = config.get("provider", "auto")
+        provider_type = config.get("provider", "sqlite")
         
         # Debug logging to track provider selection
-        logger.info(f"Memory provider config: {config}")
         logger.info(f"Requested provider type: {provider_type}")
         
         if provider_type == "auto":
@@ -334,4 +333,4 @@ def create_memory_provider(config: Dict[str, Any]) -> MemoryProvider:
     Returns:
         Initialized memory provider
     """
-    return MemoryProviderFactory.create_provider(config) 
+    return MemoryProviderFactory.create_provider(config)

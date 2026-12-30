@@ -25,11 +25,11 @@ import mimetypes
 import os
 from pathlib import Path
 import re
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import tempfile
 import time
 import uuid
-import websockets
+from websockets.exceptions import ConnectionClosed
 import httpx
 from PIL import Image, UnidentifiedImageError
 
@@ -124,6 +124,7 @@ from penguin.web.schemas.session_goal import (
     SessionGoalRunRequest,
     SessionGoalUpdateRequest,
 )
+from penguin.web.services import memory as memory_service
 from penguin.web.services import session_admission
 from penguin.web.services.file_urls import local_file_url
 from penguin.web.services.provider_chat import chat_failure, process_chat_turn
@@ -142,6 +143,14 @@ from penguin.web.services.session_fork import fork_session
 from penguin.web.services.session_revert import revert_session, unrevert_session
 from penguin.web.services.session_summary import summarize_session_title
 from penguin.web.services.token_usage import get_token_usage_payload
+from penguin.security.approval import (
+    ApprovalRequest,
+    get_approval_manager as _get_approval_manager,
+)
+from penguin.security.approval_owner import (
+    approval_owner_scope,
+    isolated_approval_owner,
+)
 from penguin.web.middleware.auth import (
     AuthenticationError,
     AuthConfig,
@@ -150,6 +159,7 @@ from penguin.web.middleware.auth import (
     build_session_cookie_settings,
     create_session_token,
     require_websocket_auth,
+    websocket_approval_owner,
 )
 from penguin.web.middleware.upload_limit import max_upload_bytes as _max_upload_bytes
 from penguin.web.services.system_status import (
@@ -1667,19 +1677,24 @@ class SecurityConfigUpdate(BaseModel):
     enabled: Optional[bool] = None  # May restore checks after a YOLO startup.
 
 
-class ApprovalAction(BaseModel):
+class ReplySession(BaseModel):
+    """All reply surfaces accept either session ID spelling."""
+
+    session_id: str | None = None
+    sessionID: str | None = None
+
+
+class ApprovalAction(ReplySession):
     """Request body for approving a request."""
 
     scope: str = "once"  # once | session | pattern
-    pattern: Optional[str] = None  # Required if scope is "pattern"
-    session_id: Optional[str] = None  # The session the reply comes from
+    pattern: str | None = None
 
 
-class ApprovalDenyAction(BaseModel):
+class ApprovalDenyAction(ReplySession):
     """Request body for denying a request."""
 
-    session_id: Optional[str] = None  # The session the reply comes from
-
+    message: str | None = None
 
 class PreApprovalRequest(BaseModel):
     """Request body for pre-approving operations."""
@@ -1690,12 +1705,11 @@ class PreApprovalRequest(BaseModel):
     ttl_seconds: Optional[int] = None  # Optional expiration
 
 
-class PermissionReplyAction(BaseModel):
+class PermissionReplyAction(ReplySession):
     """OpenCode-compatible permission reply payload."""
 
     reply: str  # once | always | reject
     message: Optional[str] = None
-    sessionID: Optional[str] = None  # The session the reply comes from
 
 
 class QuestionReplyAction(BaseModel):
@@ -1704,14 +1718,12 @@ class QuestionReplyAction(BaseModel):
     answers: List[List[str]]
 
 
-# --- WebSocket Connection Manager for Approvals ---
+# --- OpenCode permission events ---
 
 
 from penguin.web.services.approval_events import (
-    ApprovalWebSocketManager,
     approval_request_to_permission_payload as _approval_request_to_permission_payload,
     approval_request_to_permission_reply_payload as _approval_request_to_permission_reply_payload,
-    permission_name_for_request as _permission_name_for_request,
 )
 
 
@@ -1723,88 +1735,27 @@ def _schedule_opencode_event(event_type: str, properties: dict[str, Any]) -> Non
         logger=logger,
     )
 
-# Singleton instance for approval WebSocket management
-_approval_ws_manager = ApprovalWebSocketManager()
-
-# Flag to track if approval callbacks are registered
-_approval_callbacks_registered = False
 _question_callbacks_registered = False
 
 
-def _setup_approval_websocket_callbacks():
-    """Register ApprovalManager callbacks for WebSocket notifications.
+def _permission_asked(request: ApprovalRequest) -> None:
+    _schedule_opencode_event(
+        "permission.asked", _approval_request_to_permission_payload(request.to_dict())
+    )
 
-    This is called lazily when the first approval-related operation occurs.
-    """
-    global _approval_callbacks_registered
-    if _approval_callbacks_registered:
-        return
 
-    try:
-        from penguin.security.approval import get_approval_manager
+def _permission_replied(request: ApprovalRequest) -> None:
+    _schedule_opencode_event(
+        "permission.replied",
+        _approval_request_to_permission_reply_payload(request.to_dict()),
+    )
 
-        manager = get_approval_manager()
 
-        # Create async-safe callback wrappers
-        def on_request_created(request):
-            """Callback when an approval request is created."""
-            request_dict = request.to_dict()
-            # The session event must not depend on the WebSocket send: a
-            # request can be created off the event loop, where that send fails.
-            try:
-                _schedule_opencode_event(
-                    "permission.asked",
-                    _approval_request_to_permission_payload(request_dict),
-                )
-            except Exception as e:
-                logger.error(f"Error emitting permission.asked event: {e}")
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    asyncio.create_task(
-                        _approval_ws_manager.send_approval_required(request_dict)
-                    )
-                else:
-                    loop.run_until_complete(
-                        _approval_ws_manager.send_approval_required(request_dict)
-                    )
-            except Exception as e:
-                logger.error(f"Error sending approval_required event: {e}")
-
-        def on_request_resolved(request):
-            """Callback when an approval request is resolved."""
-            request_dict = request.to_dict()
-            try:
-                _schedule_opencode_event(
-                    "permission.replied",
-                    _approval_request_to_permission_reply_payload(request_dict),
-                )
-            except Exception as e:
-                logger.error(f"Error emitting permission.replied event: {e}")
-            try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    asyncio.create_task(
-                        _approval_ws_manager.send_approval_resolved(request_dict)
-                    )
-                else:
-                    loop.run_until_complete(
-                        _approval_ws_manager.send_approval_resolved(request_dict)
-                    )
-            except Exception as e:
-                logger.error(f"Error sending approval_resolved event: {e}")
-
-        manager.on_request_created(on_request_created)
-        manager.on_request_resolved(on_request_resolved)
-        _approval_callbacks_registered = True
-        logger.info("Approval WebSocket callbacks registered")
-
-    except ImportError:
-        logger.debug(
-            "Approval module not available, WebSocket callbacks not registered"
-        )
-    except Exception as e:
-        logger.error(f"Failed to setup approval WebSocket callbacks: {e}")
+def _setup_approval_websocket_callbacks() -> None:
+    """Register idempotent session-event listeners at startup and on first use."""
+    manager = _get_approval_manager()
+    manager.on_request_created(_permission_asked)
+    manager.on_request_resolved(_permission_replied)
 
 
 def _setup_question_event_callbacks():
@@ -3638,12 +3589,17 @@ async def handle_chat_message(
             "Link-managed and external-subscription execution are mutually exclusive.",
         )
 
-    return await session_admission.admit_chat(
-        core,
-        request,
-        link_authenticated=has_link_execution_authority or has_link_assignment_policy,
-        execute=lambda admitted: _process_chat_message(admitted, core, http_request),
-    )
+    delegated = has_link_execution_authority or has_link_assignment_policy
+    # Link service authorization may be active even when public HTTP auth is off.
+    with isolated_approval_owner() if delegated else nullcontext():
+        return await session_admission.admit_chat(
+            core,
+            request,
+            link_authenticated=delegated,
+            execute=lambda admitted: _process_chat_message(
+                admitted, core, http_request
+            ),
+        )
 
 
 @router.post("/api/v1/link/child-events")
@@ -4335,8 +4291,14 @@ async def _process_chat_message(
 
 @router.websocket("/api/v1/chat/stream")
 async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core)):
-    """Stream chat responses in real-time using a queue."""
-    await require_websocket_auth(websocket)
+    """Stream chat responses with the same approval identity as HTTP."""
+    auth = await require_websocket_auth(websocket)
+    with approval_owner_scope(websocket_approval_owner(websocket, auth)):
+        await _stream_authenticated_chat(websocket, core)
+
+
+async def _stream_authenticated_chat(websocket: WebSocket, core: PenguinCore) -> None:
+    """Process an authenticated chat socket until it closes."""
     await websocket.accept()
     _setup_approval_websocket_callbacks()
     _setup_question_event_callbacks()
@@ -4450,7 +4412,7 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 # Continue waiting for next token or stop signal
                 continue
 
-            except (websockets.exceptions.ConnectionClosed, WebSocketDisconnect):
+            except (ConnectionClosed, WebSocketDisconnect):
                 logger.info("[Sender Task] WebSocket closed by client.")
                 break  # Exit if connection is closed
             except Exception as e:
@@ -4930,11 +4892,6 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                 logger.info(
                     f"Client disconnected during message processing: {disconnect_err}"
                 )
-                # Ensure tasks are cancelled
-                if process_task and not process_task.done():
-                    process_task.cancel()
-                if sender_task and not sender_task.done():
-                    sender_task.cancel()
                 break  # Exit loop on disconnect
             except Exception as process_err:
                 logger.error(
@@ -4947,11 +4904,6 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                     )
                 except (WebSocketDisconnect, RuntimeError):
                     logger.info("Could not send error to client - connection closed")
-                # Ensure tasks are cancelled on error
-                if process_task and not process_task.done():
-                    process_task.cancel()
-                if sender_task and not sender_task.done():
-                    sender_task.cancel()
                 break  # Exit loop on processing error
             finally:
                 # Clean up progress callback
@@ -4968,13 +4920,9 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
                         except Exception:
                             pass
                     logger.debug("Unsubscribed UI event handler from event bus")
-                # Ensure tasks are awaited/cancelled if they are still running (e.g., due to early exit)
-                if process_task and not process_task.done():
-                    process_task.cancel()
-                if sender_task and not sender_task.done():
-                    sender_task.cancel()
-                # Wait briefly for tasks to cancel
-                await asyncio.sleep(0.1)
+                # Join cancellation before dropping the authenticated scope.
+                # Tool waiters settle their pending requests in this path.
+                await _cancel_socket_tasks(process_task, sender_task)
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected")
@@ -4987,20 +4935,17 @@ async def stream_chat(websocket: WebSocket, core: PenguinCore = Depends(get_core
         logger.error(f"Unhandled error in websocket handler: {str(e)}", exc_info=True)
     finally:
         logger.info("Cleaning up stream_chat handler.")
-        if receive_task is not None and not receive_task.done():
-            receive_task.cancel()
-        # Ensure sender task is cancelled if connection closes unexpectedly
-        if sender_task and not sender_task.done():
-            logger.info("Cancelling sender task due to handler exit.")
-            sender_task.cancel()
-            try:
-                await sender_task  # Allow cancellation to propagate
-            except asyncio.CancelledError:
-                logger.debug("Sender task cancellation confirmed.")
-            except Exception as final_cancel_err:
-                logger.error(
-                    f"Error during final sender task cancellation: {final_cancel_err}"
-                )
+        await _cancel_socket_tasks(receive_task, sender_task)
+
+
+async def _cancel_socket_tasks(*tasks: asyncio.Task | None) -> None:
+    """Settle all owned tasks, including failed or already cancelled ones."""
+    owned = [task for task in tasks if task is not None]
+    for task in owned:
+        if not task.done():
+            task.cancel()
+    if owned:
+        await asyncio.gather(*owned, return_exceptions=True)
 
 
 # Enhanced Project Management API
@@ -7623,115 +7568,34 @@ async def orchestration_health(core: PenguinCore = Depends(get_core)):
 # ============================================================================
 # Memory System API Endpoints
 # ============================================================================
-async def _require_memory_provider(core: PenguinCore) -> Any:
-    """Return the tool manager's memory provider, initialising it on first use."""
-    provider = await core.tool_manager.ensure_memory_provider()
-    if provider is None:
-        raise HTTPException(status_code=503, detail="Memory system is not available")
-    return provider
-
-
 @router.post("/api/v1/memory/store")
 async def store_memory(
     request: MemoryStoreRequest, core: PenguinCore = Depends(get_core)
-):
-    """Store a new memory entry."""
-    try:
-        provider = await _require_memory_provider(core)
-        memory_id = await provider.add_memory(
-            content=request.content,
-            metadata=request.metadata,
-            categories=request.categories,
-        )
-
-        return {
-            "memory_id": memory_id,
-            "status": "success",
-            "message": "Memory stored successfully",
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error storing memory: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+) -> dict[str, Any]:
+    """Store a new memory in the caller's scope."""
+    return await memory_service.store_memory(core.tool_manager, request)
 
 
 @router.post("/api/v1/memory/search")
 async def search_memory(
     request: MemorySearchRequest, core: PenguinCore = Depends(get_core)
-):
-    """Search for memories."""
-    try:
-        # Use ToolManager's memory search functionality
-        result = await core.tool_manager.perform_memory_search(
-            query=request.query,
-            k=request.max_results,
-            memory_type=request.memory_type,
-            categories=request.categories,
-        )
-
-        # Parse the JSON result from perform_memory_search
-        import json
-
-        try:
-            parsed_result = json.loads(result)
-            if isinstance(parsed_result, dict) and "error" in parsed_result:
-                raise HTTPException(status_code=500, detail=parsed_result["error"])
-
-            return {
-                "query": request.query,
-                "results": parsed_result
-                if isinstance(parsed_result, list)
-                else [parsed_result],
-                "count": len(parsed_result) if isinstance(parsed_result, list) else 1,
-            }
-        except json.JSONDecodeError:
-            # If it's not JSON, return as text
-            return {
-                "query": request.query,
-                "results": [{"content": result}],
-                "count": 1,
-            }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error searching memory: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+) -> dict[str, Any]:
+    """Search memory visible to this caller."""
+    return await memory_service.search_memory(core.tool_manager, request)
 
 
-# Declared before /memory/{memory_id}, which would otherwise match "stats".
 @router.get("/api/v1/memory/stats")
-async def get_memory_stats(core: PenguinCore = Depends(get_core)):
-    """Get memory system statistics."""
-    try:
-        provider = await core.tool_manager.ensure_memory_provider()
-        if provider is None:
-            return {"total_memories": 0, "status": "not_initialized"}
-        return await provider.get_memory_stats()
-
-    except Exception as e:
-        logger.error(f"Error getting memory stats: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def get_memory_stats(core: PenguinCore = Depends(get_core)) -> dict[str, Any]:
+    """Report provider readiness and permitted statistics."""
+    return await memory_service.memory_stats(core.tool_manager)
 
 
 @router.get("/api/v1/memory/{memory_id}")
-async def get_memory(memory_id: str, core: PenguinCore = Depends(get_core)):
-    """Get a specific memory by ID."""
-    try:
-        provider = await _require_memory_provider(core)
-        memory = await provider.get_memory(memory_id)
-        if not memory:
-            raise HTTPException(status_code=404, detail=f"Memory {memory_id} not found")
-
-        return memory
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error retrieving memory: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def get_memory(
+    memory_id: str, core: PenguinCore = Depends(get_core)
+) -> dict[str, Any]:
+    """Get one visible memory by ID."""
+    return await memory_service.get_memory(core.tool_manager, memory_id)
 
 
 class AgentPatchRequest(BaseModel):
@@ -7751,18 +7615,7 @@ class MessageEnvelope(BaseModel):
 # ============================================================================
 
 # Lazy import to avoid circular imports
-_approval_manager = None
 _question_manager = None
-
-
-def _get_approval_manager():
-    """Get the singleton ApprovalManager instance."""
-    global _approval_manager
-    if _approval_manager is None:
-        from penguin.security.approval import get_approval_manager
-
-        _approval_manager = get_approval_manager()
-    return _approval_manager
 
 
 def _get_question_manager():
@@ -8091,16 +7944,27 @@ async def update_session_access_settings(
     return update_access_settings(core, session_id, request.mode)
 
 
-def _authorize_permission_reply(request_id: str, *claimed_sessions: Any) -> None:
-    """Refuse (403 / 400) a reply that is not from the request's session."""
+def _resolve_permission_reply(
+    request_id: str,
+    action: ReplySession,
+    header: list[str] | str | None,
+    **decision: Any,
+) -> ApprovalRequest:
+    """Translate the common permission reply contract into HTTP responses."""
     from penguin.web.services.permission_replies import (
         PermissionReplyRefused,
-        authorize_permission_reply,
+        resolve_permission_reply,
     )
 
+    _setup_approval_websocket_callbacks()
     try:
-        authorize_permission_reply(
-            _get_approval_manager().get_request(request_id), *claimed_sessions
+        return resolve_permission_reply(
+            _get_approval_manager(),
+            request_id,
+            action.session_id,
+            action.sessionID,
+            *(header if isinstance(header, list) else [header]),
+            **decision,
         )
     except PermissionReplyRefused as refused:
         raise HTTPException(
@@ -8134,62 +7998,14 @@ async def list_pending_permissions(
 async def reply_permission_request(
     request_id: str,
     action: PermissionReplyAction,
-    x_penguin_session_id: Optional[str] = Header(None),
+    x_penguin_session_id: list[str] | None = Header(None),
 ):
-    """Reply to a pending permission request.
-
-    Supported replies: ``once`` | ``always`` | ``reject``.
-    """
-    try:
-        from penguin.security.approval import ApprovalScope
-
-        _setup_approval_websocket_callbacks()
-        manager = _get_approval_manager()
-        existing = manager.get_request(request_id)
-        if existing is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Permission request not found: {request_id}",
-            )
-
-        _authorize_permission_reply(
-            request_id, action.sessionID, x_penguin_session_id
-        )
-        existing_dict = existing.to_dict()
-        if existing_dict.get("status") != "pending":
-            return True
-
-        reply = action.reply.strip().lower() if isinstance(action.reply, str) else ""
-        if reply == "reject":
-            # Attach the message before resolving so listeners can see it.
-            if isinstance(action.message, str) and action.message.strip():
-                existing.context["message"] = action.message.strip()
-            resolved = manager.deny(request_id)
-        elif reply == "once":
-            resolved = manager.approve(request_id, scope=ApprovalScope.ONCE)
-        elif reply == "always":
-            resolved = manager.approve(request_id, scope=ApprovalScope.SESSION)
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="reply must be one of: once, always, reject",
-            )
-
-        if resolved is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Permission request not found or already resolved: {request_id}",
-            )
-
-        return True
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Error replying permission request: %s", e)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error replying permission request: {e}",
-        )
+    """Reply to a pending permission request with once, always or reject."""
+    _resolve_permission_reply(
+        request_id, action, x_penguin_session_id,
+        reply=action.reply, message=action.message,
+    )
+    return True
 
 
 @router.get("/question")
@@ -8462,104 +8278,33 @@ async def get_approval_request(request_id: str):
 async def approve_request(
     request_id: str,
     action: ApprovalAction = ApprovalAction(),
-    x_penguin_session_id: Optional[str] = Header(None),
+    x_penguin_session_id: list[str] | None = Header(None),
 ):
-    """Approve a pending approval request.
-
-    Args:
-        request_id: The approval request ID
-        action: Approval action with scope (once, session, pattern)
-
-    Returns:
-        The resolved approval request
-    """
-    try:
-        from penguin.security.approval import ApprovalScope
-
-        _setup_approval_websocket_callbacks()
-        manager = _get_approval_manager()
-
-        # Parse scope
-        scope_map = {
-            "once": ApprovalScope.ONCE,
-            "session": ApprovalScope.SESSION,
-            "pattern": ApprovalScope.PATTERN,
-        }
-        scope = scope_map.get(action.scope.lower())
-        if scope is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid scope '{action.scope}'. Must be one of: once, session, pattern",
-            )
-
-        # Pattern is required for pattern scope
-        if scope == ApprovalScope.PATTERN and not action.pattern:
-            raise HTTPException(
-                status_code=400, detail="Pattern is required when scope is 'pattern'"
-            )
-
-        _authorize_permission_reply(
-            request_id, action.session_id, x_penguin_session_id
-        )
-        result = manager.approve(request_id, scope=scope, pattern=action.pattern)
-
-        if result is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Approval request not found or already resolved: {request_id}",
-            )
-
-        return {
-            "success": True,
-            "message": f"Request approved with scope '{result.resolution_scope.value}'",
-            "request": result.to_dict(),
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error approving request: {str(e)}")
-        raise HTTPException(
-            status_code=500, detail=f"Error approving request: {str(e)}"
-        )
+    """Approve one call, an exact session target, or an explicit glob."""
+    result = _resolve_permission_reply(
+        request_id, action, x_penguin_session_id,
+        scope=action.scope, pattern=action.pattern,
+    )
+    return {
+        "success": True,
+        "message": f"Request approved with scope '{result.resolution_scope.value}'",
+        "request": result.to_dict(),
+    }
 
 
 @router.post("/api/v1/approvals/{request_id}/deny")
 async def deny_request(
     request_id: str,
     action: ApprovalDenyAction = ApprovalDenyAction(),
-    x_penguin_session_id: Optional[str] = Header(None),
+    x_penguin_session_id: list[str] | None = Header(None),
 ):
-    """Deny a pending approval request.
-
-    Args:
-        request_id: The approval request ID
-
-    Returns:
-        The resolved approval request
-    """
-    try:
-        _setup_approval_websocket_callbacks()
-        manager = _get_approval_manager()
-        _authorize_permission_reply(
-            request_id, action.session_id, x_penguin_session_id
-        )
-        result = manager.deny(request_id)
-
-        if result is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Approval request not found or already resolved: {request_id}",
-            )
-
-        return {
-            "success": True,
-            "message": "Request denied",
-            "request": result.to_dict(),
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error denying request: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Error denying request: {str(e)}")
+    """Reject one pending request."""
+    result = _resolve_permission_reply(
+        request_id, action, x_penguin_session_id,
+        reply="reject", message=action.message,
+    )
+    return {
+        "success": True,
+        "message": "Request denied",
+        "request": result.to_dict(),
+    }

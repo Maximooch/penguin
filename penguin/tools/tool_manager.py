@@ -11,7 +11,6 @@ from pathlib import Path
 import time
 import re
 import threading
-import uuid
 from collections import defaultdict
 
 # from utils.log_error import log_error
@@ -22,7 +21,16 @@ from penguin.config import config, WORKSPACE_PATH
 from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import resolve_tool_roots
+from penguin.config_memory import memory_settings
+from penguin.memory.access import MemoryScope, memory_tool_allowed
+from penguin.memory.providers.base import MemoryProvider
 from penguin.memory.summary_notes import SummaryNotes
+from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
+from penguin.multi.policy import (
+    AGENT_CONTROL_TOOLS,
+    SUBAGENT_TOOL_NAMES,
+    subagents_enabled,
+)
 from penguin.security import (
     AgentModePolicy,
     PermissionEnforcer,
@@ -35,6 +43,8 @@ from penguin.security.tool_permissions import check_tool_permission, get_tool_op
 from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
 from penguin.tools.dispatch_authorization import prepare_tool_call
+from penguin.tools.workspace_index import LazyFileMap, MemoryIndex
+from penguin.tools import memory_tools
 from penguin.utils import FileMap
 from penguin.utils.profiling import profile_operation, profile_startup_phase, profiler
 
@@ -123,14 +133,6 @@ PyDollBrowserNavigationTool = None
 PyDollBrowserInteractionTool = None
 PyDollBrowserScreenshotTool = None
 PyDollBrowserScrollTool = None
-# from penguin.llm.model_manager import ModelManager
-from penguin.memory.provider import MemoryProvider
-from penguin.multi.diagnostics import log_subagent_event, private_tool_diagnostics
-from penguin.multi.policy import (
-    AGENT_CONTROL_TOOLS,
-    SUBAGENT_TOOL_NAMES,
-    subagents_enabled,
-)
 
 # Repository management tools (optional dependency path)
 try:
@@ -208,7 +210,6 @@ class ToolManager:
             self._lazy_initialized = {
                 "declarative_memory_tool": False,
                 "grep_search": False,
-                "file_map": False,
                 "summary_notes_tool": False,
                 "notebook_executor": False,
                 "perplexity_provider": False,
@@ -226,13 +227,12 @@ class ToolManager:
             self._task_tools = None
             self._todo_tools = TodoTools(lambda: self._core)
             self._grep_search = None
-            self._file_map = None
+            self._file_map = LazyFileMap(self._file_root)
             self._summary_notes_tool = None
             self._notebook_executor = None
             self._perplexity_provider = None
             self._memory_provider = None
-            self._indexing_task = None
-            self._indexing_completed = False
+            self._memory_index = MemoryIndex()
 
             # Dynamic external tool providers
             from penguin.tools.providers.mcp import MCPToolProvider
@@ -406,90 +406,53 @@ class ToolManager:
 
         return build_builtin_tool_schemas()
 
-    async def _background_initialize_async_components(self):
-        """Background task to initialize async components and perform indexing."""
+    @property
+    def _indexing_task(self) -> asyncio.Task[None] | None:
+        return self._memory_index.task
+
+    @property
+    def _indexing_completed(self) -> bool:
+        return self._memory_index.completed
+
+    async def stop_memory_indexing(self) -> None:
+        """Release the active background scan at shutdown."""
+        await self._memory_index.stop()
+
+    async def close_memory_provider(self) -> None:
+        """Drain the scan before closing an initialized store, without opening one."""
+        await self.stop_memory_indexing()
+        provider, self._memory_provider = self._memory_provider, None
+        self._memory_index = MemoryIndex()
+        self._lazy_initialized["memory_provider"] = False
+        close = getattr(provider, "close", None)
+        if callable(close):
+            await close()
+
+    async def _ensure_memory_provider_and_index(self) -> None:
+        """Index workspace notes only. The archive owns conversation retrieval."""
         try:
-            with profile_operation("ToolManager.background_memory_init"):
-                logger.info(
-                    "Background: Initializing memory provider and starting indexing..."
-                )
-                await self._ensure_memory_provider_and_index()
-                self._indexing_completed = True
-                logger.info(
-                    "Background: Memory provider initialization and indexing completed"
-                )
-        except Exception as e:
-            logger.error(f"Background memory initialization failed: {e}", exc_info=True)
-
-    async def _ensure_memory_provider_and_index(self):
-        """Ensure memory provider is initialized and perform initial indexing."""
-        if not self._memory_provider:
-            with profile_operation("ToolManager.memory_provider_creation"):
-                memory_config = {}
-                try:
-                    if hasattr(self.config, "get"):
-                        memory_config = self.config.get("memory", {})
-                    elif hasattr(self.config, "__dict__"):
-                        config_dict = self.config.__dict__
-                        memory_config = config_dict.get("memory", {})
-                    else:
-                        memory_config = {}
-                except Exception:
-                    memory_config = {}
-                self._memory_provider = self._initialize_memory_provider(memory_config)
-
-        if not self._memory_provider:
+            from penguin.memory.indexing.incremental import IncrementalIndexer
+        except ImportError:
+            logger.warning("Incremental indexer unavailable", exc_info=True)
             return
 
-        with profile_operation("ToolManager.memory_provider_initialize"):
-            await self._memory_provider.initialize()
-
-        # Use generic IncrementalIndexer for initial scan
+        workspace = Path(self.workspace_root).expanduser().resolve()
+        notes = workspace / "notes"
+        if not notes.is_dir() or notes.resolve() != notes:
+            return
+        indexer = await asyncio.to_thread(
+            IncrementalIndexer,
+            self._memory_provider,
+            {"workspace_path": str(workspace)},
+            path_filter=lambda path: memory_tools.note_file(path, notes),
+        )
+        await indexer.start_workers(num_workers=2)
         try:
-            with profile_operation("ToolManager.incremental_indexing"):
-                from penguin.memory.indexing.incremental import IncrementalIndexer
-
-                # Get workspace path with safe config access
-                try:
-                    if hasattr(self.config, "get"):
-                        workspace_path = Path(
-                            self.config.get("workspace", {}).get("path", ".")
-                        )
-                    elif hasattr(self.config, "workspace_path"):
-                        workspace_path = Path(self.config.workspace_path)
-                    elif hasattr(self.config, "__dict__"):
-                        config_dict = self.config.__dict__
-                        workspace_path = Path(
-                            config_dict.get("workspace", {}).get("path", ".")
-                        )
-                    else:
-                        workspace_path = Path(".")
-                except Exception:
-                    workspace_path = Path(".")
-                notes_dir = workspace_path / "notes"
-                conv_dir = workspace_path / "conversations"
-
-                indexer_config = {
-                    "workspace_path": str(workspace_path),
-                }
-                indexer = IncrementalIndexer(self._memory_provider, indexer_config)
-
-                await indexer.start_workers(num_workers=2)
-
-                # Only index the focused sub-directories to keep startup responsive
-                if notes_dir.exists():
-                    await indexer.sync_directory(str(notes_dir), force_full=False)
-                if conv_dir.exists():
-                    await indexer.sync_directory(str(conv_dir), force_full=False)
-
-                await indexer.stop_workers()
-                logger.info("Focused indexing of notes & conversations complete.")
-        except Exception as e:
-            logger.error(
-                f"IncrementalIndexer failed: {e}. Falling back to simple indexing."
-            )
-            with profile_operation("ToolManager.fallback_indexing"):
-                await self._initial_indexing()
+            await indexer.sync_directory(str(notes), force_full=False)
+        except BaseException:
+            await indexer.stop_workers(drain=False)
+            raise
+        await indexer.stop_workers()
 
     def _initialize_memory_provider(
         self, memory_config: Dict[str, Any]
@@ -567,16 +530,10 @@ class ToolManager:
         return self._grep_search
 
     @property
-    def file_map(self):
-        if not self._lazy_initialized["file_map"]:
-            with self._lazy_lock:
-                if not self._lazy_initialized["file_map"]:
-                    with profile_operation("ToolManager.lazy_load_file_map"):
-                        logger.debug("Lazy-loading file map")
-                        # Map the active file root (project/workspace)
-                        self._file_map = FileMap(self._file_root)
-                        self._lazy_initialized["file_map"] = True
-        return self._file_map
+    def file_map(self) -> FileMap:
+        """Build a file tree on first use for the current root snapshot."""
+        with profile_operation("ToolManager.lazy_load_file_map"):
+            return self._file_map.load(FileMap)
 
     @property
     def summary_notes_tool(self):
@@ -945,49 +902,23 @@ class ToolManager:
                 }
             )
 
+    async def _load_memory_provider(self) -> None:
+        with profile_operation("ToolManager.lazy_load_memory_provider"):
+            if self._memory_provider is None:
+                memory = memory_settings(
+                    self.config, workspace=Path(self.workspace_root)
+                )
+                self._memory_provider = self._initialize_memory_provider(memory)
+            if self._memory_provider is not None:
+                await self._memory_provider.initialize()
+            self._lazy_initialized["memory_provider"] = True
+
     async def ensure_memory_provider(self) -> Optional[MemoryProvider]:
-        """Ensure memory provider is initialized. Used for lazy loading."""
+        """Initialize once and retry an unfinished index on the next demand."""
         if not self._lazy_initialized["memory_provider"]:
-            with profile_operation("ToolManager.lazy_load_memory_provider"):
-                logger.debug("Lazy-loading memory provider")
-                if not self._memory_provider:
-                    memory_config = {}
-                    try:
-                        if hasattr(self.config, "get"):
-                            memory_config = self.config.get("memory", {})
-                        elif hasattr(self.config, "__dict__"):
-                            config_dict = self.config.__dict__
-                            memory_config = config_dict.get("memory", {})
-                        else:
-                            memory_config = {}
-                    except Exception:
-                        memory_config = {}
-
-                    self._memory_provider = self._initialize_memory_provider(
-                        memory_config
-                    )
-
-                if self._memory_provider:
-                    await self._memory_provider.initialize()
-
-                    # Start background indexing if not already done
-                    if not self._indexing_completed and not self._indexing_task:
-                        try:
-                            loop = asyncio.get_event_loop()
-                            self._indexing_task = loop.create_task(
-                                self._background_initialize_async_components()
-                            )
-                            logger.info(
-                                "Started background indexing task (lazy loaded)"
-                            )
-                        except RuntimeError:
-                            # No event loop - do synchronous initialization
-                            logger.info("No event loop - performing immediate indexing")
-                            await self._ensure_memory_provider_and_index()
-                            self._indexing_completed = True
-
-                self._lazy_initialized["memory_provider"] = True
-
+            await self._memory_index.initialize(self._load_memory_provider)
+        if self._memory_provider is not None:
+            self._memory_index.schedule(self._ensure_memory_provider_and_index)
         return self._memory_provider
 
     @property
@@ -1315,7 +1246,9 @@ class ToolManager:
 
     def get_tools(self):
         """Get available tool schemas."""
-        tools = list(self.tools)
+        tools = [
+            tool for tool in self.tools if memory_tool_allowed(self, tool.get("name"))
+        ]
         from penguin.core_runtime.isolation import runtime_isolated
 
         if runtime_isolated():
@@ -2589,22 +2522,8 @@ class ToolManager:
 
         self.project_root = str(resolved)
         logger.info("ToolManager project root -> %s", self.project_root)
-        # Inform path_utils about the new logical cwd so security checks allow it.
-        try:
-            os.environ["PENGUIN_CWD"] = self.project_root
-        except Exception:  # pragma: no cover - best effort
-            pass
-
-        if self.file_root_mode == "project":
-            self._file_root = self.project_root
-            logger.info("ToolManager file root now %s (mode=project)", self._file_root)
-
-        # Refresh file map so listings reflect the new root immediately.
-        try:
-            self._file_map = FileMap(self._file_root)
-            self._lazy_initialized["file_map"] = True
-        except Exception:  # pragma: no cover - lazily rebuild on first access
-            self._lazy_initialized["file_map"] = False
+        self._use_file_root(self.file_root_mode)
+        self._permission_enforcer = None
 
         return f"Project root set to {self.project_root}"
 
@@ -2683,15 +2602,9 @@ class ToolManager:
         )
 
     def _refresh_file_map(self) -> None:
-        """Refresh the file map to reflect new root directory."""
-        try:
-            self._file_map = FileMap(self._file_root)
-            self._lazy_initialized["file_map"] = True
-            logger.debug(f"ToolManager: Refreshed file map for {self._file_root}")
-        except Exception as e:
-            logger.warning(f"ToolManager: Could not refresh file map: {e}")
-            # Defer until first access
-            self._lazy_initialized["file_map"] = False
+        """Invalidate on a root change without scanning on the caller's thread."""
+        if self._file_map.root != self._file_root:
+            self._file_map = LazyFileMap(self._file_root)
 
     def _merged_execution_context(
         self, context: Optional[dict[str, Any]] = None
@@ -3127,6 +3040,7 @@ class ToolManager:
                         tool_input.get("k", 5),
                         tool_input.get("memory_type"),
                         tool_input.get("categories"),
+                        context=memory_tools.memory_identity(effective_context),
                     )
                 ),
                 "code_execution": lambda: self.execute_code(
@@ -3288,6 +3202,7 @@ class ToolManager:
                         tool_input.get("directory"),
                         tool_input.get("force_full", False),
                         tool_input.get("file_types"),
+                        context=memory_tools.memory_identity(effective_context),
                     )
                 ),
                 "enhanced_diff": lambda: self._execute_enhanced_diff(tool_input),
@@ -3463,10 +3378,10 @@ class ToolManager:
         return self.declarative_memory_tool.add_note(category, content)
 
     def get_file_map(self, directory: str = "", file_root: Optional[str] = None) -> str:
-        effective_root = file_root or self._file_root
-        if effective_root == self._file_root:
-            return self.file_map.get_formatted_file_map(directory)
-        return FileMap(effective_root).get_formatted_file_map(directory)
+        snapshot = self._file_map
+        if file_root and file_root != snapshot.root:
+            snapshot = LazyFileMap(file_root)
+        return snapshot.load(FileMap).get_formatted_file_map(directory)
 
     def _archive_permission_input(
         self, context: dict[str, Any], params: dict[str, Any]
@@ -4095,64 +4010,25 @@ class ToolManager:
         k: int = 5,
         memory_type: Optional[str] = None,
         categories: Optional[List[str]] = None,
+        *,
+        context: dict[str, Any] | None = None,
     ) -> str:
-        """Perform a search using the configured MemoryProvider."""
+        """Return authorized records without exposing the provider's raw errors."""
         try:
-            # Check if memory tools are enabled with safe config access
-            try:
-                if hasattr(self.config, "get"):
-                    tools_config = self.config.get("tools", {})
-                    allow_memory_tools = tools_config.get("allow_memory_tools", False)
-                    memory_config = self.config.get("memory")
-                elif hasattr(self.config, "__dict__"):
-                    config_dict = self.config.__dict__
-                    tools_config = config_dict.get("tools", {})
-                    allow_memory_tools = (
-                        tools_config.get("allow_memory_tools", False)
-                        if isinstance(tools_config, dict)
-                        else False
-                    )
-                    memory_config = config_dict.get("memory")
-                else:
-                    allow_memory_tools = True  # Default to allowing memory tools
-                    memory_config = {}
-            except Exception:
-                allow_memory_tools = True
-                memory_config = {}
-
-            if not allow_memory_tools:
-                return json.dumps({"error": "Memory tools are disabled in config.yml."})
-
-            if not memory_config:
-                return json.dumps(
-                    {"error": "Memory system is not configured in config.yml."}
-                )
-
-            # Initialize provider if needed using the lazy loading mechanism
-            memory_provider = await self.ensure_memory_provider()
-            if not memory_provider:
-                return json.dumps({"error": "Failed to initialize memory provider"})
-
-            # Prepare filters
-            filters = {}
-            if memory_type:
-                filters["memory_type"] = memory_type
-            if categories:
-                filters["categories"] = categories
-
-            results = await memory_provider.search_memory(
-                query, max_results=k, filters=filters
+            records = await memory_tools.search(
+                self,
+                query,
+                k=k,
+                memory_type=memory_type,
+                categories=categories,
+                context=context,
             )
-
-            if not results:
-                return json.dumps({"result": "No matches found."})
-
-            return json.dumps(results, indent=2)
-
-        except Exception as e:
-            error_message = f"Error performing memory search: {str(e)}"
-            logger.error(error_message, exc_info=True)
-            return json.dumps({"error": error_message})
+            return json.dumps(records or {"result": "No matches found."}, indent=2)
+        except PermissionError:
+            return json.dumps({"error": "Memory tools are disabled in this scope."})
+        except Exception as exc:
+            logger.error("Memory search failed (%s)", type(exc).__name__)
+            return json.dumps({"error": "Memory search failed."})
 
     def analyze_codebase(
         self,
@@ -4162,26 +4038,7 @@ class ToolManager:
         file_root: Optional[str] = None,
     ) -> str:
         """Analyze codebase structure and dependencies using AST analysis."""
-        # Check if memory tools are enabled with safe config access
-        try:
-            if hasattr(self.config, "get"):
-                allow_memory_tools = self.config.get("tools", {}).get(
-                    "allow_memory_tools", False
-                )
-            elif hasattr(self.config, "__dict__"):
-                config_dict = self.config.__dict__
-                tools_config = config_dict.get("tools", {})
-                allow_memory_tools = (
-                    tools_config.get("allow_memory_tools", False)
-                    if isinstance(tools_config, dict)
-                    else False
-                )
-            else:
-                allow_memory_tools = True  # Default to allowing
-        except Exception:
-            allow_memory_tools = True
-
-        if not allow_memory_tools:
+        if not memory_tool_allowed(self, "analyze_codebase"):
             return json.dumps(
                 {"error": "Code analysis tools are disabled in config.yml."}
             )
@@ -4193,7 +4050,7 @@ class ToolManager:
 
             # Default to active file root if no directory is specified
             effective_root = file_root or self._file_root
-            target_dir = Path(directory or effective_root)
+            target_dir = memory_tools.scan_root(self, directory, effective_root)
 
             if not target_dir.exists():
                 return json.dumps(
@@ -4220,7 +4077,7 @@ class ToolManager:
             }
 
             # Find all Python files
-            python_files = list(target_dir.rglob("*.py"))
+            python_files = memory_tools.index_files(target_dir, [".py"])
 
             for file_path in python_files:
                 try:
@@ -4466,28 +4323,11 @@ class ToolManager:
         directory: Optional[str] = None,
         force_full: bool = False,
         file_types: Optional[List[str]] = None,
+        *,
+        context: dict[str, Any] | None = None,
     ) -> str:
-        """Re-index workspace files into the active MemoryProvider."""
-        # Check if memory tools are enabled with safe config access
-        try:
-            if hasattr(self.config, "get"):
-                allow_memory_tools = self.config.get("tools", {}).get(
-                    "allow_memory_tools", False
-                )
-            elif hasattr(self.config, "__dict__"):
-                config_dict = self.config.__dict__
-                tools_config = config_dict.get("tools", {})
-                allow_memory_tools = (
-                    tools_config.get("allow_memory_tools", False)
-                    if isinstance(tools_config, dict)
-                    else False
-                )
-            else:
-                allow_memory_tools = True  # Default to allowing
-        except Exception:
-            allow_memory_tools = True
-
-        if not allow_memory_tools:
+        """Index authorized regular files into the caller's memory scope."""
+        if not memory_tool_allowed(self, "reindex_workspace", context):
             return json.dumps({"error": "Indexing tools are disabled in config.yml."})
 
         try:
@@ -4497,8 +4337,10 @@ class ToolManager:
                 return json.dumps({"error": "Failed to initialize memory provider"})
 
             start_time = time.time()
-            workspace_path = Path(self.config.get("workspace", {}).get("path", "."))
-            target_dir = Path(directory) if directory else workspace_path
+            target_dir = memory_tools.scan_root(self, directory, self.workspace_root)
+            memory_provider = memory_tools.MemoryWriter(
+                memory_provider, MemoryScope.capture(self, context)
+            )
 
             if not target_dir.exists():
                 return json.dumps(
@@ -4532,26 +4374,9 @@ class ToolManager:
                 "errors": [],
             }
 
-            # Build file list
-            all_files = []
-            for file_type in file_types:
-                pattern = (
-                    f"*{file_type}" if not file_type.startswith("*") else file_type
-                )
-                found_files = list(target_dir.rglob(pattern))
-                all_files.extend(found_files)
-
-            # Remove duplicates and filter
-            unique_files = list(set(all_files))
-            indexable_files = [
-                f
-                for f in unique_files
-                if f.is_file()
-                and not any(
-                    ignore in str(f)
-                    for ignore in [".git", "__pycache__", ".DS_Store", "node_modules"]
-                )
-            ]
+            indexable_files = await asyncio.to_thread(
+                memory_tools.index_files, target_dir, file_types
+            )
 
             logger.info(
                 f"Reindexing {len(indexable_files)} files (force_full={force_full})"
@@ -4621,10 +4446,7 @@ class ToolManager:
             stats["total_size_bytes"] += file_size
 
             # Handle different file types
-            if file_path.suffix == ".json" and "conversations" in str(file_path):
-                await self._index_conversation_file(file_path, memory_provider)
-                stats["conversations_indexed"] += 1
-            elif file_path.suffix in [
+            if file_path.suffix in [
                 ".py",
                 ".js",
                 ".ts",
@@ -4811,135 +4633,6 @@ class ToolManager:
                 "an event loop is running; await execute_tool_async() instead"
             )
         return asyncio.run(coro)
-
-    async def _initial_indexing(self):
-        """Perform initial indexing of workspace files."""
-        # This is a temporary solution for Stage 1 to ensure memories are indexed.
-        # In Stage 2, this will be replaced by the IncrementalIndexer and FileSystemWatcher.
-        logger.info("Starting initial workspace indexing...")
-
-        # Use lazy loading to get the memory provider
-        memory_provider = await self.ensure_memory_provider()
-        if not memory_provider:
-            logger.error("Failed to initialize memory provider for initial indexing")
-            return
-
-        workspace_path = Path(self.config.get("workspace", {}).get("path", "."))
-        notes_dir = workspace_path / "notes"
-        conversations_dir = workspace_path / "conversations"
-
-        files_indexed = 0
-
-        async def index_directory(directory: Path, category: str):
-            nonlocal files_indexed
-            if not directory.exists():
-                return
-
-            for file_path in directory.rglob("*"):
-                if not file_path.is_file():
-                    continue
-
-                try:
-                    if (
-                        category == "conversations"
-                        and file_path.suffix.lower() == ".json"
-                    ):
-                        # Special handling for conversation JSON files
-                        await self._index_conversation_file(file_path, memory_provider)
-                        files_indexed += 1
-                    elif file_path.suffix.lower() in {".md", ".markdown", ".txt"}:
-                        # Regular file indexing for notes and other text files
-                        with open(file_path, "r", encoding="utf-8") as f:
-                            content = f.read()
-
-                        metadata = {
-                            "source": str(file_path),
-                            "file_type": "text",
-                            "path": str(file_path),
-                        }
-                        await memory_provider.add_memory(
-                            content=content, metadata=metadata, categories=[category]
-                        )
-                        files_indexed += 1
-                except Exception as e:
-                    logger.error(f"Failed to index file {file_path}: {e}")
-
-        await index_directory(notes_dir, "notes")
-        await index_directory(conversations_dir, "conversations")
-
-        if files_indexed > 0:
-            logger.info(f"Initial indexing complete. Indexed {files_indexed} files.")
-        else:
-            logger.info("Initial indexing complete. No new files to index.")
-
-    async def _index_conversation_file(
-        self, file_path: Path, memory_provider: MemoryProvider
-    ):
-        """Index individual messages from a conversation JSON file."""
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                conversation_data = json.load(f)
-
-            # Extract conversation metadata
-            session_id = conversation_data.get("id", "unknown")
-            created_at = conversation_data.get("created_at", "")
-
-            # Index each message individually
-            messages = conversation_data.get("messages", [])
-            for i, message in enumerate(messages):
-                # Skip system messages (they're usually very long prompts)
-                if message.get("role") == "system":
-                    continue
-
-                content = message.get("content", "")
-
-                # Handle content that might be a list or dict (some conversation formats)
-                if isinstance(content, list):
-                    content = " ".join(str(item) for item in content)
-                elif isinstance(content, dict):
-                    content = str(content)
-                elif not isinstance(content, str):
-                    content = str(content)
-
-                if not content.strip():
-                    continue
-
-                # Create rich metadata for each message
-                metadata = {
-                    "source": str(file_path),
-                    "file_type": "conversation_message",
-                    "path": str(file_path),
-                    "session_id": session_id,
-                    "message_role": message.get("role", "unknown"),
-                    "message_id": message.get("id", f"msg_{i}"),
-                    "timestamp": message.get("timestamp", created_at),
-                    "message_index": i,
-                }
-
-                # Add individual message to memory
-                await memory_provider.add_memory(
-                    content=content,
-                    metadata=metadata,
-                    categories=[
-                        "conversations",
-                        "text",
-                        message.get("role", "unknown"),
-                    ],
-                )
-
-        except Exception as e:
-            logger.error(f"Failed to index conversation file {file_path}: {e}")
-            # Fallback to indexing the raw JSON if parsing fails
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
-            metadata = {
-                "source": str(file_path),
-                "file_type": "text",
-                "path": str(file_path),
-            }
-            await memory_provider.add_memory(
-                content=content, metadata=metadata, categories=["conversations"]
-            )
 
     # ------------------------------------------------------------------
     # Startup diagnostics helper
@@ -5144,213 +4837,17 @@ class ToolManager:
             return json.dumps({"error": f"Failed to sync context: {e}"})
 
     async def _execute_delegate(self, tool_input: Dict[str, Any]) -> str:
-        """Execute delegate tool.
+        """Use the shared recipient and delivery contract for delegated work."""
+        from penguin.multi.messaging import delegate
 
-        Args:
-            tool_input: Dict with child, content, parent, channel, metadata, background, wait, timeout
-
-        Returns:
-            JSON string with result
-        """
-        delegate_started_at = time.monotonic()
-        child = tool_input.get("child", "").strip()
-        content = tool_input.get("content")
-        if not child or content is None:
-            self._log_subagent_event(
-                "delegate.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                tool_input=tool_input,
-                error="missing_child_or_content",
-            )
-            return json.dumps({"error": "delegate requires 'child' and 'content'"})
-
-        if self._core is None:
-            self._log_subagent_event(
-                "delegate.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                tool_input=tool_input,
-                target_agent=child,
-                error="core_unavailable",
-            )
-            return json.dumps({"error": "Core unavailable"})
-
-        parent = tool_input.get("parent", "default")
-        channel = tool_input.get("channel")
-        metadata = tool_input.get("metadata", {})
-        background = bool(tool_input.get("background", False))
-        wait = bool(tool_input.get("wait", False))
-        timeout = tool_input.get("timeout")
-
+        started = time.monotonic()
+        result = await delegate(self._core, tool_input)
         self._log_subagent_event(
-            "delegate.request",
-            status="started",
-            elapsed_ms=0.0,
-            tool_input=tool_input,
-            target_agent=child,
-            parent_agent=parent,
-            background=background,
-            wait=wait,
-            timeout=timeout,
-            channel=channel,
+            "delegate.summary",
+            status="failed" if result.get("error") else result.get("status", "ok"),
+            elapsed_ms=(time.monotonic() - started) * 1000,
         )
-
-        try:
-            if background:
-                # Run delegated task in background using AgentExecutor
-                executor = self._get_agent_executor(create=True)
-
-                # Check if agent is already registered in executor
-                status = executor.get_status(child)
-                if status and status.get("state") in ("pending", "running"):
-                    self._log_subagent_event(
-                        "delegate.summary",
-                        status="failed",
-                        elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                        tool_input=tool_input,
-                        target_agent=child,
-                        parent_agent=parent,
-                        background=True,
-                        error="already_running",
-                    )
-                    return json.dumps(
-                        {
-                            "error": f"Agent '{child}' is already running a background task",
-                            "code": "agent_busy",
-                            "recovery": "Use send_message to steer the running child, get_agent_status to inspect it, or stop_sub_agent to cancel it."
-                        }
-                    )
-
-                # Spawn background task
-                await executor.spawn_agent(
-                    child,
-                    str(content),
-                    metadata={
-                        "parent": parent,
-                        "channel": channel,
-                        **(metadata or {}),
-                    },
-                )
-
-                if wait:
-                    # Wait for result
-                    try:
-                        result = await executor.wait_for(child, timeout=timeout)
-                        self._log_subagent_event(
-                            "delegate.summary",
-                            status="completed",
-                            elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                            tool_input=tool_input,
-                            target_agent=child,
-                            parent_agent=parent,
-                            background=True,
-                            wait=True,
-                        )
-                        return json.dumps(
-                            {
-                                "status": "ok",
-                                "delegated_to": child,
-                                "from": parent,
-                                "background": True,
-                                "waited": True,
-                                "result": result,
-                            }
-                        )
-                    except asyncio.TimeoutError:
-                        self._log_subagent_event(
-                            "delegate.summary",
-                            status="timeout",
-                            elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                            tool_input=tool_input,
-                            target_agent=child,
-                            parent_agent=parent,
-                            background=True,
-                            timeout=timeout,
-                        )
-                        return json.dumps(
-                            {
-                                "status": "timeout",
-                                "delegated_to": child,
-                                "from": parent,
-                                "background": True,
-                                "message": f"Agent '{child}' timed out after {timeout}s",
-                            }
-                        )
-                else:
-                    self._log_subagent_event(
-                        "delegate.summary",
-                        status="started",
-                        elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                        tool_input=tool_input,
-                        target_agent=child,
-                        parent_agent=parent,
-                        background=True,
-                        wait=False,
-                    )
-                    return json.dumps(
-                        {
-                            "status": "ok",
-                            "delegated_to": child,
-                            "from": parent,
-                            "background": True,
-                            "message": f"Task delegated to '{child}' running in background",
-                        }
-                    )
-            else:
-                # Synchronous delegation via message passing
-                if hasattr(self._core, "send_to_agent"):
-                    await self._core.send_to_agent(
-                        child,
-                        content,
-                        message_type="message",
-                        metadata=metadata,
-                        channel=channel,
-                    )
-                else:
-                    # Fallback via MessageBus
-                    from penguin.system.message_bus import MessageBus, ProtocolMessage
-
-                    bus = MessageBus.get_instance()
-                    msg = ProtocolMessage(
-                        sender=parent,
-                        recipient=child,
-                        content=content,
-                        message_type="message",
-                        metadata=metadata,
-                        channel=channel,
-                    )
-                    await bus.send(msg)
-
-                self._log_subagent_event(
-                    "delegate.summary",
-                    status="completed",
-                    elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                    tool_input=tool_input,
-                    target_agent=child,
-                    parent_agent=parent,
-                    background=False,
-                )
-
-                return json.dumps(
-                    {
-                        "status": "ok",
-                        "delegated_to": child,
-                        "from": parent,
-                    }
-                )
-        except Exception as e:
-            self._log_subagent_event(
-                "delegate.summary",
-                status="failed",
-                elapsed_ms=(time.monotonic() - delegate_started_at) * 1000,
-                tool_input=tool_input,
-                target_agent=child,
-                parent_agent=parent,
-                background=background,
-                error=str(e),
-            )
-            return json.dumps({"error": f"Failed to delegate: {e}"})
+        return json.dumps(result)
 
     async def _execute_delegate_explore_task(self, tool_input: Dict[str, Any]) -> str:
         """Execute delegate_explore_task using haiku for autonomous exploration.

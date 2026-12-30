@@ -1,7 +1,16 @@
 import fnmatch
+import logging
 import os
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
+
+__all__ = ["FileMap", "FileNode"]
+
+logger = logging.getLogger(__name__)
+_SKIP_DIRECTORIES = frozenset(
+    {".git", ".idea", ".venv", ".vscode", "__pycache__", "node_modules", "penguin_venv"}
+)
 
 
 class FileNode:
@@ -36,25 +45,41 @@ class FileMap:
         self._update_directory(self.root_path, self.root)
 
     def _update_directory(self, directory: Path, node: FileNode):
-        for item in directory.iterdir():
-            relative_path = str(item.relative_to(self.root_path))
-
-            if self._should_ignore(relative_path):
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            if directory == self.root_path:
+                raise
+            logger.debug("Skipping inaccessible file map directory", exc_info=True)
+            return
+        for item in entries:
+            if item.name in _SKIP_DIRECTORIES or self._should_ignore(
+                item.relative_to(self.root_path).as_posix()
+            ):
                 continue
-
-            item_stat = item.stat()
+            try:
+                item_stat = item.lstat()
+            except OSError:
+                logger.debug("Skipping unavailable file map entry", exc_info=True)
+                continue
+            if stat.S_ISLNK(item_stat.st_mode) or (
+                os.name == "nt"
+                and getattr(item_stat, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                continue
             current_time = item_stat.st_mtime
 
             if (
                 item.name not in node.children
                 or current_time > node.children[item.name].last_modified
             ):
-                if item.is_file():
+                if stat.S_ISREG(item_stat.st_mode):
                     file_node = FileNode(item.name, False)
                     file_node.size = item_stat.st_size
                     file_node.last_modified = current_time
                     node.children[item.name] = file_node
-                elif item.is_dir():
+                elif stat.S_ISDIR(item_stat.st_mode):
                     dir_node = FileNode(item.name, True)
                     dir_node.last_modified = current_time
                     node.children[item.name] = dir_node

@@ -266,7 +266,7 @@ def read_progress(
             """SELECT 1 FROM agent_progress AS p
                JOIN agent_tasks AS t ON t.task = p.task AND t.root = p.root
                WHERE p.root = ? AND p.receipt = ? AND p.phase = 'announced'
-               AND t.state IN ('pending', 'running') LIMIT 1""",
+               AND t.state IN ('queued', 'pending', 'running') LIMIT 1""",
             (root, receipt),
         ).fetchone()
         return ProgressPage(
