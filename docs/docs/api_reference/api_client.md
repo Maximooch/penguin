@@ -479,3 +479,24 @@ To add a new provider:
 4. **Implement Required Methods**: `get_response()`, `count_tokens()`, and streaming support
 
 The modular architecture allows easy integration of new providers while maintaining consistent interfaces across all implementations. 
+### OpenRouter requests
+
+`OpenRouterGateway` accepts an optional caller-owned `httpx.AsyncClient`
+through `http_client`. Both the SDK and direct reasoning requests use it.
+Each `get_response` call on the gateway sends one generation request and
+raises `LLMProviderError` on provider failure. Inspect `error.category`,
+`error.status_code`, `error.retryable` and `error.retry_after_seconds` for
+structured diagnostics. A credit or quota error is classified as `billing`.
+The engine controls retries.
+
+The gateway closes interrupted streams and drops their incomplete tool calls.
+Connection, pool, and write waits default to ten seconds. Optional positive
+`PENGUIN_OPENROUTER_STREAM_CHUNK_TIMEOUT_SECONDS` and
+`PENGUIN_OPENROUTER_STREAM_TOTAL_TIMEOUT_SECONDS` settings bound idle time
+and total streaming time. With neither set, the gateway leaves reads unbounded.
+Keepalive comments do not reset the idle timer.
+
+For native tool turns, the engine retains ordered OpenRouter reasoning details
+in memory for that run. A subsequent request forwards them only with the same
+client, model, agent, session and matching call group and results. Session
+history and lifecycle diagnostics omit the opaque details.
