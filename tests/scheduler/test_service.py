@@ -380,3 +380,49 @@ async def test_absent_schedule_ledger_and_model_are_never_implicit_consent(
         db.commit()
     assert (await _tick(h)).status == "failed"
     assert not h.provider.calls
+
+
+@pytest.mark.asyncio
+async def test_daemon_starts_on_readiness_and_drains_before_session_store_close(
+    harness: SimpleNamespace,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    from penguin.daemon.gateway import GatewayController
+    from penguin.daemon.state import DEFAULT_PORT, claim
+
+    h = harness
+    h.provider.hold = True
+    h.now = datetime.now(timezone.utc) - timedelta(minutes=2)
+    await h.service.add_job(h.job)
+    startup = SimpleNamespace(phase="starting")
+    server = SimpleNamespace(should_exit=False)
+    closed = False
+
+    @asynccontextmanager
+    async def lifespan(app):
+        nonlocal closed
+        app.state.startup = startup
+        app.state.core = h.core
+        yield
+        [attempt] = await h.service.attempts(h.job.id)
+        assert attempt.status == "cancelled"
+        assert h.manager.runs.get(attempt.run_id).status == "cancelled"
+        assert h.provider.finished.is_set()
+        closed = True
+
+    app = FastAPI(lifespan=lifespan)
+    with claim(h.layout, "127.0.0.1", DEFAULT_PORT) as owner:
+        controller = GatewayController(h.layout, owner)
+        controller.configure(app, server)
+        async with app.router.lifespan_context(app):
+            await asyncio.sleep(0)
+            assert controller.scheduler_task is None and not h.provider.calls
+            startup.phase = "ready"
+            await asyncio.wait_for(h.provider.active.wait(), timeout=4)
+            assert controller.scheduler_task is not None
+            assert not controller.scheduler_task.done()
+        assert controller.scheduler_task.done() and not controller.failed
+    assert closed

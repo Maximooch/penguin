@@ -52,6 +52,7 @@ class GatewayController:
         self.failed = False
         self.supervisor: Any | None = None
         self.supervisor_task: asyncio.Task[None] | None = None
+        self.scheduler_task: asyncio.Task[None] | None = None
 
     async def _watch(self, app: Any, server: Any) -> None:
         try:
@@ -78,6 +79,14 @@ class GatewayController:
                         )
                     elif self.supervisor_task.done():
                         raise RuntimeError("Goal supervisor stopped unexpectedly")
+                    if self.scheduler_task is None:
+                        from penguin.daemon.schedules import run_schedules
+
+                        self.scheduler_task = asyncio.create_task(
+                            run_schedules(core, self.layout), name="penguin-scheduler"
+                        )
+                    elif self.scheduler_task.done():
+                        raise RuntimeError("Scheduler stopped unexpectedly")
                 await asyncio.sleep(0.25)
         except Exception:
             # Losing the control channel must not leave an unmanageable runtime.
@@ -87,6 +96,8 @@ class GatewayController:
         finally:
             if self.supervisor is not None:
                 self.supervisor.begin_shutdown()
+            if self.scheduler_task is not None:
+                self.scheduler_task.cancel()
 
     def configure(self, app: Any, server: Any) -> None:
         """Install the control task inside the application's existing lifespan."""
@@ -104,6 +115,10 @@ class GatewayController:
                 finally:
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
+                    if self.scheduler_task is not None:
+                        await asyncio.gather(
+                            self.scheduler_task, return_exceptions=True
+                        )
                     if self.supervisor_task is not None:
                         self.supervisor_task.cancel()
                         await asyncio.gather(
