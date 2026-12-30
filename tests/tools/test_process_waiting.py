@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import shlex
-import sys
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +13,7 @@ import pytest
 
 from penguin.engine import LoopState
 from penguin.tools.process_runtime import MAX_BUFFER_CHARS, ProcessRuntime
+from tests.tools.process_commands import QUIET_COMMAND, WAIT_FOR_INPUT, python_command
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -32,7 +32,7 @@ def test_capture_runs_without_polling_and_spills_to_log(
     runtime: ProcessRuntime,
 ) -> None:
     size = MAX_BUFFER_CHARS * 2
-    command = f"{shlex.quote(sys.executable)} -c " + shlex.quote(
+    command = python_command(
         f"import sys; sys.stdout.write('O' * {size}); sys.stderr.write('E' * {size})"
     )
     process_id = runtime.start(command)["process_id"]
@@ -50,7 +50,7 @@ def test_capture_runs_without_polling_and_spills_to_log(
 
 
 def test_wait_deadline_does_not_kill_quiet_process(runtime: ProcessRuntime) -> None:
-    process_id = runtime.start("read done", stdin=True)["process_id"]
+    process_id = runtime.start(WAIT_FOR_INPUT, stdin=True)["process_id"]
     start = time.monotonic()
     result = runtime.poll(process_id, wait_ms=50)
     assert time.monotonic() - start >= 0.04
@@ -63,7 +63,9 @@ def test_wait_deadline_does_not_kill_quiet_process(runtime: ProcessRuntime) -> N
 def test_consumers_and_request_retries_do_not_lose_output(
     runtime: ProcessRuntime,
 ) -> None:
-    process_id = runtime.start("printf 'one\\n'; read done", stdin=True)["process_id"]
+    process_id = runtime.start(python_command("print('one'); input()"), stdin=True)[
+        "process_id"
+    ]
     first = runtime.poll(
         process_id, since_sequence=None, request_id="call-1", wait_ms=1000
     )
@@ -78,7 +80,9 @@ def test_consumers_and_request_retries_do_not_lose_output(
 
 
 def test_zero_size_read_does_not_advance_cursor(runtime: ProcessRuntime) -> None:
-    process_id = runtime.start("printf 'one\\n'; read done", stdin=True)["process_id"]
+    process_id = runtime.start(python_command("print('one'); input()"), stdin=True)[
+        "process_id"
+    ]
     peek = runtime.poll(process_id, since_sequence=None, max_chars=0, wait_ms=1000)
     assert peek["next_sequence"] == 0
     assert "one" in runtime.poll(process_id, since_sequence=None)["output"]
@@ -87,7 +91,13 @@ def test_zero_size_read_does_not_advance_cursor(runtime: ProcessRuntime) -> None
 def test_exit_does_not_wait_forever_for_descendant_pipe(
     runtime: ProcessRuntime,
 ) -> None:
-    process_id = runtime.start("sleep 60 & printf 'done\\n'")["process_id"]
+    command = (
+        'start "" /B powershell.exe -NoProfile -NonInteractive '
+        "-Command Start-Sleep -Seconds 60 & echo done"
+        if os.name == "nt"
+        else "sleep 60 & printf 'done\\n'"
+    )
+    process_id = runtime.start(command)["process_id"]
     record = runtime._processes[process_id]
     record.reader.join(timeout=3)
     result = runtime.poll(process_id)
@@ -100,17 +110,26 @@ def test_exit_does_not_wait_forever_for_descendant_pipe(
 def test_stop_signals_owned_process_group(
     runtime: ProcessRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import os
-
-    process_id = runtime.start("sleep 60 & wait")["process_id"]
+    process_id = runtime.start(QUIET_COMMAND)["process_id"]
+    record = runtime._processes[process_id]
     calls: list[int] = []
-    killpg = os.killpg
+    if os.name == "nt":
+        assert record.windows_job is not None
+        terminate = record.windows_job.terminate
 
-    def signal_group(pid: int, sig: int) -> None:
-        calls.append(pid)
-        killpg(pid, sig)
+        def stop_job() -> None:
+            calls.append(record.process.pid)
+            terminate()
 
-    monkeypatch.setattr(os, "killpg", signal_group)
+        monkeypatch.setattr(record.windows_job, "terminate", stop_job)
+    else:
+        killpg = os.killpg
+
+        def signal_group(pid: int, sig: int) -> None:
+            calls.append(pid)
+            killpg(pid, sig)
+
+        monkeypatch.setattr(os, "killpg", signal_group)
     stopped = runtime.stop(process_id, timeout=0.2)
     assert stopped["process_status"] == "exited"
     assert calls and set(calls) == {runtime._processes[process_id].process.pid}
@@ -163,7 +182,9 @@ def test_log_limit_is_visible_without_stopping_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("penguin.tools.process_runtime.MAX_LOG_CHARS", 4)
-    pid = runtime.start("printf 'abcdefgh'; read done", stdin=True)["process_id"]
+    pid = runtime.start(
+        python_command("print('abcdefgh', end=''); input()"), stdin=True
+    )["process_id"]
     result = runtime.poll(pid, wait_ms=1000)
     assert result["log_truncated"] is True
     assert "abcdefgh" in result["output"]
@@ -179,7 +200,7 @@ def test_capture_failure_terminates_child_and_surfaces_error(
         raise OSError("injected log failure")
 
     monkeypatch.setattr("penguin.tools.process_runtime.open", fail_open, raising=False)
-    pid = runtime.start("read done", stdin=True)["process_id"]
+    pid = runtime.start(WAIT_FOR_INPUT, stdin=True)["process_id"]
     result = runtime.poll(pid, wait_ms=1000, wait_for_exit=True)
     assert result["status"] == "error"
     assert result["process_status"] == "exited"
@@ -193,7 +214,7 @@ def test_waiting_poll_does_not_block_other_readers(
     cursor: int | None,
     consumer: str,
 ) -> None:
-    pid = runtime.start("sleep 3")["process_id"]
+    pid = runtime.start(QUIET_COMMAND)["process_id"]
     record = runtime._processes[pid]
     waiting = threading.Event()
     cancelled = threading.Event()
@@ -222,7 +243,7 @@ def test_waiting_poll_does_not_block_other_readers(
 def test_stdin_backpressure_has_deadline_and_reports_partial_write(
     runtime: ProcessRuntime,
 ) -> None:
-    pid = runtime.start("sleep 2", stdin=True)["process_id"]
+    pid = runtime.start(QUIET_COMMAND, stdin=True)["process_id"]
     started = time.monotonic()
     result = runtime.write_stdin(pid, "x" * 262144)
     assert time.monotonic() - started < 1.5
@@ -238,7 +259,7 @@ def test_concurrent_consumer_reads_commit_cursor_and_retry_atomically(
     monkeypatch: pytest.MonkeyPatch,
     same_request: bool,
 ) -> None:
-    pid = runtime.start("sleep 3")["process_id"]
+    pid = runtime.start(QUIET_COMMAND)["process_id"]
     record = runtime._processes[pid]
     both_waiting = threading.Event()
     waiting_threads = set()
@@ -276,7 +297,7 @@ def test_concurrent_consumer_reads_commit_cursor_and_retry_atomically(
 
 
 def test_queued_stdin_writer_obeys_deadline(runtime: ProcessRuntime) -> None:
-    pid = runtime.start("sleep 3", stdin=True)["process_id"]
+    pid = runtime.start(QUIET_COMMAND, stdin=True)["process_id"]
     with runtime._processes[pid].write_lock:
         started = time.monotonic()
         result = runtime.write_stdin(pid, "hello", timeout_ms=50)
@@ -289,9 +310,7 @@ def test_stdin_cancellation_reports_partial_utf8_bytes(
     runtime: ProcessRuntime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import os
-
-    pid = runtime.start("sleep 3", stdin=True)["process_id"]
+    pid = runtime.start(QUIET_COMMAND, stdin=True)["process_id"]
     cancelled = threading.Event()
     original_write = os.write
 

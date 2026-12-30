@@ -57,13 +57,22 @@ checks pipe readiness with `PeekNamedPipe` and waits between scans (20 ms),
 including when both streams close before the process exits. It supports Python
 3.11 without `os.set_blocking` or socket-only selectors on subprocess pipes.
 
-Windows stop/timeout uses the system `taskkill /T /F` to target the local tree
-while its launching process remains alive. Interrupt first attempts CTRL_BREAK;
-headless hosts without a console fall back to tree termination. This is not a
-Windows Job Object: detached descendants or descendants whose launching process
-has already exited are not guaranteed to be recoverable. Stopping a local SSH
-client does not guarantee termination of remote work.
+On Windows, Penguin starts the shell suspended and assigns it to a
+[Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+before it runs. Stop and timeout terminate the job, which includes local child
+processes even after the shell exits. Interrupt first attempts Ctrl+Break.
+Cleanup and retirement close the job handle and end any remaining job members.
 
+Some packaged applications, including Microsoft Store Python, can start via
+an OS broker outside the job. While the shell is alive, Penguin also records
+and stops descendants it can observe. Once their parents exit, processes
+outside the job may be unreachable. Remote work started over SSH can also
+continue after the local client stops.
+
+Penguin keeps the host's existing job restrictions. If the host blocks
+[nested jobs](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject)
+or Penguin cannot resume the suspended shell safely, the command returns
+`start_failed` and the shell is reaped.
 Memory is bounded to 256,000 output characters and 10,000 chunks per process.
 Large reads report `truncated` and `history_lost`. The `log_path` points to captured
 output under `${PENGUIN_WORKSPACE:-~/penguin_workspace}/process-logs`; logs remain
@@ -192,6 +201,3 @@ do not rerun a command or mutation merely to retrieve its output.
 `process_poll.max_chars` still apply independently; process output is retained
 in the process log indicated by `log_path`. A tool-result artifact preserves
 what the tool returned, not output already omitted by an upstream tool limit.
-
-
-On Windows, tree cleanup normally uses `taskkill`. If that helper fails while the owned root is still running, Penguin falls back to native process enumeration and termination through psutil, including PID-reuse checks. This handles local WMI quota/cancellation failures without leaving the observed child tree running. Cleanup remains snapshot-based; it does not claim Windows Job Object ownership or guarantee recovery of detached descendants.
