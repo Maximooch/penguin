@@ -21,6 +21,7 @@ from penguin.utils.errors import ContextWindowExceededError
 if TYPE_CHECKING:
     from penguin.prompt.request import RequestPrompt
     from penguin.system.context_window import ContextWindowManager
+    from penguin.system.project_context import ProjectReferences
     from penguin.system.state import Message
 
 __all__ = ["ContextEpoch"]
@@ -40,6 +41,7 @@ class ContextEpoch:
     reason: str = "initial"
     limits: str | None = None
     prompt: RequestPrompt | None = field(default=None, repr=False)
+    references: ProjectReferences | None = field(default=None, repr=False)
 
     @staticmethod
     def _limits(manager: ContextWindowManager | None) -> str | None:

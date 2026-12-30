@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -10,8 +11,10 @@ from typing import TYPE_CHECKING, Any
 from penguin.prompt.request import RequestPrompt, activate_request_prompt
 from penguin.prompt.workspace import add_workspace_context
 from penguin.system.context_epoch import ContextEpoch
+from penguin.system.context_loader import ContextFiles
 from penguin.system.context_window import ContextWindowManager
 from penguin.system.conversation import ConversationSystem
+from penguin.system.project_context import ProjectReferences, reference_input
 from penguin.system.state import MessageCategory
 
 if TYPE_CHECKING:
@@ -21,7 +24,7 @@ if TYPE_CHECKING:
 
     from penguin.llm.openrouter_reasoning import OpenRouterReplay
 
-__all__ = ["ContextPacket", "build_context_packet"]
+__all__ = ["ContextPacket", "build_context_packet", "prepare_context_packet"]
 logger = logging.getLogger(__name__)
 Messages = list[dict[str, Any]]
 
@@ -37,6 +40,45 @@ class ContextPacket:
     def activate(self, client: Any) -> AbstractContextManager[None]:
         """Bind only for the provider call, including its physical attempts."""
         return activate_request_prompt(client, self.prompt)
+
+
+def _documents(
+    conversation: Any, epoch: ContextEpoch, agent_id: str
+) -> Callable[[], ProjectReferences] | None:
+    source = getattr(conversation, "context_files", None)
+    window = getattr(conversation, "context_window", None)
+    if not isinstance(source, ContextFiles) or not isinstance(
+        window, ContextWindowManager
+    ):
+        return None
+    session = conversation.session
+    identity = ProjectReferences.identity(source, session.id, agent_id)
+    if epoch.references is not None and epoch.references.scope == identity:
+        return None
+    query, explicit = reference_input(session)
+    return lambda: ProjectReferences.retrieve(
+        source, window.policy, identity, query, explicit
+    )
+
+
+async def prepare_context_packet(
+    conversation: Any,
+    *,
+    epoch: ContextEpoch | None = None,
+    agent_id: str = "default",
+    **kwargs: Any,
+) -> ContextPacket:
+    """Run cold filesystem reads outside the provider's event loop."""
+    selection = epoch or ContextEpoch()
+    load = _documents(conversation, selection, agent_id)
+    if load is not None:
+        selection.references = await asyncio.to_thread(load)
+    return build_context_packet(
+        conversation,
+        epoch=selection if selection.references is not None else epoch,
+        agent_id=agent_id,
+        **kwargs,
+    )
 
 
 def build_context_packet(
@@ -119,6 +161,11 @@ def build_context_packet(
     schema_tokens = count(tool_kwargs)
     prompt_tokens = count([*injected, *fixed])
     manager.reserve_input(schema_tokens + prompt_tokens)
+    load = _documents(conversation, selection, agent_id)
+    if load is not None:
+        selection.references = load()
+    if selection.references is not None:
+        session = selection.references.project(session, manager)
     if replay:
         manager.extra_message_tokens = lambda row: replay.token_overhead(
             (row.metadata or {}).get("tool_calls"), manager.estimate_tokens

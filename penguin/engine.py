@@ -50,7 +50,7 @@ from penguin.llm.api_client import APIClient  # type: ignore
 from penguin.llm.background_task import new_background_task
 from penguin.llm.contracts import FinishReason, LLMProviderError, stable_payload_hash
 from penguin.system.context_epoch import ContextEpoch
-from penguin.system.context_packet import build_context_packet
+from penguin.system.context_packet import prepare_context_packet
 from penguin.tools.output_artifacts import artifact_directory
 from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.provider_turn import (
@@ -3879,7 +3879,7 @@ class Engine:
                 engine_id=id(self),
                 agent_id=agent_id or self.current_agent_id or self.default_agent_id,
             )
-        packet = build_context_packet(
+        packet = await prepare_context_packet(
             cm.conversation,
             api_client=api_client,
             model_config=model_config,
@@ -4229,7 +4229,7 @@ class Engine:
                         queue.put_nowait(chunk)
 
                 # Call provider with streaming enabled
-                packet = build_context_packet(
+                packet = await prepare_context_packet(
                     cm.conversation,
                     api_client=api_client,
                     model_config=getattr(api_client, "model_config", None),
