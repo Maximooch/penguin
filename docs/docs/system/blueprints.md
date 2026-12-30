@@ -38,147 +38,90 @@ flowchart LR
 
 ## Blueprint Format
 
-### Markdown with YAML Frontmatter (Recommended)
+### Markdown with YAML frontmatter
 
-The most human-readable format combines Markdown content with YAML frontmatter for metadata:
+Use a single `## Tasks` section. Start each task with a checkbox and a unique ID.
+Put a plain ID on each dependency bullet. To set a policy for one dependency,
+indent its fields two spaces further than the bullet.
 
 ```markdown
 ---
-id: auth-system
-title: Authentication System
-version: 1.0.0
-priority: high
-effort: 8
-value: 9
-
-# ITUV Lifecycle Settings
+title: Client rollout
+project_key: CLIENT
 ituv:
-  enabled: true
   phase_timebox_sec:
     implement: 1800
     test: 600
     use: 300
     verify: 300
-
-# Agent Routing Defaults
-agent_role: implementer
-required_tools:
-  - file_operations
-  - code_execution
-skills:
-  - python
-  - security
 ---
-
-# Authentication System
-
-Implement secure user authentication with JWT tokens.
 
 ## Tasks
 
-### 1. Create User Model
-- **ID:** `user-model`
-- **Priority:** high
-- **Effort:** 3
-- **Dependencies:** none
-- **Agent:** implementer
-- **Tools:** file_operations, code_execution
-
-Create the User database model with password hashing.
-
-#### Acceptance Criteria
-- [ ] User model with email, password_hash fields
-- [ ] Password hashing using bcrypt
-- [ ] Email validation
-
-#### Recipe: test-user-model
-```shell
-pytest tests/test_user_model.py -v
+- [ ] <API-1> Define the customer API {priority=high,estimate=3}
+  - Acceptance: The response schema includes a customer ID.
+- [ ] <DOC-1> Document the API {estimate=1}
+  - Acceptance: The reference includes a sample response.
+- [ ] <GEN-1> Generate the client {estimate=3}
+  - Depends: <API-1>
+  - Acceptance: The client build succeeds.
+- [ ] <UI-1> Show the customer name {estimate=2}
+  - Depends:
+    - <API-1>
+    - <DOC-1>
+      policy: review_ready_ok
+    - <GEN-1>
+      policy: artifact_ready
+      artifact_key: generated_client
+  - Acceptance: A customer page shows the name from the API.
 ```
 
-### 2. JWT Token Service
-- **ID:** `jwt-service`
-- **Priority:** high
-- **Effort:** 5
-- **Dependencies:** user-model
-- **Agent:** implementer
+The UI task waits for all three prerequisites. The API must be complete. The
+documentation may be ready for review with all phases done. The generated
+client needs valid evidence for the named artifact. An artifact key alone
+never proves that the artifact exists.
 
-Implement JWT token generation and validation.
+Plain lists such as `- Depends: <A>, <B>` use `completion_required`. The
+older separate `Dependency Specs` list remains supported when each named ID
+also appears in `Depends`.
 
-#### Acceptance Criteria
-- [ ] Token generation with configurable expiry
-- [ ] Token validation and refresh
-- [ ] Secure secret key management
-
-## Usage Recipes
-
-### test-user-model
-```shell
-pytest tests/test_user_model.py -v
-```
-
-### run-auth-server
-```shell
-uvicorn app.main:app --reload
-```
+```markdown
+  - Depends: <A>, <B>
+  - Dependency Specs:
+    - task_id: <B>
+      policy: review_ready_ok
 ```
 
 ### YAML Format
 
-Pure YAML for programmatic generation:
+This example describes the same dependency graph using structured records.
 
 ```yaml
-id: auth-system
-title: Authentication System
-version: 1.0.0
-priority: high
-effort: 8
-value: 9
-
-ituv:
-  enabled: true
-  phase_timebox_sec:
-    implement: 1800
-    test: 600
-    use: 300
-    verify: 300
-
-default_agent_role: implementer
-default_required_tools:
-  - file_operations
-  - code_execution
-default_skills:
-  - python
-
-items:
-  - id: user-model
-    title: Create User Model
-    description: Create the User database model with password hashing.
-    priority: high
-    effort: 3
-    dependencies: []
-    acceptance_criteria:
-      - User model with email, password_hash fields
-      - Password hashing using bcrypt
-      - Email validation
-    recipe: test-user-model
-
-  - id: jwt-service
-    title: JWT Token Service
-    description: Implement JWT token generation and validation.
-    priority: high
-    effort: 5
-    dependencies:
-      - user-model
-    acceptance_criteria:
-      - Token generation with configurable expiry
-      - Token validation and refresh
-
-recipes:
-  test-user-model:
-    - type: shell
-      command: pytest tests/test_user_model.py -v
+title: Client rollout
+project_key: CLIENT
+tasks:
+  - id: API-1
+    title: Define the customer API
+  - id: DOC-1
+    title: Document the API
+  - id: GEN-1
+    title: Generate the client
+    depends_on: [API-1]
+  - id: UI-1
+    title: Show the customer name
+    depends_on: [API-1, DOC-1, GEN-1]
+    dependency_specs:
+      - task_id: DOC-1
+        policy: review_ready_ok
+      - task_id: GEN-1
+        policy: artifact_ready
+        artifact_key: generated_client
 ```
+
+Typed entries override only their own task IDs. Penguin preserves all other
+prerequisites from `depends_on` and the legacy `dependencies` list. Conflicting
+policies, duplicate fields and inline strings like `API-1:review_ready_ok`
+are invalid. Each artifact dependency requires a nonempty `artifact_key`.
 
 ### JSON Format
 
@@ -221,7 +164,8 @@ For API integrations and tooling:
 | `value` | int | Business value score (1-10) |
 | `risk` | int | Risk level (1-5) |
 | `sequence` | string | Execution order hint |
-| `dependencies` | list | Task IDs this depends on |
+| `depends_on`, `dependencies` | list | Plain prerequisite IDs |
+| `dependency_specs` | list | Records with `task_id`, `policy` and, for artifact dependencies, `artifact_key` |
 | `acceptance_criteria` | list | Conditions for completion |
 | `agent_role` | string | `implementer`, `qa`, `planner`, `reviewer` |
 | `required_tools` | list | Tools needed for execution |
@@ -276,49 +220,35 @@ from penguin.project.blueprint_parser import BlueprintParser
 parser = BlueprintParser()
 blueprint = parser.parse_file("context/specs/auth-system.md")
 
-print(f"Blueprint: {blueprint.title}")
-print(f"Tasks: {len(blueprint.items)}")
-
 for item in blueprint.items:
-    print(f"  - {item.id}: {item.title}")
-    print(f"    Dependencies: {item.dependencies}")
+    print(item.id, item.title, item.depends_on)
 ```
 
-### Syncing to Project
+### Syncing to a project
 
 ```python
 from penguin.project import ProjectManager
 
-pm = ProjectManager()
+pm = ProjectManager(workspace_path="./workspace")
+stats = pm.sync_blueprint(blueprint)
+project_id = stats["project_id"]
+print(stats["created"], stats["updated"], stats["skipped"])
 
-# Sync blueprint to project
-stats = pm.sync_blueprint(blueprint, project_id="my-project")
-
-print(f"Created: {stats['created']}")
-print(f"Updated: {stats['updated']}")
-print(f"Unchanged: {stats['unchanged']}")
+# Reuse the same project on subsequent imports.
+stats = pm.sync_blueprint(blueprint, project_id=project_id)
+ready = pm.get_ready_tasks(project_id)
 ```
 
-### DAG Operations
+The manager commits the graph in one transaction. If a dependency is missing
+from the imported and existing tasks, or the graph contains a cycle, the
+previous graph stays intact. A new project appears only after the graph is
+valid. An unchanged import leaves timestamps and running claims alone.
+Only pending tasks that are available for editing can change. Finish or
+reopen owned or reviewed tasks before revising their definitions.
 
-```python
-# Check if project has DAG
-if pm.has_dag(project_id):
-    # Get ready tasks (no pending dependencies)
-    ready = pm.get_ready_tasks(project_id)
-    
-    # Get next task using tie-breakers
-    next_task = pm.get_next_task_dag(project_id)
-    
-    # Get DAG statistics
-    stats = pm.get_dag_stats(project_id)
-    print(f"Total nodes: {stats['total_nodes']}")
-    print(f"Completed: {stats['completed']}")
-    print(f"Ready: {stats['ready']}")
-    
-    # Export to DOT format
-    dot = pm.export_dag_dot(project_id)
-```
+Set `update_existing=False` to preserve existing tasks and their edges, or
+`create_missing=False` to update only tasks already saved to the project.
+The result lists Blueprint IDs under `created`, `updated` and `skipped`.
 
 ## DAG-Based Task Selection
 
