@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .contracts import LLMCallResult, stable_payload_hash
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = ["OpenRouterReplay", "ReasoningDetails"]
 
@@ -113,3 +117,12 @@ class OpenRouterReplay:
             }
         self._turns = retained
         return outgoing
+
+    def token_overhead(self, calls: Any, count: Callable[[Any], int]) -> int:
+        """Charge opaque details to their own call group without releasing it."""
+        key = _turn_key(calls)
+        if not key or key not in self._turns:
+            return 0
+        return count(
+            json.dumps({"reasoning_details": self._turns[key]}, ensure_ascii=False)
+        )

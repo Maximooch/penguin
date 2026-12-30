@@ -49,6 +49,7 @@ from penguin.system.state import MessageCategory  # type: ignore
 from penguin.llm.api_client import APIClient  # type: ignore
 from penguin.llm.contracts import FinishReason, LLMProviderError
 from penguin.system.context_epoch import ContextEpoch
+from penguin.system.context_packet import build_context_packet
 from penguin.system.request_prefix import RequestPrefix
 from penguin.llm.openai_continuation import Continuation
 from penguin.llm.openai_spending import Spending
@@ -210,6 +211,7 @@ def _usage_from_context_window(context_window: Any) -> Dict[str, Any]:
         "max_context_window_tokens": max_tokens,
         "available_tokens": available_tokens,
         "percentage": cw_usage.get("usage_percentage", 0),
+        "request_overhead": int(cw_usage.get("request_overhead", 0) or 0),
         "categories": categories,
         "truncations": _truncations_from_tracker(
             getattr(context_window, "truncation_tracker", None)
@@ -617,6 +619,7 @@ class _ScopedConversationManager:
     def __init__(self, base_manager: ConversationManager, agent_id: str):
         self._base_manager = base_manager
         self._agent_id = agent_id
+        self._request_window = None
         self.core = getattr(base_manager, "core", None)
         conversation = None
         if hasattr(base_manager, "get_agent_conversation"):
@@ -713,6 +716,8 @@ class _ScopedConversationManager:
         return None
 
     def get_current_context_window(self) -> Any:
+        if self._request_window is not None:
+            return self._request_window
         try:
             windows = getattr(self._base_manager, "agent_context_windows", None)
             if isinstance(windows, dict):
@@ -728,6 +733,8 @@ class _ScopedConversationManager:
     def get_token_usage(self) -> Dict[str, Any]:
         """Return token usage for this scoped conversation, not the base manager."""
 
+        if self._request_window is not None:
+            return _usage_from_context_window(self._request_window)
         conversation = self._conversation
         session = getattr(conversation, "session", None)
         context_window = getattr(conversation, "context_window", None)
@@ -3739,7 +3746,7 @@ class Engine:
         self,
         messages: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
-        """Append a plan-mode system notice for the current request context."""
+        """Keep the plan-mode instruction in the stable system prefix."""
         execution_context = get_current_execution_context()
         if execution_context is None:
             return messages
@@ -3770,7 +3777,7 @@ class Engine:
             execution_context.session_id,
             execution_context.agent_id,
         )
-        return [*messages, {"role": "system", "content": notice}]
+        return [{"role": "system", "content": notice}, *messages]
 
     @process_session_scope
     async def _llm_step(
@@ -3810,17 +3817,47 @@ class Engine:
             agent_id or self.current_agent_id or self.default_agent_id,
             self._conversation_session_id(cm) or "", "model_step",
         )
+        # Resolve schemas first so the model's fixed input costs are reserved
+        # before deciding how much history fits.
+        llm_step_started = time.perf_counter()
         run_state = _CURRENT_ENGINE_RUN_STATE.get()
+        model_config = (
+            (run_state.model_config if run_state is not None else None)
+            or getattr(api_client, "model_config", None)
+            or self._get_runtime_model_config()
+        )
+        # A schema failure must never silently enable ActionXML execution.
+        codeact_enabled = tools_enabled and native_tool_format(model_config) is None
+        extra_kwargs = (
+            self._prepare_responses_tools(tool_manager, model_config=model_config)
+            if tools_enabled
+            else {}
+        )
         epoch = None
+        replay = None
         if run_state is not None:
             key = (id(cm.conversation), self._conversation_session_id(cm) or "")
             epoch = run_state.context_epochs.setdefault(key, ContextEpoch())
-        messages = (
-            cm.conversation.get_formatted_messages(epoch=epoch)
-            if epoch is not None
-            else cm.conversation.get_formatted_messages()
+            target = agent_id or self.current_agent_id or self.default_agent_id
+            routing_key = (*key, target)
+            if getattr(model_config, "provider", None) == "openrouter":
+                replay_key = (*routing_key, str(getattr(model_config, "model", "")))
+                replay = run_state.openrouter_replay.get(replay_key)
+                if replay is None or replay.client is not api_client:
+                    replay = OpenRouterReplay(api_client)
+                    run_state.openrouter_replay[replay_key] = replay
+        packet = build_context_packet(
+            cm.conversation,
+            api_client=api_client,
+            model_config=model_config,
+            tool_kwargs=extra_kwargs,
+            apply_notice=self._apply_agent_mode_notice,
+            epoch=epoch,
+            replay=replay,
         )
-        messages = self._apply_agent_mode_notice(messages)
+        messages = packet.messages
+        if isinstance(cm, _ScopedConversationManager):
+            cm._request_window = packet.window
         request_id, session_id = self._trace_request_fields()
         last_message = messages[-1] if messages else {}
         last_preview = "<redacted>"
@@ -3854,22 +3891,6 @@ class Engine:
             agent_id=agent_id,
         )
 
-        # Step 1: Prepare Responses API tools if enabled
-        llm_step_started = time.perf_counter()
-        run_state = _CURRENT_ENGINE_RUN_STATE.get()
-        model_config = (
-            (run_state.model_config if run_state is not None else None)
-            or getattr(api_client, "model_config", None)
-            or self._get_runtime_model_config()
-        )
-        # Native assistant text is data, never an alternate tool channel. Schema
-        # preparation failure must not silently enable ActionXML execution.
-        codeact_enabled = tools_enabled and native_tool_format(model_config) is None
-        extra_kwargs = (
-            self._prepare_responses_tools(tool_manager, model_config=model_config)
-            if tools_enabled
-            else {}
-        )
         tool_schema_count = (
             len(extra_kwargs.get("tools", []))
             if isinstance(extra_kwargs.get("tools"), list)
@@ -3898,22 +3919,10 @@ class Engine:
         try:
             provider_started = time.perf_counter()
             routing = None
-            replay = None
             if run_state is not None:
-                target = agent_id or self.current_agent_id or self.default_agent_id
-                routing_key = (
-                    id(cm.conversation), self._conversation_session_id(cm) or "", target
-                )
                 routing = run_state.codex_routing.setdefault(
                     routing_key, CodexRouting(session_id=routing_key[1])
                 )
-                if getattr(model_config, "provider", None) == "openrouter":
-                    replay_key = (*routing_key, str(getattr(model_config, "model", "")))
-                    replay = run_state.openrouter_replay.get(replay_key)
-                    if replay is None or replay.client is not api_client:
-                        replay = OpenRouterReplay(api_client)
-                        run_state.openrouter_replay[replay_key] = replay
-                    messages = replay.prepare(messages)
                 if routing.session_id and getattr(model_config, "provider", None) == "openai":
                     if hasattr(cm.conversation, "_openai_background_id"):
                         cm.conversation._openai_background_id = None
@@ -4190,10 +4199,15 @@ class Engine:
                     queue.put_nowait(chunk)
 
                 # Call provider with streaming enabled
-                messages = cm.conversation.get_formatted_messages()
-                messages = self._apply_agent_mode_notice(messages)
+                packet = build_context_packet(
+                    cm.conversation,
+                    api_client=api_client,
+                    model_config=getattr(api_client, "model_config", None),
+                    tool_kwargs={},
+                    apply_notice=self._apply_agent_mode_notice,
+                )
                 full_response = await api_client.get_response(
-                    messages,
+                    packet.messages,
                     stream=True,
                     stream_callback=_cb,
                 )

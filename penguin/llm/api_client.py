@@ -391,29 +391,17 @@ class APIClient(RequestStateOwner):
         if not self.system_prompt:
             return messages[:]  # nothing to do
 
-        processed = []
-        prompt_already_present = False
-
-        for msg in messages:
-            if msg.get("role") == "system":
-                if msg.get("content") == self.system_prompt:
-                    # Drop existing duplicate of the global prompt
-                    prompt_already_present = True
-                else:
-                    # KEEP other system messages (action results, etc.)
-                    processed.append(msg)
-            else:
-                processed.append(msg)
-
-        # Ensure the global system prompt is in slot‑0
-        if not prompt_already_present:
-            processed.insert(0, {"role": "system", "content": self.system_prompt})
-        else:
-            # If some other message grabbed index‑0, still enforce the prompt first
-            if processed and processed[0].get("content") != self.system_prompt:
-                processed.insert(0, {"role": "system", "content": self.system_prompt})
-
-        return processed
+        # A user row with matching text is still user input. Keep exactly one
+        # authoritative system prompt, including for a system-only packet.
+        return [
+            {"role": "system", "content": self.system_prompt},
+            *(
+                message
+                for message in messages
+                if message.get("role") != "system"
+                or message.get("content") != self.system_prompt
+            ),
+        ]
 
     def _extract_diagnostic_id(self, message: str) -> Optional[str]:
         marker = "diag_id="
