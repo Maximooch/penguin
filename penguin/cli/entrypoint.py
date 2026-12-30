@@ -123,6 +123,12 @@ def main_cli(argv: Sequence[str] | None = None) -> int:
         return environment_main(argv[1:])
 
     args = _normalize_argv(argv)
+    if _first_arg(args) == "agent" and len(args) > 1:
+        from penguin.cli.agent_runtime import AGENT_RUNTIME_COMMANDS, main as agent_main
+
+        if args[1] in AGENT_RUNTIME_COMMANDS:
+            return agent_main(args[1:])
+
     from .cli import app as cli_app
 
     try:

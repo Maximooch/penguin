@@ -9,6 +9,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from penguin.multi.control_monitor import AgentControlMonitor
 from penguin.multi.executor import AgentExecutor
 from penguin.multi.scheduler import ChildScheduler
 from penguin.multi.store import store_for
@@ -52,6 +53,7 @@ class AgentTreeController:
         self.executor = AgentExecutor(core, scheduler=scheduler)
         self.executor.owner = self
         self._shutdown: asyncio.Task[int] | None = None
+        self.control_monitor = AgentControlMonitor(self)
 
     @contextmanager
     def reserve(
@@ -100,6 +102,7 @@ class AgentTreeController:
         self.runtimes[spec.agent_id] = spec
         if spec.request_id:
             self._requests[(spec.parent_execution_id, spec.request_id)] = spec
+        self.control_monitor.arm()
 
     def forget(self, spec: AgentRuntimeSpec) -> None:
         """Dispose only the runtime this caller owns."""
@@ -145,12 +148,16 @@ class AgentTreeController:
         self.executor = executor
         executor.owner = self
 
-    async def shutdown(self) -> int:
-        """Join the same disposal operation even if a waiter is cancelled."""
+    async def _dispose(self) -> int:
         from penguin.multi.disposal import dispose_tree
 
+        await self.control_monitor.close()
+        return await dispose_tree(self)
+
+    async def shutdown(self) -> int:
+        """Join the same disposal operation even if a waiter is cancelled."""
         if self._shutdown is None:
-            self._shutdown = asyncio.create_task(dispose_tree(self))
+            self._shutdown = asyncio.create_task(self._dispose())
         return await asyncio.shield(self._shutdown)
 
 

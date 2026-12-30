@@ -264,6 +264,7 @@ class AgentExecutor:
                     agent_mode=runtime.agent_mode,
                 )
                 if self.owner.store:
+                    self.owner.control_monitor.arm()
                     prior = self._tasks.get(record.agent_id)
                     if prior and prior.persistence_error:
                         self._persist(prior)

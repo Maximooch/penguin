@@ -26,6 +26,34 @@ penguin-cli config --help
 
 ---
 
+## Child agent administration
+
+The following commands inspect committed records in the selected workspace
+without starting a provider or running setup.
+
+```bash
+penguin agent list --json
+penguin agent tree --root-session "$ROOT_ID"
+penguin agent status reviewer
+penguin agent tasks --agent reviewer --json
+penguin agent pause reviewer
+penguin agent cancel "$TASK_ID"
+penguin agent resume reviewer
+penguin agent delete reviewer
+```
+
+Use `--workspace PATH` to override the workspace and `--root-session ID` to
+select a recorded tree. A change that matches the same agent ID on multiple
+roots requires an explicit root. Every command above supports `--json`.
+`status` and `tasks` also support `--watch`.
+
+Pause blocks new turns while the current one finishes. Resume reopens
+admission. To interrupt work, use the task ID from `tasks`. The CLI reports
+`cancel_requested` when it has queued a request for the owning runtime.
+Use `tasks` to confirm the terminal state. Completion can win a race with
+cancellation. Delete accepts only idle children without descendants and keeps
+their conversation and task history.
+
 ## Quick start
 ### 1. Interactive chat (default TUI)
 ```bash
