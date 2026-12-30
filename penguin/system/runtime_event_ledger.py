@@ -187,9 +187,7 @@ class RuntimeEventLedger:
             conn = self._thread_connection()
             try:
                 self._ensure_schema(conn)
-                before_changes = conn.total_changes
-                self._insert_event(conn, safe)
-                inserted = conn.total_changes > before_changes
+                inserted = self._append_batch(conn, [safe]) > 0
                 self.cleanup_if_due(conn=conn)
                 conn.commit()
                 return inserted
@@ -222,16 +220,43 @@ class RuntimeEventLedger:
             conn = self._thread_connection()
             try:
                 self._ensure_schema(conn)
-                before_changes = conn.total_changes
-                for event in pending:
-                    self._insert_event(conn, event)
-                accepted = conn.total_changes - before_changes
+                accepted = self._append_batch(conn, pending)
                 self.cleanup_if_due(conn=conn)
                 conn.commit()
                 return accepted
             except Exception:
                 conn.rollback()
                 raise
+
+    def _append_batch(
+        self, conn: sqlite3.Connection, pending: list[dict[str, Any]]
+    ) -> int:
+        """Allocate replay order under the SQLite writer lock, once per batch.
+
+        A live event already has an opaque cursor. Keep it stable even if a
+        racing process committed the same proposed sequence. Repeated delivery
+        of that cursor must not advance the durable sequence.
+        """
+        conn.execute("BEGIN IMMEDIATE")
+        floors: dict[str, int] = {}
+        before = conn.total_changes
+        for event in pending:
+            stream = event["stream_id"]
+            if stream not in floors:
+                row = conn.execute(
+                    "SELECT MAX(sequence) FROM runtime_events WHERE stream_id = ?",
+                    (stream,),
+                ).fetchone()
+                floors[stream] = int(row[0] or 0)
+            sequence = max(floors[stream] + 1, event["sequence"])
+            if sequence >= 2**63:
+                raise OverflowError("Runtime event stream sequence exhausted")
+            event["sequence"] = sequence
+            prior = conn.total_changes
+            self._insert_event(conn, event)
+            if conn.total_changes > prior:
+                floors[stream] = sequence
+        return conn.total_changes - before
 
     @staticmethod
     def _validate_event(event: Mapping[str, Any]) -> bool:

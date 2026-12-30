@@ -24,7 +24,7 @@ versioned as `penguin.runtime_event.v1` and includes:
 | `subject` | Human-readable subject derived from scope and event type |
 | `time` | Millisecond timestamp |
 | `stream_id` | Replay stream, usually session-scoped when a session is known |
-| `sequence` | Monotonic per-stream sequence number |
+| `sequence` | Per-stream order within a live producer or in durable replay |
 | `scope` | Normalized `session_id`, `conversation_id`, `agent_id`, `task_id`, `run_id`, `project_id`, and `directory` fields when present |
 | `correlation` | Correlation ids such as request/message/tool-call ids |
 | `actor` | Explicit actor metadata when supplied by the caller |
@@ -103,8 +103,16 @@ events. It supports:
 
 The per-connection queue only buffers live delivery for currently connected
 clients. Durable replay comes from the runtime event ledger. A reconnecting
-client should send the last delivered event id; Penguin replays retained events
+client should send the last delivered event id. Penguin replays retained events
 after that id and then resumes live streaming.
+
+Treat the cursor as an opaque string. Independent producers may emit the same
+live sequence number before either batch reaches disk. The ledger assigns each
+new event a strictly increasing sequence within its stream under the SQLite
+writer lock. The cursor stays the same on replay, even when the sequence changes.
+Delivering a duplicate cursor does not consume a sequence number. Live producers
+cache up to 4,096 stream counters. An evicted stream resumes above the previous
+high-water mark, so sequence numbers can have gaps.
 
 If the requested cursor is no longer retained, Penguin emits a
 `server.replay_gap` event with the missing `lastEventID`, oldest retained event
