@@ -164,9 +164,11 @@ async def stop_github_worker(app: Any) -> None:
     task = getattr(app.state, "github_task", None)
     if task is None:
         return
-    app.state.github_worker.stopping = True
-    app.state.github_worker.wake.set()
+    worker = app.state.github_worker
+    worker.stopping = True
+    worker.wake.set()
     app.state.github_worker = None
     app.state.github_task = None
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+    await asyncio.to_thread(worker.queue.close)

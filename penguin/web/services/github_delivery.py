@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import time
 import uuid
@@ -16,6 +17,9 @@ from typing import TYPE_CHECKING
 
 from penguin.config import get_user_config_path
 from penguin.system.process_owner import local_process_owner, owner_has_exited
+from penguin.web.services.github_replay import reserve_delivery
+from penguin.web.services.web_admission import private_database
+from penguin.web.services.web_redis import configured_redis
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -81,11 +85,7 @@ class DeliveryQueue:
     def __init__(self, path: Path | None = None, *, capacity: int = 256) -> None:
         self.path = path or get_user_config_path().parent / "github" / "deliveries.db"
         self.capacity = capacity
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.path.parent.is_symlink() or self.path.is_symlink():
-            raise ValueError("Unsafe GitHub delivery path")
-        if not self.path.exists():
-            self.path.touch(mode=0o600, exist_ok=True)
+        self._redis = configured_redis()
         with self._write() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
                 delivery_id TEXT PRIMARY KEY, operation TEXT UNIQUE,
@@ -94,10 +94,33 @@ class DeliveryQueue:
             )""")
             db.execute("""CREATE INDEX IF NOT EXISTS pending_dispatch
                           ON deliveries (state, accepted)""")
+            if self._redis is not None:
+                # Commit a private queue identity before the first reservation.
+                # A restarted owner can retry an ambiguous Redis write safely.
+                db.execute("""CREATE TABLE IF NOT EXISTS replay_identity (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    queue TEXT NOT NULL
+                )""")
+                db.execute(
+                    "INSERT OR IGNORE INTO replay_identity VALUES(1, ?)",
+                    (uuid.uuid4().hex,),
+                )
+                identity = db.execute(
+                    "SELECT queue FROM replay_identity WHERE singleton=1"
+                ).fetchone()[0]
+                location = os.path.normcase(self.path.resolve())
+                self._queue = digest(f"{identity}/{socket.gethostname()}/{location}")
+
+    def close(self) -> None:
+        """Release optional shared replay resources owned by this queue."""
+        if self._redis is not None:
+            self._redis.close()
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=2, isolation_level=None)
+        db = sqlite3.connect(
+            private_database(self.path), timeout=2, isolation_level=None
+        )
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA trusted_schema=OFF")
@@ -122,12 +145,13 @@ class DeliveryQueue:
             seconds = 600
         if not math.isfinite(seconds) or seconds < 1:
             seconds = 600
+        seconds = min(seconds, 86400)
         key = job.key if job else None
         identifier = digest(delivery_id)
         with self._write() as db:
             db.execute(
                 "DELETE FROM deliveries WHERE state='ignored' AND accepted<=?",
-                (now - min(seconds, 86400),),
+                (now - seconds,),
             )
             if db.execute(
                 "SELECT 1 FROM deliveries WHERE delivery_id=? OR operation=?",
@@ -143,6 +167,7 @@ class DeliveryQueue:
                 >= self.capacity
             ):
                 raise AdmissionFull
+            serialized = json.dumps(asdict(job), sort_keys=True) if job else None
             db.execute(
                 """INSERT INTO deliveries(delivery_id, operation, accepted, job, state)
                    VALUES (?,?,?,?,?)""",
@@ -150,10 +175,23 @@ class DeliveryQueue:
                     identifier,
                     key,
                     now,
-                    json.dumps(asdict(job)) if job else None,
+                    serialized,
                     "queued" if job else "ignored",
                 ),
             )
+            # This row is invisible to the worker until the transaction commits.
+            # An unavailable shared store rolls back local admission. Never undo
+            # an ambiguous external reservation on behalf of another host.
+            if self._redis is not None and not reserve_delivery(
+                self._redis,
+                queue=self._queue,
+                delivery=identifier,
+                operation=key,
+                job=serialized,
+                ttl=math.ceil(seconds),
+            ):
+                db.execute("DELETE FROM deliveries WHERE delivery_id=?", (identifier,))
+                return False
         return True
 
     def claim(self) -> Work | None:

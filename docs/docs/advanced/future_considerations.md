@@ -189,13 +189,10 @@ flowchart TD
 
 ## Web Server and Deployment Hardening Roadmap
 
-Some web-surface hardening now exists, but several follow-up items are intentionally still future work:
+Penguin supports [one-use browser WebSocket tickets](../usage/web_interface.md#websocket-tickets)
+and [optional Redis webhook replay protection](../usage/github_contributions.md#shared-replay-protection).
+The following deployment tasks remain open.
 
-- **Browser-friendly WebSocket auth**
-  - current backend behavior is secure, but browser UX still needs a cleaner strategy such as short-lived WS tickets or cookie/session auth
-- **Shared webhook replay cache**
-  - current GitHub webhook replay defense is process-local only
-  - multi-instance deployments will need Redis or equivalent shared state
 - **Rate limiting and quotas**
   - request throttling, auth brute-force protection, and per-user/per-route quotas are still missing
 - **Keyring-backed local credential storage**

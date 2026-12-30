@@ -337,10 +337,11 @@ PENGUIN_PUBLIC_ENDPOINTS=/api/v1/integrations/github/webhook \
 ```
 
 A durable SQLite queue deduplicates deliveries and operations across
-restarts using the same local store. Separate hosts with independent
-stores cannot coordinate replay protection. Use one ingress with one
-store until deployments have shared admission. A `202` response confirms
-admission only. See [webhook commands](github_contributions.md#webhook-commands)
+restarts using the same local store. Independent hosts can opt in to
+[shared Redis admission](github_contributions.md#shared-replay-protection).
+Use a single ingress and one local store until that cutover is complete.
+A `202` response confirms admission only. See
+[webhook commands](github_contributions.md#webhook-commands)
 for signature, collaborator, worker and repository restrictions.
 
 ### TUI against a running development server

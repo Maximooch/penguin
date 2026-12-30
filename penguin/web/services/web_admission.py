@@ -13,21 +13,19 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-__all__ = ["AdmissionUnavailable", "admission_write"]
+__all__ = ["AdmissionUnavailable", "admission_write", "private_database"]
 
 
 class AdmissionUnavailable(RuntimeError):
     """Admission cannot safely proceed while its backing store is unavailable."""
 
 
-def _database() -> Path:
-    from penguin.config import get_user_config_path
-
-    directory = get_user_config_path().parent / "private" / "web"
+def private_database(path: Path) -> Path:
+    """Reject linked stores and journals before SQLite can act on them."""
+    directory = path.parent
     auth_directory(directory, create=True)
     if os.name == "posix" and directory.lstat().st_mode & 0o077:
         raise PermissionError("Web admission state requires a private directory")
-    path = directory / "admission.db"
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -46,8 +44,11 @@ def _database() -> Path:
 @contextmanager
 def admission_write() -> Iterator[sqlite3.Connection]:
     """Serialize small, bounded transactions. Never degrade to a worker-local cache."""
+    from penguin.config import get_user_config_path
+
+    path = get_user_config_path().parent / "private" / "web" / "admission.db"
     try:
-        db = sqlite3.connect(_database(), timeout=2, isolation_level=None)
+        db = sqlite3.connect(private_database(path), timeout=2, isolation_level=None)
         try:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("BEGIN IMMEDIATE")

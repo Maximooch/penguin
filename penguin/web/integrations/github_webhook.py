@@ -24,6 +24,7 @@ from penguin.web.services.github_delivery import (
     DeliveryQueue,
     digest,
 )
+from penguin.web.services.web_admission import AdmissionUnavailable
 
 __all__ = ["github_webhook", "parse_delivery", "router", "verify_github_signature"]
 
@@ -146,6 +147,18 @@ async def _authenticated_payload(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
 
 
+def _reserve(
+    queue: DeliveryQueue | None, identifier: str, job: Delivery | None
+) -> bool:
+    if queue is not None:
+        return queue.admit(identifier, job)
+    transient = DeliveryQueue()
+    try:
+        return transient.admit(identifier, job)
+    finally:
+        transient.close()
+
+
 async def _admit(request: Request, event: str, payload: dict[str, Any]) -> bool:
     identifier = request.headers.get("X-GitHub-Delivery", "").strip()
     if not identifier:
@@ -158,8 +171,8 @@ async def _admit(request: Request, event: str, payload: dict[str, Any]) -> bool:
         task = getattr(request.app.state, "github_task", None)
         if job and (worker is None or worker.stopping or task is None or task.done()):
             raise HTTPException(status_code=503, detail="GitHub worker unavailable")
-        queue = worker.queue if worker else await asyncio.to_thread(DeliveryQueue)
-        if not await asyncio.to_thread(queue.admit, identifier, job):
+        queue = worker.queue if worker else None
+        if not await asyncio.to_thread(_reserve, queue, identifier, job):
             raise HTTPException(status_code=409, detail="Duplicate delivery")
     except PermissionError as exc:
         raise HTTPException(
@@ -167,7 +180,7 @@ async def _admit(request: Request, event: str, payload: dict[str, Any]) -> bool:
         ) from exc
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid webhook event") from exc
-    except (sqlite3.Error, OSError, AdmissionFull) as exc:
+    except (sqlite3.Error, OSError, AdmissionFull, AdmissionUnavailable) as exc:
         raise HTTPException(
             status_code=503, detail="Delivery store unavailable"
         ) from exc
