@@ -1086,19 +1086,13 @@ class SessionManager:
                 logger.warning("Deferred session save failed for %s: %s", session.id, exc)
         return flushed
 
-    def __del__(self):
-        """Clean up resources."""
-        try:
-            self.flush_pending_saves()
-        except Exception:
-            pass
-        if hasattr(self, '_stop_auto_save') and hasattr(self, '_auto_save_thread'):
+    def close(self) -> None:
+        """Stop automatic saves and flush edits at explicit runtime shutdown."""
+        if self.auto_save_interval > 0:
             self._stop_auto_save.set()
-            if self._auto_save_thread.is_alive():
-                self._auto_save_thread.join(timeout=1.0)
-        
-        # Auto-save any modified sessions
-        try:
-            self._auto_save_sessions()
-        except Exception as e:
-            logger.error(f"Error during cleanup: {str(e)}")
+            if self._auto_save_thread is not threading.current_thread():
+                self._auto_save_thread.join()
+        self.flush_pending_saves()
+        self._auto_save_sessions()
+        if any(dirty for _, dirty in self.sessions.values()):
+            raise OSError("Some sessions could not be saved during shutdown")
