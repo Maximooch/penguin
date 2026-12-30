@@ -139,6 +139,14 @@ step, or `mode: "steer"` to address only a currently running attempt. Supply
 `target_task_id` to bind a steer to an exact attempt. Steering waits for a
 safe step boundary after any tool result. It expires when that attempt ends.
 
+Use `mode: "follow_up"` to submit new work. The receipt's `target_task_id`
+identifies the new attempt immediately. An idle recipient starts the task,
+and a busy recipient queues it in arrival order. Waiting turns use no child
+execution slot or provider admission. Cancel an individual queued attempt
+with `cancel_agent_task`. Pausing blocks promotion until resume. An expired
+follow-up never reaches the provider. A follow-up becomes `delivered` when
+handed to the child and `processed` when its task completes successfully.
+
 A stable `delivery_id` makes retries idempotent within one sender and child
 runtime. Conflicting reuse fails. Optional `expires_in` is a positive duration
 in seconds. The inbox persists across restarts. Deleting and recreating an
@@ -147,7 +155,7 @@ use their existing transport.
 
 `get_agent_status` exposes the queue depth and the 20 most recent receipts
 under `messaging`, including before the first task. An `accepted` message is
-waiting for the recipient. It becomes `delivered` after the recipient session
+waiting for the recipient. A message or steer becomes `delivered` after its session
 is saved, then `processed` after the corresponding model step completes.
 `rejected` and `expired` receipts include the reason. These receipts contain
 no message body.
@@ -157,9 +165,10 @@ turn and session. The parent can see the outcome and evidence reference on
 its next step. Notifications do not start new model turns and cannot be
 delivered to a later parent attempt.
 
-`delegate` rejects a second background task for a busy child with `agent_busy`.
-Use `send_message` to steer it, `get_agent_status` to inspect it, or
-`cancel_agent_task` to cancel it. Failed delivery includes recovery guidance.
+`delegate` uses the same inbox. A second background delegation to a busy
+child returns `agent_busy`. Use `send_message` with `mode: "follow_up"`
+to queue it instead. Repeating the same `delivery_id` returns the existing
+attempt, including after a wait timeout.
 
 `wait_for_agents` accepts either `ids` for agents or `task_ids` for exact
 attempts. An agent selection binds to the turn running when the wait starts.
@@ -227,6 +236,29 @@ only when the provider attempt starts. Counters reset with the executor.
 Child tool arguments and answers are omitted from diagnostic previews and
 automatic search indexing. Use the local evidence controls for intentional
 inspection.
+
+### Verifying provider behavior
+
+Run the offline matrix with `uv run pytest -q tests/multi/test_responses_tree.py
+tests/multi/test_child_live.py`. It drives the real Engine and child sessions
+through scripted provider responses. The offline checks block network connections.
+They cover nested waits, concurrent siblings, cancellation, disconnects, retry
+counts, crash recovery, and retrieval of a private result after a parent failure.
+
+For an optional paid smoke test, select a single route below and supply the
+model and credential as environment variables in the test process. The suite
+ignores stored credentials and standard API keys. Each enabled route sends
+one fixed, tool-free prompt with retries disabled and a 256-token output limit.
+
+| Route | Enable | Model | Credential |
+| --- | --- | --- | --- |
+| Codex OAuth | `PENGUIN_LIVE_CHILD_CODEX=1` | `PENGUIN_LIVE_CHILD_CODEX_MODEL` | `PENGUIN_LIVE_CHILD_CODEX_TOKEN` |
+| OpenRouter | `PENGUIN_LIVE_CHILD_OPENROUTER=1` | `PENGUIN_LIVE_CHILD_OPENROUTER_MODEL` | `PENGUIN_LIVE_CHILD_OPENROUTER_TOKEN` |
+
+Codex accepts an optional `PENGUIN_LIVE_CHILD_CODEX_ACCOUNT_ID`. Use a current
+access token. The test never refreshes it. Keep credentials out of shell history.
+Run `uv run pytest -m live -q tests/multi/test_child_live.py` to test enabled
+routes. Each unselected route skips.
 
 ### Local conversation pages
 

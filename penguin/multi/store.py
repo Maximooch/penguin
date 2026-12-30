@@ -175,7 +175,7 @@ class AgentStore:
                 """DELETE FROM agent_runtimes
                    WHERE runtime = ? AND root = ? AND agent = ?
                    AND NOT EXISTS (SELECT 1 FROM agent_tasks WHERE runtime = ?
-                                   AND state IN ('pending', 'running'))
+                                   AND state IN ('queued', 'pending', 'running'))
                    AND NOT EXISTS (SELECT 1 FROM agent_runtimes WHERE root = ?
                                    AND json_extract(spec, '$.parent_agent_id') = ?)""",
                 (
@@ -201,6 +201,17 @@ class AgentStore:
         """Claim at most one active task per admitted runtime, across processes."""
         try:
             with self.transaction() as db:
+                if record.state != "queued":
+                    # A different server may own the oldest waiting follow-up.
+                    # Reserve the write lock before checking for an idle gap.
+                    if not db.in_transaction:
+                        db.execute("BEGIN IMMEDIATE")
+                    if db.execute(
+                        """SELECT 1 FROM agent_tasks
+                           WHERE runtime = ? AND state = 'queued' LIMIT 1""",
+                        (record.runtime_id,),
+                    ).fetchone():
+                        raise ValueError("Agent is busy with queued work")
                 inserted = db.execute(
                     """INSERT INTO agent_tasks
                         (task, root, runtime, agent, state, owner_pid, record, prompt)
@@ -224,9 +235,36 @@ class AgentStore:
         except sqlite3.IntegrityError as error:
             raise ValueError("Agent already has an active task") from error
 
+    def promote_queued(self, record: AgentTaskRecord) -> bool:
+        """Move only the oldest eligible follow-up into the single active slot."""
+        if record.state != "pending":
+            raise ValueError("Only a pending record can claim the active slot")
+        with self.transaction() as db:
+            changed = db.execute(
+                """UPDATE agent_tasks AS item SET state = 'pending', record = ?
+                   WHERE item.task = ? AND item.runtime = ? AND item.root = ?
+                   AND item.state = 'queued' AND item.owner_pid = ?
+                   AND EXISTS (SELECT 1 FROM agent_runtimes
+                               WHERE runtime = item.runtime AND paused = 0)
+                   AND NOT EXISTS (SELECT 1 FROM agent_tasks AS prior
+                       WHERE prior.runtime = item.runtime AND (
+                           prior.state IN ('pending', 'running') OR
+                           (prior.state = 'queued' AND prior.rowid < item.rowid)))
+                   AND NOT EXISTS (SELECT 1 FROM agent_cancellations
+                                   WHERE task = item.task)""",
+                (
+                    json.dumps(record.to_dict()),
+                    record.task_id,
+                    record.runtime_id,
+                    record.root_session_id,
+                    os.getpid(),
+                ),
+            )
+            return changed.rowcount == 1
+
     def advance_task(self, record: AgentTaskRecord, result: Any = None) -> bool:
         """Settle once. A delayed callback cannot rewrite a terminal record."""
-        if record.state == "pending":
+        if record.state in ("queued", "pending"):
             return False
         raw_result = (
             json.dumps(result, ensure_ascii=False, default=str)
@@ -237,7 +275,8 @@ class AgentStore:
             changed = db.execute(
                 """UPDATE agent_tasks SET state = ?, record = ?, result = ?
                     WHERE task = ? AND runtime = ? AND root = ? AND owner_pid = ?
-                    AND state IN ('pending', 'running')""",
+                    AND (state IN ('pending', 'running')
+                         OR (state = 'queued' AND ?))""",
                 (
                     record.state,
                     json.dumps(record.to_dict()),
@@ -246,6 +285,7 @@ class AgentStore:
                     record.runtime_id,
                     record.root_session_id,
                     os.getpid(),
+                    bool(record.outcome.terminal_outcome),
                 ),
             )
             if changed.rowcount:
@@ -263,7 +303,8 @@ class AgentStore:
             db.execute(
                 """INSERT OR IGNORE INTO agent_cancellations (task, root, runtime)
                    SELECT task, root, runtime FROM agent_tasks
-                   WHERE task = ? AND root = ? AND state IN ('pending', 'running')""",
+                   WHERE task = ? AND root = ?
+                   AND state IN ('queued', 'pending', 'running')""",
                 (task_id, root),
             )
             return (
@@ -282,7 +323,15 @@ class AgentStore:
                 "SELECT runtime FROM agent_runtimes WHERE root = ?", (root,)
             )
             cancellations = db.execute(
-                "SELECT task FROM agent_cancellations WHERE root = ?", (root,)
+                """SELECT task FROM agent_cancellations WHERE root = ?
+                   UNION ALL
+                   SELECT t.task FROM agent_inbox AS i
+                   JOIN agent_tasks AS t ON t.task = i.target_task_id
+                   WHERE i.root = ? AND i.mode = 'follow_up'
+                     AND i.state IN ('accepted', 'expired')
+                     AND i.expires_at <= ?
+                     AND t.state IN ('queued', 'pending', 'running')""",
+                (root, root, time.time()),
             )
             return {row[0] for row in runtimes}, {row[0] for row in cancellations}
 
@@ -306,7 +355,9 @@ class AgentStore:
         """Mark dead local owners uncertain. Never replay or evict a live worker."""
         if not self.path.exists():
             return 0
-        query = "SELECT * FROM agent_tasks WHERE state IN ('pending', 'running')"
+        query = (
+            "SELECT * FROM agent_tasks WHERE state IN ('queued', 'pending', 'running')"
+        )
         args = ()
         if root is not None:
             query += " AND root = ?"
@@ -322,21 +373,30 @@ class AgentStore:
                     or not owner_has_exited(owner)
                 ):
                     continue
+                queued = task.state == "queued"
+                state = "cancelled" if queued else "unknown"
                 outcome = replace(
                     task.outcome,
-                    state="unknown",
-                    terminal_outcome="unknown",
-                    lifecycle="outcome_uncertain",
-                    error={"code": "owner_exited", "retryable": False},
+                    state=state,
+                    terminal_outcome=state,
+                    lifecycle="cancelled" if queued else "outcome_uncertain",
+                    evidence_ref=f"agent-task:{task.task_id}",
+                    error={
+                        "code": "owner_exited_before_dispatch"
+                        if queued
+                        else "owner_exited",
+                        "retryable": False,
+                    },
                 )
                 settled = replace(
-                    task, state="unknown", outcome=outcome, ended_at=time.time()
+                    task, state=state, outcome=outcome, ended_at=time.time()
                 )
                 changed = db.execute(
-                    """UPDATE agent_tasks SET state = 'unknown', record = ?
+                    """UPDATE agent_tasks SET state = ?, record = ?
                        WHERE task = ? AND root = ? AND runtime = ? AND owner_pid = ?
                        AND state = ? AND record = ?""",
                     (
+                        state,
                         json.dumps(settled.to_dict()),
                         row["task"],
                         row["root"],
