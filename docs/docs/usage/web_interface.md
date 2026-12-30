@@ -12,24 +12,22 @@ This page focuses on **how to run and expose the web server safely**.
 # Local development
 penguin-web
 
-# Explicit host/port
+# Explicit host/port using flags or environment variables
+penguin-web --host 127.0.0.1 --port 9000
 HOST=127.0.0.1 PORT=9000 penguin-web
 
 # Exposed host (requires auth unless explicitly overridden)
 HOST=0.0.0.0 PORT=9000 penguin-web
 ```
 
-The command is a thin wrapper around `penguin.web.server:main`. Host and port
-selection is controlled by environment variables:
+The command runs `penguin.web.server:main`. The `--host` and `--port` flags
+override the corresponding environment variables. Use `--debug` to enable reload.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only for intentionally exposed deployments. |
 | `PORT` | `9000` | HTTP port for API, local dashboard routes, and TUI backend traffic. |
 | `DEBUG` | `false` | Enables development behavior such as reload where supported. |
-
-Do not rely on `penguin-web --host ... --port ...` until that path is explicitly
-verified. Use `HOST` and `PORT` instead.
 
 After startup, the server prints:
 
