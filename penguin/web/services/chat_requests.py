@@ -39,6 +39,7 @@ __all__ = [
     "ChatRequestStore",
     "execute_chat_request",
     "get_chat_request_store",
+    "request_fingerprint",
     "runtime_instance_id",
     "stop_chat_requests",
 ]
@@ -108,6 +109,15 @@ def _owner_exited(row: sqlite3.Row) -> bool:
     except OSError:
         return False
     return False
+
+
+def request_fingerprint(payload: dict[str, Any]) -> str:
+    """Bind observers and acceptance to the same complete admission payload."""
+    return hashlib.sha256(
+        json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 class ChatRequestStore:
@@ -189,11 +199,7 @@ class ChatRequestStore:
         Raises:
             HTTPException: The identity was used with a different payload.
         """
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                payload, sort_keys=True, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-        ).hexdigest()
+        fingerprint = request_fingerprint(payload)
         with closing(self._connect()) as db, db:
             inserted = db.execute(
                 "INSERT INTO chat_requests (session_id, request_id, fingerprint) "
@@ -306,6 +312,20 @@ class ChatRequestStore:
                 "WHERE session_id=? AND request_id=?",
                 (session_id, request_id),
             ).fetchone()
+
+    def receipt_state(
+        self, session_id: str, request_id: str, fingerprint: str
+    ) -> str | None:
+        """Check exact accepted ownership without loading or exposing the answer."""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                """SELECT response IS NULL AS pending FROM chat_requests
+                   WHERE session_id = ? AND request_id = ? AND fingerprint = ?""",
+                (session_id, request_id, fingerprint),
+            ).fetchone()
+        if row is None:
+            return None
+        return "accepted" if row["pending"] else "completed"
 
     def lookup(self, session_id: str, request_id: str) -> dict[str, Any]:
         """Read a receipt and reconcile a verified crash without releasing its ID."""

@@ -1491,6 +1491,24 @@ def build_builtin_tool_schemas() -> List[Dict[str, Any]]:
                         "type": "string",
                         "description": "Logical channel/room identifier (e.g., 'dev-room')",
                     },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["message", "steer"],
+                        "description": "Queue for the next step, or steer only an active child task.",
+                    },
+                    "delivery_id": {
+                        "type": "string",
+                        "description": "Retry the same managed message with this idempotency key.",
+                    },
+                    "target_task_id": {
+                        "type": "string",
+                        "description": "Optional exact active attempt for steer.",
+                    },
+                    "expires_in": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Expire an unconsumed managed message after this many seconds.",
+                    },
                     "message_type": {
                         "type": "string",
                         "enum": ["message", "status", "action", "event"],

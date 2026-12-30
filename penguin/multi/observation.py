@@ -55,6 +55,21 @@ def _status(
     return result
 
 
+def _idle(executor: AgentExecutor, agent_id: str) -> dict[str, Any] | None:
+    """An admitted child may have accepted mail before its first task."""
+    owner = executor.owner
+    spec = owner.runtimes.get(agent_id) if owner else None
+    if not spec:
+        return None
+    return {
+        "agent_id": agent_id,
+        "runtime_id": spec.runtime_id,
+        "state": "idle",
+        "paused": executor.is_paused(agent_id),
+        "messaging": executor.messaging_status(agent_id, spec.runtime_id),
+    }
+
+
 def agent_status(
     executor: AgentExecutor | None, request: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -79,6 +94,8 @@ def agent_status(
                 executor.task_by_id(task_id) if task_id else executor.latest(agent_id)
             )
         if task is None or executor is None:
+            if executor and agent_id and (idle := _idle(executor, agent_id)):
+                return {"status": "ok", "agent": idle}
             return {"error": "agent_task_not_found", "id": identifier}
         record_observations(executor, {identifier: task})
         status = _status(executor, task, include_result=include)
@@ -98,15 +115,16 @@ def agent_status(
         return {"status": "ok", "agent": status}
     if executor is None:
         return {"status": "ok", "agents": {}}
-    return {
-        "status": "ok",
-        "agents": {
-            agent: _status(executor, record, include_result=include)
-            for agent in executor.observable_agents()
-            if (record := executor.latest(agent)) is not None
-        },
-        "stats": executor.get_stats(),
+    agents = {
+        agent: _status(executor, record, include_result=include)
+        for agent in executor.observable_agents()
+        if (record := executor.latest(agent)) is not None
     }
+    if executor.owner:
+        for agent in executor.owner.runtimes:
+            if executor.latest(agent) is None and (idle := _idle(executor, agent)):
+                agents[agent] = idle
+    return {"status": "ok", "agents": agents, "stats": executor.get_stats()}
 
 
 def _targets(

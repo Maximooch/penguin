@@ -6,6 +6,7 @@ import time
 from collections import defaultdict, deque
 from typing import Any
 
+from penguin.multi.delivery import deliver_step, has_pending_mail, process_step
 from penguin.system.state import MessageCategory
 
 __all__ = ["AgentMailbox"]
@@ -96,6 +97,7 @@ class AgentMailbox:
         ids = _session_ids(getattr(manager.conversation, "session", None))
         if not ids:
             return
+        deliver_step(agent_id, ids, manager)
         session_id = ids[0]
         for previous in ids[1:]:
             carried = self._pending.pop((agent_id, previous), None)
@@ -153,6 +155,8 @@ class AgentMailbox:
 
     def note_progress(self, agent_id: str, session_id: str, phase: str) -> None:
         """Record a model/tool step boundary for status diagnostics."""
+        if phase == "step_completed":
+            process_step(agent_id, session_id)
         self._progress.setdefault(agent_id, {}).update(
             session_id=session_id, last_progress_at=time.time(), phase=phase
         )
@@ -164,10 +168,10 @@ class AgentMailbox:
             agent_id: Recipient agent.
             session: The agent's current session object, or a session id.
         """
+        ids = _session_ids(session)
         return any(
-            self._pending.get((agent_id, session_id))
-            for session_id in _session_ids(session)
-        )
+            self._pending.get((agent_id, session_id)) for session_id in ids
+        ) or has_pending_mail(agent_id, ids)
 
     def remove(self, agent_id: str) -> None:
         """Drop stale queues when an agent is explicitly unregistered."""

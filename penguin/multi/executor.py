@@ -14,13 +14,15 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from penguin.multi.aggregation import forget_child, record_child
+from penguin.multi.aggregation import active_root_turn, forget_child, record_child
+from penguin.multi.diagnostics import ChildAttempts, ChildMetrics
 from penguin.multi.outcomes import (
     AgentExecutionOutcome,
     AgentState,
     ChildExecutionOutcome,
     classify_agent_result,
 )
+from penguin.multi.progress import execution_ids, record_observation
 from penguin.multi.records import AgentTaskRecord
 from penguin.multi.scheduler import ChildScheduler, ChildSlot
 
@@ -64,9 +66,14 @@ class AgentTask:
     persistence_error: bool = False
     stored_outcome: ChildExecutionOutcome | None = None
     ancestors: tuple[str, ...] = ()
+    parent_turn_id: str | None = field(default_factory=lambda: active_root_turn()[2])
     slot: ChildSlot | None = field(default=None, repr=False)
     raw_result: Any = None
     ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    attempts: ChildAttempts = field(default_factory=ChildAttempts, repr=False)
+    execution_ids: tuple[str | None, str | None] = field(
+        default_factory=execution_ids, repr=False
+    )
 
     @property
     def task_id(self) -> str:
@@ -93,6 +100,7 @@ class AgentTask:
             metadata={"runtime_id": record.runtime_id, "session_id": record.session_id},
         )
         task._task_id = record.task_id
+        task.parent_turn_id = record.parent_turn_id
         return task
 
 
@@ -154,6 +162,7 @@ class AgentExecutor:
         self.owner: AgentTreeController | None = None
         self._closing = False
         self.scheduler = scheduler or ChildScheduler(max_concurrent)
+        self.metrics = ChildMetrics()
         self._max_concurrent = self.scheduler.limit
         self._tasks: dict[str, AgentTask] = {}
         self._history: dict[str, AgentTask] = {}
@@ -304,6 +313,14 @@ class AgentExecutor:
             record.persistence_error = True
             logger.error(
                 "Child task result pending persistence task_id=%s cause=%s",
+                record.task_id,
+                type(error).__name__,
+            )
+        try:
+            self.metrics.settle(record, self.scheduler.stats())
+        except Exception as error:
+            logger.warning(
+                "Child diagnostics unavailable task_id=%s cause=%s",
                 record.task_id,
                 type(error).__name__,
             )
@@ -470,13 +487,6 @@ class AgentExecutor:
             if isinstance(error, TimeoutError):
                 await self._stop_work(agent_task)
             self._settle(agent_task, classify_agent_result(error))
-            logger.error(
-                "Child task ended agent_id=%s task_id=%s state=%s cause=%s",
-                agent_task.agent_id,
-                agent_task.task_id,
-                agent_task.state.value,
-                type(error).__name__,
-            )
         finally:
             _CURRENT_AGENT_TASK.reset(token)
 
@@ -554,12 +564,17 @@ class AgentExecutor:
             ):
                 raise ValueError("A child cannot wait on itself or an ancestor")
             slot = current.slot
+        store = self.owner.store if self.owner and slot else None
+        if store and current:
+            record_observation(store, self.owner.root_id, current.task_id, "waiting")
         async with slot.observe(bounded=timeout is not None) if slot else nullcontext():
             done, pending = await asyncio.wait(
                 tasks,
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED if first else asyncio.ALL_COMPLETED,
             )
+        if store and current:
+            record_observation(store, self.owner.root_id, current.task_id, "checkpoint")
         return bool(done) if first else not pending
 
     async def wait_for_change(
@@ -594,12 +609,34 @@ class AgentExecutor:
             return None
         return self.status_for(agent_task)
 
-    def status_for(self, agent_task: AgentTask) -> dict[str, Any]:
-        """Read one attempt without redirecting stale callers to its replacement."""
-
+    def messaging_status(
+        self, agent_id: str, runtime_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Merge live progress with the selected durable recipient's queue."""
+        from penguin.multi.inbox import AgentInbox
         from penguin.multi.mailbox import AgentMailbox
 
         mailbox = getattr(getattr(self._core, "engine", None), "agent_mailbox", None)
+        live = mailbox.status(agent_id) if isinstance(mailbox, AgentMailbox) else None
+        owner = self.owner
+        spec = owner.runtimes.get(agent_id) if owner else None
+        if not owner or not owner.store:
+            return live
+        if not spec:
+            return None if runtime_id else live
+        if runtime_id and runtime_id != spec.runtime_id:
+            return None
+        saved = AgentInbox(owner.store, owner.root_id, spec.runtime_id).status()
+        if live:
+            saved["queued_messages"] += live["queued_messages"]
+            if not saved["last_delivered_message_id"]:
+                saved["last_delivered_message_id"] = live.get(
+                    "last_delivered_message_id"
+                )
+        return {**(live or {}), **saved}
+
+    def status_for(self, agent_task: AgentTask) -> dict[str, Any]:
+        """Read one attempt without redirecting stale callers to its replacement."""
         agent_id = agent_task.agent_id
         return {
             "outcome": ChildExecutionOutcome.observe(agent_task).to_dict(),
@@ -620,9 +657,7 @@ class AgentExecutor:
             "metadata": agent_task.metadata,
             "started_at": agent_task.started_at,
             "finished_at": agent_task.finished_at,
-            "messaging": mailbox.status(agent_id)
-            if isinstance(mailbox, AgentMailbox)
-            else None,
+            "messaging": self.messaging_status(agent_id, agent_task.runtime_id),
         }
 
     def get_all_status(self) -> dict[str, dict[str, Any]]:
@@ -774,6 +809,7 @@ class AgentExecutor:
             "total_agents": len(self._tasks),
             "state_counts": state_counts,
             "scheduler": scheduler,
+            "metrics": self.metrics.snapshot(),
             "semaphore_value": scheduler["available"],
         }
 

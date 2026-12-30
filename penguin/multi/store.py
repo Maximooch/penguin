@@ -13,6 +13,16 @@ from pathlib import Path
 from threading import local
 from typing import TYPE_CHECKING, Any
 
+from penguin.multi.inbox import (
+    create_inbox_table,
+    expire_runtime_messages,
+    settle_task_messages,
+)
+from penguin.multi.progress import (
+    announce_child,
+    create_progress_table,
+    transition_child,
+)
 from penguin.multi.records import AgentRuntimeSpec, AgentTaskRecord
 from penguin.system.process_owner import owner_has_exited
 
@@ -81,6 +91,8 @@ class AgentStore:
                         runtime TEXT NOT NULL
                     )"""
                 )
+                create_progress_table(connection)
+                create_inbox_table(connection)
                 self._local.connection = connection
                 try:
                     yield connection
@@ -177,6 +189,7 @@ class AgentStore:
             )
             if retired.rowcount != 1:
                 raise ValueError("Agent has active tasks, children or no longer exists")
+            expire_runtime_messages(db, spec.runtime_id)
             if spec.environment_id:
                 # Local CLI and live controls share this idle-leaf guard. A
                 # failed checkout retirement rolls back the runtime deletion.
@@ -207,6 +220,7 @@ class AgentStore:
                 )
                 if inserted.rowcount != 1:
                     raise ValueError("Agent is paused or no longer registered")
+                announce_child(db, record)
         except sqlite3.IntegrityError as error:
             raise ValueError("Agent already has an active task") from error
 
@@ -234,7 +248,10 @@ class AgentStore:
                     os.getpid(),
                 ),
             )
+            if changed.rowcount:
+                transition_child(db, record)
             if changed.rowcount and record.outcome.terminal_outcome:
+                settle_task_messages(db, record)
                 db.execute(
                     "DELETE FROM agent_cancellations WHERE task = ?", (record.task_id,)
                 )
@@ -330,6 +347,8 @@ class AgentStore:
                     ),
                 )
                 if changed.rowcount:
+                    transition_child(db, settled)
+                    settle_task_messages(db, settled)
                     db.execute(
                         "DELETE FROM agent_cancellations WHERE task = ?", (row["task"],)
                     )
