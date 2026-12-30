@@ -13,6 +13,7 @@ from penguin.runtime.evidence import record_usage, record_validation
 from penguin.runtime.execution import execute_claim
 
 from .claims import acquire_task
+from .exceptions import VerificationPending
 from .gate_commands import run_recipe
 from .manager import ProjectManager
 from .task_executor import ProjectTaskExecutor
@@ -309,6 +310,10 @@ class WorkflowOrchestrator:
                     "message": f"Task in unexpected state {updated_task.status.value}"
             }
             
+        except VerificationPending as pending:
+            workflow_result["run_id"] = pending.run_id
+            workflow_result["final_status"] = "awaiting_verification"
+            return workflow_result
         except asyncio.CancelledError:
             # A cancelled run is not a failed task. Hand it back so it can be
             # picked up again instead of staying RUNNING with no owner.

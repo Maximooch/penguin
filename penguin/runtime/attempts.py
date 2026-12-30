@@ -179,6 +179,12 @@ def record_task_transition(
     run = claim_attempt(db, storage, task.id)
     if run is None:
         return
+    if run.status_reason == "awaiting_verification":
+        if status != "pending_review":
+            from .actions import close_actions
+
+            close_actions(db, run.job_id, "cancelled", task.updated_at)
+        db.execute("DELETE FROM verification_submissions WHERE run_id=?", (run.job_id,))
     if status == "pending_review" and (
         run.cancel_requested or run.status not in {"running", "completed", "succeeded"}
     ):

@@ -18,6 +18,7 @@ from penguin.config import (
     NEED_USER_CLARIFICATION_PHRASE,
 )
 from penguin.project.claims import scheduled_task
+from penguin.project.exceptions import VerificationPending
 from penguin.runtime.attempts import active_run
 from penguin.runtime.evidence import observed_changes
 from penguin.runtime.execution import execute_attempt, execute_claim
@@ -873,17 +874,31 @@ class RunMode:
                         and task_result.get("completion_type") == "pending_review"
                     )
                     if review_ready and project_manager:
-                        await project_manager.mark_task_execution_ready_for_review_async(
-                            task_id=task_id,
-                            executor_id="runmode",
-                            response=task_result.get("message", ""),
-                            task_prompt=f"RunMode execution: {task_data['name']}",
-                            context={
-                                "source": "runmode_continuous",
-                                **observed_changes(task_result),
-                            },
-                            **({"claim_id": claim.owner} if claim.owner else {}),
-                        )
+                        try:
+                            submit = project_manager.mark_task_execution_ready_for_review_async
+                            await submit(
+                                task_id=task_id,
+                                executor_id="runmode",
+                                response=task_result.get("message", ""),
+                                task_prompt=f"RunMode execution: {task_data['name']}",
+                                context={
+                                    "source": "runmode_continuous",
+                                    **observed_changes(task_result),
+                                },
+                                **({"claim_id": claim.owner} if claim.owner else {}),
+                            )
+                        except VerificationPending as pending:
+                            await self._emit_event(
+                                {
+                                    "type": "status",
+                                    "status_type": "task_awaiting_verification",
+                                    "data": {
+                                        "task_id": task_id,
+                                        "run_id": pending.run_id,
+                                    },
+                                }
+                            )
+                            continue
                 if review_ready:
                     await self._emit_event(
                         {

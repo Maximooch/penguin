@@ -11,7 +11,7 @@ from .attempts import claim_attempt, is_local_operator
 from .lifecycle.review import Evidence
 from .persistence import append_event
 from .runs import public_status
-from .verification import Acceptance, assess, verify
+from .verification import Acceptance, OperatorCheckRequired, assess, verify
 
 if TYPE_CHECKING:
     import sqlite3
@@ -60,6 +60,8 @@ def completion(storage: ProjectStorage, run_id: str) -> Completion | None:
         db.execute("BEGIN")
         row = db.execute(
             """SELECT r.kind,r.status,r.task_id,v.decision,
+               EXISTS(SELECT 1 FROM verification_submissions
+                      WHERE run_id=r.job_id) AS awaiting,
                (SELECT COUNT(*) FROM run_actions WHERE run_id=r.job_id
                 AND review_required=1) AS unresolved
                FROM runtime_jobs r LEFT JOIN run_reviews v ON v.run_id=r.job_id
@@ -93,6 +95,8 @@ def completion(storage: ProjectStorage, run_id: str) -> Completion | None:
         review = row["decision"] or (
             "pending" if row["status"] == "pending_review" else "none"
         )
+        if row["awaiting"]:
+            review = "awaiting_verification"
         return Completion(
             run_id,
             public_status(row["status"]),
@@ -104,11 +108,19 @@ def completion(storage: ProjectStorage, run_id: str) -> Completion | None:
 
 
 def prepare_file_review(
-    storage: ProjectStorage, task_id: str, reference: str | None
+    storage: ProjectStorage,
+    task: Task,
+    *,
+    executor_id: str,
+    task_prompt: str | None,
+    response: str,
+    context: dict[str, Any],
 ) -> None:
     """Run passive readers on first submission. Never execute code on worker input."""
-    from penguin.project.exceptions import StateTransitionError
+    from penguin.project.exceptions import StateTransitionError, VerificationPending
 
+    task_id = task.id
+    reference = context.get("run_id")
     with storage._get_connection() as db:
         if not db.execute(
             "SELECT 1 FROM verification_plans WHERE task_id=?", (task_id,)
@@ -132,6 +144,14 @@ def prepare_file_review(
             return
     try:
         verify(storage, run_id, files_only=True)
+    except OperatorCheckRequired as exc:
+        if claim:
+            from .submissions import await_verification
+
+            await_verification(
+                storage, task, claim, executor_id, task_prompt, response, context
+            )
+        raise VerificationPending(task_id, run_id) from exc
     except (ValueError, OSError, RuntimeError) as exc:
         raise StateTransitionError(
             "Review requires current operator verification for this Run",
@@ -142,7 +162,11 @@ def prepare_file_review(
 
 
 def verified_evidence(
-    acceptance: Acceptance, prior: list[Evidence], *, recipe: str | None
+    acceptance: Acceptance,
+    prior: list[Evidence],
+    *,
+    recipe: str | None,
+    reported_change: bool,
 ) -> list[Evidence]:
     """Bridge successful reader and regression evidence into the task contract."""
     if not acceptance.required or acceptance.status != "verified":
@@ -150,6 +174,17 @@ def verified_evidence(
     present = {e.evidence_type for e in prior}
     items = []
     results = acceptance.checks
+    changed = sorted(
+        {name for c in results for name in c.details.get("changed_files", [])}
+    )
+    if changed and not reported_change and "change" not in present:
+        items.append(
+            Evidence(
+                "change",
+                "recorded",
+                {"paths": changed, "summary": "Compared with the approved base."},
+            )
+        )
     if "test" not in present:
         count = sum(c.counts.get("executed", 1) for c in results)
         items.append(

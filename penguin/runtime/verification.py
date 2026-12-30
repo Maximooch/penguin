@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Acceptance",
     "CheckResult",
+    "OperatorCheckRequired",
     "approve_checks",
     "assess",
     "ensure_verification_schema",
@@ -46,6 +47,10 @@ __all__ = [
 ]
 
 _CONTROL_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+
+
+class OperatorCheckRequired(ValueError):
+    """A check would execute project code and needs an explicit local request."""
 
 
 class _Record(BaseModel):
@@ -118,6 +123,12 @@ def ensure_verification_schema(db: sqlite3.Connection) -> None:
         """CREATE TABLE IF NOT EXISTS run_reviews (
             run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, decision TEXT NOT NULL,
             report_id TEXT, decided_at TEXT, reviewer TEXT
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS verification_submissions (
+            run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE,
+            request_json TEXT NOT NULL
         )"""
     )
 
@@ -389,7 +400,7 @@ def verify(
     if tuple(c.criterion for c in plan.checks) != criteria:
         raise ValueError("Approved criteria changed")
     if files_only and any(isinstance(c, CodeCheck) for c in plan.checks):
-        raise ValueError("Code checks require explicit local operator verification")
+        raise OperatorCheckRequired("Code checks require local verification")
     layout = _control(storage, root)
     results = tuple(
         _measure(check, pin, root, layout.workspace, index)

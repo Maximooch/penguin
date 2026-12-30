@@ -7,10 +7,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from penguin.project import ProjectManager
-from penguin.project.exceptions import StateTransitionError
+from penguin.project import ProjectManager, TaskStatus
+from penguin.project.claims import scheduled_task
+from penguin.project.exceptions import StateTransitionError, VerificationPending
 from penguin.runtime import code_verifier
 from penguin.runtime.attempts import bind_attempt
+from penguin.runtime.execution import execute_attempt
+from penguin.runtime.recovery import recovery_sweep
+from penguin.runtime.submissions import submit_verified_run
 from penguin.runtime.verifiers import CodeCheck, FileCheck, capture, check_file
 
 if TYPE_CHECKING:
@@ -142,7 +146,7 @@ def test_invalid_test_observations_do_not_pass(
     assert result.outcome != "passed" and result.reason == reason
 
 
-def test_approval_pins_the_validator_and_the_exact_revision(
+async def test_approval_pins_the_validator_and_the_exact_revision(
     tmp_path: Path,
     code_project: tuple[Path, CodeCheck],
     monkeypatch: pytest.MonkeyPatch,
@@ -163,12 +167,30 @@ def test_approval_pins_the_validator_and_the_exact_revision(
         with pytest.raises(ValueError, match="worker root"):
             manager.runs.approve_checks(task.id, [local])
     manager.runs.approve_checks(task.id, [check])
-    manager.claim_task(task.id, owner="worker")
-    [run] = manager.runs.list()
-    with bind_attempt("worker"), pytest.raises(PermissionError):
-        manager.runs.verify(run.run_id)
-    with pytest.raises(StateTransitionError, match="operator verification"):
-        manager.mark_task_execution_ready_for_review(task.id, claim_id="worker")
+    async with scheduled_task(manager, task.id) as claim:
+        [run] = manager.runs.list()
+        with bind_attempt("worker"), pytest.raises(PermissionError):
+            manager.runs.verify(run.run_id)
+        with pytest.raises(VerificationPending, match="operator verification"):
+            manager.mark_task_execution_ready_for_review(
+                task.id, claim_id=claim.owner, response="private finished work"
+            )
+    manager = ProjectManager(tmp_path / "workspace")
+    monkeypatch.setattr("penguin.runtime.recovery.owner_has_exited", lambda _: True)
+    assert recovery_sweep(manager.storage).repaired == 0
+    assert manager.get_task(task.id).status == TaskStatus.RUNNING
+    assert not manager.claim_task(task.id, owner="replacement")
+    status = manager.runs.completion(run.run_id)
+    assert status.execution == "succeeded" and status.review == "awaiting_verification"
+    assert "private" not in str(status.public_view())
+    with pytest.raises(ValueError, match="verified evidence"):
+        submit_verified_run(manager, run.run_id)
+
+    async def duplicate() -> dict[str, str]:
+        pytest.fail("Waiting for verification cannot launch the worker again")
+
+    blocked = await execute_attempt(manager, task, duplicate)
+    assert blocked["message"] == "awaiting_verification"
     approved = check.validator.read_bytes()
     check.validator.write_text("raise AssertionError")
     with monkeypatch.context() as patch:
@@ -182,13 +204,14 @@ def test_approval_pins_the_validator_and_the_exact_revision(
     _git(root, "commit", "--allow-empty", "-qm", "Different revision")
     assert manager.runs.completion(run.run_id).acceptance.status == "stale"
     with pytest.raises(StateTransitionError, match="verification is stale"):
-        manager.mark_task_execution_ready_for_review(task.id, claim_id="worker")
+        manager.mark_task_execution_ready_for_review(task.id, claim_id=claim.owner)
     latest = manager.runs.verify(run.run_id)
     assert latest.status == "verified"
     assert latest.checks[0].revision != result.checks[0].revision
-    pending = manager.mark_task_execution_ready_for_review(
-        task.id, claim_id="worker", context={"changed_files": ["app.py"]}
-    )
+    pending = submit_verified_run(manager, run.run_id)
+    assert pending.execution_history[-1].response == "private finished work"
+    assert manager.runs.completion(run.run_id).review == "pending"
+    assert len(manager.runs.list()) == 1
     pending.approve("reviewer")
     check.validator.write_text("pass")
     with pytest.raises(StateTransitionError, match="Verification changed"):

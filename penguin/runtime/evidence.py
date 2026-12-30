@@ -508,6 +508,10 @@ def admit_review(
     }:
         raise rejected("The current Run cannot submit review evidence")
 
+    if db.execute(
+        "SELECT 1 FROM run_reviews WHERE run_id=?", (run.job_id,)
+    ).fetchone():
+        raise rejected("This Run was already submitted for review")
     acceptance = assess(db, storage, run.job_id, task.id)
     if acceptance.required and (
         acceptance.status != "verified"
@@ -531,7 +535,15 @@ def admit_review(
             or any(record.evidence_type == "change" for record in prior)
         ),
     )
-    verified = verified_evidence(acceptance, prior, recipe=policy.recipe)
+    verified = verified_evidence(
+        acceptance,
+        prior,
+        recipe=policy.recipe,
+        reported_change=bool(
+            context.get("changed_files")
+            or (isinstance(reports, dict) and "change" in reports)
+        ),
+    )
     items = [
         *verified,
         *_review_items(policy, execution, run, context, [*prior, *verified]),

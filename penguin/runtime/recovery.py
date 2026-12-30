@@ -126,6 +126,10 @@ def _reconcile_task(
     ).fetchone()
     if not row:
         return False
+    if db.execute(
+        "SELECT 1 FROM verification_submissions WHERE run_id=?", (run.job_id,)
+    ).fetchone():
+        return False
     current = claim_attempt(db, storage, run.task_id)
     if not current or current.job_id != run.job_id:
         _defer(db, run, now, "newer_claim")

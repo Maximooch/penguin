@@ -461,7 +461,10 @@ class ProjectManager:
         with self.storage._get_connection() as db:
             run = claim_attempt(db, self.storage, task.id)
         if run and run.claim_id == owner:
-            if run.status == "waiting_input":
+            if (
+                run.status == "waiting_input"
+                or run.status_reason == "awaiting_verification"
+            ):
                 return False
             if run.status in {"timed_out", "stale"}:
                 target = TaskStatus.FAILED
@@ -591,7 +594,14 @@ class ProjectManager:
                 task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
             )
         previous, version = task.status, task.updated_at
-        prepare_file_review(self.storage, task.id, (context or {}).get("run_id"))
+        prepare_file_review(
+            self.storage,
+            task,
+            executor_id=executor_id,
+            task_prompt=task_prompt,
+            response=response,
+            context=context or {},
+        )
         if not task.get_current_execution():
             task.start_execution(
                 executor_id=executor_id,

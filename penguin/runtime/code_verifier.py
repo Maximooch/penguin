@@ -226,6 +226,11 @@ def check_code(check: CodeCheck, snapshot: Snapshot, root: Path) -> Finding:
             }
             details = {
                 "base_revision": check.base_revision,
+                "changed_files": sorted(
+                    name
+                    for name, data in snapshot.files.items()
+                    if baseline.get(name) != data
+                ),
                 "baseline": sorted(old.failed),
                 "remaining": sorted(new.failed),
                 "regression": check.regression,

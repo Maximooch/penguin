@@ -60,6 +60,10 @@ def _begin(
         db.execute("BEGIN IMMEDIATE")
         if action_hold(db, f"task:{task.id}"):
             raise RunStopped(Decision("interrupted", "action_requires_review"))
+        if db.execute(
+            "SELECT 1 FROM verification_submissions WHERE task_id=?", (task.id,)
+        ).fetchone():
+            raise RunStopped(Decision("interrupted", "awaiting_verification"))
         if answer_version is not None:
             changed = db.execute(
                 "UPDATE tasks SET metadata=?, updated_at=? WHERE id=? AND updated_at=? "

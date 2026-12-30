@@ -53,6 +53,19 @@ class StateTransitionError(TaskError):
         super().__init__(message, task_id)
 
 
+class VerificationPending(StateTransitionError):
+    """Execution is complete but needs local verification before review."""
+
+    def __init__(self, task_id: str, run_id: str) -> None:
+        self.run_id = run_id
+        super().__init__(
+            f"Run {run_id} is awaiting local operator verification",
+            "running",
+            "pending_review",
+            task_id,
+        )
+
+
 class ResourceConstraintError(TaskError):
     """Exception for resource constraint violations."""
     
@@ -79,4 +92,4 @@ class DuplicateError(Exception):
     def __init__(self, message: str, entity_type: str, identifier: str):
         self.entity_type = entity_type
         self.identifier = identifier
-        super().__init__(message) 
+        super().__init__(message)
