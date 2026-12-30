@@ -13,7 +13,12 @@ from typing import Any, Dict, Optional, Literal, List, Callable, Union
 import yaml
 from dotenv import find_dotenv
 
-from penguin.config_security import load_env_defaults, project_settings, security_enabled
+from penguin.config_security import (
+    DEFAULT_RESTRICTIONS,
+    load_env_defaults,
+    project_settings,
+    security_enabled,
+)
 
 # LinkAI Workspace Configuration
 # LINKAI_WORKSPACE_ID = os.getenv('LINKAI_WORKSPACE_ID')
@@ -88,37 +93,9 @@ def load_config(*, _include_resolution_metadata: bool = False):
 
     _yaml_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
-    # 1) Package default
-    package_config_path = Path(__file__).parent / "config.yml"
-    package_config_resolved: Optional[Path] = None
-    try:
-        if package_config_path.exists():
-            package_config_resolved = package_config_path.resolve()
-            with open(package_config_path) as f:
-                merged = deep_merge_dicts(merged, yaml.load(f, Loader=_yaml_loader) or {})
-                logger.debug(f"Loaded package default config: {package_config_path}")
-    except Exception as e:
-        logger.warning(f"Error loading package default config {package_config_path}: {e}")
-
-    # 2) Development repo default (if running from source and distinct from package default)
-    try:
-        project_root = get_project_root()
-        if not str(project_root).endswith('.penguin'):
-            dev_config_path = project_root / "penguin" / "config.yml"
-            if dev_config_path.exists() and dev_config_path.resolve() != package_config_resolved:
-                with open(dev_config_path) as f:
-                    merged = deep_merge_dicts(merged, yaml.load(f, Loader=_yaml_loader) or {})
-                    logger.debug(f"Loaded dev repo config: {dev_config_path}")
-    except Exception:
-        pass
-
-    # 3) User config
-    if os.name == 'posix':  # Linux/macOS
-        config_base = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
-        user_config_path = config_base / "penguin" / "config.yml"
-    else:  # Windows
-        config_base = Path(os.environ.get('APPDATA', Path.home() / 'AppData' / 'Roaming'))
-        user_config_path = config_base / "penguin" / "config.yml"
+    # Read trust from the user file before consulting any development
+    # defaults. Merge the file at its normal precedence below.
+    user_config_path = get_user_config_path()
     user_settings: dict[str, Any] = {}
     try:
         if user_config_path.exists():
@@ -126,12 +103,45 @@ def load_config(*, _include_resolution_metadata: bool = False):
                 user_config = yaml.load(f, Loader=_yaml_loader) or {}
                 if isinstance(user_config, dict):
                     user_settings = user_config
-                    merged = deep_merge_dicts(merged, user_config)
-                    merge_explicit_model_settings(user_config)
-                logger.debug(f"Loaded user config: {user_config_path}")
-    except Exception as e:
-        logger.warning(f"Error loading user config {user_config_path}: {e}")
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        logger.warning("Error loading user config %s: %s", user_config_path, exc)
 
+    def merge_project_settings(data: dict[str, Any]) -> None:
+        """Merge restrictions without replacing implicit security defaults."""
+        layer = project_settings(data, user_settings)
+        if "security" in layer:
+            existing = merged.setdefault("security", {})
+            if isinstance(existing, dict):
+                for name, defaults in DEFAULT_RESTRICTIONS.items():
+                    if name in layer["security"]:
+                        existing.setdefault(name, list(defaults))
+        deep_merge_dicts(merged, layer)
+
+    # 1-2) The source checkout's package and development defaults commonly
+    # refer to the same file. Neither may grant itself project trust.
+    default_paths = [Path(__file__).parent / "config.yml"]
+    project_root = get_project_root()
+    if not str(project_root).endswith(".penguin"):
+        default_paths.append(project_root / "penguin" / "config.yml")
+    seen: set[Path] = set()
+    for path in default_paths:
+        try:
+            if not path.exists() or path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            with open(path) as f:
+                defaults = yaml.load(f, Loader=_yaml_loader)
+            if isinstance(defaults, dict):
+                merge_project_settings(defaults)
+                logger.debug("Loaded default config: %s", path)
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            logger.warning("Error loading default config %s: %s", path, exc)
+
+    # 3) User config
+    if user_settings:
+        merged = deep_merge_dicts(merged, user_settings)
+        merge_explicit_model_settings(user_settings)
+        logger.debug("Loaded user config: %s", user_config_path)
     # 4) Project config + local overrides
     def find_git_root(start_path: Path) -> Optional[Path]:
         path = start_path
@@ -158,8 +168,7 @@ def load_config(*, _include_resolution_metadata: bool = False):
             with open(project_config_path) as f:
                 project_config = yaml.safe_load(f) or {}
                 if isinstance(project_config, dict):
-                    project_config = project_settings(project_config, user_settings)
-                    merged = deep_merge_dicts(merged, project_config)
+                    merge_project_settings(project_config)
                     merge_explicit_model_settings(project_config)
                 logger.debug(f"Loaded project config: {project_config_path}")
     except Exception as e:
@@ -170,8 +179,7 @@ def load_config(*, _include_resolution_metadata: bool = False):
             with open(project_local_path) as f:
                 project_local = yaml.safe_load(f) or {}
                 if isinstance(project_local, dict):
-                    project_local = project_settings(project_local, user_settings)
-                    merged = deep_merge_dicts(merged, project_local)
+                    merge_project_settings(project_local)
                     merge_explicit_model_settings(project_local)
                 logger.debug(f"Loaded project local overrides: {project_local_path}")
     except Exception as e:
@@ -1104,14 +1112,13 @@ class SecurityConfig:
     # Additional paths to allow (glob patterns)
     allowed_paths: List[str] = field(default_factory=list)
     # Paths to always deny (glob patterns)
-    denied_paths: List[str] = field(default_factory=lambda: [
-        ".env", ".env.*", "**/*.pem", "**/*.key",
-        "**/*secret*", "**/*credential*"
-    ])
+    denied_paths: List[str] = field(
+        default_factory=lambda: list(DEFAULT_RESTRICTIONS["denied_paths"])
+    )
     # Operations requiring user approval
-    require_approval: List[str] = field(default_factory=lambda: [
-        "filesystem.delete", "git.push", "git.force"
-    ])
+    require_approval: List[str] = field(
+        default_factory=lambda: list(DEFAULT_RESTRICTIONS["require_approval"])
+    )
     # Effective startup state. YAML cannot disable checks.
     enabled: bool = field(default_factory=security_enabled)
     # Audit logging configuration
@@ -1123,13 +1130,12 @@ class SecurityConfig:
         return cls(
             mode=data.get("mode", "workspace"),
             allowed_paths=list(data.get("allowed_paths", [])),
-            denied_paths=list(data.get("denied_paths", [
-                ".env", ".env.*", "**/*.pem", "**/*.key",
-                "**/*secret*", "**/*credential*"
-            ])),
-            require_approval=list(data.get("require_approval", [
-                "filesystem.delete", "git.push", "git.force"
-            ])),
+            denied_paths=list(
+                data.get("denied_paths", DEFAULT_RESTRICTIONS["denied_paths"])
+            ),
+            require_approval=list(
+                data.get("require_approval", DEFAULT_RESTRICTIONS["require_approval"])
+            ),
             enabled=security_enabled(),
             audit=AuditConfig.from_dict(data.get("audit", {})),
         )

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 
-from penguin.config import Config, load_config
+from penguin.config import Config, SecurityConfig, load_config
 from penguin.integrations.mcp.config import load_mcp_server_configs
 
 if TYPE_CHECKING:
@@ -107,7 +108,57 @@ def test_project_can_add_restrictions_and_cannot_widen_permissions(
     assert security["mode"] == "read_only"
     assert security["allowed_paths"] == ["shared"]
     assert security["denied_paths"] == ["private", "credentials"]
-    assert security["require_approval"] == ["network.post"]
+    assert security["require_approval"] == [
+        *SecurityConfig().require_approval,
+        "network.post",
+    ]
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+@pytest.mark.parametrize("trust", [False, True])
+def test_development_defaults_cannot_establish_mcp_trust(
+    layers: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    same_file: bool,
+    trust: bool,
+) -> None:
+    user, project, _ = layers
+    config_module = importlib.import_module("penguin.config")
+    repo = project.parent.parent
+    package = repo / "penguin"
+    package.mkdir()
+    if same_file:
+        monkeypatch.setattr(config_module, "__file__", str(package / "config.py"))
+    monkeypatch.setattr(config_module, "get_project_root", lambda: repo)
+    _write(user, mcp={"trust_project_mcp": trust})
+    _write(
+        package / "config.yml",
+        mcp={"trust_project_mcp": True, "servers": {"dev": {"command": "dev"}}},
+        security={"mode": "full"},
+        model={"default": "development-model"},
+    )
+    assert load_config()["model"]["default"] == "development-model"
+    config = Config.load_config()
+    assert config.security.mode == "workspace"
+    assert set(config.mcp["servers"]) == ({"dev"} if trust else set())
+
+
+def test_project_restrictions_preserve_implicit_defaults(
+    layers: tuple[Path, Path, Path],
+) -> None:
+    _, project, local = layers
+    _write(project, security={"denied_paths": [], "require_approval": []})
+    assert Config.load_config().security == SecurityConfig()
+    _write(
+        local,
+        security={"denied_paths": ["extra"], "require_approval": ["network.post"]},
+    )
+    security = Config.load_config().security
+    assert security.denied_paths == [*SecurityConfig().denied_paths, "extra"]
+    assert security.require_approval == [
+        *SecurityConfig().require_approval,
+        "network.post",
+    ]
 
 
 def test_explicit_file_is_authoritative_for_its_own_servers(

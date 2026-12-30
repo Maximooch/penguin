@@ -8,9 +8,26 @@ from typing import Any
 
 from dotenv import dotenv_values
 
-__all__ = ["load_env_defaults", "project_settings", "security_enabled"]
+__all__ = [
+    "DEFAULT_RESTRICTIONS",
+    "load_env_defaults",
+    "project_settings",
+    "security_enabled",
+]
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_RESTRICTIONS = {
+    "denied_paths": (
+        ".env",
+        ".env.*",
+        "**/*.pem",
+        "**/*.key",
+        "**/*secret*",
+        "**/*credential*",
+    ),
+    "require_approval": ("filesystem.delete", "git.push", "git.force"),
+}
 
 # Neither a project .env nor an automatically loaded user .env may opt into
 # YOLO or redirect a later config lookup to a file under project control.
@@ -19,6 +36,10 @@ _PROCESS_ONLY = frozenset(
         "APPDATA",
         "HOME",
         "PENGUIN_CONFIG_PATH",
+        "PENGUIN_CWD",
+        "PENGUIN_PROJECT_ROOT",
+        "PENGUIN_ROOT",
+        "PENGUIN_WORKSPACE",
         "PENGUIN_YOLO",
         "USERPROFILE",
         "XDG_CONFIG_HOME",
@@ -90,11 +111,11 @@ def project_settings(data: dict[str, Any], user: dict[str, Any]) -> dict[str, An
     # Projects may narrow permissions. Only trusted layers can widen them.
     security = settings.pop("security", None)
     if isinstance(security, dict):
-        restrictions = {
-            key: security[key]
-            for key in ("denied_paths", "require_approval")
-            if key in security
-        }
+        restrictions: dict[str, Any] = {}
+        for key in DEFAULT_RESTRICTIONS:
+            values = security.get(key)
+            if isinstance(values, list) and values:
+                restrictions[key] = [item for item in values if isinstance(item, str)]
         if security.get("mode") == "read_only":
             restrictions["mode"] = "read_only"
         if restrictions:
