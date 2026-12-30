@@ -29,7 +29,6 @@ from contextlib import suppress
 import tempfile
 import time
 import uuid
-from urllib.parse import unquote, urlparse
 import websockets
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -112,6 +111,7 @@ from penguin.web.schemas.session_goal import (
     SessionGoalUpdateRequest,
 )
 from penguin.web.services import session_admission
+from penguin.web.services.file_urls import local_file_url
 from penguin.web.services import session_goal as session_goal_service
 from penguin.web.services.session_goal_command import (
     execute_session_goal_command,
@@ -1279,17 +1279,15 @@ def _resolve_context_file_path(
     if candidate.startswith("data:"):
         return None
 
-    parsed = urlparse(candidate)
-    if parsed.scheme in {"http", "https"}:
-        return None
-    if parsed.scheme == "file":
-        if not parsed.path:
+    if candidate.lower().startswith("file:"):
+        local = local_file_url(candidate)
+        if not local:
             return None
-        candidate = unquote(parsed.path)
+        candidate = local
     elif "://" in candidate:
         return None
-
-    candidate = candidate.split("#", 1)[0].split("?", 1)[0].strip()
+    else:
+        candidate = candidate.split("#", 1)[0].split("?", 1)[0].strip()
     if not candidate:
         return None
 
@@ -1328,6 +1326,8 @@ def _normalize_context_files(
             continue
 
         resolved = _resolve_context_file_path(raw_value, directory=directory)
+        if not resolved and raw_value.lower().startswith("file:"):
+            continue
         candidate = resolved or raw_value
         if candidate in seen:
             continue
@@ -1522,9 +1522,11 @@ def _materialize_image_paths(
             continue
 
         candidate = value
-        if value.startswith("file://"):
-            parsed = urlparse(value)
-            candidate = unquote(parsed.path) if parsed.path else value
+        if value.lower().startswith("file:"):
+            local = local_file_url(value)
+            if not local:
+                continue
+            candidate = local
 
         if not value.startswith("data:"):
             if not os.path.isabs(candidate) and target_directory:

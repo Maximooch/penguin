@@ -9,10 +9,16 @@ from __future__ import annotations
 import json
 import os
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any
 
+from penguin.system.session_paths import is_indirect_path, is_session_id
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+__all__ = ["open_session", "search"]
 
 _MAX_RESULTS = 30
 _MAX_MESSAGES = 30
@@ -20,7 +26,9 @@ _MAX_TEXT = 4000
 _MAX_SESSION_BYTES = 16 * 1024 * 1024
 
 
-def _session_files(root: Path, agent_id: str | None = None) -> Iterator[tuple[str | None, Path]]:
+def _session_files(
+    root: Path, agent_id: str | None = None
+) -> Iterator[tuple[str | None, Path]]:
     """Yield root/child session candidates without following listed symlinks.
 
     Args:
@@ -35,29 +43,62 @@ def _session_files(root: Path, agent_id: str | None = None) -> Iterator[tuple[st
     """
     if agent_id == "":
         agent_id = None  # Optional native-tool string fields can arrive empty.
-    if agent_id is not None and (
-        not isinstance(agent_id, str) or not agent_id or agent_id in (".", "..")
-        or Path(agent_id).name != agent_id or "\\" in agent_id
-    ):
+    if agent_id is not None and not is_session_id(agent_id):
         raise ValueError("Invalid agent_id")
-    if not root.is_dir() or root.is_symlink():
+    if is_indirect_path(root.parent) or is_indirect_path(root) or not root.is_dir():
         return
     directories = [(None, root)] if agent_id is None else []
     if agent_id is None:
         directories.extend(
-            (child.name, child) for child in root.iterdir()
-            if child.is_dir() and not child.is_symlink()
+            (child.name, child)
+            for child in root.iterdir()
+            if is_session_id(child.name)
+            and not is_indirect_path(child)
+            and child.is_dir()
         )
     else:
         child = root / agent_id
-        if child.is_dir() and not child.is_symlink():
+        if not is_indirect_path(child) and child.is_dir():
             directories = [(agent_id, child)]
         else:
             directories = []
     for agent, directory in directories:
         for path in directory.glob("*.json"):
-            if path.name != "session_index.json" and not path.is_symlink() and path.is_file():
+            if (
+                is_session_id(path.stem)
+                and not is_indirect_path(path)
+                and path.is_file()
+            ):
                 yield agent, path
+
+
+@contextmanager
+def _open_archive_file(path: Path) -> Iterator[int]:
+    """Open each path component without following symlinks or junctions."""
+    if os.name == "nt":
+        from penguin.tools.core.windows_archive import open_archive_file
+
+        with open_archive_file(path) as descriptor:
+            yield descriptor
+        return
+
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    directory_flag = getattr(os, "O_DIRECTORY", None)
+    if nofollow is None or directory_flag is None:
+        raise OSError("No descriptor-based containment support")
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | directory_flag | nofollow
+        directory = os.open(path.anchor, flags)
+        stack.callback(os.close, directory)
+        for component in path.parts[1:-1]:
+            directory = os.open(component, flags, dir_fd=directory)
+            stack.callback(os.close, directory)
+        # A replaced FIFO must not block before fstat can reject it.
+        descriptor = os.open(
+            path.name, os.O_RDONLY | nofollow | os.O_NONBLOCK, dir_fd=directory
+        )
+        stack.callback(os.close, descriptor)
+        yield descriptor
 
 
 def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
@@ -70,47 +111,24 @@ def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
     Returns:
         Valid session data (if any) and whether the file exceeded the size cap.
     """
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    directory_flag = getattr(os, "O_DIRECTORY", None)
-    if nofollow is None or directory_flag is None:
-        return None, False  # Fail closed without descriptor-based containment.
     try:
         parts = path.relative_to(root).parts
     except ValueError:
         return None, False
     if (
         len(parts) not in (1, 2)
-        or any(part in (".", "..") for part in parts)
+        or (len(parts) == 2 and not is_session_id(parts[0]))
         or not parts[-1].endswith(".json")
-        or parts[-1] == "session_index.json"
+        or not is_session_id(path.stem)
     ):
         return None, False
     try:
-        with ExitStack() as stack:
-            # Open every ancestor by descriptor too: a replaced workspace parent
-            # must not make an otherwise safe root pathname point elsewhere.
-            directory = os.open(root.anchor, os.O_RDONLY | directory_flag | nofollow)
-            stack.callback(os.close, directory)
-            for component in root.parts[1:]:
-                directory = os.open(
-                    component, os.O_RDONLY | directory_flag | nofollow,
-                    dir_fd=directory,
-                )
-                stack.callback(os.close, directory)
-            if len(parts) == 2:
-                directory = os.open(
-                    parts[0], os.O_RDONLY | directory_flag | nofollow,
-                    dir_fd=directory,
-                )
-                stack.callback(os.close, directory)
-            # A replaced FIFO must not block before fstat can reject it.
-            fd = os.open(
-                parts[-1], os.O_RDONLY | nofollow | os.O_NONBLOCK,
-                dir_fd=directory,
-            )
-            stack.callback(os.close, fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+        with _open_archive_file(path) as fd:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return None, False
+            if info.st_size > _MAX_SESSION_BYTES:
+                return None, True
             raw = bytearray()
             while len(raw) <= _MAX_SESSION_BYTES:
                 chunk = os.read(fd, _MAX_SESSION_BYTES + 1 - len(raw))
@@ -120,9 +138,13 @@ def _read(root: Path, path: Path) -> tuple[dict[str, Any] | None, bool]:
         if len(raw) > _MAX_SESSION_BYTES:
             return None, True
         data = json.loads(raw)
-        if isinstance(data, dict) and isinstance(data.get("messages"), list) and data.get("id", path.stem) == path.stem:
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("messages"), list)
+            and data.get("id", path.stem) == path.stem
+        ):
             return data, False
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, RecursionError):
         pass
     return None, False
 
@@ -133,7 +155,8 @@ def _text(content: Any) -> str:
         return content
     if isinstance(content, list):
         return "\n".join(
-            part.get("text", "") for part in content
+            part.get("text", "")
+            for part in content
             if isinstance(part, dict) and isinstance(part.get("text"), str)
         )
     if isinstance(content, dict):
@@ -149,13 +172,15 @@ def _bounded(value: Any, maximum: int, default: int) -> int:
         return default
 
 
-def _matches(root: Path, session_id: str, agent_id: str | None) -> Iterator[tuple[str | None, Path]]:
+def _matches(
+    root: Path, session_id: str, agent_id: str | None
+) -> Iterator[tuple[str | None, Path]]:
     """Yield candidates for a validated session identifier.
 
     Raises:
         ValueError: If the session or agent identifier is invalid.
     """
-    if not isinstance(session_id, str) or not session_id or Path(session_id).name != session_id or "\\" in session_id or session_id in (".", "..") or session_id == "session_index":
+    if not is_session_id(session_id):
         raise ValueError("Invalid session_id")
     for agent, path in _session_files(root, agent_id):
         if path.stem == session_id:
@@ -188,13 +213,18 @@ def search(
     """
     if not isinstance(query, str) or not query.strip() or len(query) > 256:
         raise ValueError("query must be 1-256 characters")
-    root = Path(workspace).expanduser().resolve() / "conversations"
-    files = _matches(root, session_id, agent_id) if session_id else _session_files(root, agent_id)
-    # Most recently modified sessions first. Results are deterministic for a fixed archive.
+    root = Path(workspace).expanduser().absolute() / "conversations"
+    files = (
+        _matches(root, session_id, agent_id)
+        if session_id
+        else _session_files(root, agent_id)
+    )
+
+    # Most recent first, with deterministic ties for a fixed archive.
     # The archive can be modified concurrently; disappearing files are skipped.
     def modified(pair: tuple[str | None, Path]) -> int:
         try:
-            return -pair[1].stat().st_mtime_ns
+            return -pair[1].lstat().st_mtime_ns
         except OSError:
             return 0
 
@@ -208,27 +238,37 @@ def search(
         if data is None:
             continue
         for index, message in enumerate(data["messages"]):
-            if not isinstance(message, dict) or message.get("role") not in ("user", "assistant") or message.get("category", "DIALOG") != "DIALOG":
+            if (
+                not isinstance(message, dict)
+                or message.get("role") not in ("user", "assistant")
+                or message.get("category", "DIALOG") != "DIALOG"
+            ):
                 continue
             text = _text(message.get("content"))
             haystack = text if case_sensitive else text.casefold()
             offset = haystack.find(needle)
             if offset < 0:
                 continue
-            excerpt = text[max(0, offset - 160):offset + len(query) + 160]
+            excerpt = text[max(0, offset - 160) : offset + len(query) + 160]
             meta = data.get("metadata") or {}
-            results.append({
-                "session_id": path.stem,
-                "agent_id": agent,
-                "path": str(path),
-                "message_index": index,
-                "role": message["role"],
-                "timestamp": message.get("timestamp"),
-                "title": meta.get("title") if isinstance(meta, dict) else None,
-                "excerpt": excerpt,
-            })
+            results.append(
+                {
+                    "session_id": path.stem,
+                    "agent_id": agent,
+                    "path": str(path),
+                    "message_index": index,
+                    "role": message["role"],
+                    "timestamp": message.get("timestamp"),
+                    "title": meta.get("title") if isinstance(meta, dict) else None,
+                    "excerpt": excerpt,
+                }
+            )
             if len(results) >= _bounded(limit, _MAX_RESULTS, 10):
-                return {"results": results, "truncated": True, "skipped_large": skipped_large}
+                return {
+                    "results": results,
+                    "truncated": True,
+                    "skipped_large": skipped_large,
+                }
     return {"results": results, "truncated": False, "skipped_large": skipped_large}
 
 
@@ -254,17 +294,24 @@ def open_session(
     Raises:
         ValueError: If either identifier or the starting index is invalid.
     """
-    root = Path(workspace).expanduser().resolve() / "conversations"
+    root = Path(workspace).expanduser().absolute() / "conversations"
     matches = list(_matches(root, session_id, agent_id))
     if not matches:
         return {"error": "session_not_found", "session_id": session_id}
     if len(matches) > 1:
-        return {"error": "ambiguous_session_id", "session_id": session_id, "agent_ids": [agent for agent, _ in matches]}
+        return {
+            "error": "ambiguous_session_id",
+            "session_id": session_id,
+            "agent_ids": [agent for agent, _ in matches],
+        }
     agent, path = matches[0]
     data, too_large = _read(root, path)
     if too_large:
-        return {"error": "session_too_large", "session_id": session_id,
-                "max_bytes": _MAX_SESSION_BYTES}
+        return {
+            "error": "session_too_large",
+            "session_id": session_id,
+            "max_bytes": _MAX_SESSION_BYTES,
+        }
     if data is None:
         return {"error": "unreadable_session", "session_id": session_id}
     try:
@@ -276,21 +323,26 @@ def open_session(
     for index in range(start, min(start + count, len(data["messages"]))):
         message = data["messages"][index]
         if not isinstance(message, dict):
-            return {"error": "invalid_message_record", "session_id": session_id,
-                    "message_index": index}
+            return {
+                "error": "invalid_message_record",
+                "session_id": session_id,
+                "message_index": index,
+            }
         # Page raw archive indices, just as search's message_index does. Hiding
         # tool/system records after slicing made valid pages silently empty.
         text = _text(message.get("content"))
-        messages.append({
-            "message_index": index,
-            "id": message.get("id"),
-            "role": message.get("role"),
-            "category": message.get("category"),
-            "tool_call_id": message.get("tool_call_id"),
-            "timestamp": message.get("timestamp"),
-            "content": text[:_MAX_TEXT],
-            "content_truncated": len(text) > _MAX_TEXT,
-        })
+        messages.append(
+            {
+                "message_index": index,
+                "id": message.get("id"),
+                "role": message.get("role"),
+                "category": message.get("category"),
+                "tool_call_id": message.get("tool_call_id"),
+                "timestamp": message.get("timestamp"),
+                "content": text[:_MAX_TEXT],
+                "content_truncated": len(text) > _MAX_TEXT,
+            }
+        )
     meta = data.get("metadata") or {}
     return {
         "session_id": path.stem,
