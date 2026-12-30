@@ -38,6 +38,7 @@ def ensure_run_schema(db: sqlite3.Connection) -> None:
     """Upgrade existing projects in place under the project's writer lock."""
     from .action_files import ensure_file_schema
     from .connectors import ensure_connector_schema
+    from .verification import ensure_verification_schema
 
     existing = {row["name"] for row in db.execute("PRAGMA table_info(runtime_jobs)")}
     for column, definition in _COLUMNS.items():
@@ -69,6 +70,7 @@ def ensure_run_schema(db: sqlite3.Connection) -> None:
     ensure_action_schema(db)
     ensure_file_schema(db)
     ensure_connector_schema(db)
+    ensure_verification_schema(db)
 
 
 def append_event(

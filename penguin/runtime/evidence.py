@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING, Any
 from .actions import action_hold
 from .attempts import claim_attempt
 from .lifecycle.review import Evidence, ReviewPolicy, evaluate_review_readiness
+from .outcomes import verified_evidence
 from .persistence import append_event, write_job
+from .verification import assess
 
 if TYPE_CHECKING:
     import sqlite3
@@ -506,6 +508,12 @@ def admit_review(
     }:
         raise rejected("The current Run cannot submit review evidence")
 
+    acceptance = assess(db, storage, run.job_id, task.id)
+    if acceptance.required and (
+        acceptance.status != "verified"
+        or [item.criterion for item in acceptance.checks] != task.acceptance_criteria
+    ):
+        raise rejected(f"Current verification is {acceptance.status} for this Run")
     records = list_evidence(db, run.job_id)
     if any(
         row.task_id != task.id or row.producer_task_id != task.id for row in records
@@ -523,9 +531,18 @@ def admit_review(
             or any(record.evidence_type == "change" for record in prior)
         ),
     )
-    items = _review_items(policy, execution, run, context, prior)
+    verified = verified_evidence(acceptance, prior, recipe=policy.recipe)
+    items = [
+        *verified,
+        *_review_items(policy, execution, run, context, [*prior, *verified]),
+    ]
     decision = evaluate_review_readiness(policy, [*prior, *items])
     if not decision.ready:
         raise rejected("Review requires " + ", ".join(decision.issues))
     for item in items:
         _save(db, run, item)
+    db.execute(
+        "INSERT INTO run_reviews(run_id,task_id,decision,report_id) "
+        "VALUES(?,?,'pending',?)",
+        (run.job_id, task.id, acceptance.report_id),
+    )

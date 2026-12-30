@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 from penguin.runtime import Runs
 from penguin.runtime.attempts import claim_attempt
 from penguin.runtime.automations import Automations
+from penguin.runtime.outcomes import prepare_file_review
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -590,6 +591,7 @@ class ProjectManager:
                 task.status.value, TaskStatus.PENDING_REVIEW.value, task_id,
             )
         previous, version = task.status, task.updated_at
+        prepare_file_review(self.storage, task.id, (context or {}).get("run_id"))
         if not task.get_current_execution():
             task.start_execution(
                 executor_id=executor_id,

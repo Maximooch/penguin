@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from penguin.project import ProjectManager
+from penguin.project.exceptions import StateTransitionError
 from penguin.runtime import code_verifier
+from penguin.runtime.attempts import bind_attempt
 from penguin.runtime.verifiers import CodeCheck, FileCheck, capture, check_file
 
 if TYPE_CHECKING:
@@ -137,3 +140,59 @@ def test_invalid_test_observations_do_not_pass(
         monkeypatch.setattr(code_verifier, "_run", lambda *a: (0, b"all tests passed"))
     result = code_verifier.check_code(check, capture(check, root, root), root)
     assert result.outcome != "passed" and result.reason == reason
+
+
+def test_approval_pins_the_validator_and_the_exact_revision(
+    tmp_path: Path,
+    code_project: tuple[Path, CodeCheck],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, check = code_project
+    monkeypatch.setenv("PENGUIN_DAEMON_HOME", str(tmp_path / "controls"))
+    manager = ProjectManager(tmp_path / "workspace")
+    project = manager.create_project("CLI", "Exercise app.py", workspace_path=root)
+    task = manager.create_task(
+        "Fix",
+        "Offset",
+        project_id=project.id,
+        task_type="code",
+        acceptance_criteria=[check.criterion],
+    )
+    for path in (root, manager.workspace_path):
+        local = check.model_copy(update={"validator": path / "approved.py"})
+        with pytest.raises(ValueError, match="worker root"):
+            manager.runs.approve_checks(task.id, [local])
+    manager.runs.approve_checks(task.id, [check])
+    manager.claim_task(task.id, owner="worker")
+    [run] = manager.runs.list()
+    with bind_attempt("worker"), pytest.raises(PermissionError):
+        manager.runs.verify(run.run_id)
+    with pytest.raises(StateTransitionError, match="operator verification"):
+        manager.mark_task_execution_ready_for_review(task.id, claim_id="worker")
+    approved = check.validator.read_bytes()
+    check.validator.write_text("raise AssertionError")
+    with monkeypatch.context() as patch:
+        patch.setattr(code_verifier, "_run", lambda *a: pytest.fail("ran edited code"))
+        changed = manager.runs.verify(run.run_id)
+    assert changed.status == "stale" and changed.checks[0].reason == "validator_changed"
+    check.validator.write_bytes(approved)
+    result = manager.runs.verify(run.run_id)
+    assert result.status == "verified"
+    assert result.checks[0].counts["remaining_failures"] == 1
+    _git(root, "commit", "--allow-empty", "-qm", "Different revision")
+    assert manager.runs.completion(run.run_id).acceptance.status == "stale"
+    with pytest.raises(StateTransitionError, match="verification is stale"):
+        manager.mark_task_execution_ready_for_review(task.id, claim_id="worker")
+    latest = manager.runs.verify(run.run_id)
+    assert latest.status == "verified"
+    assert latest.checks[0].revision != result.checks[0].revision
+    pending = manager.mark_task_execution_ready_for_review(
+        task.id, claim_id="worker", context={"changed_files": ["app.py"]}
+    )
+    pending.approve("reviewer")
+    check.validator.write_text("pass")
+    with pytest.raises(StateTransitionError, match="Verification changed"):
+        manager.storage.update_task(pending)
+    check.validator.write_bytes(approved)
+    assert manager.storage.update_task(pending)
+    assert manager.runs.completion(run.run_id).review == "approved"

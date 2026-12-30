@@ -15,6 +15,7 @@ from penguin.runtime.actions import action_hold
 from penguin.runtime.attempts import begin_attempt, record_task_transition
 from penguin.runtime.automations import ensure_automation_schema
 from penguin.runtime.evidence import admit_review, ensure_evidence_schema
+from penguin.runtime.outcomes import record_review_decision
 from penguin.runtime.persistence import ensure_run_schema, write_job
 
 from .models import Project, Task, TaskPhase, TaskStatus, ExecutionRecord, StateTransition
@@ -473,6 +474,7 @@ class ProjectStorage:
                 return False
             if task.status == TaskStatus.PENDING_REVIEW and previous["status"] != "pending_review":
                 admit_review(conn, self, task, previous["status"], review_context)
+            record_review_decision(conn, self, task, previous["status"])
             updated = conn.execute("""
                 UPDATE tasks SET
                     title = ?, description = ?, status = ?, phase = ?,

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from penguin.system.process_owner import owner_has_exited
 
+from .actions import action_hold
 from .attempts import claim_attempt, settle_attempt
 from .evidence import list_evidence
 from .lifecycle import (
@@ -19,6 +20,7 @@ from .lifecycle import (
 )
 from .lifecycle.decisions import evaluate_run_staleness
 from .persistence import append_event
+from .verification import assess
 
 if TYPE_CHECKING:
     import sqlite3
@@ -77,7 +79,14 @@ def _defer(
         )
 
 
-def _ready(db: sqlite3.Connection, run: RuntimeJobRecord, task: Task) -> bool:
+def _ready(
+    db: sqlite3.Connection, storage: ProjectStorage, run: RuntimeJobRecord, task: Task
+) -> bool:
+    acceptance = assess(db, storage, run.job_id, task.id)
+    if action_hold(db, f"task:{task.id}") or (
+        acceptance.required and acceptance.status != "verified"
+    ):
+        return False
     records = list_evidence(db, run.job_id)
     if (
         not records
@@ -138,7 +147,7 @@ def _reconcile_task(
         _defer(db, run, now, "another_attempt_active")
         return False
     if run.status in {"completed", "succeeded", "pending_review"}:
-        if _ready(db, run, task):
+        if _ready(db, storage, run, task):
             target, reason = TaskStatus.PENDING_REVIEW, "evidence_verified"
         else:
             target, reason = TaskStatus.FAILED, "missing_review_evidence"
@@ -175,6 +184,13 @@ def _reconcile_task(
     if changed.rowcount != 1:
         return False
     storage._insert_state_transition(db, task.id, transition)
+    if target == TaskStatus.PENDING_REVIEW:
+        db.execute(
+            """INSERT OR IGNORE INTO run_reviews(run_id,task_id,decision,report_id)
+               VALUES(?,?,'pending',(SELECT report_id FROM verification_reports
+               WHERE run_id=? ORDER BY rowid DESC LIMIT 1))""",
+            (run.job_id, task.id, run.job_id),
+        )
     append_event(
         db, run.job_id, f"task.{target.value}", run.status, now.isoformat(), reason
     )

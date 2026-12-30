@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Sequence
     from pathlib import Path
 
     from penguin.project.runtime_jobs import RuntimeJobRecord
@@ -19,6 +20,9 @@ if TYPE_CHECKING:
     from .actions import Action, ActionResolution
     from .connectors import KeyedConnector
     from .evidence import TaskEvidence
+    from .outcomes import Completion
+    from .verification import Acceptance
+    from .verifiers import Check
 
 __all__ = ["Run", "RunEvent", "Runs", "public_status"]
 
@@ -89,7 +93,10 @@ class Run:
     def to_dict(self) -> dict[str, Any]:
         """Include stable public links without exposing database identifiers."""
         prefix = f"/api/v1/runs/{quote(self.run_id, safe='')}"
-        links = {key: f"{prefix}/{key}" for key in ("events", "evidence", "actions")}
+        links = {
+            key: f"{prefix}/{key}"
+            for key in ("events", "evidence", "actions", "completion")
+        }
         if self.task_id:
             links["task"] = f"/api/v1/tasks/{quote(self.task_id, safe='')}"
         return {**asdict(self), "id": self.run_id, "links": links}
@@ -140,6 +147,24 @@ class Runs:
 
         with self.storage._get_connection() as db:
             return list_actions(db, run_id, limit=limit, offset=offset)
+
+    def approve_checks(self, task_id: str, checks: Sequence[Check]) -> str:
+        """Pin one operator-owned verifier per task criterion before execution."""
+        from .verification import approve_checks
+
+        return approve_checks(self.storage, task_id, checks)
+
+    def verify(self, run_id: str) -> Acceptance:
+        """Run the approved checks locally and retain new immutable observations."""
+        from .verification import verify
+
+        return verify(self.storage, run_id)
+
+    def completion(self, run_id: str) -> Completion | None:
+        """Inspect execution, independent acceptance, review and delivery."""
+        from .outcomes import completion
+
+        return completion(self.storage, run_id)
 
     async def reconcile_connector(
         self,
