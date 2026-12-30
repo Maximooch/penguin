@@ -29,6 +29,7 @@ from penguin.web.services.provider_credentials import (
 )
 
 from ..api_client import ConnectionPoolManager
+from ..background_task import require_task_transport
 from ..codex_routing import CURRENT_CODEX_ROUTING
 from ..contracts import (
     ErrorCategory,
@@ -972,6 +973,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
 
         oauth_record = await self._resolve_oauth_record_for_request()
         if oauth_record is not None:
+            require_task_transport(False)
             flags = _oauth_trace_flags(oauth_record)
             _log_info(
                 "openai.request.route route=oauth_codex model=%s stream=%s "
@@ -1029,6 +1031,7 @@ class OpenAIAdapter(RequestStateOwner, BaseAdapter):
         )
 
         transport = configure_native(request_params)
+        require_task_transport(transport == "background")
         routing = CURRENT_CODEX_ROUTING.get()
         if routing and routing.session_id:
             if routing.spending is None:
