@@ -12,6 +12,7 @@ import asyncio
 import gzip
 import json
 import logging
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -116,6 +117,14 @@ class CheckpointManager:
         # A cache of the metadata stored in each checkpoint file.
         self.index_path = self.checkpoints_path / "checkpoint_index.json"
         self.checkpoint_index: Dict[str, CheckpointMetadata] = {}
+        self._payload_lock = threading.Lock()
+        self._index_write_lock = threading.Lock()
+        self._pending_index_payload: str | None = None
+        self._index_dirty = False
+        self._last_created_at: datetime | None = None
+        self._cleanup_task: asyncio.Task[int] | None = None
+        self._cleanup_requested = False
+        self._deleting_ids: set[str] = set()
         self._load_checkpoint_index()
 
         # Automatic checkpoints being written in the background, kept so the
@@ -221,7 +230,11 @@ class CheckpointManager:
             except OSError as exc:
                 logger.error("Could not write checkpoint %s: %s", metadata.id, exc)
                 return None
-            self._add_to_index(metadata)
+            self.checkpoint_index[metadata.id] = metadata
+            self._index_dirty = True
+            self._perform_cleanup_sync(apply_thinning=False)
+            if self._index_dirty:
+                self._save_checkpoint_index()
             return None
 
         task = loop.create_task(self._store(metadata, snapshot))
@@ -229,14 +242,18 @@ class CheckpointManager:
         task.add_done_callback(self._pending_writes.discard)
         return task
 
-    async def _store(self, metadata: CheckpointMetadata, snapshot: str) -> Optional[str]:
-        """Write the file on a worker thread, then index it on the event loop."""
+    async def _store(self, metadata: CheckpointMetadata, snapshot: str) -> str | None:
+        """Write the file on a worker thread, index it, and enforce retention."""
         try:
             await asyncio.to_thread(self._write_checkpoint_file, metadata.id, snapshot)
         except OSError as exc:
             logger.error("Could not write checkpoint %s: %s", metadata.id, exc)
             return None
-        self._add_to_index(metadata)
+        self.checkpoint_index[metadata.id] = metadata
+        self._index_dirty = True
+        if metadata.type == CheckpointType.AUTO:
+            await self._ensure_auto_retention()
+        await self._wait_for_index_flush()
         return metadata.id
 
     def _new_metadata(
@@ -244,16 +261,18 @@ class CheckpointManager:
         session: Session,
         message: Message,
         checkpoint_type: CheckpointType,
-        name: Optional[str],
-        description: Optional[str],
+        name: str | None,
+        description: str | None,
     ) -> CheckpointMetadata:
-        checkpoint_id = (
-            f"cp_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-        )
+        now = datetime.now()
+        if self._last_created_at is not None and now <= self._last_created_at:
+            now = self._last_created_at + timedelta(microseconds=1)
+        self._last_created_at = now
+        checkpoint_id = f"cp_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
         return CheckpointMetadata(
             id=checkpoint_id,
             type=checkpoint_type,
-            created_at=datetime.now().isoformat(),
+            created_at=now.isoformat(),
             session_id=session.id,
             message_id=message.id,
             message_count=len(session.messages),
@@ -300,7 +319,10 @@ class CheckpointManager:
         """
         try:
             # Load checkpoint metadata
-            if checkpoint_id not in self.checkpoint_index:
+            if (
+                checkpoint_id not in self.checkpoint_index
+                or checkpoint_id in self._deleting_ids
+            ):
                 logger.error(f"Checkpoint {checkpoint_id} not found in index")
                 return False
 
@@ -354,7 +376,10 @@ class CheckpointManager:
         """
         try:
             # Load the source checkpoint
-            if checkpoint_id not in self.checkpoint_index:
+            if (
+                checkpoint_id not in self.checkpoint_index
+                or checkpoint_id in self._deleting_ids
+            ):
                 logger.error(f"Checkpoint {checkpoint_id} not found")
                 return None
 
@@ -433,7 +458,10 @@ class CheckpointManager:
         checkpoints = []
 
         for cp_id, metadata in self.checkpoint_index.items():
-            if not (self.checkpoints_path / f"{cp_id}.json.gz").is_file():
+            if (
+                cp_id in self._deleting_ids
+                or not (self.checkpoints_path / f"{cp_id}.json.gz").is_file()
+            ):
                 continue
             # Apply filters
             if session_id and metadata.session_id != session_id:
@@ -466,9 +494,28 @@ class CheckpointManager:
         Returns:
             Number of checkpoints cleaned up
         """
-        cleaned_count = await self._perform_cleanup()
+        loop = asyncio.get_running_loop()
+        while (
+            self._cleanup_task is not None
+            and not self._cleanup_task.done()
+            and self._cleanup_task.get_loop() is loop
+        ):
+            await asyncio.shield(self._cleanup_task)
+
+        task = loop.create_task(self._run_explicit_cleanup())
+        self._cleanup_task = task
+        task.add_done_callback(_consume_task_result)
+        cleaned_count = await task
         logger.info("Cleaned up %s old checkpoints", cleaned_count)
         return cleaned_count
+
+    async def _run_explicit_cleanup(self) -> int:
+        """Run a full explicit cleanup pass and clear active cleanup tracking."""
+        try:
+            return await self._perform_cleanup(apply_thinning=True)
+        finally:
+            if self._cleanup_task is asyncio.current_task():
+                self._cleanup_task = None
 
     def collect_lineage(self, session_id: str) -> List[str]:
         """
@@ -598,7 +645,185 @@ class CheckpointManager:
             logger.error(f"Error loading checkpoint {checkpoint_id}: {e}")
             return None
 
-    async def _perform_cleanup(self) -> int:
+    async def _ensure_auto_retention(self) -> None:
+        """Enforce automatic retention off the hot path without overlapping passes."""
+        if not self._select_checkpoints_to_delete(apply_thinning=False):
+            return
+
+        loop = asyncio.get_running_loop()
+        task = self._cleanup_task
+        if task is not None and not task.done() and task.get_loop() is loop:
+            self._cleanup_requested = True
+            await asyncio.shield(task)
+            if not self._select_checkpoints_to_delete(apply_thinning=False):
+                return
+
+        task = self._cleanup_task
+        if task is None or task.done() or task.get_loop() is not loop:
+            self._cleanup_requested = True
+            task = loop.create_task(self._drain_auto_cleanup())
+            self._cleanup_task = task
+            task.add_done_callback(_consume_task_result)
+        else:
+            self._cleanup_requested = True
+        await asyncio.shield(task)
+
+    async def _drain_auto_cleanup(self) -> int:
+        """Run coalesced automatic cleanup passes until no more pruning is needed."""
+        total_cleaned = 0
+        try:
+            while self._cleanup_requested:
+                self._cleanup_requested = False
+                cleaned = await self._perform_cleanup(apply_thinning=False)
+                total_cleaned += cleaned
+                if cleaned == 0:
+                    break
+            return total_cleaned
+        finally:
+            if self._cleanup_task is asyncio.current_task():
+                self._cleanup_task = None
+
+    def _protected_checkpoint_ids(
+        self,
+        auto_checkpoints: list[tuple[str, CheckpointMetadata, datetime]],
+    ) -> set[str]:
+        """Return automatic checkpoint IDs that must be preserved during pruning."""
+        protected: set[str] = set()
+
+        for metadata in self.checkpoint_index.values():
+            if metadata.type != CheckpointType.AUTO and metadata.parent_checkpoint:
+                protected.add(metadata.parent_checkpoint)
+
+        active_session_ids: set[str] = set()
+        if self.session_manager is not None:
+            current_session = getattr(self.session_manager, "current_session", None)
+            if current_session is not None:
+                session_id = getattr(current_session, "id", None)
+                if isinstance(session_id, str) and session_id:
+                    active_session_ids.add(session_id)
+                metadata_dict = getattr(current_session, "metadata", None)
+                if isinstance(metadata_dict, dict):
+                    branched_from = metadata_dict.get("branched_from")
+                    if isinstance(branched_from, str) and branched_from:
+                        protected.add(branched_from)
+
+            sessions_cache = getattr(self.session_manager, "sessions", None)
+            if isinstance(sessions_cache, dict):
+                for entry in sessions_cache.values():
+                    session_obj = entry[0] if isinstance(entry, tuple) else entry
+                    metadata_dict = getattr(session_obj, "metadata", None)
+                    if isinstance(metadata_dict, dict):
+                        branched_from = metadata_dict.get("branched_from")
+                        if isinstance(branched_from, str) and branched_from:
+                            protected.add(branched_from)
+
+        if active_session_ids and self.config.max_auto_checkpoints >= 1:
+            for cp_id, metadata, _ in reversed(auto_checkpoints):
+                if metadata.session_id in active_session_ids:
+                    protected.add(cp_id)
+                    break
+
+        return protected
+
+    def _select_checkpoints_to_delete(self, *, apply_thinning: bool) -> list[str]:
+        """Compute ordered automatic checkpoint IDs eligible for deletion."""
+        now = datetime.now()
+        retention = (
+            self.config.retention if isinstance(self.config.retention, dict) else {}
+        )
+        keep_all_hours = retention.get("keep_all_hours", 24)
+        keep_every_nth = max(1, int(retention.get("keep_every_nth", 10)))
+        max_age_days = retention.get("max_age_days", 30)
+        max_auto = max(0, int(self.config.max_auto_checkpoints))
+
+        recent_cutoff = now - timedelta(hours=keep_all_hours)
+        old_cutoff = now - timedelta(days=max_age_days)
+
+        auto_checkpoints: list[tuple[str, CheckpointMetadata, datetime]] = []
+        for cp_id, metadata in self.checkpoint_index.items():
+            if metadata.type != CheckpointType.AUTO or cp_id in self._deleting_ids:
+                continue
+            created_at = _parse_created_at(metadata.created_at)
+            if created_at is None:
+                logger.warning(
+                    "Skipping checkpoint %s with unreadable timestamp %r",
+                    cp_id,
+                    metadata.created_at,
+                )
+                continue
+            auto_checkpoints.append((cp_id, metadata, created_at))
+
+        auto_checkpoints.sort(key=lambda item: (item[2], item[0]))
+        protected = self._protected_checkpoint_ids(auto_checkpoints)
+
+        to_delete: list[str] = []
+        to_delete_set: set[str] = set()
+
+        for i, (cp_id, _metadata, created_at) in enumerate(auto_checkpoints):
+            if cp_id in protected:
+                continue
+            if created_at < old_cutoff:
+                to_delete.append(cp_id)
+                to_delete_set.add(cp_id)
+                continue
+            if not apply_thinning or created_at >= recent_cutoff:
+                continue
+            if i % keep_every_nth != 0:
+                to_delete.append(cp_id)
+                to_delete_set.add(cp_id)
+
+        remaining = [item for item in auto_checkpoints if item[0] not in to_delete_set]
+        if len(remaining) > max_auto:
+            excess_count = len(remaining) - max_auto
+            for cp_id, _metadata, _created_at in remaining:
+                if excess_count <= 0:
+                    break
+                if cp_id in protected:
+                    continue
+                to_delete.append(cp_id)
+                to_delete_set.add(cp_id)
+                excess_count -= 1
+
+        return to_delete
+
+    def _unlink_checkpoint_files(self, checkpoint_ids: list[str]) -> list[str]:
+        """Remove checkpoint files on disk and return IDs safe to drop from index."""
+        removed: list[str] = []
+        for cp_id in checkpoint_ids:
+            checkpoint_file = self.checkpoints_path / f"{cp_id}.json.gz"
+            try:
+                checkpoint_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.error("Error deleting checkpoint %s: %s", cp_id, exc)
+                continue
+            removed.append(cp_id)
+            logger.debug("Deleted checkpoint: %s", cp_id)
+        return removed
+
+    def _perform_cleanup_sync(self, *, apply_thinning: bool = True) -> int:
+        """Synchronously prune automatic checkpoints (used when no loop is running)."""
+        try:
+            to_delete = self._select_checkpoints_to_delete(
+                apply_thinning=apply_thinning
+            )
+            if not to_delete:
+                return 0
+            self._deleting_ids.update(to_delete)
+            try:
+                removed_ids = self._unlink_checkpoint_files(to_delete)
+                if not removed_ids:
+                    return 0
+                for cp_id in removed_ids:
+                    self.checkpoint_index.pop(cp_id, None)
+                self._save_checkpoint_index()
+                return len(removed_ids)
+            finally:
+                self._deleting_ids.difference_update(to_delete)
+        except Exception as exc:
+            logger.error("Error during checkpoint cleanup: %s", exc)
+            return 0
+
+    async def _perform_cleanup(self, *, apply_thinning: bool = True) -> int:
         """
         Perform cleanup of old checkpoints according to retention policy.
 
@@ -606,58 +831,25 @@ class CheckpointManager:
             Number of checkpoints cleaned up
         """
         try:
-            now = datetime.now()
-            cleaned_count = 0
+            to_delete = self._select_checkpoints_to_delete(
+                apply_thinning=apply_thinning
+            )
+            if not to_delete:
+                return 0
 
-            # Get retention settings
-            keep_all_hours = self.config.retention["keep_all_hours"]
-            keep_every_nth = self.config.retention["keep_every_nth"]
-            max_age_days = self.config.retention["max_age_days"]
-
-            # Group checkpoints by age
-            recent_cutoff = now - timedelta(hours=keep_all_hours)
-            old_cutoff = now - timedelta(days=max_age_days)
-
-            auto_checkpoints = []
-            for cp_id, metadata in self.checkpoint_index.items():
-                if metadata.type == CheckpointType.AUTO:
-                    created_at = datetime.fromisoformat(metadata.created_at)
-                    auto_checkpoints.append((cp_id, metadata, created_at))
-
-            # Sort by creation time
-            auto_checkpoints.sort(key=lambda x: x[2])
-
-            # Apply retention rules
-            checkpoints_to_delete = []
-
-            for i, (cp_id, metadata, created_at) in enumerate(auto_checkpoints):
-                # Delete if too old
-                if created_at < old_cutoff:
-                    checkpoints_to_delete.append(cp_id)
-                    continue
-
-                # Keep all recent checkpoints
-                if created_at >= recent_cutoff:
-                    continue
-
-                # For older checkpoints, keep every Nth
-                if i % keep_every_nth != 0:
-                    checkpoints_to_delete.append(cp_id)
-
-            # Enforce hard limit on auto checkpoints
-            if len(auto_checkpoints) > self.config.max_auto_checkpoints:
-                excess_count = len(auto_checkpoints) - self.config.max_auto_checkpoints
-                oldest_checkpoints = auto_checkpoints[:excess_count]
-                for cp_id, _, _ in oldest_checkpoints:
-                    if cp_id not in checkpoints_to_delete:
-                        checkpoints_to_delete.append(cp_id)
-
-            # Delete the checkpoints
-            for cp_id in checkpoints_to_delete:
-                await self._delete_checkpoint(cp_id)
-                cleaned_count += 1
-
-            return cleaned_count
+            self._deleting_ids.update(to_delete)
+            try:
+                removed_ids = await asyncio.to_thread(
+                    self._unlink_checkpoint_files, to_delete
+                )
+                if not removed_ids:
+                    return 0
+                for cp_id in removed_ids:
+                    self.checkpoint_index.pop(cp_id, None)
+                await self._save_checkpoint_index_async()
+                return len(removed_ids)
+            finally:
+                self._deleting_ids.difference_update(to_delete)
 
         except Exception as e:
             logger.error(f"Error during checkpoint cleanup: {e}")
@@ -671,17 +863,12 @@ class CheckpointManager:
             checkpoint_id: ID of the checkpoint to delete
         """
         try:
-            # Remove file
-            checkpoint_file = self.checkpoints_path / f"{checkpoint_id}.json.gz"
-            if checkpoint_file.exists():
-                checkpoint_file.unlink()
-
-            # Remove from index
-            if checkpoint_id in self.checkpoint_index:
+            removed_ids = await asyncio.to_thread(
+                self._unlink_checkpoint_files, [checkpoint_id]
+            )
+            if removed_ids and checkpoint_id in self.checkpoint_index:
                 del self.checkpoint_index[checkpoint_id]
-                self._save_checkpoint_index()
-
-            logger.debug(f"Deleted checkpoint: {checkpoint_id}")
+                await self._save_checkpoint_index_async()
 
         except Exception as e:
             logger.error(f"Error deleting checkpoint {checkpoint_id}: {e}")
@@ -719,7 +906,9 @@ class CheckpointManager:
             try:
                 self.checkpoint_index[cp_id] = _metadata_from_dict(entry)
             except (TypeError, ValueError, KeyError) as exc:
-                logger.warning("Skipping unreadable checkpoint entry %s: %s", cp_id, exc)
+                logger.warning(
+                    "Skipping unreadable checkpoint entry %s: %s", cp_id, exc
+                )
 
     def _rebuild_index(self) -> None:
         """Index every readable checkpoint file and save the result."""
@@ -733,25 +922,79 @@ class CheckpointManager:
             self.checkpoint_index[metadata.id] = metadata
         self._save_checkpoint_index()
 
+    def _stage_index_payload(self) -> None:
+        """Snapshot the current checkpoint index for serialized atomic persistence."""
+        index_data = {
+            cp_id: _metadata_to_dict(metadata)
+            for cp_id, metadata in self.checkpoint_index.items()
+        }
+        payload = json.dumps(index_data, indent=2)
+        with self._payload_lock:
+            self._pending_index_payload = payload
+        self._index_dirty = False
+
+    def _flush_index_payload(self) -> None:
+        """Write the latest staged checkpoint index atomically under a lock."""
+        with self._index_write_lock:
+            while True:
+                with self._payload_lock:
+                    payload = self._pending_index_payload
+                    self._pending_index_payload = None
+                if payload is None:
+                    return
+                temp_path = self.index_path.with_name(
+                    f"{self.index_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+                )
+                try:
+                    temp_path.write_text(payload, encoding="utf-8")
+                    temp_path.replace(self.index_path)
+                except Exception as e:
+                    temp_path.unlink(missing_ok=True)
+                    logger.error(f"Error saving checkpoint index: {e}")
+                    return
+
     def _save_checkpoint_index(self) -> None:
         """Save the checkpoint index to disk."""
         try:
-            # Convert CheckpointMetadata objects to dicts for serialization
-            index_data = {
-                cp_id: _metadata_to_dict(metadata)
-                for cp_id, metadata in self.checkpoint_index.items()
-            }
-
-            # Write to temp file first for atomic operation
-            temp_path = self.index_path.with_suffix(".tmp")
-            with open(temp_path, "w") as f:
-                json.dump(index_data, f, indent=2)
-
-            # Atomic rename
-            temp_path.replace(self.index_path)
-
+            self._stage_index_payload()
+            self._flush_index_payload()
         except Exception as e:
             logger.error(f"Error saving checkpoint index: {e}")
+
+    async def _save_checkpoint_index_async(self) -> None:
+        """Persist the checkpoint index off the event loop."""
+        try:
+            self._stage_index_payload()
+            await asyncio.to_thread(self._flush_index_payload)
+        except Exception as e:
+            logger.error(f"Error saving checkpoint index: {e}")
+
+    async def _wait_for_index_flush(self) -> None:
+        """Ensure any staged or in-flight checkpoint index write has hit disk."""
+        if self._index_dirty:
+            await self._save_checkpoint_index_async()
+            return
+        with self._payload_lock:
+            has_pending = self._pending_index_payload is not None
+        if has_pending or self._index_write_lock.locked():
+            await asyncio.to_thread(self._flush_index_payload)
+
+
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    """Prevent unhandled exception warnings when all waiters are cancelled."""
+    if not task.cancelled():
+        task.exception()
+
+
+def _parse_created_at(value: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp into a naive local datetime."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone().replace(tzinfo=None)
+    return parsed
 
 
 def _metadata_to_dict(metadata: CheckpointMetadata) -> Dict[str, Any]:
