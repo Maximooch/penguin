@@ -84,7 +84,7 @@ export function DialogExportOptions(props: DialogExportOptionsProps) {
       </box>
       <box gap={1}>
         <box>
-          <text fg={theme.text}>Filename:</text>
+          <text fg={theme.text}>New .md or .txt file in this project</text>
         </box>
         <textarea
           onSubmit={() => {

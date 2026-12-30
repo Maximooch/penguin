@@ -1,5 +1,5 @@
 import { defer } from "@/util/defer"
-import { rm } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { CliRenderer } from "@opentui/core"
@@ -9,10 +9,11 @@ export namespace Editor {
     const editor = process.env["VISUAL"] || process.env["EDITOR"]
     if (!editor) return
 
-    const filepath = join(tmpdir(), `${Date.now()}.md`)
-    await using _ = defer(async () => rm(filepath, { force: true }))
+    const directory = await mkdtemp(join(tmpdir(), "penguin-editor-"))
+    const filepath = join(directory, "draft.md")
+    await using _ = defer(async () => rm(directory, { recursive: true, force: true }))
 
-    await Bun.write(filepath, opts.value)
+    await writeFile(filepath, opts.value, { flag: "wx", mode: 0o600 })
     opts.renderer.suspend()
     opts.renderer.currentRenderBuffer.clear()
     const parts = editor.split(" ")

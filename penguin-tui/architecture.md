@@ -24,7 +24,6 @@ flowchart TD
     A["penguin / ptui launcher"] --> B["TuiThreadCommand<br/>thread.ts"]
     B --> C["OpenTUI + Solid app<br/>app.tsx"]
     B --> D["Penguin backend<br/>penguin-web on :9000 by default"]
-    B --> E["Local worker<br/>worker.ts"]
 
     C --> F["SDKProvider<br/>transport + SSE"]
     C --> G["SyncProvider<br/>server-backed store"]
@@ -36,7 +35,6 @@ flowchart TD
     I --> G
     I --> H
 
-    E -->|currently mainly lifecycle helpers| B
 ```
 
 ## Code Map
@@ -75,16 +73,10 @@ The files that matter most when reading the current TUI:
 - defaults the backend URL to `http://127.0.0.1:9000`
 - starts the TUI in `penguin: true` mode
 
-One important current-state detail: `thread.ts` still starts the upstream-style
-worker (`worker.ts`), but for Penguin mode it does **not** currently route app
-network traffic through worker-backed `fetch`/event adapters. The TUI talks to
-the Penguin backend URL directly through `SDKProvider`.
-
-In practice, the worker is mainly still used for lifecycle helpers such as:
-
-- `checkUpgrade`
-- `shutdown`
-- shared cleanup scaffolding inherited from OpenCode
+The TUI connects to the Penguin backend through `SDKProvider`. The Penguin
+launcher manages client updates. Starting the TUI does not start an embedded
+OpenCode server or run upstream installation checks. OpenTUI's parser worker
+remains part of the packaged client.
 
 ### 2. App shell and providers
 
