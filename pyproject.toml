@@ -201,50 +201,29 @@ penguin-tui = "penguin.cli.entrypoint:main_tui"
 [tool.setuptools.packages.find]
 include = ["penguin", "penguin.*"]
 exclude = [
-    "tests*", 
-    "penguin.tests*", 
-    "penguin.*.tests*",
-    "penguin.*.test_*",
-    "penguin.*.*test*",
+    "penguin.tests", "penguin.tests.*", "penguin.*.tests", "penguin.*.tests.*",
+    "penguin.workspace", "penguin.workspace.*", "penguin.logs*",
+    "penguin.errors_log*", "penguin.notes*", "penguin.tools.notes*",
 ]
 
 [tool.setuptools]
-include-package-data = true
-# (No license-files to stop setuptools from generating lowercase 'license-file')
+# Keep local environment files, settings and generated workspaces out of wheels.
+include-package-data = false
 
 [tool.setuptools.package-data]
 penguin = [
-    "config.yml",
-    "requirements.txt",
-    "*.yml",
-    "*.yaml",
-    "*.css",
-    "cli/*.css",
+    "config.example.yml",
+    "cli/commands.yml",
+    "tools/plugins/core_tools/plugin.yml",
     "bundled_skills/*/SKILL.md",
     "bundled_skills/*/interaction-skills/*.md",
     "bundled_skills/*/domain-skills/*.md",
+    "web/static/authorize.html",
+    "web/static/dashboard.html",
+    "web/static/index.html",
+    "web/static/chat-markdown.js",
+    "web/static/utilities.css",
 ]
-
-# Exclude specific files and patterns
-[tool.setuptools.exclude-package-data]
-"*" = [
-    "test_*.py",
-    "*_test.py", 
-    "tests/*",
-    "speedtest.py",
-    "main.py",
-    "possible_prompt.py",
-    "run_web.py",
-    "setup_venv.py",
-    "IMG.jpg",
-    ".env*",
-    ".penguin_setup_complete",
-    "*.log",
-    ".pytest_cache/*",
-    "notes/*",
-    "tools/notes/*",
-]
-
 
 # UV resolver safety rail: ignore package releases newer than 7 days by default.
 # This reduces exposure to freshly published malicious packages, but it is only a
