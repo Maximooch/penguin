@@ -68,6 +68,7 @@ class AgentTask:
     created_at: float = field(default_factory=time.time)
     outcome: AgentExecutionOutcome | None = None
     execution_timeout: float | None = None
+    token_budget: int | None = None
     runtime_id: str | None = None
     restarts_task_id: str | None = None
     follow_up_message_id: str | None = None
