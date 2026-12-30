@@ -1,10 +1,10 @@
-# Web Interface / API Server Guide (v0.9.x)
+# Web interface and API server
 
-Penguin ships with a **FastAPI-based HTTP server** that exposes chat, projects, tasks, SSE/WS streaming, uploads, and integration routes. That server is also the backend surface used by the OpenCode-derived terminal UI in `penguin-tui/`.
-
-This page focuses on **how to run and expose the web server safely**.
-
----
+Penguin uses a FastAPI server for chat, projects, tasks, streaming, uploads
+and integration routes. The terminal UI connects to this same server.
+See the [API server guide](../api_reference/api_server.md) for client
+behavior and the [generated reference](../api_reference/http_routes.md)
+for paths, methods and declared inputs.
 
 ## Starting the server
 
@@ -71,30 +71,23 @@ Reasoning effort is unchanged by speed-mode selection.
 
 ---
 
-## Current Security Posture
+## Access controls
 
-The web server is no longer “wide open unless you remember to harden it later.” Current behavior:
-
-- protected HTTP routes can require API-key or JWT auth
-- protected WebSocket routes also require auth before `accept()`
-- query-string API keys are not accepted
-- CORS no longer defaults to `*`
-- non-local bind without auth is blocked at startup unless explicitly overridden
-- upload handling is restricted to image MIME types/extensions
-- GitHub webhook replay defense rejects duplicate `X-GitHub-Delivery` IDs within a process-local TTL window
+Penguin requires authentication by default, including during protected
+WebSocket handshakes. API keys in a query string are ignored. Set an
+explicit CORS allowlist for deployments. CORS only limits browser access.
 
 ### Public routes
 
-Some routes remain public by design, including:
+The default server serves the static web UI, browser login and logout,
+`/api/v1/health`, `/api/docs`, `/api/redoc` and `/openapi.json` without
+a general API key. Hosted mode disables the schema and interactive API
+documentation. Public UI files still call protected APIs to read data.
 
-- `/`
-- `/api/docs`
-- `/api/redoc`
-- `/api/openapi.json`
-- `/api/v1/health`
-- `/static/...`
-
-Additional public routes can be exposed explicitly with `PENGUIN_PUBLIC_ENDPOINTS`.
+`PENGUIN_PUBLIC_ENDPOINTS` adds exceptions to the HTTP authentication
+middleware. Use exact paths. A trailing slash except for `/`
+makes an exception apply to an entire path prefix. A webhook still checks
+its own signature even when its path is public.
 
 ### Provider retries and errors
 
@@ -137,43 +130,27 @@ connection alone does not end work.
 
 ## Authentication
 
-Authentication is controlled by `PENGUIN_AUTH_ENABLED`.
+Configure authentication in the server process. Keep general API keys,
+the dedicated Link key and the A2A key distinct. A client can send
+`X-API-Key` with a key listed in `PENGUIN_API_KEYS`, or a signed bearer
+token when JWT verification is configured. `X-Link-API-Key` is a supported
+header spelling. The dedicated `LINK_API_KEY` is limited to specific
+service operations. It cannot approve a local permission request.
 
-When enabled, protected routes accept:
+With the default local bootstrap, open the authorization link printed by
+`penguin-web` once. Treat it as a secret. Browser clients can use the
+resulting cookie on same-origin HTTP and WebSocket connections. Sign in
+again after a restart when the signing key or startup token has changed.
+Use a dedicated key for a headless client. See
+[authenticated examples](../api_reference/example_requests.md).
 
-- `X-API-Key: <key>`
-- `X-Link-API-Key: <key>`
-- `Authorization: Bearer <jwt>`
+### Projects and tasks
 
-Local browser sessions can also be authorized by opening the startup
-`/authorize#local_token=...` URL printed by `penguin-web`. The TUI/CLI local
-session path authenticates automatically. For CI, scripts, and headless clients,
-prefer `PENGUIN_API_KEYS` plus the `X-API-Key` header.
-
-### Example: authenticated HTTP request
-
-```bash
-curl http://127.0.0.1:9000/api/v1/capabilities \
-  -H "X-API-Key: your-key"
-```
-
-### Example: explicitly unauthenticated local-only request
-
-If you intentionally run local-only without auth:
-
-```bash
-PENGUIN_AUTH_ENABLED=false HOST=127.0.0.1 PORT=9000 penguin-web
-curl http://127.0.0.1:9000/api/v1/capabilities
-```
-
-### RunMode / Task Execution Truth
-
-RunMode-backed execution semantics are richer than a simple success/fail response. Current shared truth includes:
-- clarification/waiting-input outcomes are non-terminal
-- explicit runmode time limits are a separate concept from blueprint/task/project timing fields
-- project-scoped autonomous execution may stop honestly when no ready work remains
-
-This page is not yet the full home for RunMode contract details, but it should not imply simpler behavior than the runtime actually has.
+The project launcher can stop when no work is ready. An operation that
+returns `waiting_input` still needs a response. Submit the answer to
+`POST /api/v1/tasks/{task_id}/clarification/resume` using the original
+task and caller scope. Read [task management](task_management.md) for
+project budgets, attempt limits and verification gates.
 
 ### Session Goal Visibility
 
@@ -198,13 +175,11 @@ the same controls, not the process-level `--247` continuous mode.
 Iteration, wall-clock, and cumulative token limits exist only when explicitly
 configured by the user. Penguin applies no hidden goal-run defaults or maximums.
 
-### Task / Clarification Surface Truth
+### Reconnecting
 
-Important constraint: browser JavaScript cannot cleanly set arbitrary custom WebSocket headers in the same way as backend clients. That means browser-facing WS auth ergonomics are still a design concern for the future UI rewrite.
-
-For now:
-- backend clients should use headers
-- browser-facing improvements likely need short-lived WS tickets or cookie/session auth later
+After reconnecting, query saved state before repeating a launch. For
+approval prompts, use the same credential and session that received the
+original request. See [session ownership of replies](../api_reference/api_server.md#session-ownership-of-replies).
 
 ### Browser status
 
@@ -232,7 +207,7 @@ Keep separate users in separate processes and Chrome profiles.
 Read [browser settings](../api_reference/tool_manager.md#browser-settings)
 before granting permission to attach.
 
-### Tool Execution Surface Truth
+### Tool execution
 
 Tool use is model-driven through the normal chat endpoints. Clients do not call
 `read_file`, `list_files`, `execute_command`, or similar tools directly through
@@ -249,7 +224,7 @@ Current behavior:
 - if native provider tools already executed an intent, the runtime does not
   re-parse the assistant text for duplicate ActionXML execution
 
-### Runtime Event and SSE Replay Truth
+### Runtime events and SSE replay
 
 The `/api/v1/events/sse` stream emits OpenCode-compatible projections of
 Penguin runtime events. The public event id is the canonical `RuntimeEvent.id`,
@@ -271,25 +246,13 @@ envelope fields, retention settings, and testing expectations.
 
 ---
 
-## Startup Hardening
+## Network binding
 
-If you bind Penguin to a non-local interface such as `0.0.0.0` while auth is disabled, startup is blocked by default.
-
-This prevents the easiest “accidentally exposed dev server on the internet” failure mode.
-
-Override only if you really mean it:
-
-```bash
-PENGUIN_AUTH_ENABLED=false \
-PENGUIN_ALLOW_INSECURE_NO_AUTH=true \
-HOST=0.0.0.0 \
-PORT=9000 \
-penguin-web
-```
-
-That override exists for edge cases, not because it is a good idea.
-
----
+Keep the default loopback bind for local work. Penguin rejects a non-local
+bind when authentication is disabled unless an explicit insecure override
+is present. Do not use that override on a reachable network. Supply TLS,
+access control, quotas and request limits at the service boundary before
+making any route reachable from another machine.
 
 ## CORS Behavior
 
@@ -328,78 +291,29 @@ curl -X POST http://127.0.0.1:9000/api/v1/upload \
   -F "file=@screenshot.png;type=image/png"
 ```
 
-If you need generic large-object upload semantics later, that should be designed explicitly instead of pretending this endpoint is already that.
+Use a dedicated storage service for non-image uploads.
 
 ---
 
-## GitHub Webhooks Under Auth
+## GitHub webhooks
 
-GitHub does not send Penguin API keys.
-
-So if global Penguin auth is enabled, the webhook route must either:
-
-1. be explicitly exposed as public, or
-2. sit behind a relay/gateway that handles the trust boundary
-
-Example:
+GitHub signs its deliveries but does not send a Penguin API key. Configure
+`GITHUB_WEBHOOK_SECRET` and `GITHUB_REPOSITORY` in the server environment.
+Expose only the webhook path through a trusted gateway, or have the gateway
+add authentication. Forward the original bytes and signature headers intact.
 
 ```bash
 PENGUIN_AUTH_ENABLED=true \
 PENGUIN_PUBLIC_ENDPOINTS=/api/v1/integrations/github/webhook \
-HOST=127.0.0.1 \
-PORT=9000 \
-penguin-web
+  uv run penguin-web --host 127.0.0.1 --port 9000
 ```
 
-Penguin still verifies the webhook HMAC signature and now also rejects replayed delivery IDs, but the route has to be reachable first.
-
----
-
-## Recommended Deployment Profiles
-
-### Local development
-
-```bash
-PENGUIN_AUTH_ENABLED=true
-HOST=127.0.0.1
-PORT=9000
-penguin-web
-```
-
-Open the printed `/authorize#local_token=...` URL once for browser/dashboard
-usage. TUI/CLI local sessions authenticate automatically.
-
-### Local development without auth
-
-```bash
-PENGUIN_AUTH_ENABLED=false
-HOST=127.0.0.1
-PORT=9000
-penguin-web
-```
-
-### Hardened exposed deployment
-
-```bash
-PENGUIN_AUTH_ENABLED=true
-PENGUIN_API_KEYS=replace-me
-PENGUIN_CORS_ORIGINS=https://penguin.example.com
-HOST=0.0.0.0
-PORT=9000
-penguin-web
-```
-
-### GitHub webhook with auth enabled
-
-```bash
-PENGUIN_AUTH_ENABLED=true
-PENGUIN_API_KEYS=replace-me
-PENGUIN_PUBLIC_ENDPOINTS=/api/v1/integrations/github/webhook
-GITHUB_WEBHOOK_SECRET=replace-me
-HOST=0.0.0.0
-PORT=9000
-penguin-web
-```
+A durable SQLite queue deduplicates deliveries and operations across
+restarts using the same local store. Separate hosts with independent
+stores cannot coordinate replay protection. Use one ingress with one
+store until deployments have shared admission. A `202` response confirms
+admission only. See [webhook commands](github_contributions.md#webhook-commands)
+for signature, collaborator, worker and repository restrictions.
 
 ### TUI against a running development server
 
@@ -413,18 +327,13 @@ backend is already using the default `9000` port.
 
 ---
 
-## Known Limitations
+## Deployment limits
 
-- The legacy dashboard/static UI is not the strategic frontend path and should not be treated as a polished product surface.
-- Session goals do not yet resume automatically after process restart or an
-  explicit non-terminal partial result.
-- WebSocket auth is correct, but browser-native auth ergonomics still need a better long-term design.
-- GitHub webhook replay defense is process-local only; multi-instance deployments need shared replay state.
-- Rate limiting and per-user/per-route quotas are still future work.
-
----
-
-*Last updated: April 27, 2026*
+- HTTP and tool authorization do not isolate multiple untrusted tenants
+  sharing an operating-system account or browser profile.
+- Keep request quotas and exposure rules at the gateway. Test any additional
+  middleware with long-lived event streams and authenticated upgrades.
+- A server restart can invalidate browser logins and in-memory grants.
 
 ## Tool permissions
 

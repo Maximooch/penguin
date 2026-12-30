@@ -10,7 +10,7 @@ from pathlib import Path
 import asyncio
 import time
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Dict, Optional
 
 from penguin import __version__
@@ -198,6 +198,7 @@ def create_app() -> "FastAPI":
         from .integrations.github_webhook import router as github_webhook_router
         from .middleware.auth import AuthenticationMiddleware, AuthConfig
         from .middleware.upload_limit import UploadBodyLimitMiddleware
+        from .schemas.operations import HTML_PAGE
         from .sse_events import router as sse_router, set_core_instance
     except ImportError:
         raise ImportError(
@@ -496,7 +497,7 @@ def create_app() -> "FastAPI":
     if static_dir.exists():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
-        @app.get("/")
+        @app.get("/", responses=HTML_PAGE)
         async def read_root() -> Response:
             """Serve the main web UI."""
             index_path = static_dir / "index.html"
@@ -504,7 +505,7 @@ def create_app() -> "FastAPI":
                 return FileResponse(str(index_path), headers=NO_CACHE_HEADERS)
             return JSONResponse({"message": "Penguin API is running. Web UI not found."})
 
-        @app.get("/chat")
+        @app.get("/chat", responses=HTML_PAGE)
         async def read_chat() -> Response:
             """Serve the legacy chat UI at a stable explicit path."""
             index_path = static_dir / "index.html"
@@ -512,7 +513,7 @@ def create_app() -> "FastAPI":
                 return FileResponse(str(index_path), headers=NO_CACHE_HEADERS)
             return JSONResponse({"message": "Penguin chat UI not found."})
 
-        @app.get("/dashboard")
+        @app.get("/dashboard", responses=HTML_PAGE)
         async def read_dashboard() -> Response:
             """Serve the dashboard UI."""
             dashboard_path = static_dir / "dashboard.html"
@@ -520,7 +521,7 @@ def create_app() -> "FastAPI":
                 return FileResponse(str(dashboard_path), headers=NO_CACHE_HEADERS)
             return JSONResponse({"message": "Dashboard not found."})
 
-        @app.get("/authorize")
+        @app.get("/authorize", responses=HTML_PAGE)
         async def read_authorize() -> Response:
             """Serve the lightweight local authorization UI."""
             authorize_path = static_dir / "authorize.html"
