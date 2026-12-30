@@ -272,7 +272,7 @@ class ApprovalManager:
             resource=resource,
             reason=reason,
             session_id=session_id,
-            context=context or {},
+            context=copy.deepcopy(context) if context else {},
             expires_at=datetime.utcnow() + ttl,
         )
         
@@ -582,6 +582,16 @@ class ApprovalManager:
             return [a for a in approvals if not a.is_expired()]
     
     # --- Expiration Handling ---
+
+    def expire(self, request_id: str) -> bool:
+        """Expire an unanswered request when its own waiter reaches a deadline."""
+        with self._data_lock:
+            request = self._pending.pop(request_id, None)
+            if request is None:
+                return False
+            self._record_resolved(request, ApprovalStatus.EXPIRED)
+        self._notify_resolved(request)
+        return True
     
     def _expire_old_requests(self) -> int:
         """Expire old pending requests. Returns count of expired."""

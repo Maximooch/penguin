@@ -23,7 +23,9 @@ from penguin.config_security import security_enabled
 from penguin.system.execution_context import get_current_execution_context_dict
 from penguin.utils.path_utils import get_allowed_roots, get_default_write_root
 from penguin.memory.summary_notes import SummaryNotes
+from penguin.security.tool_approval import ToolGrant
 from penguin.security.tool_capabilities import ToolCapabilityPolicy
+from penguin.tools.dispatch_authorization import prepare_tool_call
 from penguin.utils import FileMap
 from penguin.utils.profiling import profile_operation, profile_startup_phase, profiler
 
@@ -116,7 +118,6 @@ PyDollBrowserScrollTool = None
 from penguin.memory.provider import MemoryProvider
 from penguin.multi.policy import (
     SUBAGENT_TOOL_NAMES,
-    disabled_subagent_result,
     subagents_enabled,
 )
 
@@ -908,10 +909,7 @@ class ToolManager:
             context.get("session_id"),
             reason,
         )
-        from penguin.security.tool_approval import approval_identity, is_call_authorized
-
-        if is_call_authorized(tool_name, tool_input, context):
-            return None
+        from penguin.security.tool_approval import approval_identity
         operation, resource, resources = approval_identity(
             tool_name, tool_input, context
         )
@@ -2753,7 +2751,10 @@ class ToolManager:
 
     def _resolve_file_root(self, context: Optional[dict[str, Any]] = None) -> str:
         """Resolve effective file root for a tool call without global mutation."""
-        merged = self._merged_execution_context(context)
+        return self._file_root_for_context(self._merged_execution_context(context))
+
+    def _file_root_for_context(self, merged: dict[str, Any]) -> str:
+        """Resolve the root from a previously merged execution snapshot."""
         candidate = merged.get("directory") or merged.get("project_root")
         if isinstance(candidate, str) and candidate:
             try:
@@ -3004,9 +3005,6 @@ class ToolManager:
         Returns:
             Completed tool output.
         """
-        disabled = self._isolated_tool_error(tool_name)
-        if disabled is not None:
-            return disabled
         return await self._async_tool_dispatcher.execute(
             tool_name,
             tool_input,
@@ -3026,72 +3024,53 @@ class ToolManager:
         return None
 
     def execute_tool(
-        self, tool_name: str, tool_input: dict, context: dict = None
-    ) -> Union[str, dict]:
-        with profile_operation(f"ToolManager.execute_tool.{tool_name}"):
-            disabled = self._isolated_tool_error(tool_name)
-            if disabled is not None:
-                return disabled
-            requested_tool_name = tool_name
-            tool_name = self._canonical_tool_name(tool_name)
-            if not self.tool_capability_policy.allows(
-                requested_tool_name, tool_name
-            ):
-                return self.tool_capability_policy.denial_json(requested_tool_name)
-            from penguin.tools.providers.client import active_client_tools
-
-            client = active_client_tools(self)
-            if client is not None and client.handles(tool_name):
-                return json.dumps(
-                    {"error": "client_tool_requires_async_dispatch", "tool": tool_name}
-                )
-            effective_context = self._merged_execution_context(context)
-            if tool_name in SUBAGENT_TOOL_NAMES and not subagents_enabled(
-                effective_context
-            ):
-                return json.dumps(disabled_subagent_result(tool_name))
-            if tool_name in ASYNC_TOOL_NAMES and self._is_in_async_context():
-                raise RuntimeError(
-                    f"Tool '{tool_name}' is asynchronous; await "
-                    "ToolManager.execute_tool_async() instead"
-                )
-            file_root = self._resolve_file_root(effective_context)
-            effective_context["directory"] = file_root
-            effective_context.setdefault("project_root", file_root)
-            effective_context.setdefault("workspace_root", file_root)
-            if tool_name == ORDERED_TOOL_BATCH_NAME:
-                try:
-                    tool_input = self._normalize_ordered_batch_input(tool_input)
-                except ValueError as exc:
-                    return json.dumps({"status": "error", "error": str(exc)})
-            tool_input = tool_input if isinstance(tool_input, dict) else {}
-            if tool_name in {"conversation_search", "conversation_open"}:
-                effective_context, tool_input = self._archive_permission_input(
-                    effective_context, tool_input
-                )
-
-            if self._get_mcp_provider().is_mcp_tool(tool_name):
-                permission_response = self._permission_response(
-                    tool_name, tool_input, effective_context
-                )
-                if permission_response is not None:
-                    return permission_response
-                return self._get_mcp_provider().execute_tool(tool_name, tool_input)
-
-            tool_input = self._normalize_tool_input_paths(tool_input, file_root)
-            if tool_name in {"execute_command", "process_start"}:
-                from penguin.security.tool_approval import normalize_process_launch
-
-                tool_input = normalize_process_launch(tool_input, file_root)
-
-            permission_response = self._permission_response(
-                tool_name,
-                tool_input,
-                effective_context,
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any] | str,
+        context: dict[str, Any] | None = None,
+    ) -> str | dict[str, Any]:
+        """Check a synchronous call once, returning pending prompts to its caller."""
+        call = prepare_tool_call(self, tool_name, tool_input, context)
+        if isinstance(call, str):
+            return call
+        if call.client is not None:
+            return json.dumps(
+                {"error": "client_tool_requires_async_dispatch", "tool": call.name}
             )
-            if permission_response is not None:
-                return permission_response
+        if call.name in ASYNC_TOOL_NAMES and self._is_in_async_context():
+            raise RuntimeError(
+                f"Tool '{call.name}' is asynchronous; await "
+                "ToolManager.execute_tool_async() instead"
+            )
+        response = self._permission_response(call.name, call.arguments, call.context)
+        if response is not None:
+            return response
+        return self._dispatch_granted(ToolGrant(self, call))
 
+    def _dispatch_granted(
+        self,
+        grant: ToolGrant,
+        cancellation: threading.Event | None = None,
+    ) -> str | dict[str, Any]:
+        """Run one captured grant on the current synchronous worker."""
+        with (
+            profile_operation(f"ToolManager.execute_tool.{grant.call.name}"),
+            grant.consume(self) as call,
+        ):
+            if isinstance(call, str):
+                return call
+            tool_name = call.name
+            requested_tool_name = call.requested_name
+            tool_input = call.arguments
+            effective_context = call.context
+            file_root = effective_context["directory"]
+            if cancellation is not None:
+                effective_context = {
+                    **effective_context,
+                    "process_cancel_event": cancellation,
+                }
+            if call.mcp is not None:
+                return call.mcp.execute_tool(tool_name, tool_input)
             tool_map = {
                 "create_folder": lambda: self._execute_file_operation(
                     "create_folder", tool_input, file_root=file_root
