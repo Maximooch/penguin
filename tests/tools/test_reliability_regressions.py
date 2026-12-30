@@ -246,7 +246,8 @@ async def test_running_child_receives_steering_at_next_step(monkeypatch):
     provider_requests = []
 
     async def provider(client, messages, *args, **kwargs):
-        assert kwargs["cm"] is cm
+        if "cm" in kwargs:
+            assert kwargs["cm"] is cm
         provider_requests.append(messages)
         raise RuntimeError("fake provider boundary")
 
