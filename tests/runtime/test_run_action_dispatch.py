@@ -1,0 +1,337 @@
+"""Fault injection at real Run, scheduler and tool-manager boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import multiprocessing
+import os
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from penguin.llm.runtime import execute_pending_tool_calls
+from penguin.project import ProjectManager
+from penguin.runtime import action_execution
+from penguin.runtime.action_execution import current_dispatch
+from penguin.runtime.actions import ActionJournal
+from penguin.runtime.attempts import active_run
+from penguin.runtime.execution import execute_attempt
+from penguin.runtime.recovery import recovery_sweep
+from penguin.tools.dag_executor import DagStep, execute_tool_dag
+from penguin.tools.runtime import (
+    ToolCall,
+    ToolExecutionPolicy,
+    execute_tool_calls_serially,
+    hash_tool_output,
+    tool_result_record_from_tool_result,
+)
+from penguin.tools.tool_manager import ToolManager
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+SEND = ToolCall("send1", "send", {"amount": 7}, "responses", effect="external_mutation")
+DONE = {"status": "completed", "finish_status": "done"}
+
+
+def _write_recipient(workspace: Path) -> None:
+    """Independent recipient state must survive the abrupt process exit."""
+    with (workspace / "recipient").open("ab") as recipient:
+        recipient.write(b"sent\n")
+        recipient.flush()
+        os.fsync(recipient.fileno())
+
+
+def _crash(workspace: Path, stage: str) -> None:
+    """Bypass finally blocks at the actual worker boundaries in this child only."""
+
+    class CrashJournal(ActionJournal):
+        def dispatch(self, operation_id: str) -> None:
+            if stage == "prepared":
+                os._exit(42)
+            super().dispatch(operation_id)
+
+        def finish(self, operation_id: str, **kwargs: Any) -> str:
+            if stage == "receipt":
+                os._exit(42)
+            super().finish(operation_id, **kwargs)
+            os._exit(42)
+
+    def send(call: ToolCall) -> str:
+        _write_recipient(workspace)
+        if stage == "write":
+            os._exit(42)
+        return "accepted"
+
+    async def work() -> dict[str, str]:
+        await execute_tool_calls_serially([SEND], send)
+        raise AssertionError("Fault injection missed its boundary")
+
+    action_execution.ActionJournal = CrashJournal
+    manager = ProjectManager(workspace)
+    task = manager.create_task("Dispatch", "Single transfer")
+    asyncio.run(execute_attempt(manager, task, work))
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize(
+    ("stage", "state"),
+    [
+        ("prepared", "not_dispatched"),
+        ("write", "unknown"),
+        ("receipt", "unknown"),
+        ("acknowledged", "acknowledged"),
+    ],
+)
+async def test_hard_exit_cannot_repeat_a_remote_write(
+    tmp_path: Path, stage: str, state: str
+) -> None:
+    process = multiprocessing.get_context("spawn").Process(
+        target=_crash, args=(tmp_path, stage)
+    )
+    process.start()
+    await asyncio.to_thread(process.join, 45)
+    try:
+        assert process.exitcode == 42
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(10)
+        process.close()
+    manager = ProjectManager(tmp_path)
+    [run] = manager.runs.list()
+    task = manager.get_task(run.task_id)
+    now = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert recovery_sweep(manager.storage, now=now).settled == 1
+    assert recovery_sweep(manager.storage, now=now).settled == 0
+    [action] = manager.runs.actions(run.run_id)
+    assert action.state == state and action.review_required == (stage != "prepared")
+    starts = []
+
+    async def replacement() -> dict[str, str]:
+        starts.append(active_run())
+        await execute_tool_calls_serially(
+            [replace(SEND, id="fresh-model-id")],
+            lambda _: _write_recipient(tmp_path) or "accepted",
+        )
+        return DONE
+
+    result = await execute_attempt(manager, task, replacement)
+    if stage == "prepared":
+        assert result["status"] == "completed" and len(starts) == 1
+    else:
+        assert result["message"] == "action_requires_review" and not starts
+        manager.runs.resolve_action(
+            run.run_id, action.operation_id, "applied", proof="recipient log #1"
+        )
+        result = await execute_attempt(manager, task, replacement)
+        assert result["status"] == "interrupted"
+        assert result["message"] == "action_already_applied"
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+
+
+@pytest.mark.asyncio
+async def test_lost_ack_and_swallowed_error_cannot_finish_or_send_again(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Dispatch", "Do not resend")
+
+    async def broken(call: ToolCall) -> str:
+        assert current_dispatch().operation_id == call.operation_id
+        _write_recipient(tmp_path)
+        raise ConnectionError("private-provider-data")
+
+    async def operation() -> dict[str, str]:
+        await execute_tool_calls_serially(
+            [SEND], broken, policy=ToolExecutionPolicy(catch_exceptions=True)
+        )
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert result["status"] == "interrupted"
+    assert result["message"] == "action_requires_review"
+    assert manager.runs.get(result["run_id"]).status == "interrupted"
+    [action] = manager.runs.actions(result["run_id"])
+    assert action.state == "unknown"
+    assert "private-provider-data" not in repr(action)
+    assert (await execute_attempt(manager, task, operation))["status"] == "error"
+    assert (tmp_path / "recipient").read_bytes() == b"sent\n"
+
+
+@pytest.mark.asyncio
+async def test_real_manager_binds_approved_target_and_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Report", "Create a file")
+    tools = ToolManager(config={}, log_error_func=lambda *a: None, fast_startup=True)
+    tools.set_project_root(tmp_path)
+    tools.set_execution_root("project")
+    context = {
+        key: str(tmp_path) for key in ("directory", "project_root", "workspace_root")
+    }
+
+    async def operation() -> dict[str, str]:
+        await tools.execute_tool_async(
+            "create_file", {"path": "plain.txt", "content": "body"}, context
+        )
+        assert (tmp_path / "plain.txt").read_text() == "body"
+        tools.execute_tool(
+            "create_file", {"path": "second.txt", "content": "second"}, context
+        )
+        monkeypatch.setattr(
+            tools, "_permission_response", lambda *_: {"error": "permission_denied"}
+        )
+        await tools.execute_tool_async(
+            "create_file", {"path": "denied.txt", "content": "secret"}, context
+        )
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert result["status"] == "completed"
+    a, b, denied = manager.runs.actions(result["run_id"])
+    assert a.authorization_digest and a.authorized_at
+    assert b.authorization_digest and a.authorization_digest != b.authorization_digest
+    assert a.state == b.state == "acknowledged"
+    assert denied.state == "rejected" and not denied.authorized_at
+    assert not (tmp_path / "denied.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_approval_revokes_the_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Gate", "Pending approval")
+    tools = ToolManager(config={}, log_error_func=lambda *a: None, fast_startup=True)
+    tools.set_project_root(tmp_path)
+    tools.set_execution_root("project")
+    monkeypatch.setattr(
+        tools,
+        "_permission_response",
+        lambda *_: {"status": "pending_approval", "approval_id": "1"},
+    )
+
+    async def accept(_: Any) -> bool:
+        manager.runs.cancel(active_run())
+        return True
+
+    monkeypatch.setattr("penguin.security.tool_approval.wait_for_tool_approval", accept)
+
+    async def operation() -> dict[str, str]:
+        await tools.execute_tool_async(
+            "create_file",
+            {"path": "blocked", "content": "secret"},
+            {"session_id": "s", "directory": str(tmp_path)},
+        )
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert result["status"] == "cancelled"
+    assert not (tmp_path / "blocked").exists()
+    assert not manager.runs.actions(result["run_id"])[0].authorized_at
+
+
+@pytest.mark.asyncio
+async def test_provider_replay_id_conflicts_and_canonical_payload(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Transfer", "Deliver once")
+    captured = []
+    records = []
+    calls = [{"call_id": "i", "name": "send", "arguments": '{"x": 1, "y": 2}'}]
+    api = SimpleNamespace(
+        client_handler=SimpleNamespace(get_and_clear_pending_tool_calls=lambda: calls)
+    )
+
+    def execute(name: str, args: dict[str, int]) -> str:
+        [intent] = manager.runs.actions(active_run())
+        assert intent.state == "dispatching"
+        captured.append(args)
+        return "long body" * 1000
+
+    async def process() -> None:
+        await execute_pending_tool_calls(
+            api_client=api,
+            tool_manager=SimpleNamespace(execute_tool=execute),
+            persist_action_result=lambda *_: None,
+            persist_tool_result_record=lambda call, result: records.append(
+                tool_result_record_from_tool_result(result, tool_call=call)
+            ),
+            execution_policy=ToolExecutionPolicy(max_output_chars=240),
+        )
+
+    async def operation() -> dict[str, str]:
+        await process()
+        calls[0]["arguments"] = '{"y":2,"x":1}'
+        await process()
+        return DONE
+
+    result = await execute_attempt(manager, task, operation)
+    assert result["message"] == "action_already_recorded"
+    assert captured == [{"x": 1, "y": 2}]
+    [action] = manager.runs.actions(result["run_id"])
+    assert action.result_digest == hash_tool_output("long body" * 1000)
+    [record] = records
+    assert record.to_dict()["operation_id"] == action.operation_id
+    assert record.action_state == "acknowledged" and record.truncated
+
+    second = manager.create_task("Separate", "Reject conflicting IDs")
+    calls.append({"call_id": "i", "name": "send", "arguments": '{"x":3}'})
+    result = await execute_attempt(manager, second, operation)
+    assert result["message"] == "action_identity_conflict"
+    assert len(captured) == 1 and not manager.runs.actions(result["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_xml_turns_and_resolved_dag_steps_keep_independent_receipts(
+    tmp_path: Path,
+) -> None:
+    manager = ProjectManager(tmp_path)
+    task = manager.create_task("Mixed", "Run independent calls")
+
+    async def invoke(name: str, params: dict[str, Any]) -> dict[str, str]:
+        return {"result": name}
+
+    async def work() -> dict[str, str]:
+        for cmd in ("a", "b"):
+            await execute_tool_calls_serially(
+                [
+                    ToolCall(
+                        "action_xml_0_execute_command",
+                        "execute_command",
+                        cmd,
+                        "action_xml",
+                    )
+                ],
+                lambda call: "command output",
+            )
+        await execute_tool_dag(
+            [
+                DagStep("first", "read_file", {"path": "input"}),
+                DagStep("send", "send", {"text": "$ref:first.result"}, ("first",)),
+            ],
+            invoke,
+        )
+        return DONE
+
+    result = await execute_attempt(manager, task, work)
+    assert result["status"] == "completed"
+    rows = manager.runs.actions(result["run_id"])
+    assert [item.effect for item in rows[:3]] == [
+        "process_mutation",
+        "process_mutation",
+        "read",
+    ]
+    assert len(rows) == 4 and all(row.state == "acknowledged" for row in rows)
+    assert rows[0].operation_id != rows[1].operation_id
+    assert (
+        rows[-1].input_digest
+        == hashlib.sha256(b'["send",{"text":"read_file"}]').hexdigest()
+    )

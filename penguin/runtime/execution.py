@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from penguin.system.process_owner import local_process_owner
 
-from .actions import action_hold
+from .action_execution import action_scope
+from .actions import ActionBlocked, action_hold
 from .attempts import (
     active_run,
     begin_attempt,
@@ -177,6 +178,17 @@ async def monitor_attempt(
     clock: Callable[[], datetime] | None = None,
 ) -> _T:
     """Bind an attempt and observe stop requests. The caller owns settlement."""
+
+    async def tracked_operation() -> _T:
+        try:
+            async with action_scope(storage, run_id):
+                return await operation()
+        except ActionBlocked as exc:
+            record = await asyncio.to_thread(storage.get_runtime_job, run_id)
+            if record and record.cancel_requested:
+                raise RunStopped(Decision("cancelled", "cancel_requested")) from exc
+            raise RunStopped(Decision("interrupted", str(exc))) from exc
+
     worker: asyncio.Task[_T] | None = None
     try:
         with bind_attempt(run_id):
@@ -187,7 +199,7 @@ async def monitor_attempt(
                 if isinstance(checkpoint, Decision):
                     raise RunStopped(checkpoint)
                 if worker is None:
-                    worker = asyncio.create_task(operation())
+                    worker = asyncio.create_task(tracked_operation())
                 done, _ = await asyncio.wait({worker}, timeout=checkpoint)
                 if done:
                     return worker.result()
@@ -216,7 +228,9 @@ async def observe_attempt(
             outcome = Decision("cancelled", "executor_stopped")
         else:
             outcome = Decision("failed", "execution_failed")
-        if complete or isinstance(exc, RunStopped):
+        if (complete or isinstance(exc, RunStopped)) and (
+            outcome.reason != "lost_action_owner"
+        ):
             await asyncio.to_thread(_finish, storage, run_id, outcome)
         raise
     outcome = _result(result)

@@ -248,6 +248,9 @@ def test_detached_heartbeat_uses_token_cache_and_private_delivery(
             events = http.get(status["links"]["events"]).raise_for_status().json()
             assert [entry["type"] for entry in events["events"]] == [
                 "run.running",
+                "action.prepared",
+                "action.dispatching",
+                "action.acknowledged",
                 "run.pending_review",
                 "delivery.pending",
                 "delivery.delivered",

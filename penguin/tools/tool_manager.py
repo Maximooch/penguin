@@ -3000,9 +3000,26 @@ class ToolManager:
         Returns:
             Completed tool output.
         """
+        from penguin.runtime.action_execution import (
+            current_dispatch,
+            dispatch_child,
+            reject_dispatch,
+            tracking_actions,
+        )
+
         disabled = self._isolated_tool_error(tool_name)
         if disabled is not None:
+            reject_dispatch()
             return disabled
+        if tracking_actions() and current_dispatch() is None and (
+            tool_name != ORDERED_TOOL_BATCH_NAME
+        ):
+            return await dispatch_child(
+                "direct", tool_name, tool_input,
+                lambda name, args: self._async_tool_dispatcher.execute(
+                    name, args, context
+                ),
+            )
         return await self._async_tool_dispatcher.execute(
             tool_name,
             tool_input,
@@ -3024,15 +3041,33 @@ class ToolManager:
     def execute_tool(
         self, tool_name: str, tool_input: dict, context: dict = None
     ) -> Union[str, dict]:
+        from penguin.runtime.action_execution import dispatch_sync
+
+        return dispatch_sync(
+            tool_name, tool_input,
+            lambda: self._execute_sync_tool(tool_name, tool_input, context),
+        )
+
+    def _execute_sync_tool(
+        self, tool_name: str, tool_input: dict[str, Any],
+        context: dict[str, Any] | None = None,
+    ) -> str | dict[str, Any]:
         with profile_operation(f"ToolManager.execute_tool.{tool_name}"):
+            from penguin.runtime.action_execution import (
+                authorize_sync_dispatch,
+                reject_dispatch,
+            )
+
             disabled = self._isolated_tool_error(tool_name)
             if disabled is not None:
+                reject_dispatch()
                 return disabled
             requested_tool_name = tool_name
             tool_name = self._canonical_tool_name(tool_name)
             if not self.tool_capability_policy.allows(
                 requested_tool_name, tool_name
             ):
+                reject_dispatch()
                 return self.tool_capability_policy.denial_json(requested_tool_name)
             from penguin.tools.providers.client import active_client_tools
 
@@ -3071,7 +3106,9 @@ class ToolManager:
                     tool_name, tool_input, effective_context
                 )
                 if permission_response is not None:
+                    reject_dispatch()
                     return permission_response
+                authorize_sync_dispatch(tool_name, tool_input, effective_context)
                 return self._get_mcp_provider().execute_tool(tool_name, tool_input)
 
             tool_input = self._normalize_tool_input_paths(tool_input, file_root)
@@ -3086,8 +3123,10 @@ class ToolManager:
                 effective_context,
             )
             if permission_response is not None:
+                reject_dispatch()
                 return permission_response
 
+            authorize_sync_dispatch(tool_name, tool_input, effective_context)
             tool_map = {
                 "create_folder": lambda: self._execute_file_operation(
                     "create_folder", tool_input, file_root=file_root

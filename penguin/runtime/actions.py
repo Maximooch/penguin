@@ -33,6 +33,7 @@ __all__ = [
 
 ActionResolution = Literal["applied", "not_applied"]
 _SUCCESS = {"completed", "succeeded", "pending_review"}
+_NON_MUTATING = {"read", "signal"}
 
 
 class ActionBlocked(RuntimeError):
@@ -49,6 +50,8 @@ class Action:
     effect: str
     input_digest: str
     scope_digest: str
+    authorization_digest: str | None
+    authorized_at: str | None
     generation: int
     state: str
     created_at: str
@@ -75,6 +78,7 @@ def ensure_action_schema(db: sqlite3.Connection) -> None:
             operation_id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
             work_key TEXT NOT NULL, tool TEXT NOT NULL, effect TEXT NOT NULL,
             input_digest TEXT NOT NULL, scope_digest TEXT NOT NULL,
+            authorization_digest TEXT, authorized_at TEXT,
             generation INTEGER NOT NULL, state TEXT NOT NULL,
             created_at TEXT NOT NULL, dispatched_at TEXT, finished_at TEXT,
             result_status TEXT, result_digest TEXT,
@@ -152,7 +156,7 @@ def action_hold(db: sqlite3.Connection, work_key: str) -> bool:
 
 def _interrupt(db: sqlite3.Connection, row: sqlite3.Row, run_id: str, at: str) -> None:
     state = "not_dispatched" if row["state"] == "prepared" else "unknown"
-    if row["effect"] == "read" and state == "unknown":
+    if row["effect"] in _NON_MUTATING and state == "unknown":
         state = "interrupted"
     db.execute(
         "UPDATE run_actions SET state=?, finished_at=?, review_required=? "
@@ -185,7 +189,8 @@ def close_actions(db: sqlite3.Connection, run_id: str, status: str, at: str) -> 
     if status not in _SUCCESS | {"waiting_input"}:
         held = db.execute(
             """UPDATE run_actions SET review_required=1 WHERE run_id=?
-               AND effect!='read' AND state='acknowledged' AND resolution IS NULL""",
+               AND effect NOT IN ('read','signal') AND state='acknowledged'
+               AND resolution IS NULL""",
             (run_id,),
         )
         if held.rowcount:
@@ -240,6 +245,7 @@ class ActionJournal:
         self.run_id = run_id
         self._token = uuid.uuid4().hex
         self._closed = False
+        self.stop_reason: str | None = None
 
     def _live(self, db: sqlite3.Connection) -> sqlite3.Row:
         row = db.execute(
@@ -301,6 +307,8 @@ class ActionJournal:
 
     def check_completion(self) -> None:
         """Prevent a swallowed tool exception from becoming a successful turn."""
+        if self.stop_reason:
+            raise ActionBlocked(self.stop_reason)
         with self.storage._get_connection() as db:
             if db.execute(
                 "SELECT 1 FROM run_actions WHERE run_id=? AND "
@@ -311,9 +319,19 @@ class ActionJournal:
 
     def prepare(self, call: ToolCall) -> str:
         """Record intent before dispatch. A repeated effect is never invoked."""
+        if self.stop_reason:
+            raise ActionBlocked(self.stop_reason)
         ctx = get_current_execution_context()
         principal = ctx.agent_id if ctx else None
-        identity = _digest([call.name, call.arguments])
+        arguments = call.arguments
+        if call.source == "responses" and isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                arguments = parsed
+        identity = _digest([call.name, arguments])
         scope = _digest(
             [
                 principal,
@@ -329,9 +347,19 @@ class ActionJournal:
         # ActionXML IDs are positions within a single message. Different
         # arguments in another turn must not collide with the first position.
         key = [self.run_id, principal, call.source, call.parent_call_id, call.id]
-        if call.source == "action_xml":
+        if call.source == "action_xml" or (
+            call.source == "internal" and call.id == "direct"
+        ):
             key.append(identity)
-        if call.effect == "read":
+        if (
+            call.source == "responses"
+            and isinstance(call.raw, dict)
+            and not any(
+                call.raw.get(k) for k in ("call_id", "tool_call_id", "item_id", "id")
+            )
+        ):
+            key[-1] = identity
+        if call.effect in _NON_MUTATING:
             key.append(uuid.uuid4().hex)
         operation_id = "op_" + _digest(key)
         tool = call.name if re.fullmatch(r"[\w.:-]{1,128}", call.name) else "unknown"
@@ -346,25 +374,30 @@ class ActionJournal:
                 if prior["input_digest"] != identity or prior["scope_digest"] != scope:
                     raise ActionBlocked("action_identity_conflict")
                 raise ActionBlocked("action_already_recorded")
-            if call.effect != "read":
+            if call.effect not in _NON_MUTATING:
                 if (
                     action_hold(db, work)
                     or db.execute(
                         "SELECT 1 FROM run_actions WHERE work_key=? AND run_id!=? "
                         "AND state IN ('prepared','dispatching') "
-                        "AND effect!='read' LIMIT 1",
+                        "AND effect NOT IN ('read','signal') LIMIT 1",
                         (work, self.run_id),
                     ).fetchone()
                 ):
                     raise ActionBlocked("action_requires_review")
-                if (
-                    run["task_id"]
-                    and db.execute(
-                        "SELECT 1 FROM run_actions WHERE work_key=? AND input_digest=? "
-                        "AND resolution='applied' LIMIT 1",
-                        (work, identity),
-                    ).fetchone()
-                ):
+                if db.execute(
+                    """SELECT 1 FROM run_actions WHERE work_key=? AND input_digest=?
+                       AND ((? IS NOT NULL AND resolution='applied') OR
+                            (run_id=? AND generation<? AND state='acknowledged'))
+                       LIMIT 1""",
+                    (
+                        work,
+                        identity,
+                        run["task_id"],
+                        self.run_id,
+                        run["action_generation"],
+                    ),
+                ).fetchone():
                     raise ActionBlocked("action_already_applied")
             at = _now()
             db.execute(
@@ -401,6 +434,29 @@ class ActionJournal:
             raise ActionBlocked("lost_action_owner")
         return row
 
+    def authorize(
+        self,
+        operation_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        resources: list[str],
+    ) -> None:
+        """Record the concrete permission boundary, never a reusable grant."""
+        digest = _digest([name, arguments, resources])
+        with self.storage._get_connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.require_dispatch(db, operation_id)
+            if action_hold(db, row["work_key"]):
+                raise ActionBlocked("action_requires_review")
+            if row["authorization_digest"] not in (None, digest):
+                raise ActionBlocked("action_scope_changed")
+            db.execute(
+                "UPDATE run_actions SET authorization_digest=?,authorized_at=? "
+                "WHERE operation_id=?",
+                (digest, _now(), operation_id),
+            )
+            db.commit()
+
     def dispatch(self, operation_id: str) -> None:
         """Cross the last durable boundary before invoking external code."""
         with self.storage._get_connection() as db:
@@ -429,6 +485,12 @@ class ActionJournal:
         rejected: bool = False,
     ) -> str:
         """Record the adapter receipt. No receipt implies an uncertain effect."""
+        if status not in {None, "completed", "cancelled", "error", "requires_approval"}:
+            raise ValueError("Expected a normalized tool outcome")
+        if result_digest is not None and not re.fullmatch(
+            "[a-f0-9]{64}", result_digest
+        ):
+            raise ValueError("Expected a SHA-256 tool result digest")
         with self.storage._get_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.require_dispatch(db, operation_id)
@@ -436,7 +498,7 @@ class ActionJournal:
             if rejected:
                 state = "rejected"
             elif status != "completed":
-                state = "interrupted" if row["effect"] == "read" else "unknown"
+                state = "interrupted" if row["effect"] in _NON_MUTATING else "unknown"
             at = _now()
             db.execute(
                 "UPDATE run_actions SET state=?,finished_at=?,result_status=?,"

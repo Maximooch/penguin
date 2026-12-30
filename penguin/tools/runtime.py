@@ -20,6 +20,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional, Union, cast
 
+from penguin.runtime.action_execution import dispatch_tool
+from penguin.runtime.actions import ActionBlocked
 from penguin.security.tool_capabilities import is_capability_denial
 from penguin.system.execution_context import get_current_execution_context
 from penguin.utils.parser import CodeActAction, parse_action
@@ -83,6 +85,7 @@ def halts_ordered_execution(status: ToolResultStatus) -> bool:
 
 ToolEffect = Literal[
     "read",
+    "signal",
     "filesystem_mutation",
     "process_mutation",
     "external_mutation",
@@ -124,6 +127,7 @@ class ToolCall:
     streams_output: bool = False
     parent_call_id: Optional[str] = None
     batch_id: Optional[str] = None
+    operation_id: str | None = None
 
 
 ToolExecutor = Callable[[ToolCall], Union[Any, Awaitable[Any]]]
@@ -146,6 +150,8 @@ class ToolResult:
     truncated: bool = False
     truncation_direction: str = "none"
     artifact_path: Optional[str] = None
+    operation_id: str | None = None
+    action_state: str | None = None
 
     def __post_init__(self) -> None:
         output_text = str(self.output if self.output is not None else "")
@@ -221,6 +227,8 @@ class ToolResultRecord:
     artifact_path: Optional[str] = None
     arguments_hash: Optional[str] = None
     output_preview: str = ""
+    operation_id: str | None = None
+    action_state: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable tool-result record."""
@@ -242,6 +250,8 @@ class ToolResultRecord:
             "artifact_path": self.artifact_path,
             "arguments_hash": self.arguments_hash,
             "output_preview": self.output_preview,
+            "operation_id": self.operation_id,
+            "action_state": self.action_state,
         }
 
 
@@ -410,6 +420,8 @@ def tool_result_record_from_tool_result(
         truncation_direction=tool_result.truncation_direction,
         artifact_path=tool_result.artifact_path,
         arguments_hash=arguments_hash,
+        operation_id=tool_result.operation_id,
+        action_state=tool_result.action_state,
         output_preview=_preview_text(
             tool_result.output,
             max_chars=TOOL_RECORD_OUTPUT_PREVIEW_CHARS,
@@ -451,10 +463,8 @@ def tool_result_with_model_output_policy(
         **safe_structured_output,
         **view.to_metadata(),
     }
-    return ToolResult(
-        call_id=tool_result.call_id,
-        name=tool_result.name,
-        status=tool_result.status,
+    return replace(
+        tool_result,
         output=view.model_output,
         structured_output=structured_output,
         started_at=tool_result.started_at,
@@ -784,6 +794,11 @@ def infer_tool_effect(tool_call: ToolCall) -> ToolEffect:
     """Infer a conservative scheduler effect for a tool call."""
 
     name = tool_call.name
+    if name in {
+        "finish_task", "finish_response", "task_completed", "run_tool_dag",
+        "elastic_fanout",
+    }:
+        return "signal"
     if name in _READ_ONLY_TOOL_NAMES:
         return "read"
     if name in _FILESYSTEM_MUTATION_TOOL_NAMES:
@@ -1539,6 +1554,44 @@ def _log_tool_runtime_result(
     )
 
 
+def _normalize_call_result(
+    call: ToolCall, output: Any, *, started_at: float
+) -> ToolResult:
+    """Normalize one adapter response before hashing or truncating it for replay."""
+    if isinstance(output, ToolResult):
+        return output
+    ended_at = time.time()
+    if isinstance(output, dict):
+        action = dict(output)
+        if not action.get("action") and not action.get("name"):
+            action["action"] = call.name
+        metadata = {
+            key: value
+            for key, value in action.items()
+            if key not in {"output", "result"}
+        }
+        return tool_result_from_action_result(
+            action,
+            call_id=call.id,
+            started_at=started_at,
+            ended_at=ended_at,
+            structured_output={
+                **metadata,
+                "tool_call_id": call.id,
+                "tool_arguments": call.arguments,
+            },
+        )
+    return ToolResult(
+        call_id=call.id,
+        name=call.name,
+        status=_raw_tool_status(call.name, output),
+        output=str(output if output is not None else ""),
+        structured_output={"tool_arguments": call.arguments},
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+
 async def execute_tool_calls_serially(
     tool_calls: list[ToolCall],
     execute_call: ToolExecutor,
@@ -1578,99 +1631,19 @@ async def execute_tool_calls_serially(
             tool_call.effect,
             list(tool_call.resources),
         )
-        try:
-            output = execute_call(tool_call)
+
+        async def invoke(call: ToolCall, start: float = started_at) -> ToolResult:
+            output = execute_call(call)
             if inspect.isawaitable(output):
                 output = await output
-            ended_at = time.time()
-            duration_ms = (time.perf_counter() - started_perf) * 1000
-            if isinstance(output, ToolResult):
-                result = tool_result_with_model_output_policy(
-                    output,
-                    max_chars=active_policy.max_output_chars,
-                    artifact_dir=active_policy.artifact_dir,
-                    artifact_id=tool_call.id,
-                    truncation_direction=active_policy.truncation_direction,
-                )
-                _log_tool_runtime_result(
-                    tool_call=tool_call,
-                    tool_result=result,
-                    duration_ms=duration_ms,
-                )
-                results.append(result)
-                if active_policy.stop_on_error and halts_ordered_execution(
-                    result.status
-                ):
-                    break
-                continue
-            if isinstance(output, dict):
-                action_output = dict(output)
-                if not action_output.get("action") and not action_output.get("name"):
-                    action_output["action"] = tool_call.name
-                structured_action_output = {
-                    key: value
-                    for key, value in action_output.items()
-                    if key not in {"output", "result"}
-                }
-                tool_result = tool_result_from_action_result(
-                    action_output,
-                    call_id=tool_call.id,
-                    started_at=started_at,
-                    ended_at=ended_at,
-                    structured_output={
-                        **structured_action_output,
-                        "tool_call_id": tool_call.id,
-                        "tool_arguments": tool_call.arguments,
-                    },
-                )
-                result = tool_result_with_model_output_policy(
-                    tool_result,
-                    max_chars=active_policy.max_output_chars,
-                    artifact_dir=active_policy.artifact_dir,
-                    artifact_id=tool_call.id,
-                    truncation_direction=active_policy.truncation_direction,
-                )
-                _log_tool_runtime_result(
-                    tool_call=tool_call,
-                    tool_result=result,
-                    duration_ms=duration_ms,
-                )
-                results.append(result)
-                if active_policy.stop_on_error and halts_ordered_execution(
-                    result.status
-                ):
-                    break
-                continue
-            tool_result = ToolResult(
-                call_id=tool_call.id,
-                name=tool_call.name,
-                # A capability denial arrives as text. Recorded as completed,
-                # a denied finish_task / finish_response would end the loop.
-                status=_raw_tool_status(tool_call.name, output),
-                output=str(output if output is not None else ""),
-                structured_output={"tool_arguments": tool_call.arguments},
-                started_at=started_at,
-                ended_at=ended_at,
-            )
-            result = tool_result_with_model_output_policy(
-                tool_result,
-                max_chars=active_policy.max_output_chars,
-                artifact_dir=active_policy.artifact_dir,
-                artifact_id=tool_call.id,
-                truncation_direction=active_policy.truncation_direction,
-            )
-            _log_tool_runtime_result(
-                tool_call=tool_call,
-                tool_result=result,
-                duration_ms=duration_ms,
-            )
-            results.append(result)
-            if active_policy.stop_on_error and halts_ordered_execution(
-                    result.status
-                ):
-                break
+            return _normalize_call_result(call, output, started_at=start)
+
+        try:
+            tool_result = await dispatch_tool(tool_call, invoke)
+        except ActionBlocked:
+            # No execution policy can convert a lost lease into permission to run.
+            raise
         except Exception as exc:
-            duration_ms = (time.perf_counter() - started_perf) * 1000
             logger.warning(
                 "tool.exec.error request=%s session=%s call_id=%s tool=%s "
                 "source=%s duration_ms=%.2f args_chars=%s error=%s",
@@ -1679,7 +1652,7 @@ async def execute_tool_calls_serially(
                 tool_call.id,
                 tool_call.name,
                 tool_call.source,
-                duration_ms,
+                (time.perf_counter() - started_perf) * 1000,
                 _argument_size(tool_call.arguments),
                 exc,
             )
@@ -1693,21 +1666,23 @@ async def execute_tool_calls_serially(
                 started_at=started_at,
                 ended_at=time.time(),
             )
-            result = tool_result_with_model_output_policy(
-                tool_result,
-                max_chars=active_policy.max_output_chars,
-                artifact_dir=active_policy.artifact_dir,
-                artifact_id=tool_call.id,
-                truncation_direction=active_policy.truncation_direction,
-            )
-            _log_tool_runtime_result(
-                tool_call=tool_call,
-                tool_result=result,
-                duration_ms=duration_ms,
-            )
-            results.append(result)
-            if active_policy.stop_on_error:
-                break
+        result = tool_result_with_model_output_policy(
+            tool_result,
+            max_chars=active_policy.max_output_chars,
+            artifact_dir=active_policy.artifact_dir,
+            artifact_id=tool_call.id,
+            truncation_direction=active_policy.truncation_direction,
+        )
+        _log_tool_runtime_result(
+            tool_call=tool_call,
+            tool_result=result,
+            duration_ms=(time.perf_counter() - started_perf) * 1000,
+        )
+        results.append(result)
+        if result.action_state == "unknown" or (
+            active_policy.stop_on_error and halts_ordered_execution(result.status)
+        ):
+            break
     return results
 
 

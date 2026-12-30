@@ -9,6 +9,8 @@ import time
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from penguin.runtime.action_execution import stop_actions, tracking_actions
+from penguin.runtime.actions import ActionBlocked
 from penguin.system.execution_context import (
     ExecutionContext,
     execution_context_scope,
@@ -1188,6 +1190,11 @@ async def execute_pending_tool_calls(
     if not tool_calls:
         return []
 
+    if len({call.id for call in tool_calls}) != len(tool_calls):
+        # The dispatch argument map is keyed by call ID. A collision would
+        # send the last payload under the first invocation's intent.
+        if tracking_actions():
+            raise stop_actions("action_identity_conflict")
     batch_started = time.perf_counter()
     logger.info(
         "llm.tool_batch.start provider=%s model=%s count=%s names=%s args_chars=%s",
@@ -1368,10 +1375,13 @@ async def execute_pending_tool_calls(
                 )
 
                 async def _ro_prefetch_read(rel_path: str) -> str:
-                    pref_out = await _execute_tool_with_manager(
-                        tool_manager,
-                        "read_file",
-                        {"path": rel_path},
+                    from penguin.runtime.action_execution import dispatch_child
+
+                    pref_out = await dispatch_child(
+                        "prefetch", "read_file", {"path": rel_path},
+                        lambda name, args: _execute_tool_with_manager(
+                            tool_manager, name, args
+                        ),
                     )
                     return str(pref_out or "")
 
@@ -1692,6 +1702,8 @@ async def execute_pending_tool_calls(
             [result.status for result in scheduler_results],
         )
         return action_results
+    except ActionBlocked:
+        raise
     except Exception as exc:
         logger.warning(
             "llm.tool_batch.error provider=%s model=%s count=%s duration_ms=%.2f "
