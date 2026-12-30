@@ -267,6 +267,11 @@ starting duplicate work.
 `/247` is branding for the same session-goal state and commands. It does not
 mean the `--247` / `--continuous` CLI flag described above.
 
+The HTTP chat parser also accepts `/time 5h` on a saved goal, or a trailing
+`/time 5h` on a new objective. See [timed session goals](daemon.md#timed-session-goals)
+for automatic continuation, pause behavior and expiry evidence. Use the API
+for these controls when your terminal client handles slash commands locally.
+
 ### Run Mode (Autonomous Execution)
 ```text
 /run task "Name" [description]           # Start autonomous execution for a specific task target

@@ -68,6 +68,17 @@ def list_opencode_commands() -> list[dict[str, Any]]:
             hints=["$ARGUMENTS"],
         ),
         _command(
+            name="time",
+            description="Set a wall-clock budget for the current session goal",
+            template="/time $ARGUMENTS",
+            category="Session",
+            route="/api/v1/session/{session_id}/goal/time",
+            method="POST",
+            requires_session=True,
+            required_context=["session", "workspace"],
+            hints=["$ARGUMENTS"],
+        ),
+        _command(
             name="247",
             description="Alias for /goal",
             template="/247 $ARGUMENTS",

@@ -263,13 +263,14 @@ You can also override the release endpoint for staging/testing with `PENGUIN_TUI
 
 Session goals require a persisted session. `/goal <objective>` stores durable
 lifecycle state, then starts RunMode execution. With no user-configured
-`max_iterations`, `timeout_seconds`, or goal `token_budget`, Penguin adds no
+`max_iterations`, `timeout_seconds`, `time_budget_seconds` or goal `token_budget`, Penguin adds no
 local iteration, wall-clock, or token stop. Replacing an unfinished goal requires
 `--replace`. `/247` is only a slash-command alias for `/goal`; the headless
 `--247` / `--continuous` flag still means continuous RunMode and is a different
-interface. Session-goal run ownership is process-local in this release, so a
-shared conversation store must be served by one Penguin web process rather than
-multiple workers.
+interface. To continue work across daemon restarts, attach an explicit
+[wall-clock budget](docs/docs/usage/daemon.md#timed-session-goals) through
+the goal API or send `/time 5h` through HTTP chat. A single daemon owns the
+workspace. Pauses and downtime count against the deadline.
 
 Penguin prompts for
 `Co-authored-by: penguin-agent[bot] <penguin-agent[bot]@users.noreply.github.com>`

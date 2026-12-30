@@ -71,6 +71,51 @@ service before changing workspace, port or Python installation. Penguin
 refuses to overwrite units owned by another application or workspace.
 Uninstalling leaves workspace data and logs intact.
 
+## Timed session goals
+
+The daemon checks for explicitly authorized, time-limited goals once its
+runtime is ready. Existing goals without a time allowance stay under manual
+control. The session must have a saved working directory. Use the
+[goal API](api_usage.md#pause-and-resume) with a local credential, or send a
+command as the text of an HTTP chat request for that session.
+
+```text
+/goal Improve startup performance and verify the benchmark /time 5h
+/time 1h30m
+/goal pause
+/goal resume
+```
+
+`/247` and `/goal` accept the same arguments. The HTTP command parser accepts
+whole hours, minutes and seconds in descending order, such as `5h`, `45m` or
+`1h30m15s`. A standalone `/time` starts a fresh allowance for the current
+goal. It can also set a deadline on a running attempt owned by this process.
+Setting a budget on paused work leaves it paused until you resume it.
+Dedicated TUI controls for time budgets are outside this release.
+
+The UTC deadline includes pauses and time spent offline. A run can finish
+early by reporting verified completion. Explicit partial progress allows
+another attempt once the session is idle. A busy stream, request, tool or
+goal mutation prevents an overlapping attempt. Explicit run limits, missing
+input, provider failures, exhausted token budgets and ambiguous outcomes stop
+automatic retries. Pausing fences late results from an existing attempt.
+
+At expiry Penguin saves `goal.status = "paused"` and
+`goal.last_result.status = "time_budget_reached"`. The result includes
+reported progress, attempt and action counts, iterations, goal token usage and
+an explicit indication that acceptance remains unconfirmed. An expired goal
+requires a new allowance and an explicit resume. The deadline cancels the
+running task. It cannot undo external effects already committed.
+
+Automatic continuation also requires a private record in the daemon control
+directory. The record binds the saved objective, scope, deadline and latest
+checkpoint to the local session. Copying workspace JSON, restoring a session
+on another machine or presenting a one-turn Link credential cannot grant
+unattended execution. Use the same user, workspace and daemon home after
+restart. A missing authorization, changed scope or unknown process owner
+prevents continuation. Penguin recovers only confirmed dead owners on the same
+host and PID namespace. Review unresolved tool calls before manually resuming.
+
 ## Maintenance
 
 ```bash

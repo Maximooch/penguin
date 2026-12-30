@@ -61,12 +61,44 @@ async def emit_session_goal_event(
     emit = getattr(getattr(core, "event_bus", None), "emit", None)
     if not callable(emit):
         return
+    properties: dict[str, Any] = {"sessionID": session_id, "goal": goal}
+    if goal and goal.get("time_budget_seconds"):
+        # Numeric accounting and run identity survive the public ledger's
+        # allowlist. The objective and prose stay in the private session.
+        result = goal.get("last_result")
+        status = goal["status"]
+        if goal.get("active_run_id") and status == "active":
+            status = "running"
+        elif isinstance(result, dict):
+            reason = result.get("status")
+            evidence = result.get("evidence")
+            if (
+                (
+                    status == "paused"
+                    and reason == "time_budget_reached"
+                    and isinstance(evidence, dict)
+                    and evidence.get("deadline") == goal["time_budget_deadline"]
+                )
+                or (status == "active" and reason == "interrupted")
+                or (status == "paused" and reason == "uncertain_tool_outcome")
+            ):
+                status = reason
+        properties.update(
+            runID=goal.get("active_run_id") or goal.get("last_run_id"),
+            status=status,
+            attempt=goal["budget_attempts"],
+            elapsed_ms=int(goal["time_used_seconds"] * 1000),
+            total_tokens=goal["tokens_used"],
+            action_count=goal["budget_actions"],
+            iterations=goal["budget_iterations"],
+            time_budget_seconds=goal["time_budget_seconds"],
+        )
     try:
         await emit(
             "opencode_event",
             wrap_opencode_event(
                 "session.goal.updated",
-                {"sessionID": session_id, "goal": goal},
+                properties,
                 default_session_id=session_id,
             ),
         )
