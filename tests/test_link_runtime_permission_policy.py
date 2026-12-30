@@ -651,7 +651,9 @@ def test_classifier_recognizes_push_after_shell_separators(command):
         ({"allowLists": {"secretNames": ["key"]}}, PermissionResult.ASK),
     ],
 )
-def test_desktop_shell_consent(tmp_path: Path, changes: dict, expected: PermissionResult) -> None:
+def test_desktop_shell_consent(
+    tmp_path: Path, changes: dict, expected: PermissionResult
+) -> None:
     policy = _policy("allow", permission_mode="full_access")
     policy.update(secrets="ask", ambientShellApproved=True)
     policy.update(changes)

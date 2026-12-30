@@ -23,6 +23,7 @@ import subprocess
 import sys
 from typing import Any, Optional
 
+from penguin.system.tool_environment import build_tool_environment
 from penguin.tools.arbiter import ToolConcurrencyClass
 from penguin.tools.spec_registry import ToolSpec
 
@@ -94,6 +95,7 @@ def changed_files_from_git(
     root = Path(repo_root).expanduser().resolve()
     files: set[str] = set()
     try:
+        tool_env = build_tool_environment()
         diff_proc = subprocess.run(
             ["git", "diff", "--name-only", base_ref],
             cwd=root,
@@ -101,6 +103,7 @@ def changed_files_from_git(
             text=True,
             timeout=5,
             check=False,
+            env=tool_env,
         )
         for line in diff_proc.stdout.splitlines():
             cleaned = line.strip()
@@ -113,6 +116,7 @@ def changed_files_from_git(
             text=True,
             timeout=5,
             check=False,
+            env=tool_env,
         )
         for line in untracked.stdout.splitlines():
             cleaned = line.strip()

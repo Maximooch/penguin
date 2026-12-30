@@ -24,6 +24,64 @@ def _nx():
 
     return nx
 
+
+def _nx_optional():
+    try:
+        return _nx()
+    except ModuleNotFoundError:
+        return None
+
+
+def _find_dependency_cycles(
+    nodes: list[str],
+    edges: list[tuple[str, str]],
+    max_cycles: int = 3,
+) -> list[list[str]]:
+    """Find up to ``max_cycles`` directed cycles via iterative 3-color DFS."""
+    adjacency: dict[str, list[str]] = {}
+    for node in nodes:
+        adjacency.setdefault(node, [])
+    for src, dst in edges:
+        neighbors = adjacency.setdefault(src, [])
+        adjacency.setdefault(dst, [])
+        if dst not in neighbors:
+            neighbors.append(dst)
+
+    state: dict[str, int] = {}
+    cycles: list[list[str]] = []
+
+    for start in adjacency:
+        if state.get(start, 0) != 0:
+            continue
+        state[start] = 1
+        path: list[str] = [start]
+        path_index: dict[str, int] = {start: 0}
+        stack: list[tuple[str, int]] = [(start, 0)]
+
+        while stack:
+            node, next_idx = stack[-1]
+            neighbors = adjacency[node]
+            if next_idx < len(neighbors):
+                stack[-1] = (node, next_idx + 1)
+                neighbor = neighbors[next_idx]
+                neighbor_state = state.get(neighbor, 0)
+                if neighbor_state == 0:
+                    state[neighbor] = 1
+                    path_index[neighbor] = len(path)
+                    path.append(neighbor)
+                    stack.append((neighbor, 0))
+                elif neighbor_state == 1:
+                    cycles.append(path[path_index[neighbor] :])
+                    if len(cycles) >= max_cycles:
+                        return cycles
+            else:
+                stack.pop()
+                popped = path.pop()
+                del path_index[popped]
+                state[popped] = 2
+
+    return cycles
+
 from .models import (
     ArtifactEvidence,
     Blueprint,
@@ -815,27 +873,35 @@ class ProjectManager:
         else:
             tasks = self.list_tasks(project_id)
 
-        dag = _nx().DiGraph()
         task_map = {task.id: task for task in tasks}
+        nodes: list[str] = list(dependency_overrides.keys())
+        nodes.extend(task.id for task in tasks)
 
-        for override_task_id in dependency_overrides:
-            dag.add_node(override_task_id)
-
-        for task in tasks:
-            dag.add_node(task.id)
-
+        edges: list[tuple[str, str]] = []
         for task in tasks:
             effective_dependencies = dependency_overrides.get(task.id, task.dependencies)
             for dep_id in effective_dependencies:
-                dag.add_edge(dep_id, task.id)
+                edges.append((dep_id, task.id))
 
         for override_task_id, dependencies in dependency_overrides.items():
             if override_task_id not in task_map:
                 for dep_id in dependencies:
-                    dag.add_edge(dep_id, override_task_id)
+                    edges.append((dep_id, override_task_id))
 
-        if not _nx().is_directed_acyclic_graph(dag):
-            cycles = list(_nx().simple_cycles(dag))
+        nx = _nx_optional()
+        if nx is not None:
+            dag = nx.DiGraph()
+            for node in nodes:
+                dag.add_node(node)
+            for src, dst in edges:
+                dag.add_edge(src, dst)
+            if not nx.is_directed_acyclic_graph(dag):
+                cycles = list(nx.simple_cycles(dag))
+                raise DependencyError(f"Dependency cycle detected: {cycles[:3]}")
+            return
+
+        cycles = _find_dependency_cycles(nodes, edges)
+        if cycles:
             raise DependencyError(f"Dependency cycle detected: {cycles[:3]}")
     
     def _is_dependency_satisfied(
@@ -999,9 +1065,23 @@ class ProjectManager:
         Returns:
             List of ready tasks, sorted by tie-breakers.
         """
-        self.build_dag(project_id)
         tasks = self.list_tasks(project_id)
         task_map = {t.id: t for t in tasks}
+        if _nx_optional() is not None:
+            self.build_dag(project_id)
+        else:
+            nodes = [task.id for task in tasks]
+            edges = [
+                (dep_id, task.id)
+                for task in tasks
+                for dep_id in task.dependencies
+                if dep_id in task_map
+            ]
+            cycles = _find_dependency_cycles(nodes, edges)
+            if cycles:
+                raise DependencyError(
+                    f"Dependency cycle detected in project {project_id}: {cycles[:3]}"
+                )
         
         ready = []
         for task in tasks:
