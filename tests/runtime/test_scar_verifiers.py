@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -46,6 +47,10 @@ def test_real_reader_and_expected_values(
 
 
 def _git(root: Path, *args: str) -> str:
+    # The fixture owns its repository and may run inside another git process.
+    # Its config and index must be independent of the caller's environment.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     return subprocess.check_output(
         [
             "git",
@@ -59,6 +64,7 @@ def _git(root: Path, *args: str) -> str:
             str(root),
             *args,
         ],
+        env=env,
         text=True,
     ).strip()
 
