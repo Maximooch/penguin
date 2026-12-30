@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Union, AsyncGenerator, Callable
 from penguin.config import WORKSPACE_PATH
 from penguin.config import config as global_config
 from penguin.system.context_loader import SimpleContextLoader
-from penguin.system.context_window import ContextWindowManager
+from penguin.system.context_window import ContextPolicy, ContextWindowManager
 from penguin.system.conversation import ConversationSystem, is_human_visible_message
 from penguin.system.session_manager import SessionManager
 from penguin.system.state import Message, MessageCategory, Session
@@ -52,6 +52,7 @@ class ConversationManager:
         checkpoint_config: Optional[CheckpointConfig] = None,
         skills_config: Optional[Dict[str, Any]] = None,
         project_root: Optional[Path] = None,
+        context_policy: Optional[ContextPolicy] = None,
     ):
         """
         Initialize the conversation manager.
@@ -64,6 +65,7 @@ class ConversationManager:
             max_messages_per_session: Maximum messages before creating a new session
             max_sessions_in_memory: Maximum sessions to keep in memory cache
             skills_config: Optional Skills subsystem configuration
+            context_policy: Resolved context settings for this core and its agents
             project_root: Root used for project-local skill discovery
             auto_save_interval: Seconds between auto-saves (0 to disable)
             checkpoint_config: Configuration for checkpointing system
@@ -88,6 +90,7 @@ class ConversationManager:
             model_config=model_config,
             api_client=api_client,
             config_obj=self._get_live_config(),
+            policy=context_policy,
         )
         logger.info(
             f"Context window initialized with max tokens: {self.context_window.max_context_window_tokens}"
@@ -150,12 +153,7 @@ class ConversationManager:
             logger.warning(f"Failed loading core context files: {e}")
 
         # Auto-load project docs (PENGUIN.md/AGENTS.md/README.md) into CONTEXT if enabled
-        try:
-            autoload = bool(
-                global_config.get("context", {}).get("autoload_project_docs", True)
-            )
-        except Exception:
-            autoload = True
+        autoload = getattr(self.context_window.policy, "autoload_project_docs", True)
         if autoload and self.context_window:
             try:
                 content, info = self.context_window.load_project_instructions(
@@ -290,6 +288,7 @@ class ConversationManager:
             model_config=self.model_config,
             api_client=self.api_client,
             config_obj=self._get_live_config(),
+            policy=self.context_window.policy,
         )
 
         # Dedicated CheckpointManager per agent (separate folder tree)
