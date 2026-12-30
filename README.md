@@ -153,7 +153,10 @@ Penguin exposes the same runtime through several surfaces:
 - Permission checks start enabled unless the launching process sets
   `PENGUIN_YOLO=true`. The [security API](docs/docs/advanced/security.md)
   can restore checks. Automatically discovered [project MCP servers](docs/docs/system/mcp.md)
-  require an opt-in in the user configuration. Unregistered agents and
+  require `mcp.trust_project_mcp` in the user configuration. Remote project
+  servers also require `mcp.trust_project_remote_mcp`. Set a server's
+  [`default_tools_approval_mode`](docs/docs/system/mcp.md#host-tool-policy-and-output-caps)
+  to `prompt` to require fresh consent on every call. Unregistered agents and
   unclassified tools are denied. A subagent's `default_tools` list limits its
   visible and executable tools, and an empty list disables all tools.
 - [PenguinAPI](docs/docs/usage/python_api_reference.md#penguinapi) can inspect

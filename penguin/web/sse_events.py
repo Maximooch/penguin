@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import APIRouter, Header, Query
 from fastapi.responses import StreamingResponse
@@ -34,6 +34,8 @@ from penguin.web.services.system_status import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from penguin.core import PenguinCore
 
 logger = logging.getLogger(__name__)
@@ -339,6 +341,7 @@ async def events_sse(
                     return
                 if not replay.events:
                     return
+                pending_gap = None
                 for runtime_event in replay.events:
                     event = opencode_payload_from_runtime_event(runtime_event)
                     event_id = event.get("id")
@@ -350,7 +353,30 @@ async def events_sse(
                     if event_allowed(event):
                         if isinstance(event_id, str):
                             mark_delivered(event_id)
+                        # Never send a partial message, tool call or question as
+                        # though it were a full replay. Consecutive omitted deltas
+                        # need only one history refresh, at the latest cursor.
+                        if runtime_event.get("privacy", {}).get("requires_resync"):
+                            pending_gap = {
+                                **event,
+                                "type": "server.replay_gap",
+                                "properties": {
+                                    **{
+                                        key: event["properties"][key]
+                                        for key in ("sessionID", "agentID")
+                                        if key in event["properties"]
+                                    },
+                                    "reason": "content_not_retained",
+                                    "lastEventID": event_id,
+                                },
+                            }
+                            continue
+                        if pending_gap:
+                            yield sse_event_frame(pending_gap)
+                            pending_gap = None
                         yield sse_event_frame(event)
+                if pending_gap:
+                    yield sse_event_frame(pending_gap)
                 next_cursor = replay.events[-1].get("id")
                 if (
                     len(replay.events) < _SSE_REPLAY_PAGE_SIZE

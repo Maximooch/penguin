@@ -106,7 +106,11 @@ Examples:
 - `mcp__chrome_devtools__evaluate`
 - `mcp__everything__echo`
 
-These route through Penguin's ToolManager and permission semantics.
+These route through Penguin's ToolManager. The `metadata.mcp_approval` object
+identifies the server, original tool name, transport, risk label, approval mode
+and whether the server requires an additional prompt. Set
+[`default_tools_approval_mode`](../system/mcp.md#host-tool-policy-and-output-caps)
+per server. The default is `auto`.
 
 ## Known Documentation Gaps
 

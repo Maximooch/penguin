@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Union
 
+from penguin.integrations.mcp.approval import approval_mode
+
 ServerEntries = Union[Mapping[str, Any], list[Any]]
 
 
@@ -31,6 +33,11 @@ class MCPServerConfig:
     enabled_tools: set[str] | None = None
     disabled_tools: set[str] = field(default_factory=set)
     output_token_limit: int | None = None
+    default_tools_approval_mode: str = "auto"
+
+    def __post_init__(self) -> None:
+        """Apply the same mode validation to native and YAML configuration."""
+        approval_mode(self.default_tools_approval_mode)
 
     @classmethod
     def from_mapping(cls, name: str, data: Mapping[str, Any]) -> MCPServerConfig:
@@ -50,7 +57,7 @@ class MCPServerConfig:
             data.get("env_http_headers") or data.get("envHttpHeaders") or {}
         )
         enabled_tools = _parse_optional_tool_set(
-            data.get("enabled_tools") or data.get("enabledTools")
+            data.get("enabled_tools", data.get("enabledTools"))
         )
         disabled_tools = _parse_tool_set(
             data.get("disabled_tools") or data.get("disabledTools") or []
@@ -94,6 +101,12 @@ class MCPServerConfig:
             ),
             enabled_tools=enabled_tools,
             disabled_tools=disabled_tools,
+            default_tools_approval_mode=approval_mode(
+                data.get(
+                    "default_tools_approval_mode",
+                    data.get("defaultToolsApprovalMode", "auto"),
+                )
+            ),
             output_token_limit=_parse_optional_int(
                 data.get("output_token_limit")
                 or data.get("outputTokenLimit")
@@ -118,6 +131,8 @@ class MCPServerConfig:
 
     def allows_tool(self, tool_name: str) -> bool:
         """Return whether this config allows a raw MCP tool name."""
+        if self.default_tools_approval_mode == "deny":
+            return False
         if self.enabled_tools is not None and not _matches_any_tool_pattern(
             tool_name,
             self.enabled_tools,
@@ -213,7 +228,7 @@ def load_mcp_server_configs(config: Mapping[str, Any] | None) -> list[MCPServerC
             if not isinstance(data, Mapping):
                 continue
             server = MCPServerConfig.from_mapping(str(name), data)
-            if server.enabled:
+            if server.enabled and server.default_tools_approval_mode != "deny":
                 parsed.append(server)
     elif isinstance(servers, list):
         for index, data in enumerate(servers):
@@ -221,8 +236,10 @@ def load_mcp_server_configs(config: Mapping[str, Any] | None) -> list[MCPServerC
                 continue
             name = str(data.get("name") or f"server_{index + 1}")
             server = MCPServerConfig.from_mapping(name, data)
-            if server.enabled:
+            if server.enabled and server.default_tools_approval_mode != "deny":
                 parsed.append(server)
+    if len({server.name for server in parsed}) != len(parsed):
+        raise ValueError("Duplicate MCP server name")
     return parsed
 
 

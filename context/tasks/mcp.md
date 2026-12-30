@@ -681,7 +681,7 @@ Potential mappings:
 
 ## Phase 4: Robust Remote MCP Client
 
-Status: implemented Streamable HTTP and legacy SSE client transports with env-backed bearer/header config. Full OAuth/client-registration and `tools/list_changed` notifications remain future security/product-polish work.
+Status: implemented Streamable HTTP and legacy SSE client transports with env-backed bearer/header config. Tool-list changes invalidate the host's cached list on the next lookup.
 
 Implemented:
 
@@ -695,7 +695,7 @@ Still deferred:
 
 - Full OAuth/client registration flows.
 - Streaming auth refresh semantics.
-- Dynamic `tools/list_changed` notifications.
+- Web and TUI events for dynamic `tools/list_changed` notifications.
 - Remote server marketplace/import UI.
 
 ## Test Plan
@@ -813,19 +813,16 @@ route registration and should be handled as a separate web-surface refactor.
 
 ### F3 — Shared Approval Flow For MCP `ASK`
 
-MCP tools currently go through permission classification and deny handling, but
-the `ASK` branch is not fully unified with the native ToolManager approval
-workflow. Fixing this properly requires untangling ToolManager's approval and
-dispatch flow so MCP execution can enter the same approval/audit path as native
-tools without duplicating it. This is important but non-minimal; track as a
-focused permission-system follow-up.
+Implemented. ToolManager now carries one prepared call through approval and
+dispatch. A server removing a tool while a user reviews its request cannot
+redirect that approval to another tool with the same normalized name.
+See `tests/integrations/test_mcp_discovery_lifecycle.py`.
 
 ### F4 — Full Dynamic MCP Notifications
 
-Best-effort list-change callback hooks and status fields exist, but Penguin does
-not yet have full parity for `tools/list_changed`, `resources/list_changed`, and
-`prompts/list_changed` across all SDK transports. A complete version should
-invalidate caches, refresh schemas/resources/prompts, and emit web/TUI events.
+The host consumes SDK `notifications/tools/list_changed` messages and reloads
+that server's tools on demand. Resource and prompt list updates, emitting
+notifications from Penguin's own server, and web/TUI events remain deferred.
 
 ### F5 — Full OAuth / Client Registration
 

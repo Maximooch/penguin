@@ -26,11 +26,8 @@ class _SessionProvider(MCPToolProvider):
     def enabled(self) -> bool:
         return bool(self.configs)
 
-    @property
-    def manager(self) -> MCPClientManager:
-        if self._manager is None:
-            self._manager = MCPClientManager(self.configs)
-        return self._manager
+    def _create_manager(self) -> MCPClientManager:
+        return MCPClientManager(self.configs)
 
 
 def session_provider(

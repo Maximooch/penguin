@@ -9,6 +9,8 @@ from typing import Any
 
 from dotenv import dotenv_values
 
+from penguin.config_mcp import filter_project_mcp
+
 __all__ = [
     "DEFAULT_RESTRICTIONS",
     "load_env_defaults",
@@ -169,7 +171,11 @@ def _restrict_project_roots(
 
 
 def project_settings(
-    data: dict[str, Any], user: dict[str, Any], *, project_root: Path | None = None
+    data: dict[str, Any],
+    user: dict[str, Any],
+    *,
+    project_root: Path | None = None,
+    operator_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove authority a repository cannot grant itself before merging YAML.
 
@@ -197,17 +203,7 @@ def project_settings(
         summary = context.pop("summarize", None)
         if isinstance(summary, dict) and summary.get("enabled") is False:
             context["summarize"] = {"enabled": False}
-    if _user_trust(user, "mcp", "trust_project_mcp"):
-        mcp = settings.get("mcp")
-        if isinstance(mcp, dict):
-            settings["mcp"] = {
-                key: value for key, value in mcp.items() if key != "trust_project_mcp"
-            }
-    else:
-        for key in ("mcp", "mcpServers", "mcp_servers"):
-            if key in settings:
-                del settings[key]
-                logger.warning("Ignoring project %s without user MCP trust", key)
+    filter_project_mcp(settings, user, operator_override)
 
     # Browser endpoints, identities and ownership files are operator settings.
     # A project may opt out but cannot redirect an authenticated Chrome session.

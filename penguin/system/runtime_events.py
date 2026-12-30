@@ -8,14 +8,16 @@ from this shape instead of inferring state from UI-specific payloads.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import logging
 import re
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, MutableMapping
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Mapping, MutableMapping
+from typing import Any
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,9 @@ _SECRET_KEY_SEGMENTS = {
     "secret",
 }
 _SEQUENCE_LOCK = threading.Lock()
-_SEQUENCE_COUNTERS: dict[str, itertools.count[int]] = {}
+_MAX_ACTIVE_STREAMS = 4096
+_SEQUENCE_COUNTERS: OrderedDict[str, int] = OrderedDict()
+_EVICTED_FLOOR = 0
 # The highest sequence a stream already has in durable storage. A stream's
 # counter starts after it, so ids stay unique across restarts.
 _SEQUENCE_FLOOR: Callable[[str], int] | None = None
@@ -65,9 +69,10 @@ _SEQUENCE_FLOOR: Callable[[str], int] | None = None
 
 def reset_runtime_event_sequences() -> None:
     """Reset per-stream counters and the sequence floor for deterministic tests."""
-    global _SEQUENCE_FLOOR
+    global _EVICTED_FLOOR, _SEQUENCE_FLOOR
     with _SEQUENCE_LOCK:
         _SEQUENCE_COUNTERS.clear()
+        _EVICTED_FLOOR = 0
         _SEQUENCE_FLOOR = None
 
 
@@ -193,7 +198,17 @@ def build_runtime_event(
     resolved_subject = subject or _default_subject(
         event_type, runtime_scope, redacted_payload
     )
-    resolved_id = event_id or f"evt:{_slug(resolved_stream_id)}:{resolved_sequence:08d}"
+    # Independent writers can allocate the same local sequence before either
+    # batch reaches SQLite. A reconnect cursor must be unique at emission time.
+    # Preserve explicit projection ids and deterministic standalone envelopes.
+    nonce = (
+        f"{uuid4().hex}:"
+        if not event_id and sequence is None and _SEQUENCE_FLOOR is not None
+        else ""
+    )
+    resolved_id = event_id or (
+        f"evt:{_slug(resolved_stream_id)}:{nonce}{resolved_sequence:08d}"
+    )
 
     privacy = {
         "classification": "sensitive" if redacted_fields else "public",
@@ -639,20 +654,37 @@ def _default_subject(
 
 
 def _next_sequence(stream_id: str) -> int:
+    """Bound per-stream state while retaining the high-water mark of evictions."""
+    global _EVICTED_FLOOR
     with _SEQUENCE_LOCK:
-        counter = _SEQUENCE_COUNTERS.get(stream_id)
-        if counter is None:
-            counter = itertools.count(_first_sequence(stream_id))
-            _SEQUENCE_COUNTERS[stream_id] = counter
-        return next(counter)
+        if stream_id in _SEQUENCE_COUNTERS:
+            value = _SEQUENCE_COUNTERS.pop(stream_id) + 1
+            _SEQUENCE_COUNTERS[stream_id] = value
+            return value
+
+    # A cold floor lookup can wait on another writer. Never hold the hot-path
+    # lock across storage access. A concurrent caller may warm the same stream.
+    first = _first_sequence(stream_id)
+    with _SEQUENCE_LOCK:
+        previous = _SEQUENCE_COUNTERS.pop(stream_id, None)
+        if previous is not None:
+            value = previous + 1
+        else:
+            value = max(first, _EVICTED_FLOOR + 1)
+        _SEQUENCE_COUNTERS[stream_id] = value
+        if len(_SEQUENCE_COUNTERS) > _MAX_ACTIVE_STREAMS:
+            _, last = _SEQUENCE_COUNTERS.popitem(last=False)
+            _EVICTED_FLOOR = max(_EVICTED_FLOOR, last)
+        return value
 
 
 def _first_sequence(stream_id: str) -> int:
     """Return the first sequence for a stream new to this process."""
-    if _SEQUENCE_FLOOR is None:
+    floor = _SEQUENCE_FLOOR
+    if floor is None:
         return 1
     try:
-        return max(0, int(_SEQUENCE_FLOOR(stream_id))) + 1
+        return max(0, int(floor(stream_id))) + 1
     except Exception:
         logger.warning(
             "Could not read the stored sequence for %s; starting at 1",

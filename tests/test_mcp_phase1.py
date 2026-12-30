@@ -16,8 +16,17 @@ from penguin.tools.tool_manager import ToolManager
 class FakeManager:
     def __init__(self) -> None:
         self.called_with = None
+        self.tools = self._definitions()
 
     def list_tools_sync(self) -> list[MCPToolDefinition]:
+        return self.tools
+
+    def approval_for(self, name: str):
+        return next(
+            (tool.approval for tool in self.tools if tool.public_name == name), None
+        )
+
+    def _definitions(self) -> list[MCPToolDefinition]:
         return [
             MCPToolDefinition(
                 public_name="mcp__local_fs__read_file",
@@ -32,7 +41,10 @@ class FakeManager:
             )
         ]
 
-    def call_tool_sync(self, public_name: str, arguments: dict) -> dict:
+    def call_tool_sync(
+        self, public_name: str, arguments: dict, *, expected=None
+    ) -> dict:
+        assert expected is None or expected is self.approval_for(public_name)
         self.called_with = (public_name, arguments)
         return {"public_name": public_name, "arguments": arguments}
 
@@ -222,6 +234,14 @@ def test_mcp_provider_exposes_schemas_and_dispatches() -> None:
                 "provider": "mcp",
                 "mcp_server": "local-fs",
                 "mcp_tool": "read-file",
+                "mcp_approval": {
+                    "server": "local-fs",
+                    "tool": "read-file",
+                    "transport": "stdio",
+                    "risk": "unknown",
+                    "approval_mode": "auto",
+                    "requires_prompt": False,
+                },
             },
         }
     ]
