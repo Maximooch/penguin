@@ -12,7 +12,18 @@ if TYPE_CHECKING:
 
     from penguin.tools.tool_manager import ToolManager
 
-__all__ = ["SKIP_DIRECTORIES", "SOURCE_LANGUAGES", "read_filter", "skip_directory"]
+__all__ = [
+    "SKIP_DIRECTORIES",
+    "SOURCE_LANGUAGES",
+    "WORKSPACE_STORES",
+    "directory_skip_reason",
+    "read_filter",
+    "skip_directory",
+]
+
+WORKSPACE_STORES = frozenset(
+    {"conversations", "memory_db", "checkpoints", "logs", "server-logs"}
+)
 
 SOURCE_LANGUAGES = {
     ".c": "C",
@@ -58,6 +69,7 @@ SKIP_DIRECTORIES = frozenset(
         ".mypy_cache",
         ".next",
         ".penguin",
+        ".penguin_shadow_worktree",
         ".pytest_cache",
         ".ruff_cache",
         ".svn",
@@ -102,15 +114,30 @@ def read_filter(
     return allowed
 
 
+def directory_skip_reason(
+    directory: Path,
+    *,
+    include_external: bool = False,
+    excluded: frozenset[str] = SKIP_DIRECTORIES,
+) -> str | None:
+    """Explain why a descendant was pruned, keeping direct root selection explicit."""
+    name = directory.name.casefold()
+    if name in excluded or name.startswith(".env"):
+        return "excluded"
+    try:
+        if is_indirect_path(directory):
+            return "indirect"
+        if not include_external and (
+            name in _EXTERNAL_DIRECTORIES or (directory / ".git").exists()
+        ):
+            return "external"
+    except OSError:
+        return "unreadable"
+    return None
+
+
 def skip_directory(directory: Path, *, include_external: bool = False) -> bool:
     """Check a descendant before walking it. A directly selected root is exempt."""
-    name = directory.name.casefold()
-    if name in SKIP_DIRECTORIES or name.startswith(".env"):
-        return True
-    try:
-        return is_indirect_path(directory) or (
-            not include_external
-            and (name in _EXTERNAL_DIRECTORIES or (directory / ".git").exists())
-        )
-    except OSError:
-        return True
+    return (
+        directory_skip_reason(directory, include_external=include_external) is not None
+    )

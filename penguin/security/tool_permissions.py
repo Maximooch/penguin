@@ -303,6 +303,9 @@ def extract_resource_from_input(
         # Neither a regex nor an unadvertised "path" argument is a file target.
         return None
 
+    if tool_name == "analyze_project":
+        return str(tool_input.get("directory") or ".")
+
     # File path extraction for common patterns
     path_keys = ["path", "file_path", "filepath", "file", "target", "directory", "dir"]
 
@@ -418,6 +421,9 @@ def extract_resources_from_input(
     if tool_name == "grep_search":
         root = (context or {}).get("directory") or (context or {}).get("project_root")
         return [str(root)] if root else []
+    if tool_name == "analyze_project":
+        directory = str(tool_input.get("directory") or ".")
+        return [_resolve_resource_path(directory, context)]
     resources: list[str] = []
 
     if tool_name == "patch_files":
