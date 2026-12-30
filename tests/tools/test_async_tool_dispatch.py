@@ -414,6 +414,8 @@ async def test_async_archive_approval_uses_configured_resource(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, args: dict[str, str]
 ) -> None:
     """An untrusted archive path/context cannot redirect the approval prompt."""
+    (tmp_path / "workspace").mkdir()
+    (tmp_path / "unrelated").mkdir()
     approval_manager = get_approval_manager()
     approval_manager.reset()
     manager = ToolManager({"diagnostics": {"enabled": False}}, lambda *_args: None)
@@ -436,6 +438,29 @@ async def test_async_archive_approval_uses_configured_resource(
         assert request.context["resources"] == [payload["resource"]]
     finally:
         approval_manager.reset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["conversation_search", "conversation_open"])
+async def test_missing_archive_active_root_stops_before_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """Reject missing active roots before prompting or accessing the archive."""
+    manager = ToolManager({"diagnostics": {"enabled": False}}, lambda *_args: None)
+    missing = tmp_path / "missing"
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("An invalid root reached authorization or archive dispatch")
+
+    monkeypatch.setattr(manager, "check_tool_permission", unexpected)
+    monkeypatch.setattr(manager, "_dispatch_granted", unexpected)
+    response = await manager.execute_tool_async(
+        tool, {"query": "old", "session_id": "old"}, {"workspace_root": str(missing)}
+    )
+    payload = json.loads(response)
+    assert payload["error"] == "permission_denied"
+    assert "does not exist" in payload["reason"] and str(missing) in payload["reason"]
+    assert not missing.exists()
 
 
 @pytest.mark.asyncio
