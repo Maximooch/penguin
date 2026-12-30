@@ -233,8 +233,10 @@ def test_persist_api_key_preserves_existing_env_entries(
     env_path.parent.mkdir(parents=True)
     env_path.write_text("OTHER_SETTING=keep\nOPENAI_API_KEY=old\n", encoding="utf-8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.setenv("APPDATA", str(config_home))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
+    assert wizard._user_config_dir().resolve() == env_path.parent.resolve()
     assert wizard._persist_api_key("openai", "new-secret") is True
 
     assert env_path.read_text(encoding="utf-8").splitlines() == [
