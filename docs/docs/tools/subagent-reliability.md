@@ -11,6 +11,14 @@ when starting work. A call with no root session uses the core's unscoped
 tree. The no-argument `get_executor()` lookup is available only for services
 explicitly injected into an isolated runtime.
 
+The root sessions on a core share a first-in, first-out child queue. Set
+`PENGUIN_MAX_CONCURRENT_TASKS` to a positive integer to change its default
+of 10 active child turns. Additional turns wait for capacity. A parent
+waiting for its descendants returns its slot so even a single-slot runtime
+can run a nested child. A wait deadline returns immediately, and the parent
+rejoins the queue before its next model call. The `scheduler` section of
+`get_agent_status` shows running, queued and waiting turns.
+
 ## Spawning a child
 
 HTTP, native tools, ActionXML and the Python facade all reserve an agent ID
@@ -61,9 +69,21 @@ Queues are in memory and do not survive a backend restart.
 Use `send_message` to steer it, `get_agent_status` to inspect it, or
 `stop_sub_agent` to cancel it. Failed delivery includes recovery guidance.
 
-`wait_for_agents` waits for selected child task completion events. A timeout or
-cancelled wait leaves the children running. Executors without event support use
-bounded exponential backoff, up to two seconds between status scans.
+`wait_for_agents` accepts either `ids` for agents or `task_ids` for exact
+attempts. An agent selection binds to the turn running when the wait starts.
+The `aggregation` groups successful, partial, failed, cancelled, running and
+unavailable attempts. Missing IDs remain visible. A timeout sets
+`wait_timed_out` and leaves child work running. Only an explicitly supplied
+`execution_timeout` on a spawn imposes a deadline after the turn starts.
+
+Each turn settles as `completed`, `failed`, `aborted`, `cancelled`,
+`timed_out` or `unknown`. A disconnected attempt with no authoritative
+outcome reports `lifecycle: outcome_uncertain` and is never retried implicitly.
+The result summary is bounded to 1,400 characters. To page through the
+assistant's full answer, use `get_agent_status` with the receipt's `task_id`
+and `include_result: true`. Pass each `next_offset` as `result_offset` until
+it is null. The original assignment and raw result remain private in the
+workspace database.
 
 `conversation_open` pages raw persisted message indices, including tool,
 assistant, user, and system records. `total_messages`, `message_start`, and

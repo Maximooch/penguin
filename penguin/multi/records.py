@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-__all__ = ["AgentRuntimeSpec"]
+from penguin.multi.outcomes import ChildExecutionOutcome
+
+if TYPE_CHECKING:
+    from penguin.multi.executor import AgentTask
+
+__all__ = ["AgentRuntimeSpec", "AgentTaskRecord"]
 
 
 @dataclass(frozen=True)
@@ -38,3 +44,48 @@ class AgentRuntimeSpec:
         if options["tool_policy"] is not None:
             options["tool_policy"] = tuple(options["tool_policy"])
         return cls(**options)
+
+
+@dataclass(frozen=True)
+class AgentTaskRecord:
+    """Serializable turn history. Private prompts and raw results live separately."""
+
+    task_id: str
+    agent_id: str
+    runtime_id: str
+    root_session_id: str
+    parent_task_id: str | None
+    session_id: str | None
+    prompt_digest: str
+    state: str
+    created_at: float
+    started_at: float | None
+    ended_at: float | None
+    outcome: ChildExecutionOutcome
+
+    @classmethod
+    def snapshot(cls, task: AgentTask, runtime: AgentRuntimeSpec) -> AgentTaskRecord:
+        """Record ownership from the admitted runtime, never delegated metadata."""
+        return cls(
+            task_id=task.task_id,
+            agent_id=task.agent_id,
+            runtime_id=runtime.runtime_id,
+            root_session_id=runtime.root_session_id,
+            parent_task_id=task.ancestors[-1] if task.ancestors else None,
+            session_id=runtime.session_id,
+            prompt_digest=hashlib.sha256(task.prompt.encode()).hexdigest(),
+            state=task.state.value,
+            created_at=task.created_at,
+            started_at=task.started_at,
+            ended_at=task.finished_at,
+            outcome=ChildExecutionOutcome.observe(task),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize a private history entry."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> AgentTaskRecord:
+        """Restore a record without attempting to start work."""
+        return cls(**{**value, "outcome": ChildExecutionOutcome(**value["outcome"])})

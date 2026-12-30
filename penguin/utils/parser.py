@@ -2699,6 +2699,10 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
         tool_input: Dict[str, Any] = {"include_result": include_result}
         if agent_id:
             tool_input["id"] = agent_id
+        if "task_id" in payload:
+            tool_input["task_id"] = payload["task_id"]
+        if "result_offset" in payload:
+            tool_input["result_offset"] = payload["result_offset"]
 
         tool_call_id = self._resolve_subagent_tool_call_id(payload)
 
@@ -2760,6 +2764,8 @@ When done exploring, provide your final summary WITHOUT any tool calls."""
         tool_input: Dict[str, Any] = {}
         if normalized_ids is not None:
             tool_input["ids"] = normalized_ids
+        if "task_ids" in payload:
+            tool_input["task_ids"] = payload["task_ids"]
         if timeout is not None:
             tool_input["timeout"] = timeout
 
