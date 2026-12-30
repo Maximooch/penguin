@@ -1,5 +1,8 @@
 # Managed shell processes
 
+For a redelivered tool call or an interrupted mutation, see
+[Retrying native tool calls](tool-delivery.md).
+
 `process_start` launches a command and returns a `process_id`. Penguin captures
 stdout and stderr continuously, even when no client polls the process.
 

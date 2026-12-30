@@ -78,6 +78,11 @@ from penguin.core_runtime.process_notifications import process_session_scope
 from penguin.core_runtime.process_streaming import stream_callback_scope
 from penguin.core_runtime.stream_scope import StreamScope, resolve_stream_scope
 from penguin.tools.process_wait import ProcessWaitGuard
+from penguin.llm.tool_delivery import (
+    DELIVERY_STALL_NOTES,
+    ToolDeliveries,
+    delivery_problem,
+)
 from penguin.multi.aggregation import aggregate_result, child_turn
 from penguin.multi.executor import ensure_child_slot
 from penguin.multi.mailbox import AgentMailbox
@@ -457,6 +462,7 @@ class LoopState:
 
 _EMPTY_RESPONSE_PLACEHOLDER = "[Empty response from model]"
 _TOOL_ONLY_STALL_NOTES = {
+    **DELIVERY_STALL_NOTES,
     "process_wait_budget_exhausted": (
         "The process is still running but produced no new output within the "
         "waiting budget. Its process_id remains available for polling or stopping."
@@ -1654,6 +1660,8 @@ class Engine:
         note = _TOOL_ONLY_STALL_NOTES.get(status, "")
         if not note:
             return ""
+        if status in DELIVERY_STALL_NOTES:
+            return note
 
         loop_state = self._get_loop_state()
         repeated_tool = loop_state.last_tool_only_summary.strip()
@@ -1694,6 +1702,8 @@ class Engine:
     def _queue_stall_recovery(self, cm: Any, status: Optional[str]) -> bool:
         """Offer one corrective turn; never replay the stalled tool automatically."""
         state = self._get_loop_state()
+        if status in DELIVERY_STALL_NOTES and status != "tool_delivery_completed":
+            return False
         if status not in _TOOL_ONLY_STALL_NOTES or state.stall_recovery_attempted:
             return False
         cm.conversation.add_message(
@@ -1950,6 +1960,17 @@ class Engine:
                     len(iteration_results),
                     usage_data if isinstance(usage_data, dict) else {},
                 )
+
+                # An uncertain mutation must never advance to a finish signal
+                # or be silently reissued when a steering message is queued.
+                if reason := delivery_problem(iteration_results):
+                    self._get_loop_state().last_tool_only_summary = ""
+                    if self._queue_stall_recovery(cm, reason):
+                        await self._save_conversation(cm, async_save=True)
+                        continue
+                    completion_status = reason
+                    last_response = await self._record_tool_only_stall_note(cm, reason)
+                    break
 
                 # Steering received during this step gets a model turn before
                 # accepting completion, when the budgets allow another turn.
@@ -3138,7 +3159,7 @@ class Engine:
         # For tool-only turns (response_len == 0), persist a dedicated empty
         # assistant turn holder before add_action_result runs so tool_calls do
         # not mutate an earlier assistant message and bust the prompt KV cache.
-        if handler_has_pending_tool_call(api_client):
+        def prepare_turn() -> None:
             conv = getattr(cm, "conversation", None)
             session = getattr(conv, "session", None)
             msgs = getattr(session, "messages", None)
@@ -3186,6 +3207,13 @@ class Engine:
         return await execute_pending_tool_calls(
             api_client=api_client,
             tool_manager=tool_manager,
+            prepare_turn=prepare_turn,
+            deliveries=ToolDeliveries.for_conversation(
+                getattr(cm, "conversation", None)
+            ),
+            prefetched_calls=(
+                eager_dispatcher.calls if eager_dispatcher is not None else None
+            ),
             persist_tool_call_record=lambda tool_call: self._persist_tool_call_record(
                 cm,
                 tool_call,
@@ -3923,6 +3951,7 @@ class Engine:
                     eager_dispatcher = EagerReadDispatcher(
                         tool_manager=tool_manager,
                         policy=self._tool_execution_policy(cm, catch_exceptions=True),
+                        deliveries=ToolDeliveries.for_conversation(cm.conversation),
                     )
                     acc.set_on_call_ready(eager_dispatcher.on_call_ready)
                     eager_accumulator = acc

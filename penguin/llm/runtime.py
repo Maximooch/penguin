@@ -45,6 +45,7 @@ from .contracts import (
     LLMProviderError,
     ProviderRequestStatus,
 )
+from .tool_delivery import ToolDeliveries, plan_deliveries
 from .provider_attempt import (
     _get_response_result as _get_response_result,
     handler_has_pending_tool_call,
@@ -968,10 +969,13 @@ class EagerReadDispatcher:
         tool_manager: Any,
         arbiter: Optional[ResourceArbiter] = None,
         policy: Optional[ToolExecutionPolicy] = None,
+        deliveries: ToolDeliveries | None = None,
     ) -> None:
         self._tool_manager = tool_manager
         self.arbiter = arbiter or ResourceArbiter()
         self._policy = policy or ToolExecutionPolicy(catch_exceptions=True)
+        self._deliveries = deliveries
+        self.calls: dict[str, ToolCall] = {}
         self.prefetched: Dict[str, asyncio.Task[ToolResult]] = {}
         self.started_at_ms: Dict[str, float] = {}
         self._t0 = time.perf_counter()
@@ -980,6 +984,8 @@ class EagerReadDispatcher:
         """Callback for ``ToolCallAccumulator`` when a streamed call closes."""
         tc = tool_call_from_responses_info(raw_call)
         if tc is None or tc.id in self.prefetched:
+            return
+        if self._deliveries is not None and self._deliveries.previous([tc]):
             return
         tier, _ = classify_tool_concurrency(tc.name, tc.arguments)
         if tier != ToolConcurrencyClass.READ_ONLY:
@@ -1007,6 +1013,7 @@ class EagerReadDispatcher:
             except Exception:
                 parsed_args = {}
 
+        self.calls[tc.id] = tc
         self.started_at_ms[tc.id] = (time.perf_counter() - self._t0) * 1000.0
 
         async def _run() -> ToolResult:
@@ -1040,6 +1047,9 @@ async def execute_pending_tool_calls(
     api_client: Any,
     tool_manager: Any,
     persist_action_result: Callable[[Dict[str, Any], Dict[str, Any]], None],
+    deliveries: ToolDeliveries | None = None,
+    prefetched_calls: dict[str, ToolCall] | None = None,
+    prepare_turn: Callable[[], None] | None = None,
     persist_tool_call_record: Optional[Callable[[ToolCall], None]] = None,
     persist_tool_result_record: Optional[Callable[[ToolCall, ToolResult], None]] = None,
     execution_policy: Optional[ToolExecutionPolicy] = None,
@@ -1069,6 +1079,18 @@ async def execute_pending_tool_calls(
     ]
     if not tool_calls:
         return []
+
+    plan = await plan_deliveries(
+        tool_calls,
+        deliveries=deliveries,
+        prefetched_calls=prefetched_calls,
+        max_calls=execution_policy.max_calls if execution_policy else None,
+    )
+    if not plan.calls:
+        return plan.blocked
+    tool_calls = plan.calls
+    if prepare_turn is not None:
+        prepare_turn()
 
     batch_started = time.perf_counter()
     logger.info(
@@ -1563,6 +1585,9 @@ async def execute_pending_tool_calls(
             for image_action_result in image_action_results:
                 persist_image_artifacts(image_action_result)
 
+        if deliveries is not None:
+            await deliveries.finish(scheduler_results)
+
         logger.info(
             "llm.tool_batch.done provider=%s model=%s count=%s results=%s "
             "duration_ms=%.2f statuses=%s",
@@ -1582,8 +1607,10 @@ async def execute_pending_tool_calls(
             getattr(getattr(api_client, "model_config", None), "model", None),
             len(tool_calls),
             (time.perf_counter() - batch_started) * 1000,
-            exc,
+            type(exc).__name__,
         )
+        if deliveries is not None:
+            return deliveries.interrupted(tool_calls[0])
         if emit_action_result is not None:
             for tool_call in visible_tool_calls:
                 await emit_action_result(
