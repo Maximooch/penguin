@@ -7,12 +7,11 @@ from dataclasses import replace
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from penguin.llm.providers.link import LinkProviderConfig
-
 from pydantic import BaseModel, PositiveInt
 
 from penguin.llm.api_client import APIClient
 from penguin.llm.model_config import ModelConfig
+from penguin.llm.providers.link import LinkProviderConfig
 from penguin.llm.providers.link.context import LinkInferenceContext
 
 
