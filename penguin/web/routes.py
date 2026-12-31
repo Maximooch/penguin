@@ -78,6 +78,7 @@ from penguin.web.services.external_subscription import (
 )
 from penguin.web.services.file_search import get_file_search_service
 from penguin.web.services.link_inference import (
+    LinkAuthorizationUnavailable,
     LinkExecutionRequest,
     resolve_link_inference_runtime,
 )
@@ -3215,6 +3216,7 @@ async def api_link_capabilities(http_request: Request) -> dict[str, Any]:
     from penguin.system.tool_environment import tool_environment_capabilities
 
     return {
+        "managed_inference_header": 1,
         "tool_environment": tool_environment_capabilities(),
         **(await resolve_external_subscription_capabilities()),
         "durable_chat_requests": {
@@ -3952,6 +3954,7 @@ async def _process_chat_message(
                     core,
                     request.link_execution,
                     requested_model or None,
+                    runtime_token=(http_request.headers.get("x-link-runtime-token") if http_request is not None else None),
                 )
             elif request.external_subscription_execution is not None:
                 validate_external_subscription_execution(
@@ -3984,6 +3987,11 @@ async def _process_chat_message(
                 ) = await _resolve_request_runtime_for_model(
                     core, requested_model or None
                 )
+        except LinkAuthorizationUnavailable as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "inference_authorization_unavailable"},
+            ) from exc
         except Exception as exc:
             detail = str(exc) or f"Failed to resolve model runtime '{requested_model}'"
             raise HTTPException(status_code=400, detail=detail) from exc

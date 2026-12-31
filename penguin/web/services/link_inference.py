@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, PositiveInt
 
 from penguin.llm.api_client import APIClient
 from penguin.llm.model_config import ModelConfig
+from penguin.llm.providers.link import LinkProviderConfig
 from penguin.llm.providers.link.context import LinkInferenceContext
 
 
@@ -34,10 +36,16 @@ class LinkExecutionRequest(BaseModel):
     allow_fallback_to_link_gateway: bool = False
 
 
+class LinkAuthorizationUnavailable(ValueError):
+    """The runtime cannot safely authorize this managed request."""
+
+
 def resolve_link_inference_runtime(
     core: Any,
     execution: LinkExecutionRequest,
     requested_model: str | None,
+    *,
+    runtime_token: str | None = None,
 ) -> tuple[ModelConfig, APIClient]:
     """Build a Link provider without mutating Penguin's shared model runtime."""
 
@@ -92,8 +100,37 @@ def resolve_link_inference_runtime(
         or os.getenv("LINK_INFERENCE_URL")
         or "http://localhost:3001/api/v1"
     ).rstrip("/")
+    # Only trusted process configuration chooses the bearer destination.
+    try:
+        if runtime_token is not None:
+            target = urlsplit(base_url)
+            if (
+                not target.hostname
+                or target.username
+                or target.password
+                or not (
+                    target.scheme == "https"
+                    or (
+                        target.scheme == "http"
+                        and target.hostname in {"127.0.0.1", "localhost", "::1"}
+                    )
+                )
+            ):
+                raise LinkAuthorizationUnavailable()
+            config = LinkProviderConfig(
+                base_url=base_url,
+                runtime_token=runtime_token,
+                protocol="chat_completions",
+            )
+        else:
+            config = LinkProviderConfig.from_env(base_url=base_url)
+    except ValueError as exc:
+        raise LinkAuthorizationUnavailable(
+            "Link inference authorization unavailable"
+        ) from exc
     return model_config, APIClient(
         model_config,
+        link_config=config,
         base_url=base_url,
         link_context=context,
     )

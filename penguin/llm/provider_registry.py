@@ -13,6 +13,7 @@ from .provider_transform import (
 
 if TYPE_CHECKING:
     from .providers.link.context import LinkInferenceContext
+    from .providers.link.provider import LinkProviderConfig
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ class ProviderContext:
     base_url: str | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
     link_context: LinkInferenceContext | None = None
+    link_config: LinkProviderConfig | None = field(default=None, repr=False)
 
 
 class ProviderRegistry:
@@ -54,6 +56,7 @@ class ProviderRegistry:
         base_url: str | None = None,
         extra_headers: dict[str, str] | None = None,
         link_context: LinkInferenceContext | None = None,
+        link_config: LinkProviderConfig | None = None,
     ) -> Any:
         """Create a handler for the requested provider/runtime path."""
 
@@ -62,6 +65,7 @@ class ProviderRegistry:
             base_url=base_url,
             extra_headers=dict(extra_headers or {}),
             link_context=link_context,
+            link_config=link_config,
         )
         preference = normalize_client_preference(prepared.client_preference)
 
@@ -94,7 +98,7 @@ class ProviderRegistry:
             raise ValueError(
                 "client_preference='link' requires immutable Link inference context"
             )
-        config = LinkProviderConfig.from_env(base_url=context.base_url)
+        config = context.link_config or LinkProviderConfig.from_env(base_url=context.base_url)
         return LinkProvider(
             model_config=model_config,
             context=context.link_context,
